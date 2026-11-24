@@ -157,6 +157,9 @@ fn pinfind_params(out_dir: &Path, present: bool) {
     println!("cargo:rerun-if-changed={PARAMS_PINFIND}");
     let mut kv = std::collections::HashMap::new();
     let mut rbf_cksum = 0u32;
+    // The first bytes of the .rbf, for the diagnostic sweeps' const asserts
+    // on the header bytes their patterns are worked out against.
+    let mut rbf_head = [0u8; 64];
     if present {
         let text = std::fs::read_to_string(PARAMS_PINFIND).unwrap_or_else(|e| {
             panic!("pinfind: {RBF_PINFIND} is there but {PARAMS_PINFIND} is not ({e}); build the bitstream with fpga/pinfind/build.sh")
@@ -168,6 +171,8 @@ fn pinfind_params(out_dir: &Path, present: bool) {
         }
         let raw = std::fs::read(RBF_PINFIND).expect("read the pin-finder bitstream");
         rbf_cksum = posix_cksum(&raw);
+        let n = raw.len().min(rbf_head.len());
+        rbf_head[..n].copy_from_slice(&raw[..n]);
         let want = format!("{} {}", rbf_cksum, raw.len());
         let got = format!(
             "{} {}",
@@ -215,8 +220,10 @@ fn pinfind_params(out_dir: &Path, present: bool) {
 ",
                 "pub const RBF_CKSUM: u32 = {};
 ",
+                "pub const RBF_HEAD: [u8; 64] = {:?};
+",
             ),
-            PARAMS_PINFIND, stage0, toggle, ball_clock, loops, num("frames"), num("prescale"), num("n_drive"), get("rbf_sha256"), rbf_cksum
+            PARAMS_PINFIND, stage0, toggle, ball_clock, loops, num("frames"), num("prescale"), num("n_drive"), get("rbf_sha256"), rbf_cksum, rbf_head
         ),
     )
     .expect("write pinfind_params.rs");

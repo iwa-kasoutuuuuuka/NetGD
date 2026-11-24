@@ -20,7 +20,9 @@
 //!
 //! The `ps-sweep` build loads nothing: it runs 11 cut-short PS attempts with
 //! different data and logs `PF sweep p=.. r=.. byte=..` per attempt
-//! (`sweep`, `diag::log_sweep`).
+//! (`sweep`, `diag::log_sweep`). `ps-sweep2` runs 13 with the second pattern
+//! set; three of them keep clocking through an nSTATUS pulse, and the last
+//! (gated on the two before it) sends the whole stream.
 //!
 //! Nothing here is used by the normal firmware; the feature is off by default.
 //! Not run on hardware.
@@ -188,9 +190,13 @@ impl PsPins for RegPins {
     fn on_stream_byte(&mut self, index: u32) {
         diag::stream_byte(index);
     }
+    /// Abort, except in a sweep attempt that continues through the pulse
+    /// (`diag::set_continue`), and never once the deadline has passed (a
+    /// trip reads as nSTATUS low and must end the stream).
     #[cfg(feature = "ps-slow")]
-    fn on_nstatus_dropped(&mut self, bytes: u32) {
+    fn on_nstatus_dropped(&mut self, bytes: u32) -> bool {
         diag::nstatus_dropped(bytes);
+        diag::continuing() && !TRIPPED.load(Ordering::Relaxed)
     }
 }
 
@@ -327,6 +333,27 @@ mod diag {
     static PA23_EXPECT: AtomicU32 = AtomicU32::new(0);
     /// A stream started since the last `reset` (T0 is valid).
     static STREAMING: AtomicBool = AtomicBool::new(false);
+    /// PB2 at the byte checks: first and last check that read it low, falling
+    /// edges (low after a high check; nSTATUS is high at stream start) and
+    /// the check of the last one; the level at the previous check.
+    static PB2_FIRST_LOW: AtomicU32 = AtomicU32::new(NONE);
+    static PB2_LAST_LOW: AtomicU32 = AtomicU32::new(NONE);
+    static PB2_FALLS: AtomicU32 = AtomicU32::new(0);
+    static PB2_LAST_FALL: AtomicU32 = AtomicU32::new(NONE);
+    static PB2_WAS_LOW: AtomicBool = AtomicBool::new(false);
+    /// PIOB when DCLK / DATA0 were released after a failed stream.
+    static END_PIOB: AtomicU32 = AtomicU32::new(0);
+    /// The stream keeps clocking through nSTATUS low (`ps-sweep2`).
+    static CONTINUE: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_continue(on: bool) {
+        CONTINUE.store(on, Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn continuing() -> bool {
+        CONTINUE.load(Relaxed)
+    }
 
     /// Start CYCCNT (debug unit only) and log the build's clock. The no-op
     /// loops are timed here, before anything is driven; the LZMA decoder
@@ -396,6 +423,12 @@ mod diag {
         CHECKS.store(0, Relaxed);
         END_CYC.store(NONE, Relaxed);
         PA23_EXPECT.store(0, Relaxed);
+        PB2_FIRST_LOW.store(NONE, Relaxed);
+        PB2_LAST_LOW.store(NONE, Relaxed);
+        PB2_FALLS.store(0, Relaxed);
+        PB2_LAST_FALL.store(NONE, Relaxed);
+        PB2_WAS_LOW.store(false, Relaxed);
+        END_PIOB.store(0, Relaxed);
     }
 
     /// Before the checks of byte `index`. DATA0 still carries the last bit of
@@ -416,6 +449,17 @@ mod diag {
         }
         if b & NSTATUS_BIT == 0 {
             PB2_LOW_N.store(PB2_LOW_N.load(Relaxed).wrapping_add(1), Relaxed);
+            if PB2_FIRST_LOW.load(Relaxed) == NONE {
+                PB2_FIRST_LOW.store(index, Relaxed);
+            }
+            PB2_LAST_LOW.store(index, Relaxed);
+            if !PB2_WAS_LOW.load(Relaxed) {
+                PB2_WAS_LOW.store(true, Relaxed);
+                PB2_FALLS.store(PB2_FALLS.load(Relaxed).wrapping_add(1), Relaxed);
+                PB2_LAST_FALL.store(index, Relaxed);
+            }
+        } else {
+            PB2_WAS_LOW.store(false, Relaxed);
         }
         CHECKS.store(index.wrapping_add(1), Relaxed);
     }
@@ -437,9 +481,15 @@ mod diag {
             return;
         }
         END_CYC.store(DWT::cycle_count().wrapping_sub(T0.load(Relaxed)), Relaxed);
+        END_PIOB.store(pio(1).pdsr.read().bits(), Relaxed);
     }
 
+    /// The first time per stream only (a continuing stream calls it at every
+    /// byte check that reads low).
     pub fn nstatus_dropped(bytes: u32) {
+        if DROP_CYC.load(Relaxed) != NONE {
+            return;
+        }
         let now = DWT::cycle_count();
         DROP_PIOB.store(pio(1).pdsr.read().bits(), Relaxed);
         DROP_PIOA.store(pio(0).pdsr.read().bits(), Relaxed);
@@ -499,16 +549,52 @@ mod diag {
         cyc / CYC_PER_US
     }
 
+    /// What the byte checks saw of PB2 in the last stream, for the
+    /// `ps-sweep2` gate.
+    #[cfg(feature = "ps-sweep2")]
+    pub struct Pb2Summary {
+        pub low_checks: u32,
+        pub falls: u32,
+        pub last_fall: u32,
+        /// PB2 high when DCLK / DATA0 were released after the stream (false
+        /// if it configured or never ran: no failure path saw it).
+        pub end_high: bool,
+    }
+
+    #[cfg(feature = "ps-sweep2")]
+    pub fn pb2_summary() -> Pb2Summary {
+        Pb2Summary {
+            low_checks: PB2_LOW_N.load(Relaxed),
+            falls: PB2_FALLS.load(Relaxed),
+            last_fall: PB2_LAST_FALL.load(Relaxed),
+            end_high: STREAMING.load(Relaxed)
+                && END_CYC.load(Relaxed) != NONE
+                && END_PIOB.load(Relaxed) & NSTATUS_BIT != 0,
+        }
+    }
+
     /// One sweep attempt, one line (DCLK / DATA0 inputs, nCONFIG settled):
     ///
-    /// `p` pattern; `r` 0 = nSTATUS dropped, 1 = no drop in the cut stream
-    /// (ConfDoneTimeout, no padding), 2 = anything else (a `PF sweep err`
-    /// line follows); `byte` the drop byte (or byte checks made); `us` from
-    /// stream start to the drop (or to the release); `pa23` byte checks that
-    /// read PA23 high / that should have; `pb2lo` byte checks that read PB2
-    /// low; `pa25lo` byte checks that read PA25 low; `rise` us after the
-    /// release until PB2 read high (-1 never, or no watch: no drop);
-    /// `edges` PB2 edges in that 50 ms watch; `pb1` CONF_DONE seen high in it.
+    /// `p` attempt; `r` 0 = nSTATUS dropped (aborted), 1 = no drop at the
+    /// end of the cut stream (ConfDoneTimeout, no padding), 2 = anything
+    /// else (a `PF sweep err` line follows), 3 = configured (CONF_DONE rose
+    /// at the end of the whole stream; nCONFIG already sunk); `byte` the
+    /// drop byte (r=0), bytes sent (r=3), or byte checks made; `us` stream
+    /// start to the release of DCLK / DATA0 (r=3: to this line); `pa23`
+    /// every byte check read PA23 (DATA0, driven) at the level last written
+    /// (count of high reads == expected); `pb2lo` byte checks that read PB2
+    /// low, `lo` the first and last of them (-1 none); `falls` PB2 falling
+    /// edges between byte checks, `lastfall` the check of the last one (-1
+    /// none); `pa25lo` byte checks that read PA25 low; `rise_cyc` CPU cycles
+    /// (96 MHz) from the release until PB2 read high (-1 never, or no watch:
+    /// the watch runs only after an aborted drop); `edges` PB2 edges in
+    /// that 50 ms watch; `endpb2` PB2 at the release; `pb1` CONF_DONE seen
+    /// high in the watch.
+    ///
+    /// RTT: the format string is interned (not sent); the arguments are 42
+    /// bytes, at most ~49 on the wire after rzcobs (~25 with the small
+    /// numbers expected), so 13 lines and the rest of the run stay under the
+    /// 1 KB buffer that is read only after the run.
     #[cfg(feature = "ps-sweep")]
     pub fn log_sweep(p: u32, r: &Result<psload::LoadStats, super::GuardedError>) {
         use super::GuardedError as G;
@@ -517,24 +603,36 @@ mod diag {
         let (code, byte): (u8, u32) = match r {
             Err(G::Load(PsError::NstatusDropped { byte })) => (0, *byte),
             Err(G::Load(PsError::ConfDoneTimeout { .. })) => (1, checks),
-            _ => (2, checks),
+            Err(_) => (2, checks),
+            Ok(s) => (3, s.bytes),
         };
-        let c = DROP_CYC.load(Relaxed);
-        let t = if c != NONE { c } else { END_CYC.load(Relaxed) };
+        let end = END_CYC.load(Relaxed);
+        let t = if end != NONE {
+            end
+        } else if STREAMING.load(Relaxed) {
+            DWT::cycle_count().wrapping_sub(T0.load(Relaxed))
+        } else {
+            NONE
+        };
         let rise = AFTER_RISE_CYC.load(Relaxed);
-        let rise = if !AFTER_DONE.load(Relaxed) || rise == NONE { -1 } else { us(rise) as i32 };
+        let rise = if !AFTER_DONE.load(Relaxed) || rise == NONE { -1 } else { rise as i32 };
+        let opt = |v: u32| if v == NONE { -1 } else { v as i32 };
         info!(
-            "PF sweep p={=u8} r={=u8} byte={=u32} us={=u32} pa23={=u32}/{=u32} pb2lo={=u32} pa25lo={=u32} rise={=i32} edges={=u8} pb1={=bool}",
+            "PF sweep p={=u8} r={=u8} byte={=u32} us={=u32} pa23={=bool} pb2lo={=u32} lo={=i32}..{=i32} falls={=u32} lastfall={=i32} pa25lo={=u32} rise_cyc={=i32} edges={=u8} endpb2={=bool} pb1={=bool}",
             p as u8,
             code,
             byte,
             if t == NONE { 0 } else { us(t) },
-            PA23_HIGH_N.load(Relaxed),
-            PA23_EXPECT.load(Relaxed),
+            PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
             PB2_LOW_N.load(Relaxed),
+            opt(PB2_FIRST_LOW.load(Relaxed)),
+            opt(PB2_LAST_LOW.load(Relaxed)),
+            PB2_FALLS.load(Relaxed),
+            opt(PB2_LAST_FALL.load(Relaxed)),
             PA25_LOW_N.load(Relaxed),
             rise,
             AFTER_PB2_EDGES.load(Relaxed).min(255) as u8,
+            END_PIOB.load(Relaxed) & NSTATUS_BIT != 0,
             AFTER_PB1_SEEN_HIGH.load(Relaxed)
         );
         if code == 2 {
@@ -587,25 +685,37 @@ mod diag {
     }
 }
 
-/// `ps-sweep`: one power-up, [`sweep::N`] short PS attempts on the same five
-/// lines (PA23 DATA0, PA24 DCLK, PA25 nCONFIG sink-only, PB2 nSTATUS, PB1
-/// CONF_DONE), each with its own data pattern and cut at [`sweep::BYTES`]
-/// so the FPGA can never finish configuring. The question: does the FPGA
-/// see PA23 (a pattern change moves the drop byte), or does it reject the
-/// header at a fixed place whatever the data (runs 1-3: byte 73 at 6.4 MHz
-/// and ~0.43 MHz, LSB and MSB first)? Line format: `diag::log_sweep`.
+/// `ps-sweep` / `ps-sweep2`: one power-up, [`sweep::N`] PS attempts on the
+/// same five lines (PA23 DATA0, PA24 DCLK, PA25 nCONFIG sink-only, PB2
+/// nSTATUS, PB1 CONF_DONE), each with its own data pattern and cut short
+/// (`sweep::cut`) so the FPGA cannot finish configuring -- except
+/// `ps-sweep2` attempt 12, the whole stream, run only when attempts 10 and
+/// 11 pass the gate (`sweep::Gate`). Line format: `diag::log_sweep`.
+///
+/// `ps-sweep` asked whether the FPGA sees PA23 at all, or rejects the header
+/// at a fixed place whatever the data (runs 1-3: byte 73 at 6.4 MHz and
+/// ~0.43 MHz, LSB and MSB first). Answer (2026-11-24): PA23 is DATA0; the
+/// real stream drops nSTATUS before byte 73, 00 / ff never drop, a 32-byte
+/// prefix moves it to 105 and a 14-byte one to 87; bytes 1, 4, 0x20 and 12
+/// changed nothing; the pulse ends by itself ~15 us after the release.
+/// `ps-sweep2` asks which header bytes the drop depends on, and what the
+/// FPGA does when the clock keeps going through the pulse.
 #[cfg(feature = "ps-sweep")]
 mod sweep {
     use super::{diag, fpga_off, RegPins, NCONFIG_ARMED, TRIPPED};
     use crate::cyclone;
+    use core::cell::Cell;
     use core::sync::atomic::Ordering;
     use defmt::info;
     use embassy_time::Instant;
     use psload::{guarded, BitOrder, PsProfile, PsSource};
 
+    #[cfg(not(feature = "ps-sweep2"))]
     pub const N: u32 = 11;
-    /// Bytes per attempt. Runs 1-3 dropped at byte 73; the AG16K's 552,352
-    /// can never be reached.
+    #[cfg(feature = "ps-sweep2")]
+    pub const N: u32 = 13;
+    /// Bytes per cut attempt. Runs 1-3 dropped at byte 73; the AG16K's
+    /// 552,352 can never be reached.
     pub const BYTES: u32 = 1024;
 
     /// No zero padding after the cut: an attempt the FPGA does not reject
@@ -615,19 +725,43 @@ mod sweep {
     const PROFILE: PsProfile = PsProfile { pad_cap_clocks: 0, ..cyclone::PROFILE };
 
     /// The patterns below are worked out against this bitstream (the stage-0
-    /// f377fe36... build): rbf bytes 0-3 `69 7e 3c 5a`, 4 `80`, 12-13 `00
-    /// c0`, 0x20 `44`.
+    /// f377fe36... build): rbf bytes 0-5 `69 7e 3c 5a 80 0a`, 12-13 `00 c0`,
+    /// 0x20 `44`, 0x28 `45`.
     const _: () = assert!(
         super::params::RBF_CKSUM == 2_379_527_099,
         "ps-sweep: patterns are for the stage-0 bitstream f377fe36 (cksum 2379527099)"
     );
+    const HEAD: [u8; 64] = super::params::RBF_HEAD;
+    const _: () = assert!(
+        HEAD[0] == 0x69
+            && HEAD[1] == 0x7e
+            && HEAD[2] == 0x3c
+            && HEAD[3] == 0x5a
+            && HEAD[4] == 0x80
+            && HEAD[5] == 0x0a
+            && HEAD[12] == 0x00
+            && HEAD[0x20] == 0x44
+            && HEAD[0x28] == 0x45,
+        "ps-sweep: the rbf header bytes the patterns rely on have changed"
+    );
+
+    /// Which bit of a byte goes out last on DATA0 (and stays there until the
+    /// next byte check).
+    const LAST_BIT: u8 = match PROFILE.bit_order {
+        BitOrder::LsbFirst => 7,
+        BitOrder::MsbFirst => 0,
+    };
+
+    // ---- ps-sweep (first set) --------------------------------------------
 
     /// The 14 bytes Supra puts in front of the bitstream in
     /// `fpga/pinfind/build/supra/PinFind_master.bin` (the AS-flash image; the
     /// rest of that file is `PinFind.bin`), in `.bin` byte order.
+    #[cfg(not(feature = "ps-sweep2"))]
     const AS_PREFIX_BIN: [u8; 14] = [0x55, 0x55, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
     /// The same in `.rbf` byte order (each byte bit-reversed, as the `.rbf`
     /// is of the `.bin`): `aa aa 00 00 70 00 ...`.
+    #[cfg(not(feature = "ps-sweep2"))]
     const AS_PREFIX_RBF: [u8; 14] = {
         let mut o = [0u8; 14];
         let mut i = 0;
@@ -639,26 +773,63 @@ mod sweep {
     };
     /// The compressed build's .bin byte 12 is `55` (this one: `00`); in rbf
     /// order `aa`.
+    #[cfg(not(feature = "ps-sweep2"))]
     const COMPRESSED_FLAG_RBF: u8 = 0x55u8.reverse_bits();
+    #[cfg(not(feature = "ps-sweep2"))]
     const RING: usize = 32;
 
-    /// Which bit of a byte goes out last on DATA0 (and stays there until the
-    /// next byte check).
-    const LAST_BIT: u8 = match PROFILE.bit_order {
-        BitOrder::LsbFirst => 7,
-        BitOrder::MsbFirst => 0,
-    };
+    // ---- ps-sweep2 (second set) ------------------------------------------
+
+    /// Attempt 11 sends the first [`REPEAT`] real bytes, then the stream
+    /// again from byte 0 (delayed through the ring).
+    #[cfg(feature = "ps-sweep2")]
+    const REPEAT: usize = 96;
+    #[cfg(feature = "ps-sweep2")]
+    const RING: usize = 128;
+    #[cfg(feature = "ps-sweep2")]
+    const _: () = assert!(RING >= REPEAT && RING.is_power_of_two());
+    /// The attempts that keep clocking through an nSTATUS pulse.
+    #[cfg(feature = "ps-sweep2")]
+    pub const fn continues(id: u32) -> bool {
+        matches!(id, 10..=12)
+    }
+    #[cfg(not(feature = "ps-sweep2"))]
+    pub const fn continues(_id: u32) -> bool {
+        false
+    }
+    /// The attempt that sends the whole stream (gated).
+    #[cfg(feature = "ps-sweep2")]
+    pub const FULL: u32 = 12;
+    #[cfg(not(feature = "ps-sweep2"))]
+    pub const FULL: u32 = u32::MAX;
+
+    /// Bytes attempt `id` sends at most. The full attempt is bounded by the
+    /// source (`raw_len`, checked by the precheck).
+    pub const fn cut(id: u32) -> u32 {
+        if id == FULL {
+            u32::MAX
+        } else {
+            BYTES
+        }
+    }
 
     /// Pattern `id` over the real stream (`.rbf` byte view; the loader puts
     /// it on the wire in `PROFILE.bit_order`). One byte is taken from the
     /// LZMA source per byte out, whatever the pattern, so the per-byte timing
-    /// is that of runs 2-3; a prefix delays the real bytes through a ring.
+    /// is that of runs 2-3; a prefix or repeat delays the real bytes through
+    /// a ring. R[i] is the real byte i.
     ///
-    /// 0 real (control); 1 all 00; 2 all ff; 3 32 x ff, then real from byte
-    /// 0; 4 32 x 00, then real; 5 real, byte 1 = 00 (sync broken); 6 real,
-    /// byte 4 ^ 01 (ID); 7 real, byte 0x20 ^ ff (first command word); 8 the
-    /// AS prefix, then real; 9 real, byte 12 = aa (compressed flag, header
-    /// only); 10 real again (repeatability).
+    /// `ps-sweep`: 0 real (control); 1 all 00; 2 all ff; 3 32 x ff, then
+    /// real from byte 0; 4 32 x 00, then real; 5 real, byte 1 = 00 (sync
+    /// broken); 6 real, byte 4 ^ 01 (ID); 7 real, byte 0x20 ^ ff (first
+    /// command word); 8 the AS prefix, then real; 9 real, byte 12 = aa
+    /// (compressed flag, header only); 10 real again (repeatability).
+    ///
+    /// `ps-sweep2`: 0 real (control); 1-5 R[0..k) then 00 for k = 4, 0x0c,
+    /// 0x20, 0x30, 0x40; 6 real, byte 0 = 00; 7 real, bytes 2-3 = 00; 8 real,
+    /// byte 5 ^ ff; 9 real, byte 0x28 ^ ff; 10 real, continuing through
+    /// nSTATUS low; 11 R[0..96) then R[0..) again, continuing; 12 the whole
+    /// real stream, continuing (gated). All cut at 1024 bytes except 12.
     pub struct Pat<S> {
         id: u32,
         i: u32,
@@ -671,11 +842,54 @@ mod sweep {
         pub fn new(id: u32, inner: S) -> Self {
             Pat { id, i: 0, inner, ring: [0; RING], last: 0 }
         }
-        fn prefix(&self) -> usize {
-            match self.id {
+        /// How far the real bytes are delayed (0 = not at all).
+        fn delay(&self) -> usize {
+            #[cfg(not(feature = "ps-sweep2"))]
+            return match self.id {
                 3 | 4 => 32,
                 8 => AS_PREFIX_RBF.len(),
                 _ => 0,
+            };
+            #[cfg(feature = "ps-sweep2")]
+            return match self.id {
+                11 => REPEAT,
+                _ => 0,
+            };
+        }
+
+        #[cfg(not(feature = "ps-sweep2"))]
+        #[inline(always)]
+        fn pattern(&self, i: usize, real: u8, delayed: u8) -> u8 {
+            match self.id {
+                1 => 0x00,
+                2 => 0xff,
+                3 => if i < 32 { 0xff } else { delayed },
+                4 => if i < 32 { 0x00 } else { delayed },
+                5 => if i == 1 { 0x00 } else { real },
+                6 => if i == 4 { real ^ 0x01 } else { real },
+                7 => if i == 0x20 { real ^ 0xff } else { real },
+                8 => if i < AS_PREFIX_RBF.len() { AS_PREFIX_RBF[i] } else { delayed },
+                9 => if i == 12 { COMPRESSED_FLAG_RBF } else { real },
+                _ => real,
+            }
+        }
+
+        #[cfg(feature = "ps-sweep2")]
+        #[inline(always)]
+        fn pattern(&self, i: usize, real: u8, delayed: u8) -> u8 {
+            let prefix = |k: usize| if i < k { real } else { 0x00 };
+            match self.id {
+                1 => prefix(0x04),
+                2 => prefix(0x0c),
+                3 => prefix(0x20),
+                4 => prefix(0x30),
+                5 => prefix(0x40),
+                6 => if i == 0 { 0x00 } else { real },
+                7 => if i == 2 || i == 3 { 0x00 } else { real },
+                8 => if i == 5 { real ^ 0xff } else { real },
+                9 => if i == 0x28 { real ^ 0xff } else { real },
+                11 => if i < REPEAT { real } else { delayed },
+                _ => real,
             }
         }
     }
@@ -684,27 +898,18 @@ mod sweep {
         type Item = u8;
         #[inline(always)]
         fn next(&mut self) -> Option<u8> {
-            if self.i >= BYTES {
+            if self.i >= cut(self.id) {
                 return None;
             }
             let real = self.inner.next()?;
             let i = self.i as usize;
-            let k = self.prefix();
+            let k = self.delay();
             // Read before write: with k == RING the slot holds real[i - k].
-            let delayed = if i >= k { self.ring[(i - k) % RING] } else { 0 };
-            self.ring[i % RING] = real;
-            let b = match self.id {
-                1 => 0x00,
-                2 => 0xff,
-                3 => if i < 32 { 0xff } else { delayed },
-                4 => if i < 32 { 0x00 } else { delayed },
-                5 => if i == 1 { 0x00 } else { real },
-                6 => if i == 4 { real ^ 0x01 } else { real },
-                7 => if i == 0x20 { real ^ 0xff } else { real },
-                8 => if i < k { AS_PREFIX_RBF[i] } else { delayed },
-                9 => if i == 12 { COMPRESSED_FLAG_RBF } else { real },
-                _ => real,
-            };
+            let delayed = if k != 0 && i >= k { self.ring[(i - k) % RING] } else { 0 };
+            if k != 0 {
+                self.ring[i % RING] = real;
+            }
+            let b = self.pattern(i, real, delayed);
             if i > 0 {
                 diag::expect_prev_last_bit(self.last >> LAST_BIT & 1 != 0);
             }
@@ -723,20 +928,75 @@ mod sweep {
         }
     }
 
-    /// The sweep, then nCONFIG low for good. Never returns.
-    pub fn run<S: PsSource>(mut make_source: impl FnMut() -> S) -> ! {
+    /// `ps-sweep2`'s gate for the full attempt, from the attempts that
+    /// continue through the pulse at 1024 bytes:
+    /// * 10 (real): ended without a drop at the cut (`ConfDoneTimeout`), PB2
+    ///   high at the end, exactly one PB2 falling edge seen at the byte
+    ///   checks, at most 3 checks low (one short pulse);
+    /// * 11 (header twice): ended the same way, and no PB2 falling edge at
+    ///   or after byte [`SECOND_DROP_FROM`] (the header sent again did not
+    ///   make the FPGA reject it a second time).
+    #[cfg(feature = "ps-sweep2")]
+    pub const SECOND_DROP_FROM: u32 = REPEAT as u32 + 60;
+
+    #[derive(Default)]
+    struct Gate {
+        ok10: Cell<bool>,
+        ok11: Cell<bool>,
+    }
+
+    impl Gate {
+        /// After attempt `i`, before its line resets the statistics.
+        fn note(&self, i: u32, r: &Result<psload::LoadStats, super::GuardedError>) {
+            #[cfg(feature = "ps-sweep2")]
+            {
+                use super::GuardedError as G;
+                use psload::PsError;
+                let s = diag::pb2_summary();
+                let clean = matches!(r, Err(G::Load(PsError::ConfDoneTimeout { .. }))) && s.end_high;
+                match i {
+                    10 => self.ok10.set(clean && s.falls == 1 && s.low_checks <= 3),
+                    11 => self.ok11.set(clean && (s.falls == 0 || s.last_fall < SECOND_DROP_FROM)),
+                    _ => {}
+                }
+            }
+            #[cfg(not(feature = "ps-sweep2"))]
+            let _ = (i, r);
+        }
+        fn skip(&self, i: u32) -> bool {
+            if i != FULL || (self.ok10.get() && self.ok11.get()) {
+                return false;
+            }
+            info!("PF sweep p={=u8} skipped", i as u8);
+            true
+        }
+    }
+
+    /// The sweep, then nCONFIG low for good. Never returns. `raw_len` is the
+    /// whole stream (precheck has decoded and checked all of it).
+    pub fn run<S: PsSource>(raw_len: usize, mut make_source: impl FnMut() -> S) -> ! {
         let t0 = Instant::now();
         cortex_m::asm::delay(bootcore::part::MCK_HZ / 500); // 2 ms: inputs settle
         let mut clk = cyclone::McuClock;
+        let gate = Gate::default();
         let end = guarded::guarded_sweep(
             &PROFILE,
             &mut RegPins,
             &mut clk,
-            BYTES as usize,
+            |i| if i == FULL { raw_len } else { cut(i) as usize },
             N,
-            |i| Pat::new(i, make_source()),
-            |i, r| diag::log_sweep(i, r),
+            |i| {
+                diag::set_continue(continues(i));
+                Pat::new(i, make_source())
+            },
+            |i| gate.skip(i),
+            |i, r| {
+                diag::set_continue(false);
+                gate.note(i, r);
+                diag::log_sweep(i, r)
+            },
         );
+        diag::set_continue(false);
         // guarded_sweep has left nCONFIG low (or, refused at attempt 0,
         // released and disarmed); fpga_off keeps it so from here on.
         fpga_off();
@@ -987,7 +1247,8 @@ pub fn main<S: PsSource>(
     // assert on its cksum).
     #[cfg(feature = "ps-sweep")]
     info!(
-        "PF ps-sweep stage0 cksum={=u32} n={=u8} cut={=u16}",
+        "PF ps-sweep{=str} stage0 cksum={=u32} n={=u8} cut={=u16}",
+        if cfg!(feature = "ps-sweep2") { "2" } else { "" },
         params::RBF_CKSUM,
         sweep::N as u8,
         sweep::BYTES as u16
@@ -1031,7 +1292,7 @@ pub fn main<S: PsSource>(
     set_deadline_ms(LOAD_LIMIT_MS);
 
     #[cfg(feature = "ps-sweep")]
-    sweep::run(make_source);
+    sweep::run(raw_len, make_source);
     #[cfg(not(feature = "ps-sweep"))]
     load_and_run(raw_len, make_source)
 }

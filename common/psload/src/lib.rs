@@ -37,8 +37,17 @@ pub trait PsPins {
     #[inline(always)]
     fn on_stream_byte(&mut self, _index: u32) {}
     /// `nstatus_high()` just read low in the data phase; `bytes` were sent.
+    ///
+    /// The return value matters only in the byte loop: `true` = keep
+    /// sending (a diagnostic that clocks on through an nSTATUS pulse; the
+    /// hook is then called again at every byte check that reads low),
+    /// `false` = abort with `NstatusDropped` (the default, and the only
+    /// behaviour the normal loader has). In the padding loop a low nSTATUS
+    /// always aborts, whatever this returns.
     #[inline(always)]
-    fn on_nstatus_dropped(&mut self, _bytes: u32) {}
+    fn on_nstatus_dropped(&mut self, _bytes: u32) -> bool {
+        false
+    }
 }
 
 /// Time. Two scales on purpose: the per-bit waits are a handful of CPU
@@ -331,8 +340,7 @@ where
             stats.early_done = true;
             break;
         }
-        if !pins.nstatus_high() {
-            pins.on_nstatus_dropped(stats.bytes);
+        if !pins.nstatus_high() && !pins.on_nstatus_dropped(stats.bytes) {
             return Err(PsError::NstatusDropped { byte: stats.bytes });
         }
         send_byte(p, pins, clk, byte);
@@ -343,7 +351,7 @@ where
     // a few clocks after the last data bit to finish).
     while !pins.conf_done_high() {
         if p.check_nstatus_in_padding && !pins.nstatus_high() {
-            pins.on_nstatus_dropped(stats.bytes);
+            let _ = pins.on_nstatus_dropped(stats.bytes);
             return Err(PsError::NstatusDropped { byte: stats.bytes });
         }
         if stats.padding >= p.pad_cap_clocks {

@@ -36,6 +36,9 @@ enum Fpga {
     /// Drops after this many clocks of the first attempt and never rises
     /// again.
     DropThenStuck(u32),
+    /// A pulse per attempt: low from clock `.0` to clock `.0 + .1` (counted
+    /// from each reset), high again afterwards (the AG16K's ~15 us pulse).
+    PulseEach(u32, u32),
 }
 
 struct M {
@@ -72,6 +75,14 @@ struct M {
     hook_bytes: Vec<u32>,
     hook_drop: Option<u32>,
     hook_final: Option<(bool, bool)>,
+    /// What `on_nstatus_dropped` answers (true = keep sending), and every
+    /// call of it in the current stream.
+    keep_going: bool,
+    hook_drops: Vec<u32>,
+    /// Trip the deadline once this many clocks of an attempt went out.
+    trip_at_clock: Option<u32>,
+    /// `done_after` counts the clocks of each attempt, not of the run.
+    done_per_attempt: bool,
 }
 
 impl M {
@@ -102,6 +113,10 @@ impl M {
             hook_bytes: vec![],
             hook_drop: None,
             hook_final: None,
+            keep_going: false,
+            hook_drops: vec![],
+            trip_at_clock: None,
+            done_per_attempt: false,
         }
     }
     fn count(&self, e: E) -> usize {
@@ -131,6 +146,9 @@ impl PsPins for H {
             m.clocks += 1;
             m.att_clocks += 1;
             m.ev.push(E::Clock);
+            if m.trip_at_clock == Some(m.att_clocks) {
+                m.tripped = true;
+            }
         }
         m.dclk = high;
     }
@@ -158,27 +176,35 @@ impl PsPins for H {
                 }
                 !m.ncfg_low && !m.stuck
             }
+            Fpga::PulseEach(at, len) => !m.ncfg_low && !(at..at + len).contains(&m.att_clocks),
         };
         // As the firmware's RegPins: reads low once the deadline has tripped.
         v && !m.tripped
     }
     fn conf_done_high(&mut self) -> bool {
         let m = self.0.borrow();
-        m.done_at_start || m.done_after.map_or(false, |n| m.clocks >= n)
+        let c = if m.done_per_attempt { m.att_clocks } else { m.clocks };
+        m.done_at_start || m.done_after.map_or(false, |n| c >= n)
     }
     fn on_stream_start(&mut self) {
         let mut m = self.0.borrow_mut();
         m.hook_starts += 1;
         // A sweep streams more than once: the drop is per stream.
         m.hook_drop = None;
+        m.hook_drops.clear();
     }
     fn on_stream_byte(&mut self, index: u32) {
         self.0.borrow_mut().hook_bytes.push(index);
     }
-    fn on_nstatus_dropped(&mut self, bytes: u32) {
+    /// As the firmware's: continue only while the deadline has not passed.
+    fn on_nstatus_dropped(&mut self, bytes: u32) -> bool {
         let mut m = self.0.borrow_mut();
-        assert!(m.hook_drop.is_none(), "dropped reported twice");
-        m.hook_drop = Some(bytes);
+        assert!(m.keep_going || m.hook_drop.is_none(), "dropped reported twice");
+        if m.hook_drop.is_none() {
+            m.hook_drop = Some(bytes);
+        }
+        m.hook_drops.push(bytes);
+        m.keep_going && !m.tripped
     }
 }
 
@@ -658,7 +684,20 @@ const SWEEP: PsProfile = PsProfile { pad_cap_clocks: 0, ..AG16K };
 type Reports = Vec<(u32, Result<LoadStats, GuardedError>, bool, bool)>;
 
 /// Run a sweep of `n` over `m`. `on_report` may change the model.
-fn sweep_with(m: M, n: u32, mut on_report: impl FnMut(u32, &mut M)) -> (SweepEnd, M, Reports, Vec<u32>) {
+fn sweep_with(m: M, n: u32, on_report: impl FnMut(u32, &mut M)) -> (SweepEnd, M, Reports, Vec<u32>) {
+    sweep_cfg(m, n, |_| LEN, |_| LEN, |_| false, on_report)
+}
+
+/// As `sweep_with`, with attempt `i` streaming `bytes(i)` bytes against an
+/// expected `raw_len(i)`, and the gate `skip(i)`.
+fn sweep_cfg(
+    m: M,
+    n: u32,
+    bytes: impl Fn(u32) -> usize,
+    raw_len: impl FnMut(u32) -> usize,
+    skip: impl FnMut(u32) -> bool,
+    mut on_report: impl FnMut(u32, &mut M),
+) -> (SweepEnd, M, Reports, Vec<u32>) {
     let h = H(Rc::new(RefCell::new(m)));
     let (mut pins, mut clk, hr) = (h.clone(), h.clone(), h.clone());
     let mut made = vec![];
@@ -667,12 +706,13 @@ fn sweep_with(m: M, n: u32, mut on_report: impl FnMut(u32, &mut M)) -> (SweepEnd
         &SWEEP,
         &mut pins,
         &mut clk,
-        LEN,
+        raw_len,
         n,
         |i| {
             made.push(i);
-            src(LEN)
+            src(bytes(i))
         },
+        skip,
         |i, r| {
             let mut m = hr.0.borrow_mut();
             reports.push((i, *r, m.outputs, m.ncfg_low));
@@ -809,4 +849,164 @@ fn sweep_drives_only_the_ps_lines() {
         assert_eq!(m.count(E::Mark), 1);
         assert!(reps.iter().all(|r| !r.2), "DCLK/DATA0 inputs at every report");
     }
+}
+
+// ---- continuing through an nSTATUS pulse ------------------------------
+
+#[test]
+fn a_drop_aborts_unless_the_hook_says_continue() {
+    // nSTATUS low for clocks 40..56 (bytes 5 and 6 see it low at their check).
+    let (r, m) = load(M::new(Fpga::PulseEach(40, 16), Some(ALL_BITS)));
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!(m.hook_drops, [5], "abort: the hook runs once");
+    assert_eq!(m.clocks, 40);
+
+    let mut mm = M::new(Fpga::PulseEach(40, 16), Some(ALL_BITS));
+    mm.keep_going = true;
+    let (r, m) = load(mm);
+    assert_eq!(r.unwrap().bytes, LEN as u32, "kept sending through the pulse and configured");
+    assert_eq!(m.hook_drops, [5, 6], "called at every byte check that read low");
+    assert_eq!(m.clocks, ALL_BITS + AG16K.extra_clocks);
+}
+
+#[test]
+fn padding_still_aborts_on_a_low_nstatus_when_continuing() {
+    // Low from clock 40 for good, CONF_DONE never: every byte goes out, then
+    // the padding loop's check ends it whatever the hook says.
+    let mut mm = M::new(Fpga::DropEach(40), None);
+    mm.keep_going = true;
+    let (r, m) = load(mm);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: LEN as u32 })));
+    assert_eq!(m.clocks, ALL_BITS, "no padding clock after the drop");
+    assert_eq!(m.hook_drops.len(), LEN - 5 + 1, "bytes 5..LEN, then the padding check");
+    assert!(m.ncfg_low && !m.outputs);
+}
+
+#[test]
+fn a_continued_stream_ends_at_the_deadline() {
+    // A trip reads as nSTATUS low; the hook no longer says continue, so the
+    // stream ends at the next byte check.
+    let mut mm = M::new(Fpga::Good, Some(ALL_BITS));
+    mm.keep_going = true;
+    mm.trip_at_clock = Some(24);
+    let (r, m) = load(mm);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 3 })));
+    assert_eq!(m.hook_drops, [3]);
+    assert_eq!(m.clocks, 24);
+    assert!(m.ncfg_low && !m.outputs);
+}
+
+// ---- sweep gate and per-attempt length -----------------------------------
+
+#[test]
+fn sweep_skips_gated_attempts_without_driving() {
+    let mut asked = vec![];
+    let (end, m, reps, made) = sweep_cfg(
+        M::new(Fpga::DropEach(40), None),
+        4,
+        |_| LEN,
+        |_| LEN,
+        |i| {
+            asked.push(i);
+            i == 2
+        },
+        |_, _| {},
+    );
+    assert_eq!(end, SweepEnd::Done);
+    assert_eq!(asked, [0, 1, 2, 3], "each attempt's gate asked once");
+    assert_eq!(made, [0, 1, 3]);
+    assert_eq!(reps.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1, 3], "a skipped attempt is not reported");
+    assert_eq!(m.count(E::Enable), 3);
+    // Handshakes (3) and two re-arms (before 1 and before 3): none for 2.
+    assert_eq!(m.count(E::Release), 5);
+    assert_eq!(m.ending(), [E::Assert, E::Assert]);
+    assert!(m.ncfg_low && !m.outputs);
+}
+
+#[test]
+fn sweep_gate_sees_the_earlier_reports() {
+    // The firmware's gate reads what the reports stored.
+    let seen = RefCell::new(vec![]);
+    let (end, m, reps, made) = sweep_cfg(
+        M::new(Fpga::DropEach(40), None),
+        3,
+        |_| LEN,
+        |_| LEN,
+        |i| i == 2 && seen.borrow().len() == 2,
+        |i, _| seen.borrow_mut().push(i),
+    );
+    assert_eq!(end, SweepEnd::Done);
+    assert_eq!(made, [0, 1]);
+    assert_eq!(reps.len(), 2);
+    // The last attempt skipped: no re-arm after attempt 1, final hold.
+    assert_eq!(m.count(E::Release), 3);
+    assert_eq!(m.ending(), [E::Assert, E::Assert]);
+}
+
+#[test]
+fn sweep_skipping_everything_drives_nothing() {
+    let (end, m, reps, made) = sweep_cfg(M::new(Fpga::Good, None), 3, |_| LEN, |_| LEN, |_| true, |_, _| {});
+    assert_eq!(end, SweepEnd::Done);
+    assert!(reps.is_empty() && made.is_empty());
+    assert_eq!(m.ev, [E::Mark], "marked, nothing else");
+    assert!(!m.ncfg_low);
+}
+
+#[test]
+fn sweep_first_attempt_after_a_skip_is_the_unproven_one() {
+    let (end, m, _, _) = sweep_cfg(M::new(Fpga::StuckHigh, None), 3, |_| LEN, |_| LEN, |i| i == 0, |_, _| {});
+    assert_eq!(end, SweepEnd::Unproven { at: 1 });
+    assert!(!m.ncfg_low);
+    assert_eq!(*m.ev.last().unwrap(), E::Disarm, "never proven: released, as on attempt 0");
+}
+
+#[test]
+fn sweep_uses_each_attempts_raw_len() {
+    // CONF_DONE after 4 bytes. Attempt 0 streams 4 bytes but expects LEN
+    // (short); attempt 1 streams 4 and expects 4 (configured).
+    let mut mm = M::new(Fpga::Good, Some(32));
+    mm.done_per_attempt = true;
+    let (end, m, reps, _) = sweep_cfg(
+        mm,
+        3,
+        |_| 4,
+        |i| if i == 0 { LEN } else { 4 },
+        |_| false,
+        |_, _| {},
+    );
+    assert_eq!(reps[0].1, Err(GuardedError::ShortTransfer { sent: 4, want: LEN as u32 }));
+    assert_eq!(end, SweepEnd::Configured { at: 1 });
+    assert_eq!(reps.len(), 2);
+    assert_eq!(reps[1].1.unwrap().bytes, 4);
+    assert!(m.ncfg_low && !m.outputs);
+}
+
+#[test]
+fn sweep_continued_attempts_end_short_or_configure() {
+    // As the firmware's ps-sweep2: every attempt continues through the
+    // pulse; attempts 0 and 1 are cut at 10 bytes (no drop at the end:
+    // ConfDoneTimeout), attempt 2 is the whole stream and configures: the
+    // sweep stops there with nCONFIG sunk.
+    let mut mm = M::new(Fpga::PulseEach(40, 8), Some(ALL_BITS));
+    mm.keep_going = true;
+    mm.done_per_attempt = true;
+    let mut drops = vec![];
+    let (end, m, reps, made) = sweep_cfg(
+        mm,
+        4,
+        |i| if i < 2 { 10 } else { LEN },
+        |_| LEN,
+        |_| false,
+        |_, m| drops.push(m.hook_drops.clone()),
+    );
+    assert_eq!(made, [0, 1, 2], "stopped after the configured one");
+    assert_eq!(reps[0].1, Err(GuardedError::Load(PsError::ConfDoneTimeout { padding: 0 })));
+    assert_eq!(reps[1].1, reps[0].1);
+    assert_eq!(reps[2].1.unwrap().bytes, LEN as u32);
+    assert_eq!(drops, [vec![5], vec![5], vec![5]]);
+    assert_eq!(end, SweepEnd::Configured { at: 2 });
+    assert!(m.ncfg_low && !m.outputs, "configured: sunk at once");
+    assert_eq!(m.ending(), [REL, E::Assert]);
+    // The trailing clocks follow CONF_DONE only.
+    assert_eq!(m.clocks, 2 * 80 + ALL_BITS + SWEEP.extra_clocks);
 }
