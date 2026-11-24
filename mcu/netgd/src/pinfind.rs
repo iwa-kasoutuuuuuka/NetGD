@@ -22,7 +22,10 @@
 //! different data and logs `PF sweep p=.. r=.. byte=..` per attempt
 //! (`sweep`, `diag::log_sweep`). `ps-sweep2` runs 13 with the second pattern
 //! set; three of them keep clocking through an nSTATUS pulse, and the last
-//! (gated on the two before it) sends the whole stream.
+//! (gated on the two before it) sends the whole stream. `ps-sweep3` runs the
+//! table of `psload::sweep3` (23 cut attempts, per-bit nSTATUS sampling,
+//! per-attempt waits, one gated full load) and logs `PF s3 ...` lines
+//! (`sweep3`).
 //!
 //! Nothing here is used by the normal firmware; the feature is off by default.
 //! Not run on hardware.
@@ -55,8 +58,11 @@
 //!   FPGA is configured. The refused boot may not drive PA25, so the FPGA
 //!   stays configured: the log says so when CONF_DONE reads high. Power off.
 
-// `ps-sweep` replaces the single load, stage 0 and the scan.
-#![cfg_attr(feature = "ps-sweep", allow(dead_code, unused_imports))]
+// `ps-sweep` / `ps-sweep3` replace the single load, stage 0 and the scan.
+#![cfg_attr(any(feature = "ps-sweep", feature = "ps-sweep3"), allow(dead_code, unused_imports))]
+
+#[cfg(all(feature = "ps-sweep", feature = "ps-sweep3"))]
+compile_error!("`ps-sweep3` is its own sweep; build it without `ps-sweep` / `ps-sweep2`");
 
 use crate::cyclone;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -198,6 +204,23 @@ impl PsPins for RegPins {
         diag::nstatus_dropped(bytes);
         diag::continuing() && !TRIPPED.load(Ordering::Relaxed)
     }
+    /// `ps-sweep3`: PB2 by PDSR after every DCLK rising edge (at the end of
+    /// the DCLK-high wait). One load from PIOB and a bit test, the same on
+    /// every bit. PDSR rather than PIO_ISR: the level is what the stop needs;
+    /// the pulses seen so far are 5-16 us, several bit times, so a level
+    /// sample per bit cannot miss one; and a PDSR read has no side effect
+    /// (an ISR read clears every PIOB change flag, and the change detector
+    /// would also flag the rise). A trip is not checked here: it sinks
+    /// nCONFIG, nSTATUS follows, and the next byte check reads the trip.
+    #[cfg(feature = "ps-sweep3")]
+    #[inline(always)]
+    fn bit_nstatus_ok(&mut self) -> bool {
+        pio(1).pdsr.read().bits() & NSTATUS_BIT != 0
+    }
+    #[cfg(feature = "ps-sweep3")]
+    fn on_bit_drop(&mut self, clocks: u32) {
+        diag::bit_drop(clocks);
+    }
 }
 
 impl GuardedPsPins for RegPins {
@@ -226,6 +249,8 @@ impl GuardedPsPins for RegPins {
                 unsafe { pio(0).odr.write_with_zero(|w| w.bits(NCONFIG_BIT)) };
             }
         });
+        #[cfg(feature = "ps-sweep3")]
+        diag::nconfig_released();
     }
     fn disarm_nconfig(&mut self) {
         NCONFIG_ARMED.store(false, Ordering::Relaxed);
@@ -242,9 +267,9 @@ impl GuardedPsPins for RegPins {
     fn data_lines_passed(&mut self, l: guarded::DataLineLevels) {
         // Every sweep attempt passes here; the line carries no news (a
         // failure is logged) and the RTT buffer is small.
-        #[cfg(feature = "ps-sweep")]
+        #[cfg(any(feature = "ps-sweep", feature = "ps-sweep3"))]
         let _ = l;
-        #[cfg(not(feature = "ps-sweep"))]
+        #[cfg(not(any(feature = "ps-sweep", feature = "ps-sweep3")))]
         info!(
             "PF data lines before enable: PA23 high={} PA24 high={} ({} samples, pull-ups on)",
             l.data0_high,
@@ -345,6 +370,15 @@ mod diag {
     static END_PIOB: AtomicU32 = AtomicU32::new(0);
     /// The stream keeps clocking through nSTATUS low (`ps-sweep2`).
     static CONTINUE: AtomicBool = AtomicBool::new(false);
+    /// `ps-sweep3`: the per-bit sample's drop clock (1-based DCLK count);
+    /// CYCCNT when the post-failure watch started; CYCCNT at the last
+    /// release of nCONFIG (kept across `reset`); and cycles from that release
+    /// to the stream start (the handshake's rise wait, the line samples, the
+    /// wait before the first DCLK, making the source).
+    static BIT_CLK: AtomicU32 = AtomicU32::new(NONE);
+    static AFTER_T0: AtomicU32 = AtomicU32::new(0);
+    static REL_CYC: AtomicU32 = AtomicU32::new(0);
+    static W_CYC: AtomicU32 = AtomicU32::new(NONE);
 
     pub fn set_continue(on: bool) {
         CONTINUE.store(on, Relaxed);
@@ -359,22 +393,8 @@ mod diag {
     /// loops are timed here, before anything is driven; the LZMA decoder
     /// comes on top, so the load takes somewhat longer than this says.
     pub fn announce(raw_len: usize) {
-        let mut cp = unsafe { cortex_m::Peripherals::steal() };
-        cp.DCB.enable_trace();
-        cp.DWT.enable_cycle_counter();
-        const CAL_BITS: u32 = 256;
-        /// The port writes, bit select and loop per bit, on top of the no-op
-        /// loops (~15 cycles in the stream loop, less the calibration loop's own).
-        const PIN_CYCLES: u32 = 10;
+        let cyc = calibrate();
         let p = &crate::cyclone::PROFILE;
-        let mut clk = crate::cyclone::McuClock;
-        let c0 = DWT::cycle_count();
-        for _ in 0..CAL_BITS {
-            psload::PsClock::nops(&mut clk, p.nops_clk_low);
-            psload::PsClock::nops(&mut clk, p.nops_data);
-            psload::PsClock::nops(&mut clk, p.nops_clk_high);
-        }
-        let cyc = DWT::cycle_count().wrapping_sub(c0) / CAL_BITS + PIN_CYCLES;
         let ns_bit = cyc * 1000 / CYC_PER_US;
         let load_ms = (raw_len as u64 * 8 * ns_bit as u64 / 1_000_000) as u32;
         info!(
@@ -389,14 +409,58 @@ mod diag {
         );
     }
 
+    /// Start CYCCNT and estimate the CPU cycles a bit takes: the no-op loops
+    /// timed here plus a fixed count for the port writes, bit select and
+    /// loop (and, `ps-sweep3`, the per-bit PB2 sample). The LZMA decoder and
+    /// the byte checks come on top (once per byte).
+    pub fn calibrate() -> u32 {
+        let mut cp = unsafe { cortex_m::Peripherals::steal() };
+        cp.DCB.enable_trace();
+        cp.DWT.enable_cycle_counter();
+        const CAL_BITS: u32 = 256;
+        /// The port writes, bit select and loop per bit, on top of the no-op
+        /// loops (~15 cycles in the stream loop, less the calibration loop's own).
+        const PIN_CYCLES: u32 = 10;
+        /// `ps-sweep3`: PDSR load, bit test, not-taken branch (counted in
+        /// the disassembly of the sweep-3 bit loop).
+        #[cfg(feature = "ps-sweep3")]
+        const SAMPLE_CYCLES: u32 = 4;
+        #[cfg(not(feature = "ps-sweep3"))]
+        const SAMPLE_CYCLES: u32 = 0;
+        let p = &crate::cyclone::PROFILE;
+        let mut clk = crate::cyclone::McuClock;
+        let c0 = DWT::cycle_count();
+        for _ in 0..CAL_BITS {
+            psload::PsClock::nops(&mut clk, p.nops_clk_low);
+            psload::PsClock::nops(&mut clk, p.nops_data);
+            psload::PsClock::nops(&mut clk, p.nops_clk_high);
+        }
+        DWT::cycle_count().wrapping_sub(c0) / CAL_BITS + PIN_CYCLES + SAMPLE_CYCLES
+    }
+
     /// Every statistic is per stream: a sweep streams several times. (The
     /// source is built before this hook but produces its first byte after
     /// it, so `PA23_EXPECT` is reset here too.)
     #[inline(always)]
     pub fn stream_start() {
         reset();
-        T0.store(DWT::cycle_count(), Relaxed);
+        let t0 = DWT::cycle_count();
+        T0.store(t0, Relaxed);
+        W_CYC.store(t0.wrapping_sub(REL_CYC.load(Relaxed)), Relaxed);
         STREAMING.store(true, Relaxed);
+    }
+
+    /// nCONFIG was just released (handshake or re-arm).
+    #[cfg(feature = "ps-sweep3")]
+    #[inline(always)]
+    pub fn nconfig_released() {
+        REL_CYC.store(DWT::cycle_count(), Relaxed);
+    }
+
+    /// The per-bit sample read PB2 low after DCLK `clocks` (1-based).
+    #[cfg(feature = "ps-sweep3")]
+    pub fn bit_drop(clocks: u32) {
+        BIT_CLK.store(clocks, Relaxed);
     }
 
     /// Forget the last stream (also after each sweep line, so an attempt
@@ -429,6 +493,9 @@ mod diag {
         PB2_LAST_FALL.store(NONE, Relaxed);
         PB2_WAS_LOW.store(false, Relaxed);
         END_PIOB.store(0, Relaxed);
+        BIT_CLK.store(NONE, Relaxed);
+        AFTER_T0.store(0, Relaxed);
+        W_CYC.store(NONE, Relaxed);
     }
 
     /// Before the checks of byte `index`. DATA0 still carries the last bit of
@@ -466,7 +533,7 @@ mod diag {
 
     /// The source produced a byte after the first: `bit` is the last wire bit
     /// of the byte before it, which DATA0 holds at the next byte check.
-    #[cfg(feature = "ps-sweep")]
+    #[cfg(any(feature = "ps-sweep", feature = "ps-sweep3"))]
     #[inline(always)]
     pub fn expect_prev_last_bit(bit: bool) {
         if bit {
@@ -509,6 +576,7 @@ mod diag {
         }
         let limit = AFTER_MS * (bootcore::part::MCK_HZ / 1000);
         let t0 = DWT::cycle_count();
+        AFTER_T0.store(t0, Relaxed);
         let mut rise = NONE;
         let mut edges = 0u32;
         let mut pb1_high = false;
@@ -639,6 +707,104 @@ mod diag {
             warn!("PF sweep err p={=u8} {}", p as u8, r);
         }
         reset();
+    }
+
+    /// `ps-sweep3`: one attempt, one line, logged after the attempt (DCLK /
+    /// DATA0 inputs, nCONFIG settled); then the statistics are cleared.
+    /// Returns what the gate keeps.
+    ///
+    /// ```text
+    /// PF s3 a=<id> r=<code> clk=<n> us=<n> w=<n> pw=<n> pb2=<b> pb1=<b> pa23=<b> f=<bits>
+    /// ```
+    ///
+    /// * `a` attempt (0..22 cut, 23 the full load); `r` result code
+    ///   (`psload::sweep3::RC_*`: 0 drop at a per-bit sample, 1 clean to the
+    ///   cut, 2 configured, 3 no CONF_DONE after the padding, 4 drop at a byte
+    ///   check / in the padding, 5 early CONF_DONE, 6 short, 7 decode, 8
+    ///   deadline, 10.. handshake and other errors);
+    /// * `clk` r=0: the DCLK count (1-based) after which the per-bit sample
+    ///   first read PB2 low (it fell between the samples after `clk-1` and
+    ///   `clk`); otherwise DCLKs sent in the data and padding (r=4: whole
+    ///   bytes x 8);
+    /// * `us` stream start to the release of DCLK / DATA0 (r=2: to this line);
+    /// * `w` us from the last nCONFIG release (the handshake's) to the stream
+    ///   start: nSTATUS rise + line samples + the attempt's wait + making the
+    ///   source (0 = no stream);
+    /// * `pw` CPU cycles (96 MHz) from the first low sample to PB2 read high
+    ///   in the post-release watch (4294967295 = none: no drop, or no rise
+    ///   within 50 ms); the pulse width to +- one bit time;
+    /// * `pb2` / `pb1` at the release of DCLK / DATA0 (false if not sampled,
+    ///   see `f` bit 4); `pa23` every byte check read PA23 at the last level
+    ///   written;
+    /// * `f` bit 0 deadline passed, 1 PA25 read low at a byte check, 2 PB1 seen
+    ///   high in the watch, 3 the watch ran, 4 the end sample was taken, 5 more
+    ///   than one PB2 edge in the watch.
+    ///
+    /// RTT: the format string is interned; the arguments are 22 bytes, with
+    /// the 2-byte index and rzcobs (one byte per 7 at worst) and the frame
+    /// end at most 29 bytes a line (main_sweep3 sums the run).
+    #[cfg(feature = "ps-sweep3")]
+    pub fn log3(id: u32, r: &Result<psload::LoadStats, super::GuardedError>) -> psload::sweep3::Rec {
+        use super::GuardedError as G;
+        use psload::sweep3 as t;
+        use psload::PsError;
+        let bit = BIT_CLK.load(Relaxed);
+        let tripped = TRIPPED.load(Relaxed) || DROP_TRIPPED.load(Relaxed);
+        let code = t::result_code(r, bit != NONE, tripped);
+        let checks = CHECKS.load(Relaxed);
+        let clk = if bit != NONE {
+            bit
+        } else {
+            match r {
+                Ok(s) => s.bytes * 8 + s.padding,
+                Err(G::Load(PsError::ConfDoneTimeout { padding })) => checks * 8 + padding,
+                Err(G::Load(PsError::NstatusDropped { byte })) => byte * 8,
+                _ => checks * 8,
+            }
+        };
+        let streamed = STREAMING.load(Relaxed);
+        let end = END_CYC.load(Relaxed);
+        let t = if end != NONE {
+            end
+        } else if streamed {
+            DWT::cycle_count().wrapping_sub(T0.load(Relaxed))
+        } else {
+            0
+        };
+        let w = W_CYC.load(Relaxed);
+        let w = if streamed && w != NONE { us(w) } else { 0 };
+        let after = AFTER_DONE.load(Relaxed);
+        let rise = AFTER_RISE_CYC.load(Relaxed);
+        let drop = DROP_CYC.load(Relaxed);
+        let pw = if after && rise != NONE && drop != NONE {
+            AFTER_T0.load(Relaxed).wrapping_add(rise).wrapping_sub(T0.load(Relaxed).wrapping_add(drop))
+        } else {
+            NONE
+        };
+        let end_valid = end != NONE;
+        let endb = END_PIOB.load(Relaxed);
+        let flags = tripped as u8
+            | ((PA25_LOW_N.load(Relaxed) != 0) as u8) << 1
+            | (AFTER_PB1_SEEN_HIGH.load(Relaxed) as u8) << 2
+            | (after as u8) << 3
+            | (end_valid as u8) << 4
+            | ((AFTER_PB2_EDGES.load(Relaxed) > 1) as u8) << 5;
+        let end_high = end_valid && endb & NSTATUS_BIT != 0;
+        info!(
+            "PF s3 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
+            id as u8,
+            code,
+            clk,
+            us(t),
+            w,
+            pw,
+            end_high,
+            end_valid && endb & CONF_DONE_BIT != 0,
+            PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
+            flags
+        );
+        reset();
+        t::Rec { ran: true, code, clk, end_nstatus_high: end_high }
     }
 
     /// PA25 during the stream; after any load, failed or not.
@@ -1012,6 +1178,294 @@ mod sweep {
             cortex_m::asm::wfi();
         }
     }
+}
+
+// ---- ps-sweep3 ------------------------------------------------------------
+
+#[cfg(feature = "ps-sweep3")]
+mod s3params {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_sweep3.rs"));
+}
+/// The compressed stream's length (main.rs builds its decoder).
+#[cfg(feature = "ps-sweep3")]
+pub const COMP_RAW_LEN: usize = s3params::COMP_RAW_LEN;
+
+/// `ps-sweep3`: one power-up, the 23 cut attempts of `psload::sweep3::ATTEMPTS`
+/// and the gated full load (attempt 23), on the same five lines as before.
+///
+/// * Every cut attempt sends 1024 bytes built before its handshake from the
+///   first 1024 bytes of the real or the compressed stream (flash tables
+///   from build.rs, checked against the LZMA streams before anything is
+///   driven) into a RAM buffer. One byte of the real LZMA stream is still
+///   decoded per byte sent and thrown away, so every cut attempt, #17
+///   included, has the per-byte timing of runs 2-5. The full load sends the
+///   LZMA stream itself (the real one, or the compressed one: a different
+///   decode cost per byte, so a longer gap between bytes; the bit time is
+///   the same).
+/// * Per attempt: its nCONFIG low time and wait before the first DCLK
+///   (`guarded_sweep_planned`; nothing else changes).
+/// * nSTATUS is sampled after every DCLK; the attempt stops at the first low
+///   sample (no attempt continues through a pulse).
+/// * The full load runs only on `psload::sweep3::pick`, with the 64 trailing
+///   clocks after CONF_DONE and nCONFIG sunk right after; and only if the
+///   deadline leaves time for it at [`FULL_NS_PER_BIT`].
+#[cfg(feature = "ps-sweep3")]
+mod sweep3 {
+    use super::{diag, fpga_off, params, s3params, RegPins, DEADLINE, NCONFIG_ARMED, TICKS, TRIPPED};
+    use crate::cyclone;
+    use core::cell::{Cell, RefCell};
+    use core::sync::atomic::Ordering;
+    use defmt::info;
+    use embassy_time::Instant;
+    use psload::guarded::{self, AttemptPlan};
+    use psload::sweep3::{self as t, Pick, Rec, CUT};
+    use psload::{BitOrder, PsProfile, PsSource};
+
+    /// The table is worked out against these two streams.
+    const _: () = assert!(
+        params::RBF_CKSUM == 2_379_527_099,
+        "ps-sweep3: the table is for the stage-0 bitstream f377fe36 (cksum 2379527099)"
+    );
+    const _: () = assert!(
+        s3params::COMP_CKSUM == 1_464_191_408 && s3params::COMP_RAW_LEN == 272_727,
+        "ps-sweep3: the compressed stream must be 7b42e69a (cksum 1464191408, 272727 bytes)"
+    );
+    /// The heads are rbf bytes, which go out bit 0 first.
+    const _: () = assert!(matches!(cyclone::PROFILE.bit_order, BitOrder::LsbFirst));
+
+    /// Cut attempts: no padding (a stream the FPGA keeps ends right after
+    /// its data as `ConfDoneTimeout { padding: 0 }`).
+    const PROFILE: PsProfile = PsProfile { pad_cap_clocks: 0, ..cyclone::PROFILE };
+    /// The bit time the full load's time check assumes. Runs 2-5: ~2.2-2.3
+    /// us a bit in the bit loop, 2.8-3.1 us a bit over whole bytes (LZMA and
+    /// the byte checks); a margin on top. The real stream: 15.5 s + margin
+    /// against ~27 s left after the sweep.
+    pub const FULL_NS_PER_BIT: u64 = 3_500;
+    /// Time left at the start of the full load beyond its estimate.
+    const FULL_MARGIN_MS: u64 = 2_000;
+
+    static REAL_HEAD: [u8; CUT] = s3params::REAL_HEAD;
+    static COMP_HEAD: [u8; CUT] = s3params::COMP_HEAD;
+    /// The bytes of the current cut attempt (.bss, 1 KB).
+    static mut BUF: [u8; CUT] = [0; CUT];
+
+    /// What attempt 23 sends, once the gate has chosen.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Full {
+        None,
+        Real,
+        Comp,
+    }
+
+    /// An attempt's bytes. `cut`: [`BUF`], one byte of `inner` (the real
+    /// stream) decoded and dropped per byte; else `inner` itself.
+    pub struct Src3<S> {
+        inner: S,
+        cut: bool,
+        i: u32,
+        last: u8,
+    }
+
+    impl<S: PsSource> Iterator for Src3<S> {
+        type Item = u8;
+        #[inline(always)]
+        fn next(&mut self) -> Option<u8> {
+            if self.cut && self.i >= CUT as u32 {
+                return None;
+            }
+            let real = self.inner.next()?;
+            let b = if self.cut { unsafe { (*core::ptr::addr_of!(BUF))[self.i as usize] } } else { real };
+            if self.i > 0 {
+                // LSB first: bit 7 is the last on DATA0 (`expect_prev_last_bit`).
+                diag::expect_prev_last_bit(self.last >> 7 & 1 != 0);
+            }
+            self.last = b;
+            self.i += 1;
+            Some(b)
+        }
+    }
+
+    impl<S: PsSource> PsSource for Src3<S> {
+        fn failed(&self) -> bool {
+            self.inner.failed()
+        }
+        fn produced(&self) -> u32 {
+            self.i
+        }
+    }
+
+    /// The first [`CUT`] bytes of a fresh source must be `head`. Returns the
+    /// first offset that differs (or `CUT as u16` if the source ended early).
+    pub fn check_head<S: PsSource>(mut src: S, head: &[u8; CUT]) -> Option<u16> {
+        for (i, &want) in head.iter().enumerate() {
+            match src.next() {
+                Some(b) if b == want => {}
+                _ => return Some(i as u16),
+            }
+        }
+        None
+    }
+
+    /// The sweep, then nCONFIG low for good. Never returns.
+    pub fn run<S: PsSource>(
+        raw_len: usize,
+        mut make_real: impl FnMut() -> S,
+        mut make_comp: impl FnMut() -> S,
+    ) -> ! {
+        let t0 = Instant::now();
+        cortex_m::asm::delay(bootcore::part::MCK_HZ / 500); // 2 ms: inputs settle
+        let mut clk = cyclone::McuClock;
+        let recs: RefCell<[Rec; t::ATTEMPTS.len()]> = RefCell::new([Rec::default(); t::ATTEMPTS.len()]);
+        let full = Cell::new(Full::None);
+        let end = guarded::guarded_sweep_planned(
+            &PROFILE,
+            &mut RegPins,
+            &mut clk,
+            t::N,
+            |i| {
+                if i < t::N_CUT {
+                    let a = &t::ATTEMPTS[i as usize];
+                    // Before the handshake: building takes ~0.1 ms.
+                    t::build(a, &REAL_HEAD, &COMP_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
+                    return Some(AttemptPlan {
+                        raw_len: CUT,
+                        ncfg_low_us: a.ncfg_low_us,
+                        post_nstatus_us: a.post_nstatus_us,
+                        pad_cap_clocks: 0,
+                    });
+                }
+                let recs = recs.borrow();
+                let pick = t::pick(&recs);
+                let (kind, plan) = match pick {
+                    Pick::Real { from } => {
+                        let a = &t::ATTEMPTS[from as usize];
+                        (Full::Real, AttemptPlan {
+                            raw_len,
+                            ncfg_low_us: a.ncfg_low_us,
+                            post_nstatus_us: a.post_nstatus_us,
+                            pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
+                        })
+                    }
+                    Pick::Comp => (Full::Comp, AttemptPlan {
+                        raw_len: s3params::COMP_RAW_LEN,
+                        ncfg_low_us: t::NCFG_US,
+                        post_nstatus_us: t::POST_US,
+                        pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
+                    }),
+                    Pick::None => (Full::None, AttemptPlan::from_profile(&PROFILE, 0)),
+                };
+                // Time left before the deadline hook, against the estimate.
+                let left_ms =
+                    DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed)) as u64;
+                let need_ms = plan.raw_len as u64 * 8 * FULL_NS_PER_BIT / 1_000_000
+                    + (plan.ncfg_low_us + plan.post_nstatus_us) as u64 / 1_000
+                    + FULL_MARGIN_MS;
+                let kind = if kind != Full::None && left_ms < need_ms { None } else { Some(kind) };
+                info!(
+                    "PF s3 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                    t::controls_agree(&recs),
+                    pick.id(),
+                    match kind {
+                        Some(Full::None) => 0u8,
+                        Some(Full::Real) => 1,
+                        Some(Full::Comp) => 2,
+                        None => 3,
+                    },
+                    left_ms as u32
+                );
+                match kind {
+                    Some(k @ (Full::Real | Full::Comp)) => {
+                        full.set(k);
+                        Some(plan)
+                    }
+                    _ => None,
+                }
+            },
+            |i| {
+                if i < t::N_CUT {
+                    Src3 { inner: make_real(), cut: true, i: 0, last: 0 }
+                } else if full.get() == Full::Comp {
+                    Src3 { inner: make_comp(), cut: false, i: 0, last: 0 }
+                } else {
+                    Src3 { inner: make_real(), cut: false, i: 0, last: 0 }
+                }
+            },
+            |i, r| {
+                let rec = diag::log3(i, r);
+                if let Some(slot) = recs.borrow_mut().get_mut(i as usize) {
+                    *slot = rec;
+                }
+            },
+        );
+        // guarded_sweep_planned has left nCONFIG low (or, refused at attempt
+        // 0, released and disarmed); fpga_off keeps it so from here on.
+        fpga_off();
+        info!(
+            "PF s3 end {} ms={=u32} tripped={=bool} ncfg_low={=bool}",
+            end,
+            (Instant::now() - t0).as_millis() as u32,
+            TRIPPED.load(Ordering::Relaxed),
+            NCONFIG_ARMED.load(Ordering::Relaxed)
+        );
+        loop {
+            fpga_off();
+            cortex_m::asm::wfi();
+        }
+    }
+}
+
+/// `ps-sweep3`'s whole run (instead of [`main`]): checks of both streams,
+/// the 10 s wait with every PS line an input, then the sweep. Never returns.
+///
+/// RTT, worst case for the 1 KB buffer that is read only after the run (each
+/// line: 2-byte index + arguments, rzcobs at most one byte per 7, 1 byte
+/// frame end; arguments + index -> worst on the wire): header 13+2 -> 19;
+/// precheck 8+2 -> 13; wait 8+2 -> 13; 24 attempt lines 22+2 -> 29 each,
+/// 696; gate 7+2 -> 12; end 11+2 -> 16. Total <= 769 bytes (defmt packs
+/// adjacent bools, and small numbers compress, so the real log is
+/// shorter). A failure stops the run with one to three lines instead of the
+/// rest.
+#[cfg(feature = "ps-sweep3")]
+pub fn main_sweep3<S: PsSource>(
+    present: bool,
+    raw_len: usize,
+    mut make_real: impl FnMut() -> S,
+    mut make_comp: impl FnMut() -> S,
+) -> ! {
+    let cyc = diag::calibrate();
+    info!(
+        "PF s3 hdr rc={=u32} cc={=u32} n={=u8} cut={=u16} ns={=u16}",
+        params::RBF_CKSUM,
+        s3params::COMP_CKSUM,
+        psload::sweep3::N as u8,
+        psload::sweep3::CUT as u16,
+        (cyc * 1000 / (bootcore::part::MCK_HZ / 1_000_000)) as u16
+    );
+    let already_ran = unsafe { core::ptr::read_volatile(GPBR3) } == RAN_MAGIC;
+    if let Err(e) = guarded::precheck(already_ran, present, raw_len, params::RBF_CKSUM, &mut make_real) {
+        report_precheck(e);
+    }
+    if let Err(e) = guarded::precheck(false, true, COMP_RAW_LEN, s3params::COMP_CKSUM, &mut make_comp) {
+        error!("PF s3: the compressed stream failed its check");
+        report_precheck(e);
+    }
+    if let Some(at) = sweep3::check_head(make_real(), &s3params::REAL_HEAD) {
+        error!("PF s3: real stream head differs at {=u16}", at);
+        halt("precheck: head table");
+    }
+    if let Some(at) = sweep3::check_head(make_comp(), &s3params::COMP_HEAD) {
+        error!("PF s3: compressed stream head differs at {=u16}", at);
+        halt("precheck: head table");
+    }
+    info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
+
+    info!("PF waiting {} s, PS lines all inputs, before loading (attach probes now)", PRE_LOAD_WAIT_S);
+    let w0 = Instant::now();
+    while (Instant::now() - w0).as_secs() < PRE_LOAD_WAIT_S {}
+
+    embassy_atsam3::systick::set_tick_hook(on_tick);
+    set_deadline_ms(LOAD_LIMIT_MS);
+    sweep3::run(raw_len, make_real, make_comp)
 }
 
 /// Every exit: DCLK / DATA0 to inputs first, then nCONFIG low if it is armed.

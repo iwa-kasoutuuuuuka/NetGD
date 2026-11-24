@@ -16,6 +16,7 @@
 #![no_std]
 
 pub mod guarded;
+pub mod sweep3;
 
 /// The five lines the loader drives or watches. Levels are logical: `true` is
 /// electrically high. Reads take `&mut self` so a simulator can advance with
@@ -48,6 +49,24 @@ pub trait PsPins {
     fn on_nstatus_dropped(&mut self, _bytes: u32) -> bool {
         false
     }
+    /// Per-bit nSTATUS sample in the byte loop: called after every DCLK
+    /// rising edge, once the DCLK-high wait is over (just before the next
+    /// falling edge). `false` = nSTATUS read low: the stream stops at once
+    /// (whatever `on_nstatus_dropped` answers) with `NstatusDropped { byte }`,
+    /// `byte` = whole bytes clocked in (clocks / 8). The default does no
+    /// check and compiles away, so the normal loader is unchanged.
+    ///
+    /// Must not move any line and should cost the same on every bit (it is
+    /// part of the bit time).
+    #[inline(always)]
+    fn bit_nstatus_ok(&mut self) -> bool {
+        true
+    }
+    /// A per-bit sample read low: `clocks` DCLK rising edges have gone out in
+    /// this stream's byte loop (1-based count, the sample followed edge
+    /// `clocks`). Called once, before `on_nstatus_dropped`.
+    #[inline(always)]
+    fn on_bit_drop(&mut self, _clocks: u32) {}
 }
 
 /// Time. Two scales on purpose: the per-bit waits are a handful of CPU
@@ -268,20 +287,31 @@ fn send_bit<P: PsPins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, bit
     clk.nops(p.nops_clk_high);
 }
 
+/// One byte; after each bit the per-bit nSTATUS sample
+/// ([`PsPins::bit_nstatus_ok`]). `Some(k)`: it read low after the `k`-th bit
+/// (1..=8) and the rest of the byte was not sent. With the default hook this
+/// is the plain eight-bit loop.
 #[inline(always)]
-fn send_byte<P: PsPins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, byte: u8) {
+fn send_byte<P: PsPins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, byte: u8) -> Option<u32> {
     match p.bit_order {
         BitOrder::LsbFirst => {
             for i in 0..8 {
                 send_bit(p, pins, clk, byte & (1 << i) != 0);
+                if !pins.bit_nstatus_ok() {
+                    return Some(i + 1);
+                }
             }
         }
         BitOrder::MsbFirst => {
             for i in (0..8).rev() {
                 send_bit(p, pins, clk, byte & (1 << i) != 0);
+                if !pins.bit_nstatus_ok() {
+                    return Some(8 - i);
+                }
             }
         }
     }
+    None
 }
 
 /// One configuration attempt: nCONFIG pulse, wait for nSTATUS, stream, pad,
@@ -343,7 +373,12 @@ where
         if !pins.nstatus_high() && !pins.on_nstatus_dropped(stats.bytes) {
             return Err(PsError::NstatusDropped { byte: stats.bytes });
         }
-        send_byte(p, pins, clk, byte);
+        if let Some(k) = send_byte(p, pins, clk, byte) {
+            let clocks = stats.bytes * 8 + k;
+            pins.on_bit_drop(clocks);
+            let _ = pins.on_nstatus_dropped(clocks / 8);
+            return Err(PsError::NstatusDropped { byte: clocks / 8 });
+        }
         stats.bytes += 1;
     }
 

@@ -1,0 +1,160 @@
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 host model).
+
+    python -m unittest discover -s tools/pinfind/tests
+
+The Rust table (common/psload/src/sweep3.rs) is parsed as the firmware's
+definition; the build is checked against the CRCs the Rust tests write to
+sweep3_golden.txt from the same synthetic sources. No bitstream is in the
+repository: the model tests use a stand-in whose first 0x30 bytes are the
+stage-0 header as docs/research/ag16k-ps-runs-20261124.md lists it (.bin
+view) and whose rest is a fixed pattern with short zero runs.
+"""
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+
+import psmodel  # noqa: E402
+
+GOLDEN = os.path.join(HERE, "sweep3_golden.txt")
+
+# .bin 0x00..0x2f, the run record's table (section 2.4).
+HEADER_BIN = bytes.fromhex(
+    "967e3c5a" "01500010" "0000ffff" "00030000" + "00" * 16
+    + "2200fc06" "00000022" "a2000020" "006ab720")
+
+
+def synth():
+    """The synthetic sources of common/psload/tests/sweep3.rs."""
+    r = bytes(((((i * 7) ^ ((i >> 3) * 13)) + 0x5A) & 0xFF) for i in range(1024))
+    c = bytes(((i * 11) ^ 0xA5) & 0xFF for i in range(1024))
+    return r, c
+
+
+def standin():
+    """rbf view: the header, then bytes that are never 00 (no long zero run)."""
+    body = bytes(0x11 + (i % 0x5D) for i in range(1024 - len(HEADER_BIN)))
+    return bytes(psmodel.rev8(b) for b in HEADER_BIN + body)
+
+
+class Table(unittest.TestCase):
+    def test_parses_every_attempt(self):
+        t = psmodel.parse_table()
+        self.assertEqual([a["id"] for a in t], list(range(23)))
+        self.assertEqual((t[3]["ncfg"], t[3]["post"]), (1000, 1_000_000))
+        self.assertEqual((t[4]["ncfg"], t[4]["post"]), (100_000, 100_000))
+        self.assertEqual(t[17]["src"], "Comp")
+        self.assertEqual(t[5]["ops"], [("Cut", {"at": 0x30}), ("InsertBytes", {"at": 0x20, "n": 32, "fill": 0})])
+        self.assertEqual(t[19]["ops"], [("InsertBits", {"bit": 256, "n": 5})])
+        self.assertEqual(t[20]["ops"], [("ReverseWords", {})])
+        self.assertEqual(set(psmodel.SPEC), set(range(23)))
+
+    def test_build_matches_the_rust_golden_crcs(self):
+        r, c = synth()
+        want = {}
+        with open(GOLDEN, encoding="utf-8") as f:
+            for line in f:
+                i, crc = line.split()
+                want[int(i)] = int(crc, 16)
+        t = psmodel.parse_table()
+        self.assertEqual(len(want), len(t))
+        for a in t:
+            got = psmodel.crc32(psmodel.build(a, r, c).data())
+            self.assertEqual(got, want[a["id"]], f"attempt {a['id']}")
+
+    def test_views(self):
+        # .bin 0x18 = 0x80 is the first wire bit of that byte.
+        t = psmodel.parse_table()
+        st = psmodel.build(t[14], bytes(1024), bytes(1024))
+        self.assertEqual(st.data()[0x18], 0x01)
+        self.assertEqual(st.s.index(1), 0x18 * 8)
+
+
+class Models(unittest.TestCase):
+    def setUp(self):
+        self.t = psmodel.parse_table()
+        self.real = standin()
+        self.comp = bytes(1024)
+        self.e0 = 580
+        self.real_st = psmodel.Stream(self.real)
+
+    def pred(self, i):
+        st = psmodel.build(self.t[i], self.real, self.comp)
+        return psmodel.predict(self.t[i], st, self.real_st, self.e0)
+
+    def test_hunt_real_trigger_is_bit_258(self):
+        # Zeros from wire bit 112 (after .bin 0x0d = 03) to 257; 0x20 = 22.
+        for n in (74, 100, 146):
+            self.assertEqual(psmodel.hunt_trigger(self.real_st.s, 0, n), 258)
+        self.assertIsNone(psmodel.hunt_trigger(self.real_st.s, 0, 147))
+
+    def test_control_and_waits(self):
+        p = self.pred(0)
+        for m in psmodel.MODELS:
+            self.assertEqual(p[m], [580], m)
+        self.assertEqual(self.pred(3)["T"], [("wait", 580)])
+        self.assertEqual(self.pred(3)["Rel"], [580])
+
+    def test_shifts(self):
+        self.assertEqual(self.pred(5)["Rel"], [580 + 256])
+        self.assertEqual(self.pred(5)["Hunt"], [580 + 256])
+        self.assertEqual(self.pred(5)["Fix"], [580])
+        self.assertEqual(self.pred(6)["Fix"], [("not", 580)])
+        self.assertEqual(self.pred(7)["Rel"], [580 + 64])
+        self.assertEqual(self.pred(7)["Hunt"], [580 + 62])
+        self.assertEqual(self.pred(11)["Rel"], ["none"])
+        self.assertEqual(self.pred(13)["Rel"], ["?"])
+        self.assertEqual(self.pred(14)["Hunt"], [580 - 66, "none"])
+        for i in (15, 16):
+            for m in psmodel.MODELS:
+                self.assertEqual(self.pred(i)[m], [580 + 896 * 8], (i, m))
+        self.assertEqual(self.pred(18)["T"], [581])
+        self.assertEqual(self.pred(18)["D2"], [582])
+        self.assertEqual(self.pred(19)["T"], [585])
+        self.assertEqual(self.pred(19)["D2"], [590])
+        self.assertEqual(self.pred(19)["Fix"], [580])
+        self.assertEqual(self.pred(19)["Rel"], ["?"])
+
+    def test_spec_agreement_flags(self):
+        ok = psmodel.spec_ok
+        self.assertTrue(ok("73", [583], 580))
+        self.assertFalse(ok("73", [580 + 320], 580))
+        self.assertTrue(ok("105", [580 + 256], 580))
+        self.assertTrue(ok("+5", [585], 580))
+        self.assertTrue(ok("!73", [("not", 580)], 580))
+        self.assertTrue(ok("none?", [("wait", 580)], 580))
+        self.assertTrue(ok("~65", [514, "none"], 580))
+
+
+class Log(unittest.TestCase):
+    LOG = "\n".join([
+        "INFO  PF s3 hdr rc=2379527099 cc=1464191408 n=24 cut=1024 ns=2281",
+        "INFO  PF s3 a=0 r=0 clk=581 us=1330 w=161 pw=1500 pb2=true pb1=false pa23=true f=24",
+        "INFO  PF s3 a=1 r=1 clk=8192 us=18800 w=5110 pw=4294967295 pb2=true pb1=false pa23=true f=16",
+        "INFO  PF s3 a=5 r=0 clk=837 us=1900 w=160 pw=1490 pb2=true pb1=false pa23=true f=24",
+        "INFO  PF s3 a=22 r=0 clk=581 us=1330 w=161 pw=1500 pb2=true pb1=false pa23=true f=24",
+        "INFO  PF s3 gate ctl=true pick=1 full=1 left_ms=26000",
+        "INFO  PF s3 end Configured { at: 23 } ms=14000 tripped=false ncfg_low=true",
+    ])
+
+    def test_parse_and_compare(self):
+        log = psmodel.parse_log(self.LOG)
+        self.assertEqual(sorted(log["attempts"]), [0, 1, 5, 22])
+        self.assertEqual(log["attempts"][0]["clk"], 581)
+        self.assertEqual(log["gate"], {"ctl": True, "pick": 1, "full": 1, "left_ms": 26000})
+        self.assertEqual(log["hdr"]["ns"], 2281)
+        self.assertTrue(log["end"]["ncfg_low"])
+        t = psmodel.parse_table()
+        rows = {r["id"]: r for r in psmodel.table_rows(t, standin(), bytes(1024), 581, log)}
+        self.assertEqual(rows[1]["meas"], "none")
+        self.assertTrue(rows[1]["match"]["T"], "a clean wait is T's 'none if ready'")
+        self.assertFalse(rows[1]["match"]["Rel"])
+        self.assertTrue(rows[5]["match"]["Rel"] and rows[5]["match"]["Hunt"])
+        self.assertFalse(rows[5]["match"]["Fix"])
+        self.assertTrue(all(rows[0]["match"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

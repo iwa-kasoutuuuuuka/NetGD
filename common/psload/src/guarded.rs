@@ -428,6 +428,47 @@ pub enum SweepEnd {
     Tripped { at: u32 },
 }
 
+/// The longest `ncfg_low_us` / `post_nstatus_us` an [`AttemptPlan`] may ask
+/// for (larger values are cut to this): every wait of a sweep stays bounded.
+pub const MAX_PLAN_WAIT_US: u32 = 1_100_000;
+
+/// What one sweep attempt does differently from the sweep's profile: the
+/// expected length (only a stream that runs to it with CONF_DONE high counts
+/// as configured), the nCONFIG low time of its handshake, the wait from the
+/// nSTATUS rise (and DCLK / DATA0 enable) to the first DCLK, and the zero
+/// padding allowed after the data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AttemptPlan {
+    pub raw_len: usize,
+    pub ncfg_low_us: u32,
+    pub post_nstatus_us: u32,
+    pub pad_cap_clocks: u32,
+}
+
+impl AttemptPlan {
+    /// The profile's own timing.
+    pub const fn from_profile(p: &PsProfile, raw_len: usize) -> Self {
+        AttemptPlan {
+            raw_len,
+            ncfg_low_us: p.ncfg_low_us,
+            post_nstatus_us: p.post_nstatus_us,
+            pad_cap_clocks: p.pad_cap_clocks,
+        }
+    }
+
+    /// `p` with this plan's timing (waits cut to [`MAX_PLAN_WAIT_US`]). The
+    /// per-bit no-op counts stay `p`'s.
+    pub const fn apply(&self, p: &PsProfile) -> PsProfile {
+        let mut q = *p;
+        q.ncfg_low_us = if self.ncfg_low_us > MAX_PLAN_WAIT_US { MAX_PLAN_WAIT_US } else { self.ncfg_low_us };
+        q.post_nstatus_us =
+            if self.post_nstatus_us > MAX_PLAN_WAIT_US { MAX_PLAN_WAIT_US } else { self.post_nstatus_us };
+        q.pad_cap_clocks = self.pad_cap_clocks;
+        q
+    }
+}
+
 /// A diagnostic sweep: up to `n` attempts on one power-up, each a full
 /// [`guarded_load`] path (handshake, data-line check, stream) with its own
 /// source `make_source(i)` and expected length `raw_len(i)` (only a stream
@@ -442,22 +483,17 @@ pub enum SweepEnd {
 /// A skipped attempt drives nothing and is not reported; nCONFIG stays as
 /// the last attempt left it (low).
 ///
-/// Between attempts nCONFIG stays low [`SWEEP_RESET_US`], is released, and
-/// nSTATUS must come back high within `p.nstatus_high_timeout_us` (the next
-/// handshake refuses to start with nSTATUS low). The sweep stops early on a
-/// configured FPGA, an unproven handshake, nSTATUS not rising, or the
-/// deadline. On return DCLK and DATA0 are inputs and nCONFIG is held low,
-/// except after [`SweepEnd::Unproven`] at attempt 0 (released and disarmed)
-/// and when every attempt was skipped (nothing driven, nCONFIG untouched).
+/// Every attempt uses `p` as it is; [`guarded_sweep_planned`] is the same
+/// sweep with per-attempt timing.
 pub fn guarded_sweep<P, C, S, F, L, K, R>(
     p: &PsProfile,
     pins: &mut P,
     clk: &mut C,
     mut raw_len: L,
     n: u32,
-    mut make_source: F,
+    make_source: F,
     mut skip: K,
-    mut report: R,
+    report: R,
 ) -> SweepEnd
 where
     P: GuardedPsPins,
@@ -468,16 +504,59 @@ where
     K: FnMut(u32) -> bool,
     R: FnMut(u32, &Result<LoadStats, GuardedError>),
 {
+    guarded_sweep_planned(
+        p,
+        pins,
+        clk,
+        n,
+        |i| if skip(i) { None } else { Some(AttemptPlan::from_profile(p, raw_len(i))) },
+        make_source,
+        report,
+    )
+}
+
+/// [`guarded_sweep`] with per-attempt settings: `plan(i)` is asked once per
+/// attempt, after the report of the one before and before anything is done
+/// for attempt `i` (so it may prepare the attempt's data, and gate on the
+/// earlier reports). `None` = skip (drives nothing, not reported);
+/// `Some(plan)` = run it with `plan.apply(p)` (nCONFIG low time, wait before
+/// the first DCLK, padding cap; every wait capped at [`MAX_PLAN_WAIT_US`]).
+///
+/// Between attempts nCONFIG stays low [`SWEEP_RESET_US`], is released, and
+/// nSTATUS must come back high within `p.nstatus_high_timeout_us` (the next
+/// handshake refuses to start with nSTATUS low). The sweep stops early on a
+/// configured FPGA, an unproven handshake, nSTATUS not rising, or the
+/// deadline. On return DCLK and DATA0 are inputs and nCONFIG is held low,
+/// except after [`SweepEnd::Unproven`] at attempt 0 (released and disarmed)
+/// and when every attempt was skipped (nothing driven, nCONFIG untouched).
+pub fn guarded_sweep_planned<P, C, S, F, K, R>(
+    p: &PsProfile,
+    pins: &mut P,
+    clk: &mut C,
+    n: u32,
+    mut plan: K,
+    mut make_source: F,
+    mut report: R,
+) -> SweepEnd
+where
+    P: GuardedPsPins,
+    C: PsClock,
+    S: PsSource,
+    F: FnMut(u32) -> S,
+    K: FnMut(u32) -> Option<AttemptPlan>,
+    R: FnMut(u32, &Result<LoadStats, GuardedError>),
+{
     pins.mark_run_started();
     // The next attempt that is not skipped, from `from` on.
-    let mut next = |from: u32| (from..n).find(|&j| !skip(j));
-    let Some(mut i) = next(0) else {
+    let mut next = |from: u32| (from..n).find_map(|j| plan(j).map(|a| (j, a)));
+    let Some((mut i, mut a)) = next(0) else {
         return SweepEnd::Done;
     };
     // Attempt `i` is the first one that drives anything.
     let first = i;
     loop {
-        let r = attempt(p, pins, clk, raw_len(i), &mut || make_source(i));
+        let q = a.apply(p);
+        let r = attempt(&q, pins, clk, a.raw_len, &mut || make_source(i));
         pins.release_data_outputs(false);
         let stop = match &r {
             Ok(_) => {
@@ -519,7 +598,7 @@ where
             pins.assert_nconfig();
             return SweepEnd::Tripped { at: i };
         }
-        let Some(j) = next(i + 1) else {
+        let Some((j, b)) = next(i + 1) else {
             break;
         };
         clk.delay_us(SWEEP_RESET_US);
@@ -536,6 +615,7 @@ where
             }
         }
         i = j;
+        a = b;
     }
     pins.assert_nconfig();
     SweepEnd::Done

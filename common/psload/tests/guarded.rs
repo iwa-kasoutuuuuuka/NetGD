@@ -83,6 +83,14 @@ struct M {
     trip_at_clock: Option<u32>,
     /// `done_after` counts the clocks of each attempt, not of the run.
     done_per_attempt: bool,
+    /// The per-bit nSTATUS sample (`bit_nstatus_ok`) is on, and what
+    /// `on_bit_drop` was told.
+    bit_check: bool,
+    hook_bit: Vec<u32>,
+    /// Every `delay_us` argument, in order; `Clock` events are numbered in
+    /// `ev`, so `delay_at_clock[k]` = delays made before clock `k` went out
+    /// is recorded as (clocks so far, us).
+    delay_log: Vec<(u32, u32)>,
 }
 
 impl M {
@@ -117,6 +125,9 @@ impl M {
             hook_drops: vec![],
             trip_at_clock: None,
             done_per_attempt: false,
+            bit_check: false,
+            hook_bit: vec![],
+            delay_log: vec![],
         }
     }
     fn count(&self, e: E) -> usize {
@@ -206,6 +217,18 @@ impl PsPins for H {
         m.hook_drops.push(bytes);
         m.keep_going && !m.tripped
     }
+    fn bit_nstatus_ok(&mut self) -> bool {
+        if !self.0.borrow().bit_check {
+            return true;
+        }
+        assert!(self.0.borrow().dclk, "sampled after the rising edge, DCLK still high");
+        self.nstatus_high()
+    }
+    fn on_bit_drop(&mut self, clocks: u32) {
+        let mut m = self.0.borrow_mut();
+        assert!(m.hook_drop.is_none(), "bit drop reported after the byte-level one");
+        m.hook_bit.push(clocks);
+    }
 }
 
 impl GuardedPsPins for H {
@@ -281,6 +304,8 @@ impl PsClock for H {
         let mut m = self.0.borrow_mut();
         m.t_us += us as u64;
         m.delays += 1;
+        let c = m.clocks;
+        m.delay_log.push((c, us));
         if m.trip_after_delays == Some(m.delays) {
             m.tripped = true;
         }
@@ -1009,4 +1034,188 @@ fn sweep_continued_attempts_end_short_or_configure() {
     assert_eq!(m.ending(), [REL, E::Assert]);
     // The trailing clocks follow CONF_DONE only.
     assert_eq!(m.clocks, 2 * 80 + ALL_BITS + SWEEP.extra_clocks);
+}
+
+// ---- ps-sweep3: per-bit nSTATUS sample, per-attempt plan ------------------
+
+fn load_bits(mut m: M, p: &PsProfile) -> (Result<LoadStats, GuardedError>, M) {
+    m.bit_check = true;
+    let h = H(Rc::new(RefCell::new(m)));
+    let (mut pins, mut clk) = (h.clone(), h.clone());
+    let r = guarded_load(p, &mut pins, &mut clk, LEN, false, || src(LEN));
+    drop((pins, clk));
+    (r, Rc::try_unwrap(h.0).ok().expect("sole owner").into_inner())
+}
+
+#[test]
+fn bit_sample_stops_at_the_first_low_clock() {
+    // Low once 43 clocks went in: the sample after clock 43 sees it, and not
+    // one more clock goes out. 43 clocks = 5 whole bytes.
+    let (r, m) = load_bits(M::new(Fpga::DropEach(43), Some(ALL_BITS)), &AG16K);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!(m.clocks, 43);
+    assert_eq!(m.hook_bit, [43]);
+    assert_eq!(m.hook_drops, [5], "then the byte-level hook, once");
+    assert!(m.ncfg_low && !m.outputs);
+    assert_eq!(m.hook_final, Some((false, false)), "diagnostics before nCONFIG is sunk");
+
+    // Without the sample: the byte check before byte 6 (48 clocks).
+    let (r, m) = load(M::new(Fpga::DropEach(43), Some(ALL_BITS)));
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 6 })));
+    assert_eq!(m.clocks, 48);
+    assert!(m.hook_bit.is_empty(), "the default hook never reports");
+}
+
+#[test]
+fn bit_sample_on_a_byte_boundary_and_on_the_first_clock() {
+    let (r, m) = load_bits(M::new(Fpga::DropEach(40), Some(ALL_BITS)), &AG16K);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!((m.clocks, m.hook_bit.as_slice()), (40, &[40][..]));
+    let (r, m) = load_bits(M::new(Fpga::DropEach(1), Some(ALL_BITS)), &AG16K);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 0 })));
+    assert_eq!((m.clocks, m.hook_bit.as_slice()), (1, &[1][..]));
+}
+
+#[test]
+fn bit_sample_counts_clocks_the_same_msb_first() {
+    let p = AG16K.with_bit_order(BitOrder::MsbFirst);
+    let (r, m) = load_bits(M::new(Fpga::DropEach(43), Some(ALL_BITS)), &p);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!((m.clocks, m.hook_bit.as_slice()), (43, &[43][..]));
+}
+
+#[test]
+fn bit_sample_never_continues_through_a_pulse() {
+    // The byte-level hook would continue; the per-bit stop does not ask it.
+    let mut mm = M::new(Fpga::PulseEach(43, 16), Some(ALL_BITS));
+    mm.keep_going = true;
+    let (r, m) = load_bits(mm, &AG16K);
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!(m.clocks, 43, "stopped at the first low sample");
+    assert_eq!(m.hook_bit, [43]);
+}
+
+#[test]
+fn bit_sample_good_stream_is_unchanged() {
+    let (r, m) = load_bits(M::new(Fpga::Good, Some(ALL_BITS)), &AG16K);
+    assert_eq!(r.unwrap().bytes, LEN as u32);
+    assert_eq!(m.clocks, ALL_BITS + AG16K.extra_clocks);
+    assert!(m.hook_bit.is_empty());
+}
+
+/// A planned sweep over `m`: attempt `i` streams LEN bytes with `plans(i)`.
+fn sweep_planned(
+    mut m: M,
+    n: u32,
+    plans: impl Fn(u32) -> Option<AttemptPlan>,
+) -> (SweepEnd, M, Reports, Vec<u32>) {
+    m.bit_check = true;
+    let h = H(Rc::new(RefCell::new(m)));
+    let (mut pins, mut clk, hr) = (h.clone(), h.clone(), h.clone());
+    let mut made = vec![];
+    let mut reports = vec![];
+    let end = guarded_sweep_planned(
+        &SWEEP,
+        &mut pins,
+        &mut clk,
+        n,
+        |i| plans(i),
+        |i| {
+            made.push(i);
+            src(LEN)
+        },
+        |i, r| {
+            let m = hr.0.borrow();
+            reports.push((i, *r, m.outputs, m.ncfg_low));
+        },
+    );
+    drop((pins, clk, hr));
+    let m = Rc::try_unwrap(h.0).ok().expect("sole owner").into_inner();
+    (end, m, reports, made)
+}
+
+/// The delays made while `clocks` clocks had gone out (one attempt's
+/// handshake, line samples and pre-stream wait, plus the re-arm before it).
+fn delays_at(m: &M, clocks: u32) -> Vec<u32> {
+    m.delay_log.iter().filter(|d| d.0 == clocks).map(|d| d.1).collect()
+}
+
+#[test]
+fn planned_sweep_uses_each_attempts_timing() {
+    let base = AttemptPlan::from_profile(&SWEEP, LEN);
+    let (end, m, reps, made) = sweep_planned(M::new(Fpga::DropEach(43), None), 3, |i| {
+        Some(match i {
+            1 => AttemptPlan { ncfg_low_us: 100_000, post_nstatus_us: 5_000, ..base },
+            2 => AttemptPlan { post_nstatus_us: 1_000_000, ..base },
+            _ => base,
+        })
+    });
+    assert_eq!(end, SweepEnd::Done);
+    assert_eq!(made, [0, 1, 2]);
+    assert_eq!(reps.len(), 3);
+    for r in &reps {
+        assert_eq!(r.1, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    }
+    assert_eq!(m.hook_bit, [43, 43, 43]);
+    let samples = vec![10u32; (DATA_LINE_SAMPLES - 1) as usize];
+    // Attempt 0: the profile's 1 ms low in four slices, the line samples, 50 us.
+    let a0 = [vec![250, 250, 250, 250], samples.clone(), vec![50]].concat();
+    assert_eq!(delays_at(&m, 0), a0);
+    // Attempt 1: the re-arm, a 100 ms low, 5 ms before the first clock.
+    let a1 = [vec![SWEEP_RESET_US, 25_000, 25_000, 25_000, 25_000], samples.clone(), vec![5_000]].concat();
+    assert_eq!(delays_at(&m, 43), a1);
+    let a2 = [vec![SWEEP_RESET_US, 250, 250, 250, 250], samples, vec![1_000_000]].concat();
+    assert_eq!(delays_at(&m, 86), a2);
+    assert!(m.ncfg_low && !m.outputs);
+}
+
+#[test]
+fn planned_waits_are_capped() {
+    let base = AttemptPlan::from_profile(&SWEEP, LEN);
+    let (_, m, _, _) = sweep_planned(M::new(Fpga::DropEach(43), None), 1, |_| {
+        Some(AttemptPlan { ncfg_low_us: u32::MAX, post_nstatus_us: 7_000_000, ..base })
+    });
+    let d = delays_at(&m, 0);
+    assert_eq!(*d.last().unwrap(), MAX_PLAN_WAIT_US);
+    assert_eq!(d[..4].iter().sum::<u32>(), MAX_PLAN_WAIT_US, "the low period, capped");
+    assert!(m.t_us < 4 * MAX_PLAN_WAIT_US as u64, "bounded");
+}
+
+#[test]
+fn planned_padding_cap_and_length_per_attempt() {
+    // Attempt 0 is cut (no padding); attempt 1 is a "full" one of LEN with
+    // padding allowed: CONF_DONE comes 5 clocks after its data.
+    let mut mm = M::new(Fpga::Good, Some(ALL_BITS + 5));
+    mm.done_per_attempt = true;
+    let (end, m, reps, _) = sweep_planned(mm, 2, |i| {
+        let mut a = AttemptPlan::from_profile(&SWEEP, LEN);
+        if i == 1 {
+            a.pad_cap_clocks = AG16K.pad_cap_clocks;
+        }
+        Some(a)
+    });
+    assert_eq!(reps[0].1, Err(GuardedError::Load(PsError::ConfDoneTimeout { padding: 0 })));
+    let s = reps[1].1.unwrap();
+    assert_eq!((s.bytes, s.padding), (LEN as u32, 5));
+    assert_eq!(end, SweepEnd::Configured { at: 1 });
+    assert_eq!(m.ending(), [REL, E::Assert], "configured: nCONFIG sunk right after the release");
+    assert_eq!(m.clocks, ALL_BITS + ALL_BITS + 5 + SWEEP.extra_clocks);
+}
+
+#[test]
+fn planned_skip_is_asked_once_per_attempt_after_the_last_report() {
+    let asked = RefCell::new(vec![]);
+    let (end, m, reps, made) = sweep_planned(M::new(Fpga::DropEach(43), None), 4, |i| {
+        asked.borrow_mut().push(i);
+        if i == 3 {
+            None
+        } else {
+            Some(AttemptPlan::from_profile(&SWEEP, LEN))
+        }
+    });
+    assert_eq!(*asked.borrow(), [0, 1, 2, 3]);
+    assert_eq!(made, [0, 1, 2]);
+    assert_eq!(reps.len(), 3);
+    assert_eq!(end, SweepEnd::Done);
+    assert_eq!(m.ending(), [E::Assert, E::Assert]);
 }

@@ -434,11 +434,38 @@ fn log_entry(parent: &str, entry: &embedded_sdmmc::DirEntry) {
 
 /// `pinfind`: hand the PS pins and the embedded bitstream to the pin-finder
 /// (src/pinfind.rs). Never returns. LOG R143 items 3 and 4.
-#[cfg(feature = "pinfind")]
+#[cfg(all(feature = "pinfind", not(feature = "ps-sweep3")))]
 fn pinfind_main() -> ! {
     pinfind::main(BITSTREAM_PRESENT, BITSTREAM_RAW_LEN, || {
         let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
             .expect("CD_READ_BUF too small for the LZMA scratch");
         cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_LZMA, BITSTREAM_RAW_LEN, scratch))
     })
+}
+
+/// `ps-sweep3`: the compressed stage-0 stream, the sweep's second source
+/// (build.rs `sweep3_sources`). Same flash section as the first.
+#[cfg(feature = "ps-sweep3")]
+#[link_section = ".flash1"]
+static BITSTREAM_COMP_LZMA: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_comp.lzma")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_comp.lzma"));
+
+/// `ps-sweep3`: as above, with both streams. Each source re-borrows the one
+/// LZMA scratch buffer; the sweep drops one before it makes the next.
+#[cfg(feature = "ps-sweep3")]
+fn pinfind_main() -> ! {
+    pinfind::main_sweep3(
+        BITSTREAM_PRESENT,
+        BITSTREAM_RAW_LEN,
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_LZMA, BITSTREAM_RAW_LEN, scratch))
+        },
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_COMP_LZMA, pinfind::COMP_RAW_LEN, scratch))
+        },
+    )
 }

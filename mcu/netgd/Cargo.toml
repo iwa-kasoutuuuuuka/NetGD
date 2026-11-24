@@ -103,6 +103,18 @@ ps-sweep = ["pinfind-dc", "ps-slow"]
 # configure the all-input stage-0 design: nCONFIG is then sunk at once):
 #   cargo build --release --no-default-features --features ps-sweep2
 ps-sweep2 = ["ps-sweep"]
+# The third sweep (docs/research/ag16k-ps-plan-sweep3.md): 23 attempts cut
+# at 1024 bytes, from a table (psload::sweep3: zero ranges, a set byte,
+# inserted bytes / bits, prefixes, word byte order, the compressed stream),
+# each with its own nCONFIG low time and wait before the first DCLK (50 us
+# to 1 s); nSTATUS sampled after every DCLK, each attempt stopped at the
+# first low sample; then, only if both controls drop at the same clock in
+# byte 73 and a timing or the compressed stream went through clean, one
+# whole load (nCONFIG sunk at once if it configures). Needs the compressed
+# stage-0 .rbf as fpga/pinfind/output/pinfind_ag16k_compressed.rbf (+
+# .params; build.rs). Not with ps-sweep / ps-sweep2. Drives nothing new:
+#   cargo build --release --no-default-features --features ps-sweep3
+ps-sweep3 = ["pinfind-dc", "ps-slow"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no
