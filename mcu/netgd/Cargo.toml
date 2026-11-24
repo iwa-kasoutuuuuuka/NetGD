@@ -79,6 +79,14 @@ pinfind = ["board-v60", "dep:pinfind", "embassy-atsam3/no-board-io"]
 # cut from 20 s to 1 s (no current reading is possible there). Builds only
 # with a stage-0 bitstream (compile-time assert in pinfind.rs).
 pinfind-dc = ["pinfind"]
+# Diagnostic for the pin-finder's PS load (first 6.0 run: NstatusDropped at
+# byte 73). Slows the AG16K's DCLK to ~2.5 us a bit (10-12 s load) (psload `AG16K_NOPS`) and,
+# in pinfind.rs, logs when nSTATUS dropped (cycles since stream start), PA25
+# (nCONFIG) seen low during the stream, and PB2 / PB1 for 50 ms after DCLK /
+# DATA0 are released, before nCONFIG is sunk. Drives nothing new. Not implied
+# by `pinfind-dc`:
+#   cargo build --release --no-default-features --features pinfind-dc,ps-slow
+ps-slow = ["psload/ps-slow"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

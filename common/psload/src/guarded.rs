@@ -65,6 +65,11 @@ pub trait GuardedPsPins: PsPins {
     /// DCLK and DATA0 back to inputs. `keep_dclk` leaves DCLK an output (a
     /// design clocked from that ball, after a successful load only).
     fn release_data_outputs(&mut self, keep_dclk: bool);
+    /// Diagnostics: a failed load has just released DCLK / DATA0 and is about
+    /// to settle nCONFIG. Must not drive anything and must return promptly
+    /// (bounded); the default does nothing.
+    #[inline(always)]
+    fn before_final_nconfig(&mut self, _e: &GuardedError) {}
 }
 
 /// Where nCONFIG ends up after a failure.
@@ -378,6 +383,7 @@ where
         }
         Err(e) => {
             pins.release_data_outputs(false);
+            pins.before_final_nconfig(&e);
             match e.final_nconfig() {
                 NconfigFinal::HeldLow => pins.assert_nconfig(),
                 NconfigFinal::Released => pins.disarm_nconfig(),

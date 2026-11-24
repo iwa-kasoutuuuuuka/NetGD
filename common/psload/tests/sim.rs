@@ -207,6 +207,9 @@ fn profiles_hold_the_documented_values() {
     assert_eq!(a.bit_order, BitOrder::LsbFirst);
     assert_eq!((a.ncfg_low_us, a.nstatus_low_wait_us, a.nstatus_high_timeout_us), (1_000, 10_000, 500_000));
     assert_eq!((a.post_nstatus_us, a.extra_clocks, a.pad_cap_clocks, a.retries), (50, 64, 4_096, 3));
+    #[cfg(not(feature = "ps-slow"))]
     assert_eq!((a.nops_clk_low, a.nops_data, a.nops_clk_high), (0, 0, 0));
+    #[cfg(feature = "ps-slow")]
+    assert_eq!((a.nops_clk_low, a.nops_data, a.nops_clk_high), (12, 12, 25));
     assert!(a.park_low);
 }

@@ -26,6 +26,19 @@ pub trait PsPins {
     fn set_data(&mut self, high: bool);
     fn nstatus_high(&mut self) -> bool;
     fn conf_done_high(&mut self) -> bool;
+
+    /// Diagnostics hooks for the data phase. They must not move any line;
+    /// the defaults do nothing and compile away.
+    ///
+    /// The data phase starts (DCLK / DATA0 are outputs, nothing sent yet).
+    #[inline(always)]
+    fn on_stream_start(&mut self) {}
+    /// Before the checks for byte `index` (0-based).
+    #[inline(always)]
+    fn on_stream_byte(&mut self, _index: u32) {}
+    /// `nstatus_high()` just read low in the data phase; `bytes` were sent.
+    #[inline(always)]
+    fn on_nstatus_dropped(&mut self, _bytes: u32) {}
 }
 
 /// Time. Two scales on purpose: the per-bit waits are a handful of CPU
@@ -142,6 +155,18 @@ pub const CYCLONE2: PsProfile = PsProfile {
     park_low: false,
 };
 
+/// [`AG16K`]'s per-bit no-ops (DCLK low, DATA set, DCLK high). None by
+/// default (DCLK ~6.4 MHz at 96 MHz MCK). Feature `ps-slow`: a diagnostic
+/// clock of ~2.5 us a bit, to tell signal-integrity bit errors apart from a
+/// stream the FPGA rejects whatever the speed. On the MCU a no-op is a
+/// `subs; nop; bne` loop pass, ~4-5 cycles (not one), so 12/12/25 is ~49
+/// passes, ~220-260 cycles with the port writes: 2.3-2.7 us a bit, 10-12 s
+/// for the AG16K's 552,352 bytes (the pin-finder's limit is 30 s).
+#[cfg(not(feature = "ps-slow"))]
+pub const AG16K_NOPS: [u32; 3] = [0, 0, 0];
+#[cfg(feature = "ps-slow")]
+pub const AG16K_NOPS: [u32; 3] = [12, 12, 25];
+
 /// AGM AG16KDDF256. The datasheets give no PS timing, so these are Cyclone
 /// IV E values with wide margins (ag16k-config.md 1-4 and 6). LSB-first
 /// assumes the file is the `.rbf`; if the board never reaches CONF_DONE with
@@ -153,9 +178,9 @@ pub const AG16K: PsProfile = PsProfile {
     nstatus_low_wait_us: 10_000,
     nstatus_high_timeout_us: 500_000,
     post_nstatus_us: 50,
-    nops_clk_low: 0,
-    nops_data: 0,
-    nops_clk_high: 0,
+    nops_clk_low: AG16K_NOPS[0],
+    nops_data: AG16K_NOPS[1],
+    nops_clk_high: AG16K_NOPS[2],
     extra_clocks: 64,
     pad_cap_clocks: 4_096,
     check_nstatus_in_padding: true,
@@ -299,12 +324,15 @@ where
     I: Iterator<Item = u8>,
 {
     let mut stats = LoadStats { attempts: 1, ..LoadStats::default() };
+    pins.on_stream_start();
     for byte in src {
+        pins.on_stream_byte(stats.bytes);
         if pins.conf_done_high() {
             stats.early_done = true;
             break;
         }
         if !pins.nstatus_high() {
+            pins.on_nstatus_dropped(stats.bytes);
             return Err(PsError::NstatusDropped { byte: stats.bytes });
         }
         send_byte(p, pins, clk, byte);
@@ -315,6 +343,7 @@ where
     // a few clocks after the last data bit to finish).
     while !pins.conf_done_high() {
         if p.check_nstatus_in_padding && !pins.nstatus_high() {
+            pins.on_nstatus_dropped(stats.bytes);
             return Err(PsError::NstatusDropped { byte: stats.bytes });
         }
         if stats.padding >= p.pad_cap_clocks {

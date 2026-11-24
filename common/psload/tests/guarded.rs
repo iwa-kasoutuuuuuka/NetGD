@@ -57,6 +57,13 @@ struct M {
     dclk: bool,
     clocks: u32,
     ev: Vec<E>,
+    /// Diagnostics hooks, kept out of `ev`: stream starts, byte indices
+    /// seen, `on_nstatus_dropped` argument, and (outputs, nCONFIG low) when
+    /// `before_final_nconfig` ran.
+    hook_starts: u32,
+    hook_bytes: Vec<u32>,
+    hook_drop: Option<u32>,
+    hook_final: Option<(bool, bool)>,
 }
 
 impl M {
@@ -81,6 +88,10 @@ impl M {
             dclk: false,
             clocks: 0,
             ev: vec![],
+            hook_starts: 0,
+            hook_bytes: vec![],
+            hook_drop: None,
+            hook_final: None,
         }
     }
     fn count(&self, e: E) -> usize {
@@ -136,6 +147,17 @@ impl PsPins for H {
     fn conf_done_high(&mut self) -> bool {
         let m = self.0.borrow();
         m.done_at_start || m.done_after.map_or(false, |n| m.clocks >= n)
+    }
+    fn on_stream_start(&mut self) {
+        self.0.borrow_mut().hook_starts += 1;
+    }
+    fn on_stream_byte(&mut self, index: u32) {
+        self.0.borrow_mut().hook_bytes.push(index);
+    }
+    fn on_nstatus_dropped(&mut self, bytes: u32) {
+        let mut m = self.0.borrow_mut();
+        assert!(m.hook_drop.is_none(), "dropped reported twice");
+        m.hook_drop = Some(bytes);
     }
 }
 
@@ -198,6 +220,10 @@ impl GuardedPsPins for H {
         let mut m = self.0.borrow_mut();
         m.outputs = false;
         m.ev.push(E::ReleaseData { keep_dclk });
+    }
+    fn before_final_nconfig(&mut self, _e: &GuardedError) {
+        let mut m = self.0.borrow_mut();
+        m.hook_final = Some((m.outputs, m.ncfg_low));
     }
 }
 
@@ -481,6 +507,25 @@ fn nstatus_drop_mid_stream_releases_then_holds_reset() {
     assert!(matches!(r, Err(GuardedError::Load(PsError::NstatusDropped { .. }))));
     assert!(!m.outputs && m.ncfg_low);
     assert_eq!(m.ending(), [REL, E::Assert]);
+}
+
+#[test]
+fn diagnostics_hooks_see_the_drop_and_run_before_nconfig_is_sunk() {
+    // 40 clocks = 5 bytes; the check before byte 5 sees nSTATUS low.
+    let (r, m) = load(M::new(Fpga::DropAfterBits(40), None));
+    assert_eq!(r, Err(GuardedError::Load(PsError::NstatusDropped { byte: 5 })));
+    assert_eq!(m.hook_starts, 1);
+    assert_eq!(m.hook_bytes, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(m.hook_drop, Some(5));
+    // DCLK / DATA0 already inputs, nCONFIG still released.
+    assert_eq!(m.hook_final, Some((false, false)));
+    assert_eq!(m.ending(), [REL, E::Assert]);
+    // A good load: no drop, no final hook.
+    let (r, m) = load(M::new(Fpga::Good, Some(ALL_BITS)));
+    assert!(r.is_ok());
+    assert_eq!(m.hook_drop, None);
+    assert_eq!(m.hook_final, None);
+    assert_eq!(m.hook_bytes.len(), LEN);
 }
 
 #[test]

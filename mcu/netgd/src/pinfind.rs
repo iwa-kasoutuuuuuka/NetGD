@@ -171,6 +171,20 @@ impl PsPins for RegPins {
     fn conf_done_high(&mut self) -> bool {
         pio(1).pdsr.read().bits() & CONF_DONE_BIT != 0
     }
+    #[cfg(feature = "ps-slow")]
+    #[inline(always)]
+    fn on_stream_start(&mut self) {
+        diag::stream_start();
+    }
+    #[cfg(feature = "ps-slow")]
+    #[inline(always)]
+    fn on_stream_byte(&mut self, index: u32) {
+        diag::stream_byte(index);
+    }
+    #[cfg(feature = "ps-slow")]
+    fn on_nstatus_dropped(&mut self, bytes: u32) {
+        diag::nstatus_dropped(bytes);
+    }
 }
 
 impl GuardedPsPins for RegPins {
@@ -242,6 +256,201 @@ impl GuardedPsPins for RegPins {
         unsafe {
             a.odr.write_with_zero(|w| w.bits(bits));
             a.puer.write_with_zero(|w| w.bits(bits));
+        }
+    }
+    #[cfg(feature = "ps-slow")]
+    fn before_final_nconfig(&mut self, e: &GuardedError) {
+        if let GuardedError::Load(psload::PsError::NstatusDropped { .. }) = e {
+            diag::after_release();
+        }
+    }
+}
+
+/// `ps-slow` diagnostics of the PS load. Reads and the DWT cycle counter
+/// only: no line is driven, and the drive sequence is the stock one (only
+/// the clock is slower). Results are kept in statics and logged after
+/// nCONFIG has been settled, so logging never delays the reset.
+#[cfg(feature = "ps-slow")]
+mod diag {
+    use super::{pio, CONF_DONE_BIT, NCONFIG_BIT, NSTATUS_BIT, TRIPPED};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use cortex_m::peripheral::DWT;
+    use defmt::{info, warn};
+
+    const NONE: u32 = u32::MAX;
+    const CYC_PER_US: u32 = bootcore::part::MCK_HZ / 1_000_000;
+    /// The post-failure watch: PA25 released (pull-up), DCLK / DATA0 inputs.
+    const AFTER_MS: u32 = 50;
+    /// A second bound on the watch, in loop passes, should CYCCNT not count
+    /// (each pass takes well over 4 cycles, so this never cuts it short).
+    const AFTER_MAX_PASSES: u32 = AFTER_MS * (bootcore::part::MCK_HZ / 1000) / 4;
+
+    static T0: AtomicU32 = AtomicU32::new(0);
+    static DROP_CYC: AtomicU32 = AtomicU32::new(NONE);
+    static DROP_BYTE: AtomicU32 = AtomicU32::new(0);
+    static DROP_PIOA: AtomicU32 = AtomicU32::new(0);
+    static DROP_PIOB: AtomicU32 = AtomicU32::new(0);
+    static DROP_TRIPPED: AtomicBool = AtomicBool::new(false);
+    static PA25_LOW_N: AtomicU32 = AtomicU32::new(0);
+    static PA25_FIRST: AtomicU32 = AtomicU32::new(NONE);
+    static AFTER_DONE: AtomicBool = AtomicBool::new(false);
+    static AFTER_SKIPPED_TRIP: AtomicBool = AtomicBool::new(false);
+    static AFTER_RISE_CYC: AtomicU32 = AtomicU32::new(NONE);
+    static AFTER_PB2_EDGES: AtomicU32 = AtomicU32::new(0);
+    static AFTER_PB1_SEEN_HIGH: AtomicBool = AtomicBool::new(false);
+    static AFTER_PIOB_END: AtomicU32 = AtomicU32::new(0);
+    static AFTER_PA25_LOW_N: AtomicU32 = AtomicU32::new(0);
+    static AFTER_CYC: AtomicU32 = AtomicU32::new(0);
+
+    /// Start CYCCNT (debug unit only) and log the build's clock. The no-op
+    /// loops are timed here, before anything is driven; the LZMA decoder
+    /// comes on top, so the load takes somewhat longer than this says.
+    pub fn announce(raw_len: usize) {
+        let mut cp = unsafe { cortex_m::Peripherals::steal() };
+        cp.DCB.enable_trace();
+        cp.DWT.enable_cycle_counter();
+        const CAL_BITS: u32 = 256;
+        /// The port writes, bit select and loop per bit, on top of the no-op
+        /// loops (~15 cycles in the stream loop, less the calibration loop's own).
+        const PIN_CYCLES: u32 = 10;
+        let p = &crate::cyclone::PROFILE;
+        let mut clk = crate::cyclone::McuClock;
+        let c0 = DWT::cycle_count();
+        for _ in 0..CAL_BITS {
+            psload::PsClock::nops(&mut clk, p.nops_clk_low);
+            psload::PsClock::nops(&mut clk, p.nops_data);
+            psload::PsClock::nops(&mut clk, p.nops_clk_high);
+        }
+        let cyc = DWT::cycle_count().wrapping_sub(c0) / CAL_BITS + PIN_CYCLES;
+        let ns_bit = cyc * 1000 / CYC_PER_US;
+        let load_ms = (raw_len as u64 * 8 * ns_bit as u64 / 1_000_000) as u32;
+        info!(
+            "PF ps-slow: nops {}/{}/{}, ~{} ns/bit ({} cyc), expected load ~{} ms (limit {} ms)",
+            p.nops_clk_low,
+            p.nops_data,
+            p.nops_clk_high,
+            ns_bit,
+            cyc,
+            load_ms,
+            super::LOAD_LIMIT_MS
+        );
+    }
+
+    #[inline(always)]
+    pub fn stream_start() {
+        T0.store(DWT::cycle_count(), Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn stream_byte(index: u32) {
+        if pio(0).pdsr.read().bits() & NCONFIG_BIT == 0 {
+            PA25_LOW_N.store(PA25_LOW_N.load(Relaxed).wrapping_add(1), Relaxed);
+            if PA25_FIRST.load(Relaxed) == NONE {
+                PA25_FIRST.store(index, Relaxed);
+            }
+        }
+    }
+
+    pub fn nstatus_dropped(bytes: u32) {
+        let now = DWT::cycle_count();
+        DROP_PIOB.store(pio(1).pdsr.read().bits(), Relaxed);
+        DROP_PIOA.store(pio(0).pdsr.read().bits(), Relaxed);
+        DROP_TRIPPED.store(TRIPPED.load(Relaxed), Relaxed);
+        DROP_CYC.store(now.wrapping_sub(T0.load(Relaxed)), Relaxed);
+        DROP_BYTE.store(bytes, Relaxed);
+    }
+
+    /// DCLK / DATA0 are inputs again and PA25 is still released (the
+    /// failure path sinks it right after this returns). Watch PB2 and PB1
+    /// for `AFTER_MS`, interrupts on: the SysTick deadline stays armed, and
+    /// a trip ends the watch (the hook has sunk nCONFIG by then).
+    pub fn after_release() {
+        if TRIPPED.load(Relaxed) {
+            AFTER_SKIPPED_TRIP.store(true, Relaxed);
+            return;
+        }
+        let limit = AFTER_MS * (bootcore::part::MCK_HZ / 1000);
+        let t0 = DWT::cycle_count();
+        let mut rise = NONE;
+        let mut edges = 0u32;
+        let mut pb1_high = false;
+        let mut pa25_low = 0u32;
+        let mut last_b = pio(1).pdsr.read().bits();
+        let mut dt;
+        let mut passes = 0u32;
+        loop {
+            let b = pio(1).pdsr.read().bits();
+            let a = pio(0).pdsr.read().bits();
+            dt = DWT::cycle_count().wrapping_sub(t0);
+            if b & NSTATUS_BIT != 0 && rise == NONE {
+                rise = dt;
+            }
+            if (b ^ last_b) & NSTATUS_BIT != 0 {
+                edges += 1;
+            }
+            last_b = b;
+            pb1_high |= b & CONF_DONE_BIT != 0;
+            if a & NCONFIG_BIT == 0 {
+                pa25_low += 1;
+            }
+            passes += 1;
+            if dt >= limit || passes >= AFTER_MAX_PASSES || TRIPPED.load(Relaxed) {
+                break;
+            }
+        }
+        AFTER_RISE_CYC.store(rise, Relaxed);
+        AFTER_PB2_EDGES.store(edges, Relaxed);
+        AFTER_PB1_SEEN_HIGH.store(pb1_high, Relaxed);
+        AFTER_PIOB_END.store(last_b, Relaxed);
+        AFTER_PA25_LOW_N.store(pa25_low, Relaxed);
+        AFTER_CYC.store(dt, Relaxed);
+        AFTER_DONE.store(true, Relaxed);
+    }
+
+    fn us(cyc: u32) -> u32 {
+        cyc / CYC_PER_US
+    }
+
+    /// PA25 during the stream; after any load, failed or not.
+    pub fn log_stream() {
+        let n = PA25_LOW_N.load(Relaxed);
+        if n == 0 {
+            info!("PF diag PA25 low during stream: 0");
+        } else {
+            warn!("PF diag PA25 low during stream: {} byte checks, first at byte {}", n, PA25_FIRST.load(Relaxed));
+        }
+    }
+
+    /// The NstatusDropped report: when, and what PB2 / PB1 did afterwards.
+    pub fn log_drop() {
+        let c = DROP_CYC.load(Relaxed);
+        if c != NONE {
+            let b = DROP_PIOB.load(Relaxed);
+            warn!(
+                "PF diag drop: byte {} at {} us after stream start; PB2={} PB1={} PA25={} tripped={}",
+                DROP_BYTE.load(Relaxed),
+                us(c),
+                b & NSTATUS_BIT != 0,
+                b & CONF_DONE_BIT != 0,
+                DROP_PIOA.load(Relaxed) & NCONFIG_BIT != 0,
+                DROP_TRIPPED.load(Relaxed)
+            );
+        }
+        if AFTER_SKIPPED_TRIP.load(Relaxed) {
+            warn!("PF diag after release: skipped (deadline tripped)");
+        } else if AFTER_DONE.load(Relaxed) {
+            let r = AFTER_RISE_CYC.load(Relaxed);
+            let e = AFTER_PIOB_END.load(Relaxed);
+            warn!(
+                "PF diag after release ({} us, PA25 released): PB2 high at {} us (-1 never), PB2 edges {}, PB1 seen high={}, end PB2={} PB1={}, PA25 low samples {}",
+                us(AFTER_CYC.load(Relaxed)),
+                if r == NONE { -1 } else { us(r) as i32 },
+                AFTER_PB2_EDGES.load(Relaxed),
+                AFTER_PB1_SEEN_HIGH.load(Relaxed),
+                e & NSTATUS_BIT != 0,
+                e & CONF_DONE_BIT != 0,
+                AFTER_PA25_LOW_N.load(Relaxed)
+            );
         }
     }
 }
@@ -421,6 +630,11 @@ fn report_load(e: GuardedError) -> ! {
         GuardedError::OutputsRefused => halt("load: deadline passed before DCLK/DATA0 were enabled"),
         GuardedError::Load(f) => {
             error!("PF stream FAILED: {}", f);
+            #[cfg(feature = "ps-slow")]
+            {
+                diag::log_drop();
+                diag::log_stream();
+            }
             halt("load failed")
         }
         GuardedError::EarlyDone { sent, want } => {
@@ -493,6 +707,9 @@ pub fn main<S: PsSource>(
     }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
 
+    #[cfg(feature = "ps-slow")]
+    diag::announce(raw_len);
+
     info!("PF waiting {} s, PS lines all inputs, before loading (attach probes now)", PRE_LOAD_WAIT_S);
     let w0 = Instant::now();
     while (Instant::now() - w0).as_secs() < PRE_LOAD_WAIT_S {}
@@ -527,6 +744,8 @@ pub fn main<S: PsSource>(
         stats.padding,
         if params::TOGGLE_DCLK { "" } else { "/PA24" }
     );
+    #[cfg(feature = "ps-slow")]
+    diag::log_stream();
 
     if params::STAGE0 {
         set_deadline_ms(STAGE0_HOLD_S as u32 * 1000 + HOOK_MARGIN_MS);

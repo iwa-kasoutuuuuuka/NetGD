@@ -8,6 +8,8 @@ edition = "2021"
 # Let the firmware log these types. Off by default so the host tests do not
 # need defmt.
 defmt = ["dep:defmt"]
+# Diagnostic: slow the AG16K's DCLK to ~2 us a bit (`AG16K_NOPS`).
+ps-slow = []
 
 [dependencies]
 defmt = { version = "0.3", optional = true }
