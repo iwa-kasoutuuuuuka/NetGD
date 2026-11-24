@@ -87,6 +87,13 @@ pinfind-dc = ["pinfind"]
 # by `pinfind-dc`:
 #   cargo build --release --no-default-features --features pinfind-dc,ps-slow
 ps-slow = ["psload/ps-slow"]
+# Diagnostic sweep (stage 0 in a Dreamcast, after three NstatusDropped at
+# byte 73): one power-up runs 11 short PS attempts on the same five lines,
+# each with a different data pattern (src/pinfind.rs `sweep`), each cut at
+# 1024 bytes so the FPGA can never finish, with a reset in between, and logs
+# one line per attempt. nCONFIG low at the end. Drives nothing new:
+#   cargo build --release --no-default-features --features ps-sweep
+ps-sweep = ["pinfind-dc", "ps-slow"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

@@ -403,3 +403,121 @@ pub fn fault_release<P: GuardedPsPins>(pins: &mut P, nconfig_armed: bool) {
         pins.assert_nconfig();
     }
 }
+
+/// nCONFIG low time between two sweep attempts, on top of the handshake's
+/// own `ncfg_low_us`.
+pub const SWEEP_RESET_US: u32 = 2_000;
+
+/// Why [`guarded_sweep`] stopped. `at` is the 0-based attempt that ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SweepEnd {
+    /// Every attempt ran. nCONFIG held low.
+    Done,
+    /// An attempt configured the FPGA (CONF_DONE rose). Must not happen with
+    /// a cut source; nCONFIG held low.
+    Configured { at: u32 },
+    /// The handshake gave no proof that the line is nCONFIG
+    /// ([`NconfigFinal::Released`]). On attempt 0 nCONFIG is disarmed (an
+    /// input); later it is held low (an earlier attempt proved it).
+    Unproven { at: u32 },
+    /// After the attempt, nCONFIG was released and nSTATUS did not rise
+    /// within the profile's limit. nCONFIG held low.
+    NstatusStuckLow { at: u32 },
+    /// The deadline passed. nCONFIG held low (the hook sank it).
+    Tripped { at: u32 },
+}
+
+/// A diagnostic sweep: up to `n` attempts on one power-up, each a full
+/// [`guarded_load`] path (handshake, data-line check, stream) with its own
+/// source `make_source(i)`. Never retried as a load: every attempt is
+/// expected to fail (the source is cut short), and `report(i, &result)` is
+/// called after each one, once DCLK / DATA0 are inputs and nCONFIG is sunk
+/// (or, for an unproven handshake, released).
+///
+/// Between attempts nCONFIG stays low [`SWEEP_RESET_US`], is released, and
+/// nSTATUS must come back high within `p.nstatus_high_timeout_us` (the next
+/// handshake refuses to start with nSTATUS low). The sweep stops early on a
+/// configured FPGA, an unproven handshake, nSTATUS not rising, or the
+/// deadline. On return DCLK and DATA0 are inputs and nCONFIG is held low,
+/// except after [`SweepEnd::Unproven`] at attempt 0 (released and disarmed).
+pub fn guarded_sweep<P, C, S, F, R>(
+    p: &PsProfile,
+    pins: &mut P,
+    clk: &mut C,
+    raw_len: usize,
+    n: u32,
+    mut make_source: F,
+    mut report: R,
+) -> SweepEnd
+where
+    P: GuardedPsPins,
+    C: PsClock,
+    S: PsSource,
+    F: FnMut(u32) -> S,
+    R: FnMut(u32, &Result<LoadStats, GuardedError>),
+{
+    pins.mark_run_started();
+    for i in 0..n {
+        let r = attempt(p, pins, clk, raw_len, &mut || make_source(i));
+        pins.release_data_outputs(false);
+        let stop = match &r {
+            Ok(_) => {
+                pins.assert_nconfig();
+                Some(SweepEnd::Configured { at: i })
+            }
+            Err(e) => {
+                pins.before_final_nconfig(e);
+                match e.final_nconfig() {
+                    // On the first attempt the line is unproven: release
+                    // it, as `guarded_load`. Later, an earlier handshake has
+                    // proven PA25 is nCONFIG (and a deadline hook may have
+                    // sunk it): keep it low.
+                    NconfigFinal::Released if i == 0 => {
+                        pins.disarm_nconfig();
+                        Some(SweepEnd::Unproven { at: i })
+                    }
+                    NconfigFinal::Released => {
+                        pins.assert_nconfig();
+                        Some(SweepEnd::Unproven { at: i })
+                    }
+                    NconfigFinal::HeldLow => {
+                        pins.assert_nconfig();
+                        None
+                    }
+                }
+            }
+        };
+        report(i, &r);
+        if let Some(s) = stop {
+            // A later attempt refused at the start because the deadline had
+            // passed: report the deadline (nCONFIG is already held low).
+            if i > 0 && matches!(r, Err(GuardedError::DeadlineBeforeReset)) {
+                return SweepEnd::Tripped { at: i };
+            }
+            return s;
+        }
+        if pins.tripped() {
+            pins.assert_nconfig();
+            return SweepEnd::Tripped { at: i };
+        }
+        if i + 1 == n {
+            break;
+        }
+        clk.delay_us(SWEEP_RESET_US);
+        pins.release_nconfig();
+        match wait_nstatus(pins, clk, true, p.nstatus_high_timeout_us) {
+            Wait::Seen => {}
+            Wait::Timeout => {
+                pins.assert_nconfig();
+                return SweepEnd::NstatusStuckLow { at: i };
+            }
+            Wait::Tripped => {
+                pins.assert_nconfig();
+                return SweepEnd::Tripped { at: i };
+            }
+        }
+    }
+    pins.assert_nconfig();
+    SweepEnd::Done
+}
