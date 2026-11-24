@@ -232,6 +232,12 @@ python3 -I "$HERE/checkpnr.py" --gen "$GEN" --work "$WORK" --pinmap "$PINMAP" \
     ${UNUSED_OK[@]+"${UNUSED_OK[@]}"} --report "$WORK/checkpnr.txt" ||
     die "post-route check failed (checkpnr.txt): do not use this bitstream"
 
+if [ "$STAGE0" = 1 ]; then
+    echo "== stage0gate (every pad cell output-free in the routed netlist)"
+    python3 -I "$HERE/stage0gate.py" --netlist "$WORK/PinFind_routed.v" --pins "$TOTAL_PINS" ||
+        die "stage-0 gate failed: a pad cell could drive. Do not use this bitstream"
+fi
+
 GATE="not run (build.sh --gate-sim)"
 if [ "$GATE_SIM" = 1 ]; then
     echo "== gatesim (routed netlist, Supra's models)"

@@ -75,6 +75,10 @@ board-v60 = ["sam3u2e", "lazy-extents"]
 #   cargo build --release --no-default-features --features pinfind
 # Off by default; the other builds do not change. Not run on hardware.
 pinfind = ["board-v60", "dep:pinfind", "embassy-atsam3/no-board-io"]
+# Stage 0 inside a powered Dreamcast: the same image with the configured hold
+# cut from 20 s to 1 s (no current reading is possible there). Builds only
+# with a stage-0 bitstream (compile-time assert in pinfind.rs).
+pinfind-dc = ["pinfind"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

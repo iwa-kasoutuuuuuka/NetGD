@@ -87,8 +87,16 @@ const RUN_LIMIT_S: u64 = 120;
 /// Stop this long after the last frame on any pin.
 const QUIET_END_S: u64 = 30;
 /// Stage 0: keep the (output-free) design configured this long, for the
-/// current reading, then nCONFIG low.
+/// current reading, then nCONFIG low. The `pinfind-dc` build (stage 0 run
+/// inside a powered Dreamcast, where no current can be read) holds it 1 s,
+/// which bounds the time a pad that should not drive could fight G1.
+#[cfg(not(feature = "pinfind-dc"))]
 const STAGE0_HOLD_S: u64 = 20;
+#[cfg(feature = "pinfind-dc")]
+const STAGE0_HOLD_S: u64 = 1;
+// Stages 1 and 2 drive pads: never inside the Dreamcast.
+#[cfg(feature = "pinfind-dc")]
+const _: () = assert!(params::STAGE0, "pinfind-dc builds only with a stage-0 bitstream");
 /// The tick hook's own limit lies this far beyond the loop's.
 const HOOK_MARGIN_MS: u32 = 3_000;
 /// Summary period (not with a `ball:` clock: the loop is the clock).
