@@ -9,6 +9,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 4 [--log s4.txt]   # sweep 4 (sync model)
     python tools/pinfind/psmodel.py --sweep 4 --dec            # sweep 4 under the decompressor model
     python tools/pinfind/psmodel.py --sweep 5 [--log s5.txt]   # sweep 5 (decompressor model)
+    python tools/pinfind/psmodel.py --sweep 6 [--log s6.txt]   # sweep 6 (frame / CRC model)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -24,6 +25,15 @@ OpenGDEMU.rbf[0..1024). The decompressor model (dec_predict): three equal
 mask, 4 literal bits per mask bit 1, 16 output bits each); the drop comes
 at the first bit of the 27th mask + 3 ("dec"; "dec-1": + 2). Copies that
 differ: the sync model's clk.
+
+Sweep 6 (docs/research/ag16k-ps-plan-sweep6.md): table common/psload/src/
+sweep6.rs (an attempt also has its length, `cut`; golden tools/pinfind/
+tests/sweep6_golden.txt), Cyclone II head OpenGDEMU.rbf[0..2304). The frame
+/ CRC model (crc_predict): the decompressed EP2C5 layout (block 1 at output
+bits 288..632 with a CRC-16, 976-bit frames with a CRC-16 from bit 24,688;
+CRC-16 0x8005, preset 0x2A7F direct / 0xCCE8 augmented) and where a failed
+check drops; next to it sweep 5's 26-group rule (dec) and the same counted
+from the first zero mask (dec-z).
 
 Plan: docs/research/ag16k-ps-plan-sweep3.md section 4. The attempt table is
 read from the firmware's own definition (common/psload/src/sweep3.rs,
@@ -740,14 +750,320 @@ def main_dec(attempts, real, comp, cyc, log, spec=None):
         print(f"end: {log['end']}")
     return 0
 
+# ---- sweep 6: the frame / CRC model -------------------------------------------
+#
+# The decompressed Cyclone II (EP2C5) stream, after the 216-bit header and
+# the zero-nibble decompressor (dec_trace's groups): 32 zeros, 256 ones,
+# block 1 (output bits 288..632: 41 data bytes + CRC-16), 3,007 bytes with
+# no CRC, 1,271 frames of 976 bits (from bit 24,688, every one ending in a
+# CRC-16), 288 ones. The CRC: polynomial 0x8005, the first output bit the
+# highest degree, data + CRC leave 0 from the preset (direct form 0x2A7F =
+# augmented 0xCCE8). A failed check drops nSTATUS at a mask after the
+# group holding the CRC's last bit: clk = that mask's first wire bit + 2
+# (CRC_LAG). "crc": the mask two groups after it (sweep 5 #14: mask 41 at
+# wire 940, 942); "crc+1": the first group starting >= 24 output bits after
+# the CRC (the same for block 1, one group later for the 976-bit frames).
+
+TABLE6 = os.path.join(REPO, "common", "psload", "src", "sweep6.rs")
+CYC_LEN6 = 2304
+CUT6_MAX = 2304
+CRC_POLY = 0x8005
+CRC_INIT = 0x2A7F            # direct form; augmented 0xCCE8
+CRC_AUG_INIT = 0xCCE8
+PREAMBLE = 288
+BLOCK1 = (288, 632)
+FRAME0 = 24688
+FRAME_BITS = 976
+N_FRAMES = 1271
+CRC_VARIANTS = ("crc", "crc+1")
+# clk = wire index of that mask's first bit + 2 (= the last bit of the group
+# before it + 3; sweep 5 #14: mask 41 at wire 940 -> 942).
+CRC_LAG = 2
+
+ATT6_RE = re.compile(
+    r"Attempt \{ id: (\d+), src: Src::(\w+), ncfg_low_us: ([\d_]+), post_nstatus_us: ([\d_]+), cut: ([\d_]+), ops: &\[(.*?)\] \},")
+
+
+def parse_table6(path=TABLE6):
+    """sweep6.rs's ATTEMPTS: as parse_table, plus 'cut' (bytes sent)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const ATTEMPTS"):]
+    body = body[:body.index("];")]
+    out = []
+    for m in ATT6_RE.finditer(body):
+        ops = []
+        for om in OP_RE.finditer(m.group(6)):
+            fields = {}
+            if om.group(2):
+                for kv in om.group(2).split(","):
+                    k, v = kv.split(":")
+                    fields[k.strip()] = num(v.strip())
+            ops.append((om.group(1), fields))
+        out.append({"id": int(m.group(1)), "src": m.group(2), "ncfg": num(m.group(3)),
+                    "post": num(m.group(4)), "cut": num(m.group(5)), "ops": ops})
+    if [a["id"] for a in out] != list(range(len(out))) or body.count("Attempt {") != len(out):
+        raise ValueError(f"{path}: could not read every attempt of ATTEMPTS")
+    return out
+
+
+def build6(a, real, comp, cyc):
+    """psload::sweep6::build: the attempt's `cut` bytes (rbf view)."""
+    buf = bytearray(CUT6_MAX)
+    src = comp if a["src"] == "Comp" else real
+    buf[:CUT] = src[:CUT]
+    for name, f in a["ops"]:
+        if name == "Fill":
+            buf[:] = bytes([f["fill"]]) * CUT6_MAX
+        elif name == "Range":
+            lo, hi = min(f["from"], CUT6_MAX), min(f["to"], CUT6_MAX)
+            if lo < hi:
+                buf[lo:hi] = bytes([f["fill"]]) * (hi - lo)
+        elif name == "SetRbf":
+            if f["at"] < CUT6_MAX:
+                buf[f["at"]] = f["rbf"]
+        elif name == "XorRbf":
+            if f["at"] < CUT6_MAX:
+                buf[f["at"]] ^= f["x"]
+        elif name == "PutCyc":
+            at, fr = f["at"], f["from"]
+            n = max(0, min(f["n"], len(cyc) - fr, CUT6_MAX - at))
+            buf[at:at + n] = cyc[fr:fr + n]
+        else:
+            raise ValueError(name)
+    return bytes(buf[:a["cut"]])
+
+
+def describe6(a):
+    parts = []
+    for name, f in a["ops"]:
+        if name == "PutCyc" and (f["at"], f["from"]) == (0, 0):
+            parts.append(f"cyc[..{f['n']}]")
+        elif name == "XorRbf":
+            parts.append(f"rbf[{f['at']:#x}]^={f['x']:#04x}")
+        else:
+            parts.append(describe({"src": "Real", "ncfg": 1000, "post": 50, "ops": [(name, f)], "id": -1}))
+    if a["cut"] != CUT:
+        parts.append(f"cut {a['cut']}")
+    return ", ".join(parts) or "real (control)"
+
+
+def decompress(bits, H):
+    """The zero-nibble groups from wire bit H to the end of `bits` (whole
+    groups only): (out bits, source wire bit of each out bit or None,
+    groups as (mask wire bit, first out bit))."""
+    out, src, groups = [], [], []
+    i = H
+    while i + 4 <= len(bits):
+        m = bits[i:i + 4]
+        need = 4 + 4 * sum(m)
+        if i + need > len(bits):
+            break
+        groups.append((i, len(out)))
+        lit = i + 4
+        for b in m:
+            if b:
+                out += bits[lit:lit + 4]
+                src += list(range(lit, lit + 4))
+                lit += 4
+            else:
+                out += [0, 0, 0, 0]
+                src += [None] * 4
+        i = lit
+    return out, src, groups
+
+
+def crc16(bits, init=CRC_INIT):
+    r = init
+    for b in bits:
+        top = (r >> 15) & 1
+        r = (r << 1) & 0xFFFF
+        if top ^ b:
+            r ^= CRC_POLY
+    return r
+
+
+def crc16_aug(bits, init=CRC_AUG_INIT):
+    """The augmented form (bit shifted in at the bottom): 0 over data + CRC."""
+    r = init
+    for b in bits:
+        top = (r >> 15) & 1
+        r = ((r << 1) | b) & 0xFFFF
+        if top:
+            r ^= CRC_POLY
+    return r
+
+
+def blocks(n_out):
+    """(start, end) of the checked blocks (output bits) that end by n_out."""
+    out = [BLOCK1] if BLOCK1[1] <= n_out else []
+    for k in range(N_FRAMES):
+        a = FRAME0 + FRAME_BITS * k
+        if a + FRAME_BITS > n_out:
+            break
+        out.append((a, a + FRAME_BITS))
+    return out
+
+
+def crc_trace(bits):
+    """{H, ok, fail: (start, end) of the first block whose check fails, or
+    None, out, src, groups}; ok False: the header copies differ / no sync."""
+    t = dec_trace(bits, groups=0)
+    res = {"H": t["H"], "ok": t["ok"], "fail": None, "out": [], "src": [], "groups": []}
+    if not t["ok"]:
+        return res
+    out, src, groups = decompress(bits, t["H"])
+    res.update(out=out, src=src, groups=groups)
+    for a, e in blocks(len(out)):
+        if crc16(out[a:e]) != 0:
+            res["fail"] = (a, e)
+            break
+    return res
+
+
+def crc_predict(bits):
+    """{crc, crc+1: drop clk or 'none'} under the frame / CRC model."""
+    t = crc_trace(bits)
+    if not t["ok"]:
+        return {v: "none" for v in CRC_VARIANTS}
+    if t["fail"] is None:
+        return {v: "none" for v in CRC_VARIANTS}
+    e = t["fail"][1]
+    starts = [o for _, o in t["groups"]]
+    g_last = max(k for k, o in enumerate(starts) if o <= e - 1)
+    out = {}
+    for v in CRC_VARIANTS:
+        if v == "crc":
+            g = g_last + 2
+        else:
+            g = next((k for k, o in enumerate(starts) if o >= e + 24), len(starts))
+        clk = t["groups"][g][0] + CRC_LAG if g < len(starts) else None
+        out[v] = clk if clk is not None and clk <= len(bits) else "none"
+    return out
+
+
+def decz_predict(bits, groups=DEC_GROUPS, lag=3):
+    """"dec-z": sweep 5's rule with the 26 groups counted from the first
+    group whose mask is 0000 (fits sweep 5 #7, 619): drop at that group +
+    26's mask + 3, or 'none'."""
+    t = dec_trace(bits, groups=0)
+    if t["S"] is None or t["H"] is None:
+        return "none"
+    if not t["ok"]:
+        return t["S"] + SYNC_AFTER
+    _, _, gs = decompress(bits, t["H"])
+    z = next((k for k, (w, _) in enumerate(gs) if bits[w:w + 4] == [0, 0, 0, 0]), None)
+    if z is None or z + groups >= len(gs) or gs[z + groups][0] + lag > len(bits):
+        return "none"
+    return gs[z + groups][0] + lag
+
+
+def predict6(bits):
+    """All sweep-6 columns: crc, crc+1 (the frame / CRC model), dec (sweep
+    5's 26 groups), dec-z (26 groups from the first zero mask)."""
+    p = crc_predict(bits)
+    p["dec"] = dec_predict(bits)["dec"]
+    p["dec-z"] = decz_predict(bits)
+    return p
+
+
+PRED6_COLS = ("crc", "crc+1", "dec", "dec-z")
+
+# Sweep 5's run (sweep5_20261125.log), for the tests and the dec-z column.
+RUN5 = {0: 582, 1: 803, 2: 514, 3: "none", 4: 451, 5: "none", 6: "none", 7: 619, 8: 583, 9: 586,
+        10: 587, 11: 595, 12: "none", 13: "none", 14: 942, 15: 803, 16: "none", 17: 631, 18: 759,
+        19: 582}
+
+# The predictions for sweep 6 (docs/research/ag16k-ps-plan-sweep6.md section
+# 3) per PRED6_COLS; psmodel computes them and the test checks the two agree.
+# The frame / CRC columns are the model for the genuine head (#1..#7, #15);
+# dec / dec-z for the synthetic streams (#8..#14, #16..#19) and the controls.
+SPEC6 = {
+    0: ["none", "none", 582, 582],
+    1: ["none", "none", 759, 759],
+    2: [17886, 17890, 759, 759],
+    3: [16510, 16514, 759, 759],
+    4: [942, 942, 759, 759],
+    5: [942, 942, 759, 759],
+    6: [942, 942, 759, 759],
+    7: ["none", "none", 759, 759],
+    8: [910, 910, 611, 611],
+    9: [510, 510, 451, 451],
+    10: [654, 654, 595, 599],
+    11: [642, 642, 583, 587],
+    12: [642, 642, 583, 587],
+    13: [702, 702, 643, 659],
+    14: [734, 734, 675, 699],
+    15: ["none", "none", 759, 759],
+    16: [1102, 1102, 803, 803],
+    17: [1102, 1102, 803, 803],
+    18: [670, 670, 611, 619],
+    19: [646, 646, 587, 591],
+    20: ["none", "none", 582, 582],
+}
+# The reviewers' own numbers (scratch, 2026-11-26) where they differ from
+# the columns, and what each outcome says.
+ALT6 = {
+    1: "a drop before 18,432 = something other than the CRC frames is checked",
+    2: "frame 30 (the first CRC frame with data; 25..29 are all zero): a drop at 17886/17890 = frame CRCs checked",
+    3: "frame 25's CRC field: 16510 / 16514 tells the lag after a group-aligned CRC (crc / crc+1)",
+    4: "output bit 288 is a zero nibble: the flip is at 304, the first literal of block 1",
+    6: "with #7: the drop stays at 942 for any flip inside block 1",
+    7: "no CRC over 632..24688 (Fable): none; a check there = a drop that moves with the flip",
+    8: "Fable: 795 or 835 (two counting rules)",
+    9: "Fable: 811 or 771",
+    10: "Opus (dec): 595",
+    11: "Opus (dec): 583; with #12: does the literal's value matter (sweep 5 #8 0F: 583, dec 595)",
+    13: "dec 643 vs dec-z 659",
+    14: "dec 675 vs dec-z 699",
+    15: "options bit 0: none = ignored; an uncompressed read would fail block 1 near wire 976 + ~24",
+    16: "sweep 5 #16 (all four option bytes ff) gave none: 803 here = byte 4 is not it",
+    17: "803 here = byte 3 is not it (sweep 5 #1 with 7f: 803)",
+    18: "repeat of sweep 5 #7 (619)",
+    19: "repeat of sweep 5 #9 (586)",
+}
+
+
+def main_dec6(attempts, real, comp, cyc, log):
+    print("sweep 6: frame / CRC model (crc, crc+1) and the 26-group rules (dec, dec-z); "
+          "spec|computed, * = differs, = matches the run")
+    head = f"{'#':>2} {'attempt':<46} {'cut':>4}" + "".join(f" {n:>13}" for n in PRED6_COLS)
+    if log:
+        head += "  measured"
+    print(head)
+    for a in attempts:
+        bits = to_bits(build6(a, real, comp, cyc))
+        p = predict6(bits)
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        cells = []
+        for k, n in enumerate(PRED6_COLS):
+            sp = SPEC6.get(a["id"], [None] * len(PRED6_COLS))[k]
+            flag = "" if sp is None or sp == p[n] else "*"
+            if m is not None and p[n] == m:
+                flag += "="
+            cells.append(f" {('-' if sp is None else str(sp)) + '|' + str(p[n]) + flag:>13}")
+        line = f"{a['id']:>2} {describe6(a)[:46]:<46} {a['cut']:>4}" + "".join(cells)
+        if m is not None:
+            line += f"  {m}"
+        print(line)
+    for i, note in ALT6.items():
+        print(f"  #{i}: {note}")
+    if log and log["gate"]:
+        g = log["gate"]
+        print(f"gate: controls agree={g['ctl']} pick={g['pick']} full={g['full']}")
+    if log and log["end"]:
+        print(f"end: {log['end']}")
+    return 0
+
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s[345] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s[345] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
-END_RE = re.compile(r"PF s[345] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
-HDR_RE = re.compile(r"PF s[345] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+    r"PF s[3-6] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[3-6] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
+END_RE = re.compile(r"PF s[3-6] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
+HDR_RE = re.compile(r"PF s[3-6] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
 
 
 def parse_log(text):
@@ -842,9 +1158,10 @@ def main(argv=None):
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
-                         "5: the decompressor model on the sweep-5 table")
+                         "5: the decompressor model on the sweep-5 table; "
+                         "6: the frame / CRC model and the 26-group rules on the sweep-6 table")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -853,8 +1170,14 @@ def main(argv=None):
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
-    attempts = parse_table(args.table or {3: TABLE, 4: TABLE4, 5: TABLE5}[args.sweep])
     real, comp = load(args.real), load(args.comp)
+    if args.sweep == 6:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log(f.read())
+        return main_dec6(parse_table6(args.table or TABLE6), real, comp, load_cyc(args.cyc, CYC_LEN6), log)
+    attempts = parse_table(args.table or {3: TABLE, 4: TABLE4, 5: TABLE5}[args.sweep])
     cyc = load_cyc(args.cyc, CYC_LEN5 if args.sweep == 5 else CYC_LEN) if args.sweep in (4, 5) else None
     log = None
     if args.log:

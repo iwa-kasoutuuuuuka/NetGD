@@ -1,4 +1,9 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 host model).
+
+Sweep 6: the table of common/psload/src/sweep6.rs (lengths included) against
+sweep6_golden.txt, the CRC-16 and the frame / CRC model on synthetic bits,
+and, with OpenGDEMU.rbf in the working tree, the frame layout, SPEC6 and
+sweep 5's run (PSMODEL_SWEEP5_LOG) under the models.
 
 Sweep 5: the table of common/psload/src/sweep5.rs against sweep5_golden.txt,
 the zero-nibble compressor and the decompressor model on synthetic bits
@@ -32,6 +37,8 @@ import psmodel  # noqa: E402
 GOLDEN = os.path.join(HERE, "sweep3_golden.txt")
 GOLDEN4 = os.path.join(HERE, "sweep4_golden.txt")
 GOLDEN5 = os.path.join(HERE, "sweep5_golden.txt")
+GOLDEN6 = os.path.join(HERE, "sweep6_golden.txt")
+SWEEP5_LOG = os.environ.get("PSMODEL_SWEEP5_LOG", r"H:\PicoSWD\census\sweep5_20261125.log")
 SWEEP4_LOG = os.environ.get("PSMODEL_SWEEP4_LOG", r"H:\PicoSWD\census\sweep4_20261125.log")
 SWEEP3_LOG = os.environ.get("PSMODEL_SWEEP3_LOG", r"H:\PicoSWD\census\sweep3_20261125.log")
 
@@ -401,6 +408,142 @@ class DecReal(unittest.TestCase):
         with open(SWEEP4_LOG, encoding="utf-8", errors="replace") as f:
             log = psmodel.parse_log(f.read())
         self.assertEqual({i: psmodel.measured(r) for i, r in log["attempts"].items()}, psmodel.RUN4)
+
+
+def synth_cyc6():
+    """The synthetic Cyclone II head of common/psload/tests/sweep6.rs."""
+    return bytes(((i * 29) ^ 0x3C) & 0xFF for i in range(psmodel.CYC_LEN6))
+
+
+class Sweep6Table(unittest.TestCase):
+    def test_parses_every_attempt(self):
+        t = psmodel.parse_table6()
+        self.assertEqual([a["id"] for a in t], list(range(21)))
+        self.assertTrue(all((a["ncfg"], a["post"]) == (1000, 50) and a["src"] == "Real" for a in t))
+        self.assertEqual([a["id"] for a in t if a["cut"] != 1024], [1, 2, 3])
+        self.assertTrue(all(a["cut"] == psmodel.CUT6_MAX for a in t if a["cut"] != 1024))
+        self.assertEqual(t[2]["ops"], [("PutCyc", {"at": 0, "from": 0, "n": 2304}), ("XorRbf", {"at": 0x8A5, "x": 8})])
+        self.assertEqual(set(psmodel.SPEC6), set(range(21)))
+
+    def test_build_matches_the_rust_golden_crcs(self):
+        r, c = synth()
+        y = synth_cyc6()
+        want = golden(GOLDEN6)
+        t = psmodel.parse_table6()
+        self.assertEqual(len(want), len(t))
+        for a in t:
+            d = psmodel.build6(a, r, c, y)
+            self.assertEqual(len(d), a["cut"])
+            self.assertEqual(psmodel.crc32(d), want[a["id"]], f"attempt {a['id']}")
+
+    def test_repeats_of_sweep5(self):
+        w5, w6 = golden(GOLDEN5), golden(GOLDEN6)
+        self.assertEqual((w6[18], w6[19]), (w5[7], w5[9]))
+        self.assertEqual(w6[0], w6[20])
+
+
+class CrcModel(unittest.TestCase):
+    """The CRC-16 and the frame model on synthetic bits (no bitstream byte)."""
+
+    def test_crc16(self):
+        self.assertEqual(psmodel.crc16([1], 0), 0x8005)
+        data = [int((k * 7) % 5 < 2) for k in range(40)]
+        c = psmodel.crc16(data)
+        crc_bits = [(c >> k) & 1 for k in range(15, -1, -1)]
+        self.assertEqual(psmodel.crc16(data + crc_bits), 0)
+        # The augmented form with 0xCCE8 is the same check.
+        self.assertEqual(psmodel.crc16_aug(data + crc_bits), 0)
+        self.assertNotEqual(psmodel.crc16_aug(data + crc_bits[:-1] + [1 - crc_bits[-1]]), 0)
+
+    def synth_stream(self, flip=None):
+        """C (a synthetic header) + 0^32 1^256 + block 1 (random-ish data
+        and its CRC) + ones, zero-nibble compressed with every group full."""
+        out = [0] * 32 + [1] * 256
+        data = [int((k * 5) % 7 < 3) for k in range(632 - 288 - 16)]
+        c = psmodel.crc16(data)
+        out += data + [(c >> k) & 1 for k in range(15, -1, -1)]
+        out += [1] * (16 * 40)
+        if flip is not None:
+            out[flip] ^= 1
+        bits = [0] * 128
+        hdr = [int(ch) for ch in psmodel.SYNC_BYTE] + [1, 0] * 32
+        bits += hdr * 3
+        for g in range(0, len(out), 16):
+            bits += [1, 1, 1, 1] + out[g:g + 16]
+        return bits
+
+    def test_block1(self):
+        bits = self.synth_stream()
+        t = psmodel.crc_trace(bits)
+        self.assertTrue(t["ok"])
+        self.assertIsNone(t["fail"])
+        self.assertEqual(psmodel.crc_predict(bits), {"crc": "none", "crc+1": "none"})
+        # A flip in block 1: groups are 20 wire bits from H = 344; the CRC's
+        # last bit (631) is in group 39, the drop at group 41's mask + 2.
+        for f in (300, 500, 631):
+            p = psmodel.crc_predict(self.synth_stream(flip=f))
+            self.assertEqual(p, {"crc": 344 + 41 * 20 + 2, "crc+1": 344 + 41 * 20 + 2}, f)
+        # Outside block 1: nothing is checked.
+        self.assertEqual(psmodel.crc_predict(self.synth_stream(flip=100))["crc"], "none")
+        self.assertEqual(psmodel.crc_predict(self.synth_stream(flip=700))["crc"], "none")
+
+    def test_dec_z(self):
+        d = z_header()
+        d[59:64] = bytes([0xFF] * 5)
+        self.assertEqual(psmodel.decz_predict(psmodel.to_bits(bytes(d))), 619)     # sweep 5 #7
+        d = z_header()
+        d[59:] = bytes([0xFF] * (1024 - 59))
+        self.assertEqual(psmodel.decz_predict(psmodel.to_bits(bytes(d))), "none")  # sweep 5 #3
+        self.assertEqual(psmodel.decz_predict(psmodel.to_bits(bytes(z_header()))), 579)
+
+
+@unittest.skipUnless(have(psmodel.REAL, psmodel.COMP, psmodel.CYC),
+                     "the stage-0 streams / OpenGDEMU.rbf are not in the working tree")
+class CrcReal(unittest.TestCase):
+    def setUp(self):
+        self.real, self.comp = psmodel.load(psmodel.REAL), psmodel.load(psmodel.COMP)
+
+    def test_whole_file_layout(self):
+        with open(psmodel.CYC, "rb") as f:
+            d = f.read()
+        bits = psmodel.to_bits(d)
+        t = psmodel.dec_trace(bits, groups=0)
+        self.assertEqual((t["S"], t["H"], t["ok"]), (128, 344, True))
+        out, _, _ = psmodel.decompress(bits, t["H"])
+        n = psmodel.FRAME0 + psmodel.FRAME_BITS * psmodel.N_FRAMES
+        self.assertEqual(len(out), n + 288)
+        self.assertEqual(out[:288], [0] * 32 + [1] * 256)
+        self.assertEqual(out[n:], [1] * 288)
+        bl = psmodel.blocks(len(out))
+        self.assertEqual(len(bl), 1 + psmodel.N_FRAMES)
+        self.assertTrue(all(psmodel.crc16(out[a:e]) == 0 for a, e in bl))
+        self.assertTrue(all(psmodel.crc16_aug(out[a:e]) == 0 for a, e in bl))
+        # The first 25 976-bit frames carry no CRC (they do not all pass).
+        bad = [k for k in range(25) if psmodel.crc16(out[288 + 976 * k:288 + 976 * (k + 1)]) != 0]
+        self.assertGreater(len(bad), 20)
+
+    def test_spec6_is_what_the_model_computes(self):
+        cyc = psmodel.load_cyc(n=psmodel.CYC_LEN6)
+        for a in psmodel.parse_table6():
+            p = psmodel.predict6(psmodel.to_bits(psmodel.build6(a, self.real, self.comp, cyc)))
+            self.assertEqual([p[c] for c in psmodel.PRED6_COLS], psmodel.SPEC6[a["id"]], f"#{a['id']}")
+
+    def test_sweep5_run_under_the_models(self):
+        cyc = psmodel.load_cyc(n=psmodel.CYC_LEN5)
+        genuine = {12, 13, 14}
+        miss = []
+        for a in psmodel.parse_table(psmodel.TABLE5):
+            p = psmodel.predict6(psmodel.build(a, self.real, self.comp, cyc).s)
+            col = "crc" if a["id"] in genuine else "dec-z"
+            if p[col] != psmodel.RUN5[a["id"]]:
+                miss.append(a["id"])
+        self.assertEqual(miss, [2, 8, 9, 10, 16, 17, 18])
+
+    @unittest.skipUnless(os.path.exists(SWEEP5_LOG), "sweep-5 run log not here")
+    def test_run5_is_the_log(self):
+        with open(SWEEP5_LOG, encoding="utf-8", errors="replace") as f:
+            log = psmodel.parse_log(f.read())
+        self.assertEqual({i: psmodel.measured(r) for i, r in log["attempts"].items()}, psmodel.RUN5)
 
 
 if __name__ == "__main__":

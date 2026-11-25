@@ -134,6 +134,15 @@ ps-sweep4 = ["ps-sweep3"]
 # new:
 #   cargo build --release --no-default-features --features ps-sweep5
 ps-sweep5 = ["ps-sweep3"]
+# The sixth sweep (docs/research/ag16k-ps-plan-sweep6.md, the frame / CRC
+# test): the ps-sweep3 firmware with the table of psload::sweep6 (21 cut
+# attempts, each with its own length: 1024 bytes, or 2304 for the genuine
+# Cyclone II head with single bits flipped, OpenGDEMU.rbf[0..2304) read by
+# build.rs and never committed, far below the 597,480 bits its header
+# announces) and no full load at all. Same lines, gates, per-bit stop and
+# limits as ps-sweep3. Not with ps-sweep4 / ps-sweep5. Drives nothing new:
+#   cargo build --release --no-default-features --features ps-sweep6
+ps-sweep6 = ["ps-sweep3"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

@@ -64,6 +64,9 @@ const SWEEP4_CYC: usize = 43;
 /// `ps-sweep5`: `psload::sweep5::CYC_LEN` bytes of the same file (the
 /// head and the start of its compressed data), same rules, same override.
 const SWEEP5_CYC: usize = 1024;
+/// `ps-sweep6`: `psload::sweep6::CYC_LEN` bytes of the same file (the head
+/// and its first eight CRC frames), same rules, same override.
+const SWEEP6_CYC: usize = 2304;
 
 /// The one target both this firmware and the updater are built for.
 const TARGET: &str = "thumbv7m-none-eabi";
@@ -149,6 +152,9 @@ fn main() {
     }
     if std::env::var_os("CARGO_FEATURE_PS_SWEEP5").is_some() {
         cyc_head(&out_dir, "ps-sweep5", SWEEP5_CYC, "pinfind_sweep5.rs");
+    }
+    if std::env::var_os("CARGO_FEATURE_PS_SWEEP6").is_some() {
+        cyc_head(&out_dir, "ps-sweep6", SWEEP6_CYC, "pinfind_sweep6.rs");
     }
 
     std::fs::write(out_dir.join("bitstream.lzma"), &packed).expect("write bitstream.lzma");
@@ -347,9 +353,9 @@ fn sweep3_sources(out_dir: &Path) {
     .expect("write pinfind_sweep3.rs");
 }
 
-/// `ps-sweep4` / `ps-sweep5`: the first `len` bytes of the Cyclone II stream
-/// as constants (`CYC_HEAD`, `CYC_CKSUM` in `file` in OUT_DIR): 43 for
-/// sweep 4, 1024 for sweep 5. A missing or different file fails the build:
+/// `ps-sweep4` / `ps-sweep5` / `ps-sweep6`: the first `len` bytes of the
+/// Cyclone II stream as constants (`CYC_HEAD`, `CYC_CKSUM` in `file` in
+/// OUT_DIR): 43 for sweep 4, 1024 for sweep 5, 2304 for sweep 6. A missing or different file fails the build:
 /// the tables' Cyclone II attempts are built from it.
 fn cyc_head(out_dir: &Path, feat: &str, len: usize, file: &str) {
     println!("cargo:rerun-if-env-changed=NETGD_CYC_RBF");
