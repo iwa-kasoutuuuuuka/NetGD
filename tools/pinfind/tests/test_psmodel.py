@@ -1,4 +1,10 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / ps-sweep4 host model).
+
+Sweep 4: the table of common/psload/src/sweep4.rs against sweep4_golden.txt
+(synthetic sources, the Cyclone II head included), the sync model on
+synthetic bits, and, only where the files are in the working tree (skipped
+otherwise), the model on the real streams, OpenGDEMU.rbf and the sweep-3 run
+log (PSMODEL_SWEEP3_LOG overrides its path).
 
     python -m unittest discover -s tools/pinfind/tests
 
@@ -19,6 +25,8 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 import psmodel  # noqa: E402
 
 GOLDEN = os.path.join(HERE, "sweep3_golden.txt")
+GOLDEN4 = os.path.join(HERE, "sweep4_golden.txt")
+SWEEP3_LOG = os.environ.get("PSMODEL_SWEEP3_LOG", r"H:\PicoSWD\census\sweep3_20261125.log")
 
 # .bin 0x00..0x2f, the run record's table (section 2.4).
 HEADER_BIN = bytes.fromhex(
@@ -154,6 +162,104 @@ class Log(unittest.TestCase):
         self.assertTrue(rows[5]["match"]["Rel"] and rows[5]["match"]["Hunt"])
         self.assertFalse(rows[5]["match"]["Fix"])
         self.assertTrue(all(rows[0]["match"].values()))
+
+
+def synth_cyc():
+    """The synthetic Cyclone II head of common/psload/tests/sweep4.rs."""
+    return bytes(((i * 29) ^ 0x3C) & 0xFF for i in range(psmodel.CYC_LEN))
+
+
+def have(*paths):
+    return all(os.path.exists(p) for p in paths)
+
+
+class Sweep4Table(unittest.TestCase):
+    def test_parses_every_attempt(self):
+        t = psmodel.parse_table(psmodel.TABLE4)
+        self.assertEqual([a["id"] for a in t], list(range(16)))
+        self.assertTrue(all((a["ncfg"], a["post"]) == (1000, 50) for a in t))
+        self.assertEqual(t[14]["src"], "Comp")
+        self.assertEqual(t[4]["ops"], [("Fill", {"fill": 0}), ("SetRbf", {"at": 64, "rbf": 0x6A}),
+                                       ("InsertBits", {"bit": 512, "n": 3})])
+        self.assertEqual(t[13]["ops"], [("Prefix", {"fill": 0, "n": 43}), ("PutCyc", {"at": 0, "from": 0, "n": 43})])
+        self.assertEqual(set(psmodel.SPEC4), set(range(16)))
+
+    def test_build_matches_the_rust_golden_crcs(self):
+        r, c = synth()
+        y = synth_cyc()
+        want = {}
+        with open(GOLDEN4, encoding="utf-8") as f:
+            for line in f:
+                i, crc = line.split()
+                want[int(i)] = int(crc, 16)
+        t = psmodel.parse_table(psmodel.TABLE4)
+        self.assertEqual(len(want), len(t))
+        for a in t:
+            got = psmodel.crc32(psmodel.build(a, r, c, y).data())
+            self.assertEqual(got, want[a["id"]], f"attempt {a['id']}")
+
+
+class SyncModel(unittest.TestCase):
+    def bits(self, rbf_bytes):
+        return psmodel.to_bits(bytes(rbf_bytes))
+
+    def test_variants(self):
+        names = [v[0] for v in psmodel.SYNC_VARIANTS]
+        self.assertEqual(names, ["8:01010110", "7:0101011", "7:1010110", "6:101011"])
+        self.assertEqual(len(psmodel.SYNC_ALL), 6)
+
+    def test_whole_byte_in_zeros_and_ones(self):
+        for fill in (0x00, 0xFF):
+            d = [fill] * 128
+            d[64] = 0x6A
+            p = psmodel.sync_predict(self.bits(d))
+            self.assertEqual(set(p.values()), {512 + 217}, fill)
+
+    def test_flipped_ends(self):
+        d = [0] * 128
+        d[64] = 0xEA  # last sync bit 1
+        p = psmodel.sync_predict(self.bits(d))
+        self.assertEqual(p, {"8:01010110": "none", "7:0101011": 729, "7:1010110": "none", "6:101011": 729})
+        d[64] = 0x6B  # first sync bit 1
+        p = psmodel.sync_predict(self.bits(d))
+        self.assertEqual(p, {"8:01010110": "none", "7:0101011": "none", "7:1010110": 729, "6:101011": 729})
+
+    def test_drop_past_the_cut_is_none(self):
+        d = [0] * 128
+        d[127] = 0x6A
+        self.assertEqual(set(psmodel.sync_predict(self.bits(d)).values()), {"none"})
+
+
+@unittest.skipUnless(have(psmodel.REAL, psmodel.COMP, psmodel.CYC),
+                     "the stage-0 streams / OpenGDEMU.rbf are not in the working tree")
+class SyncReal(unittest.TestCase):
+    def setUp(self):
+        self.real, self.comp = psmodel.load(psmodel.REAL), psmodel.load(psmodel.COMP)
+
+    def test_real_streams(self):
+        self.assertEqual(psmodel.sync_anchor(psmodel.Stream(self.real).s, "01010110", 0), 365)
+        self.assertEqual(psmodel.sync_anchor(psmodel.Stream(self.comp).s, "01010110", 0), 403)
+
+    def test_spec4_is_what_the_model_computes(self):
+        cyc = psmodel.load_cyc()
+        t = psmodel.parse_table(psmodel.TABLE4)
+        for row in psmodel.sync_rows(t, self.real, self.comp, cyc):
+            got = [row["pred"][v[0]] for v in psmodel.SYNC_VARIANTS]
+            self.assertEqual(got, psmodel.SPEC4[row["id"]], f"#{row['id']}")
+
+    @unittest.skipUnless(os.path.exists(SWEEP3_LOG), "sweep-3 run log not here")
+    def test_sweep3_run_fits_exactly_the_four_variants(self):
+        with open(SWEEP3_LOG, encoding="utf-8", errors="replace") as f:
+            log = psmodel.parse_log(f.read())
+        t = psmodel.parse_table()
+        self.assertEqual(len(log["attempts"]), 23)
+        fits = {v[0]: True for v in psmodel.SYNC_ALL}
+        for a in t:
+            st = psmodel.build(a, self.real, self.comp)
+            m = psmodel.measured(log["attempts"][a["id"]])
+            for k, v in psmodel.sync_predict(st.s, psmodel.SYNC_ALL).items():
+                fits[k] &= v == m
+        self.assertEqual({k for k, ok in fits.items() if ok}, {v[0] for v in psmodel.SYNC_VARIANTS})
 
 
 if __name__ == "__main__":

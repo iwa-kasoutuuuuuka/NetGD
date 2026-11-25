@@ -115,6 +115,15 @@ ps-sweep2 = ["ps-sweep"]
 # .params; build.rs). Not with ps-sweep / ps-sweep2. Drives nothing new:
 #   cargo build --release --no-default-features --features ps-sweep3
 ps-sweep3 = ["pinfind-dc", "ps-slow"]
+# The fourth sweep (docs/research/ag16k-ps-plan-sweep4.md, the sync test):
+# the ps-sweep3 firmware with the table of psload::sweep4 (16 attempts cut
+# at 1024 bytes: fills with one sync byte, the Cyclone II header from
+# fpga/Quartus/output_files/OpenGDEMU.rbf, read by build.rs and never
+# committed, the compressed stream with one byte set) and no full load at
+# all (the gate always picks none). Same lines, gates, per-bit stop and
+# limits as ps-sweep3. Drives nothing new:
+#   cargo build --release --no-default-features --features ps-sweep4
+ps-sweep4 = ["ps-sweep3"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

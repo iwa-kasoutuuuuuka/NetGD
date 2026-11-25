@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""ps-sweep3 host model: build the attempt streams, predict the drop, compare
-with a run's log.
+"""ps-sweep3 / ps-sweep4 host model: build the attempt streams, predict the
+drop, compare with a run's log.
 
     python tools/pinfind/psmodel.py                       # predictions
     python tools/pinfind/psmodel.py --log run.txt         # + the run
     python tools/pinfind/psmodel.py --e0 581 --dump 5     # one attempt's bytes
+    python tools/pinfind/psmodel.py --sync --log s3.txt   # sweep 3 under the sync model
+    python tools/pinfind/psmodel.py --sweep 4 [--log s4.txt]   # sweep 4 (sync model)
+
+Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
+common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
+and its Cyclone II head from fpga/Quartus/output_files/OpenGDEMU.rbf (--cyc).
+The sync model: the FPGA hunts for the sync byte 0x6A on the wire (0 1 0 1 0
+1 1 0), clocks a 216-bit header and drops nSTATUS: clk = first sync bit + 217,
+for each pattern variant in SYNC_VARIANTS.
 
 Plan: docs/research/ag16k-ps-plan-sweep3.md section 4. The attempt table is
 read from the firmware's own definition (common/psload/src/sweep3.rs,
@@ -54,6 +63,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TABLE = os.path.join(REPO, "common", "psload", "src", "sweep3.rs")
+TABLE4 = os.path.join(REPO, "common", "psload", "src", "sweep4.rs")
+# The Cyclone II stream; sweep 4 copies its head (CYC_LEN bytes). Never
+# committed anywhere else: read here, or skipped.
+CYC = os.path.join(REPO, "fpga", "Quartus", "output_files", "OpenGDEMU.rbf")
+CYC_LEN = 43
 REAL = os.path.join(REPO, "fpga", "pinfind", "output", "pinfind_ag16k.rbf")
 COMP = os.path.join(REPO, "fpga", "pinfind", "output", "pinfind_ag16k_compressed.rbf")
 
@@ -152,6 +166,14 @@ def describe(a):
             parts.append(f"+{f['n']} zero bit(s)@bit {f['bit']}")
         elif name == "ReverseWords":
             parts.append("bytes reversed per word")
+        elif name == "Fill":
+            parts.append(f"all {f['fill']:02x}")
+        elif name == "SetRbf":
+            parts.append(f"rbf[{f['at']:#x}]={f['rbf']:#04x}")
+        elif name == "XorRbf":
+            parts.append(f"rbf[{f['at']:#x}]^={f['x']:#04x}")
+        elif name == "PutCyc":
+            parts.append(f"cyc[{f['from']}..{f['from'] + f['n']}]@{f['at']}")
         else:
             parts.append(name)
     return ", ".join(parts) or ("real (control)" if a["id"] in (0, 22) else "real")
@@ -179,7 +201,8 @@ class Stream:
     """1024 bytes as wire bits, each with its origin (source wire bit index,
     or None) and whether InsertBits put it there."""
 
-    def __init__(self, src):
+    def __init__(self, src, cyc=None):
+        self.cyc = cyc
         self.s = to_bits(src[:CUT])
         self.o = list(range(CUT_BITS))
         self.ib = [False] * CUT_BITS
@@ -212,6 +235,25 @@ class Stream:
         elif name == "InsertBits":
             if f["bit"] < CUT_BITS:
                 self._insert(f["bit"], [0] * min(f["n"], 7), True)
+        elif name == "Fill":
+            self._set_bytes(0, CUT, f["fill"])
+        elif name == "SetRbf":
+            if f["at"] < CUT:
+                self._set_bytes(f["at"], f["at"] + 1, f["rbf"])
+        elif name == "XorRbf":
+            at = f["at"]
+            if at < CUT:
+                for k in range(8):
+                    if (f["x"] >> k) & 1:
+                        self.s[at * 8 + k] ^= 1
+                        self.o[at * 8 + k] = None
+        elif name == "PutCyc":
+            if self.cyc is None:
+                raise ValueError("PutCyc needs the Cyclone II head (cyc)")
+            at, fr = f["at"], f["from"]
+            n = max(0, min(f["n"], CYC_LEN - fr, CUT - at))
+            for i in range(n):
+                self._set_bytes(at + i, at + i + 1, self.cyc[fr + i])
         elif name == "ReverseWords":
             perm = []
             for w in range(CUT // 4):
@@ -231,8 +273,8 @@ class Stream:
         return from_bits(self.s)
 
 
-def build(a, real, comp):
-    st = Stream(comp if a["src"] == "Comp" else real)
+def build(a, real, comp, cyc=None):
+    st = Stream(comp if a["src"] == "Comp" else real, cyc)
     for name, f in a["ops"]:
         st.apply(name, f)
     return st
@@ -383,14 +425,129 @@ def spec_ok(spec, outcomes, e0):
         return isinstance(v, int) and abs((v - e0) - 8 * (want - 73)) < 8
     return all(ok(v) for v in vals)
 
+# ---- sweep 4: the sync model ---------------------------------------------------
+
+# The AG16K hunts bit-serially for the Cyclone sync byte on the wire (rbf
+# 0x6A sent bit 0 first = 0 1 0 1 0 1 1 0), then clocks a 216-bit header
+# (3 x 72 bits) and drops nSTATUS: logged clk = (wire index of the first
+# sync bit) + 217. A variant matches only part of the byte: (name, pattern,
+# offset of the pattern in the byte); the anchor is match - offset.
+SYNC_BYTE = "01010110"
+SYNC_AFTER = 217
+SYNC_ALL = [(f"{len(SYNC_BYTE[i:i + n])}:{SYNC_BYTE[i:i + n]}", SYNC_BYTE[i:i + n], i)
+            for n in (8, 7, 6) for i in range(0, 9 - n)]
+# The variants that fit all 23 attempts of sweep 3 (test_psmodel checks it
+# on the real streams): the whole byte, its first 7, its last 7, and the
+# middle 6 bits.
+SYNC_VARIANTS = [v for v in SYNC_ALL if v[1] in ("01010110", "0101011", "1010110", "101011")]
+
+
+def sync_anchor(bits, pattern, offset):
+    """Wire index of the sync byte's first bit for the first match, or None."""
+    pb = [int(c) for c in pattern]
+    n = len(pb)
+    for j in range(len(bits) - n + 1):
+        if bits[j:j + n] == pb:
+            return j - offset
+    return None
+
+
+def sync_predict(bits, variants=None):
+    """{variant name: drop clk, or 'none'} under the sync model (header
+    rejected: the drop comes 217 clocks after the first sync bit; a drop past
+    the cut is 'none')."""
+    out = {}
+    for name, pat, off in variants or SYNC_VARIANTS:
+        a = sync_anchor(bits, pat, off)
+        out[name] = "none" if a is None or a + SYNC_AFTER > len(bits) else a + SYNC_AFTER
+    return out
+
+
+# The plan's predictions for sweep 4 (docs/research/ag16k-ps-plan-sweep4.md
+# section 3), per variant in SYNC_VARIANTS order (8:01010110, 7:0101011,
+# 7:1010110, 6:101011), header rejected. psmodel computes them from the
+# streams; the test checks that the two agree.
+SPEC4 = {
+    0: [582, 582, 582, 582],
+    1: [582, 582, 582, 582],
+    2: ["none", "none", "none", "none"],
+    3: [729, 729, 729, 729],
+    4: [732, 732, 732, 732],
+    5: [729, 729, 729, 729],
+    6: ["none", 729, "none", 729],
+    7: ["none", "none", 729, 729],
+    8: ["none", "none", "none", 729],
+    9: [345, 345, 345, 345],
+    10: [345, 345, 345, 345],
+    11: [345, 345, 345, 345],
+    12: [473, 473, 473, 473],
+    13: [345, 345, 345, 345],
+    14: [803, 692, 620, 620],
+    15: [582, 582, 582, 582],
+}
+# What a header accepted would change (the sync model does not say when the
+# drop comes then, only that it is not at the rejected clock).
+ACCEPT4 = {
+    9: "later/none if the Cyclone II values are accepted",
+    10: "if #9 accepted: 345 here = copy 3 is checked",
+    11: "if #9 accepted: 345 here = that bit of copy 2 is checked",
+    12: "473 = rejected (zero header); later/none = only the sync and the copies count",
+    13: "if accepted: the real stream's own sync follows at byte 43 (709 + 217 = 926)",
+}
+
+
+def sync_rows(attempts, real, comp, cyc, log=None, spec=SPEC4):
+    rows = []
+    for a in attempts:
+        st = build(a, real, comp, cyc)
+        p = sync_predict(st.s)
+        row = {"id": a["id"], "desc": describe(a), "pred": p, "spec": (spec or {}).get(a["id"])}
+        if log is not None and a["id"] in log["attempts"]:
+            m = measured(log["attempts"][a["id"]])
+            row["meas"] = m
+            row["match"] = {k: v == m for k, v in p.items()}
+        rows.append(row)
+    return rows
+
+
+def main_sync(attempts, real, comp, cyc, log, spec=SPEC4):
+    names = [v[0] for v in SYNC_VARIANTS]
+    print(f"sync model: drop clk = first sync bit + {SYNC_AFTER}, header rejected; spec|computed, * = differs, = matches the run")
+    head = f"{'#':>2} {'attempt':<44}" + "".join(f" {n:>17}" for n in names)
+    if log:
+        head += "  measured"
+    print(head)
+    for row in sync_rows(attempts, real, comp, cyc, log, spec):
+        cells = []
+        for k, n in enumerate(names):
+            v = row["pred"][n]
+            spec = row["spec"][k] if row["spec"] else None
+            flag = "" if spec is None or spec == v else "*"
+            if log and "match" in row:
+                flag += "=" if row["match"][n] else ""
+            cells.append(f" {('-' if spec is None else str(spec)) + '|' + str(v) + flag:>17}")
+        line = f"{row['id']:>2} {row['desc'][:44]:<44}" + "".join(cells)
+        if log and "meas" in row:
+            line += f"  {row['meas']}"
+        print(line)
+    if spec is SPEC4:
+        for i, note in ACCEPT4.items():
+            print(f"  #{i}: {note}")
+    if log and log["gate"]:
+        g = log["gate"]
+        print(f"gate: controls agree={g['ctl']} pick={g['pick']} full={g['full']}")
+    if log and log["end"]:
+        print(f"end: {log['end']}")
+    return 0
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s3 a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s3 gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
-END_RE = re.compile(r"PF s3 end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
-HDR_RE = re.compile(r"PF s3 hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+    r"PF s[34] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[34] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
+END_RE = re.compile(r"PF s[34] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
+HDR_RE = re.compile(r"PF s[34] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
 
 
 def parse_log(text):
@@ -454,6 +611,15 @@ def load(path):
     return data
 
 
+def load_cyc(path=CYC):
+    """The Cyclone II head sweep 4 copies (OpenGDEMU.rbf[0..CYC_LEN))."""
+    with open(path, "rb") as f:
+        d = f.read(CYC_LEN)
+    if len(d) != CYC_LEN:
+        raise ValueError(f"{path}: shorter than {CYC_LEN} bytes")
+    return d
+
+
 def table_rows(attempts, real, comp, e0, log=None):
     real_st = Stream(real)
     rows = []
@@ -474,14 +640,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
-    ap.add_argument("--table", default=TABLE)
+    ap.add_argument("--table", help="attempt table (default: sweep3.rs, or sweep4.rs with --sweep 4)")
+    ap.add_argument("--sweep", type=int, choices=(3, 4), default=3,
+                    help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table")
+    ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
+    ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
     ap.add_argument("--log", help="decoded RTT log (defmt-print / probe-rs output)")
     ap.add_argument("--e0", type=int, help="control drop clock (default: #0 of the log, else 580)")
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
-    attempts = parse_table(args.table)
+    attempts = parse_table(args.table or (TABLE4 if args.sweep == 4 else TABLE))
     real, comp = load(args.real), load(args.comp)
+    cyc = load_cyc(args.cyc) if args.sweep == 4 else None
     log = None
     if args.log:
         with open(args.log, encoding="utf-8", errors="replace") as f:
@@ -491,8 +662,13 @@ def main(argv=None):
         e0 = log["attempts"][0]["clk"]
     e0 = e0 or E0_NOMINAL
 
+    if args.dump is None and args.sweep == 4:
+        return main_sync(attempts, real, comp, cyc, log)
+    if args.dump is None and args.sync:
+        return main_sync(attempts, real, comp, None, log, spec=None)
+
     if args.dump is not None:
-        st = build(attempts[args.dump], real, comp)
+        st = build(attempts[args.dump], real, comp, cyc)
         d = st.data()
         print(f"#{args.dump} {describe(attempts[args.dump])} (.bin view, first 0x60 bytes)")
         for off in range(0, 0x60, 16):
