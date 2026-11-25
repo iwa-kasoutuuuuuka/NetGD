@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ps-sweep3 / ps-sweep4 host model: build the attempt streams, predict the
+"""ps-sweep3 / 4 / 5 host model: build the attempt streams, predict the
 drop, compare with a run's log.
 
     python tools/pinfind/psmodel.py                       # predictions
@@ -7,6 +7,8 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --e0 581 --dump 5     # one attempt's bytes
     python tools/pinfind/psmodel.py --sync --log s3.txt   # sweep 3 under the sync model
     python tools/pinfind/psmodel.py --sweep 4 [--log s4.txt]   # sweep 4 (sync model)
+    python tools/pinfind/psmodel.py --sweep 4 --dec            # sweep 4 under the decompressor model
+    python tools/pinfind/psmodel.py --sweep 5 [--log s5.txt]   # sweep 5 (decompressor model)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -14,6 +16,14 @@ and its Cyclone II head from fpga/Quartus/output_files/OpenGDEMU.rbf (--cyc).
 The sync model: the FPGA hunts for the sync byte 0x6A on the wire (0 1 0 1 0
 1 1 0), clocks a 216-bit header and drops nSTATUS: clk = first sync bit + 217,
 for each pattern variant in SYNC_VARIANTS.
+
+Sweep 5 (docs/research/ag16k-ps-plan-sweep5.md): table common/psload/src/
+sweep5.rs (golden tools/pinfind/tests/sweep5_golden.txt), Cyclone II head
+OpenGDEMU.rbf[0..1024). The decompressor model (dec_predict): three equal
+72-bit header copies after the sync byte, then zero-nibble groups (4-bit
+mask, 4 literal bits per mask bit 1, 16 output bits each); the drop comes
+at the first bit of the 27th mask + 3 ("dec"; "dec-1": + 2). Copies that
+differ: the sync model's clk.
 
 Plan: docs/research/ag16k-ps-plan-sweep3.md section 4. The attempt table is
 read from the firmware's own definition (common/psload/src/sweep3.rs,
@@ -64,10 +74,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 TABLE = os.path.join(REPO, "common", "psload", "src", "sweep3.rs")
 TABLE4 = os.path.join(REPO, "common", "psload", "src", "sweep4.rs")
+TABLE5 = os.path.join(REPO, "common", "psload", "src", "sweep5.rs")
 # The Cyclone II stream; sweep 4 copies its head (CYC_LEN bytes). Never
 # committed anywhere else: read here, or skipped.
 CYC = os.path.join(REPO, "fpga", "Quartus", "output_files", "OpenGDEMU.rbf")
 CYC_LEN = 43
+CYC_LEN5 = 1024
 REAL = os.path.join(REPO, "fpga", "pinfind", "output", "pinfind_ag16k.rbf")
 COMP = os.path.join(REPO, "fpga", "pinfind", "output", "pinfind_ag16k_compressed.rbf")
 
@@ -174,6 +186,10 @@ def describe(a):
             parts.append(f"rbf[{f['at']:#x}]^={f['x']:#04x}")
         elif name == "PutCyc":
             parts.append(f"cyc[{f['from']}..{f['from'] + f['n']}]@{f['at']}")
+        elif name == "Range":
+            parts.append(f"{f['from']}..{f['to']}={f['fill']:02x}")
+        elif name == "PutNib":
+            parts.append(f"nib(real)@{f['at']}")
         else:
             parts.append(name)
     return ", ".join(parts) or ("real (control)" if a["id"] in (0, 22) else "real")
@@ -201,8 +217,9 @@ class Stream:
     """1024 bytes as wire bits, each with its origin (source wire bit index,
     or None) and whether InsertBits put it there."""
 
-    def __init__(self, src, cyc=None):
+    def __init__(self, src, cyc=None, real=None):
         self.cyc = cyc
+        self.real = real
         self.s = to_bits(src[:CUT])
         self.o = list(range(CUT_BITS))
         self.ib = [False] * CUT_BITS
@@ -251,9 +268,19 @@ class Stream:
             if self.cyc is None:
                 raise ValueError("PutCyc needs the Cyclone II head (cyc)")
             at, fr = f["at"], f["from"]
-            n = max(0, min(f["n"], CYC_LEN - fr, CUT - at))
+            n = max(0, min(f["n"], len(self.cyc) - fr, CUT - at))
             for i in range(n):
                 self._set_bytes(at + i, at + i + 1, self.cyc[fr + i])
+        elif name == "Range":
+            if f["from"] < f["to"]:
+                self._set_bytes(min(f["from"], CUT), f["to"], f["fill"])
+        elif name == "PutNib":
+            if self.real is None:
+                raise ValueError("PutNib needs the real stream")
+            at = min(f["at"], CUT)
+            data = nib_compress(self.real[:CUT], CUT - at)
+            for i, byte in enumerate(data):
+                self._set_bytes(at + i, at + i + 1, byte)
         elif name == "ReverseWords":
             perm = []
             for w in range(CUT // 4):
@@ -274,7 +301,7 @@ class Stream:
 
 
 def build(a, real, comp, cyc=None):
-    st = Stream(comp if a["src"] == "Comp" else real, cyc)
+    st = Stream(comp if a["src"] == "Comp" else real, cyc, real)
     for name, f in a["ops"]:
         st.apply(name, f)
     return st
@@ -433,6 +460,7 @@ def spec_ok(spec, outcomes, e0):
 # sync bit) + 217. A variant matches only part of the byte: (name, pattern,
 # offset of the pattern in the byte); the anchor is match - offset.
 SYNC_BYTE = "01010110"
+SYNC_RBF = 0x6A
 SYNC_AFTER = 217
 SYNC_ALL = [(f"{len(SYNC_BYTE[i:i + n])}:{SYNC_BYTE[i:i + n]}", SYNC_BYTE[i:i + n], i)
             for n in (8, 7, 6) for i in range(0, 9 - n)]
@@ -540,14 +568,186 @@ def main_sync(attempts, real, comp, cyc, log, spec=SPEC4):
         print(f"end: {log['end']}")
     return 0
 
+# ---- sweep 5: header copies + zero-nibble decompressor ------------------------
+
+# Fitted to the sweep-4 run (docs/research/ag16k-ps-runs-20261124.md section
+# 11): after the first whole-byte sync match at wire bit S the AG16K reads a
+# 216-bit header, three 72-bit copies (each starting with the sync byte).
+# Copies that differ: drop at S + 217 (the sync model). Copies that agree:
+# the bits from H = S + 216 on go through an Altera-style zero-nibble
+# decompressor -- a 4-bit mask (wire order), then 4 literal bits for each
+# mask bit 1 (a 0 is the nibble 0000), 16 output bits per group -- and the
+# engine errors after DEC_GROUPS groups: drop clk = (wire index of the first
+# bit of mask DEC_GROUPS + 1) + lag. "dec" (lag 3) fits sweep 4's #9 (803)
+# and #12 (579); "dec-1" (lag 2) fits #13 (514) instead of 515.
+HDR_BITS = 216
+COPY_BITS = 72
+DEC_GROUPS = 26
+DEC_VARIANTS = (("dec", 3), ("dec-1", 2))
+
+
+def nib_compress(src, cap):
+    """The zero-nibble compression of psload::sweep5::nib_compress: `src`
+    (rbf bytes, wire order) into at most `cap` bytes (00 after the end)."""
+    nibs = []
+    for g in range(0, len(src), 2):
+        lo = src[g]
+        hi = src[g + 1] if g + 1 < len(src) else 0
+        n = [lo & 15, lo >> 4, hi & 15, hi >> 4]
+        nibs.append(sum(1 << j for j in range(4) if n[j]))
+        nibs += [x for x in n if x]
+        if len(nibs) >= 2 * cap:
+            break
+    nibs = nibs[:2 * cap]
+    out = bytearray(cap)
+    for k, v in enumerate(nibs):
+        out[k // 2] |= v << (4 * (k % 2))
+    return bytes(out)
+
+
+def dec_trace(bits, groups=DEC_GROUPS):
+    """{S, H, ok, masks, out}: the sync match S (or None), the header's end H,
+    whether the three copies agree, the wire index of each mask's first bit
+    read (up to mask groups + 1, while it is inside `bits`), and the
+    decompressed output bits of the whole groups."""
+    S = sync_anchor(bits, SYNC_BYTE, 0)
+    res = {"S": S, "H": None, "ok": False, "masks": [], "out": []}
+    if S is None or S + HDR_BITS > len(bits):
+        return res
+    c = [bits[S + COPY_BITS * i:S + COPY_BITS * (i + 1)] for i in range(3)]
+    res["H"] = S + HDR_BITS
+    res["ok"] = c[0] == c[1] == c[2]
+    if not res["ok"]:
+        return res
+    i = res["H"]
+    for _ in range(groups + 1):
+        if i + 4 > len(bits):
+            break
+        res["masks"].append(i)
+        m = bits[i:i + 4]
+        lit = i + 4
+        o = []
+        for b in m:
+            if b:
+                o += bits[lit:lit + 4]
+                lit += 4
+            else:
+                o += [0, 0, 0, 0]
+        if len(res["masks"]) <= groups and lit <= len(bits):
+            res["out"] += o
+        i = lit
+    return res
+
+
+def dec_predict(bits, variants=DEC_VARIANTS, groups=DEC_GROUPS):
+    """{variant: drop clk or 'none'} under the decompressor model."""
+    t = dec_trace(bits, groups)
+    out = {}
+    for name, lag in variants:
+        if t["S"] is None or t["H"] is None:
+            v = "none"
+        elif not t["ok"]:
+            v = t["S"] + SYNC_AFTER
+        elif len(t["masks"]) <= groups:
+            v = "none"
+        else:
+            v = t["masks"][groups] + lag
+        out[name] = v if v == "none" or v <= len(bits) else "none"
+    return out
+
+
+# Sweep 4's run (sweep4_20261125.log), for the tests:
+# what the decompressor model has to reproduce.
+RUN4 = {0: 582, 1: 582, 2: "none", 3: 729, 4: 732, 5: 729, 6: "none", 7: "none", 8: "none",
+        9: 803, 10: 345, 11: 345, 12: 579, 13: 514, 14: 803, 15: 582}
+
+# RUN4 as a spec table for main_dec (the run, not a prediction).
+RUN4_SPEC = {i: [v, v] for i, v in RUN4.items()}
+
+# The predictions for sweep 5 (docs/research/ag16k-ps-plan-sweep5.md section
+# 3) per DEC_VARIANTS ("dec", "dec-1"); psmodel computes them from the
+# streams and the test checks that the two agree.
+SPEC5 = {
+    0: [582, 582],
+    1: [803, 802],
+    2: [515, 514],
+    3: [995, 994],
+    4: [451, 450],
+    5: [555, 554],
+    6: [555, 554],
+    7: [611, 610],
+    8: [595, 594],
+    9: [587, 586],
+    10: [587, 586],
+    11: [595, 594],
+    12: [759, 758],
+    13: [759, 758],
+    14: [759, 758],
+    15: [803, 802],
+    16: [803, 802],
+    17: [583, 582],
+    18: [711, 710],
+    19: [582, 582],
+}
+# Where the reviewers' predictors (scratch, 2026-11-25) differ from "dec" or
+# say more than it does.
+ALT5 = {
+    2: "sweep 4 measured 514 here (dec-1); a repeat tells noise from a content-dependent check",
+    5: "with #6: the one literal is the first / last of its group; dec says no difference (555 both)",
+    7: "an input-count model (104 input bits after the header) would say 579",
+    12: "759 = the block is not checked against its content; later/none = Cyclone II data accepted",
+    13: "a literal bit of group 3 flipped (wire bit 356): if #12 > 759, drop here = content checked",
+    14: "flipped bit at wire 772, after the 26 groups: as #12",
+    15: "with #16: the options word not looked at; an uncompressed mode would give H + 416 + 3 = 763",
+    17: "later/none = an AGM parser behind the wrapper reads the decompressed stream",
+    18: "as #17, behind the zero header",
+}
+
+
+def main_dec(attempts, real, comp, cyc, log, spec=None):
+    names = [v[0] for v in DEC_VARIANTS]
+    spec = SPEC5 if spec is None else spec
+    print(f"decompressor model: header copies agree -> {DEC_GROUPS} groups, drop at the next mask + lag; "
+          "spec|computed, * = differs, = matches the run")
+    head = f"{'#':>2} {'attempt':<52} {'S':>4} {'H':>4} hdr" + "".join(f" {n:>11}" for n in names)
+    if log:
+        head += "  measured"
+    print(head)
+    for a in attempts:
+        st = build(a, real, comp, cyc)
+        t = dec_trace(st.s)
+        p = dec_predict(st.s)
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        cells = []
+        for k, n in enumerate(names):
+            sp = spec.get(a["id"], [None] * len(names))[k]
+            flag = "" if sp is None or sp == p[n] else "*"
+            if m is not None and p[n] == m:
+                flag += "="
+            cells.append(f" {('-' if sp is None else str(sp)) + '|' + str(p[n]) + flag:>11}")
+        hdr = "-" if t["H"] is None else ("ok" if t["ok"] else "bad")
+        line = (f"{a['id']:>2} {describe(a)[:52]:<52} {str(t['S']):>4} {str(t['H']):>4} {hdr:>3}"
+                + "".join(cells))
+        if m is not None:
+            line += f"  {m}"
+        print(line)
+    for i, note in (ALT5 if spec is SPEC5 else {}).items():
+        print(f"  #{i}: {note}")
+    if log and log["gate"]:
+        g = log["gate"]
+        print(f"gate: controls agree={g['ctl']} pick={g['pick']} full={g['full']}")
+    if log and log["end"]:
+        print(f"end: {log['end']}")
+    return 0
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s[34] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s[34] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
-END_RE = re.compile(r"PF s[34] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
-HDR_RE = re.compile(r"PF s[34] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+    r"PF s[345] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[345] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
+END_RE = re.compile(r"PF s[345] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
+HDR_RE = re.compile(r"PF s[345] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
 
 
 def parse_log(text):
@@ -611,12 +811,13 @@ def load(path):
     return data
 
 
-def load_cyc(path=CYC):
-    """The Cyclone II head sweep 4 copies (OpenGDEMU.rbf[0..CYC_LEN))."""
+def load_cyc(path=CYC, n=CYC_LEN):
+    """The Cyclone II head sweep 4 (n = CYC_LEN) or 5 (CYC_LEN5) copies:
+    OpenGDEMU.rbf[0..n)."""
     with open(path, "rb") as f:
-        d = f.read(CYC_LEN)
-    if len(d) != CYC_LEN:
-        raise ValueError(f"{path}: shorter than {CYC_LEN} bytes")
+        d = f.read(n)
+    if len(d) != n:
+        raise ValueError(f"{path}: shorter than {n} bytes")
     return d
 
 
@@ -640,9 +841,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
-    ap.add_argument("--table", help="attempt table (default: sweep3.rs, or sweep4.rs with --sweep 4)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4), default=3,
-                    help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table")
+    ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5), default=3,
+                    help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
+                         "5: the decompressor model on the sweep-5 table")
+    ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
     ap.add_argument("--log", help="decoded RTT log (defmt-print / probe-rs output)")
@@ -650,9 +853,9 @@ def main(argv=None):
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
-    attempts = parse_table(args.table or (TABLE4 if args.sweep == 4 else TABLE))
+    attempts = parse_table(args.table or {3: TABLE, 4: TABLE4, 5: TABLE5}[args.sweep])
     real, comp = load(args.real), load(args.comp)
-    cyc = load_cyc(args.cyc) if args.sweep == 4 else None
+    cyc = load_cyc(args.cyc, CYC_LEN5 if args.sweep == 5 else CYC_LEN) if args.sweep in (4, 5) else None
     log = None
     if args.log:
         with open(args.log, encoding="utf-8", errors="replace") as f:
@@ -662,6 +865,10 @@ def main(argv=None):
         e0 = log["attempts"][0]["clk"]
     e0 = e0 or E0_NOMINAL
 
+    if args.dump is None and args.sweep == 5:
+        return main_dec(attempts, real, comp, cyc, log)
+    if args.dump is None and args.sweep == 4 and args.dec:
+        return main_dec(attempts, real, comp, cyc, log, spec=RUN4_SPEC)
     if args.dump is None and args.sweep == 4:
         return main_sync(attempts, real, comp, cyc, log)
     if args.dump is None and args.sync:

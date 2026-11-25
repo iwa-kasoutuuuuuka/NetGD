@@ -28,7 +28,9 @@
 //! (`sweep3`). `ps-sweep4` is the same run with the table of
 //! `psload::sweep4` (16 cut attempts, the sync test; a third source, the
 //! Cyclone II stream's head from build.rs) and a gate that never loads; its
-//! lines are `PF s4 ...`.
+//! lines are `PF s4 ...`. `ps-sweep5` likewise with `psload::sweep5` (20
+//! cut attempts, the decompressor test; the Cyclone II head is 1024 bytes),
+//! lines `PF s5 ...`.
 //!
 //! Nothing here is used by the normal firmware; the feature is off by default.
 //! Not run on hardware.
@@ -793,7 +795,7 @@ mod diag {
             | (end_valid as u8) << 4
             | ((AFTER_PB2_EDGES.load(Relaxed) > 1) as u8) << 5;
         let end_high = end_valid && endb & NSTATUS_BIT != 0;
-        #[cfg(not(feature = "ps-sweep4"))]
+        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
         info!(
             "PF s3 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
             id as u8,
@@ -810,6 +812,20 @@ mod diag {
         #[cfg(feature = "ps-sweep4")]
         info!(
             "PF s4 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
+            id as u8,
+            code,
+            clk,
+            us(t),
+            w,
+            pw,
+            end_high,
+            end_valid && endb & CONF_DONE_BIT != 0,
+            PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
+            flags
+        );
+        #[cfg(feature = "ps-sweep5")]
+        info!(
+            "PF s5 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
             id as u8,
             code,
             clk,
@@ -1213,6 +1229,14 @@ pub const COMP_RAW_LEN: usize = s3params::COMP_RAW_LEN;
 mod s4params {
     include!(concat!(env!("OUT_DIR"), "/pinfind_sweep4.rs"));
 }
+/// `ps-sweep5`: the same constants for the 1024-byte head
+/// (`pinfind_sweep5.rs`).
+#[cfg(feature = "ps-sweep5")]
+mod s4params {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_sweep5.rs"));
+}
+#[cfg(all(feature = "ps-sweep4", feature = "ps-sweep5"))]
+compile_error!("ps-sweep4 and ps-sweep5 are separate builds: pick one");
 
 /// `ps-sweep3`: one power-up, the 23 cut attempts of `psload::sweep3::ATTEMPTS`
 /// and the gated full load (attempt 23), on the same five lines as before.
@@ -1242,11 +1266,14 @@ mod sweep3 {
     use defmt::info;
     use embassy_time::Instant;
     use psload::guarded::{self, AttemptPlan};
-    #[cfg(not(feature = "ps-sweep4"))]
+    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
     use psload::sweep3 as t;
     /// `ps-sweep4`: the same run over the sweep-4 table.
     #[cfg(feature = "ps-sweep4")]
     use psload::sweep4 as t;
+    /// `ps-sweep5`: the same run over the sweep-5 table.
+    #[cfg(feature = "ps-sweep5")]
+    use psload::sweep5 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -1273,15 +1300,15 @@ mod sweep3 {
     /// Time left at the start of the full load beyond its estimate.
     const FULL_MARGIN_MS: u64 = 2_000;
 
-    /// `ps-sweep4`: no full load, whatever the attempts do.
-    #[cfg(feature = "ps-sweep4")]
+    /// `ps-sweep4` / `ps-sweep5`: no full load, whatever the attempts do.
+    #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5"))]
     const _: () = {
         const R: Rec = Rec { ran: true, code: psload::sweep3::RC_CLEAN, clk: 8192, end_nstatus_high: true };
         assert!(matches!(t::pick(&[R; t::ATTEMPTS.len()]), Pick::None));
-        assert!(t::N == t::N_CUT + 1 && psload::sweep4::CYC_LEN == super::s4params::CYC_HEAD.len());
+        assert!(t::N == t::N_CUT + 1 && t::CYC_LEN == super::s4params::CYC_HEAD.len());
     };
-    #[cfg(feature = "ps-sweep4")]
-    static CYC_HEAD: [u8; psload::sweep4::CYC_LEN] = super::s4params::CYC_HEAD;
+    #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5"))]
+    static CYC_HEAD: [u8; t::CYC_LEN] = super::s4params::CYC_HEAD;
 
     static REAL_HEAD: [u8; CUT] = s3params::REAL_HEAD;
     static COMP_HEAD: [u8; CUT] = s3params::COMP_HEAD;
@@ -1365,9 +1392,9 @@ mod sweep3 {
                 if i < t::N_CUT {
                     let a = &t::ATTEMPTS[i as usize];
                     // Before the handshake: building takes ~0.1 ms.
-                    #[cfg(not(feature = "ps-sweep4"))]
+                    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
                     t::build(a, &REAL_HEAD, &COMP_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
-                    #[cfg(feature = "ps-sweep4")]
+                    #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5"))]
                     t::build(a, &REAL_HEAD, &COMP_HEAD, &CYC_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
                     return Some(AttemptPlan {
                         raw_len: CUT,
@@ -1402,16 +1429,17 @@ mod sweep3 {
                 let need_ms = plan.raw_len as u64 * 8 * FULL_NS_PER_BIT / 1_000_000
                     + (plan.ncfg_low_us + plan.post_nstatus_us) as u64 / 1_000
                     + FULL_MARGIN_MS;
-                #[cfg(not(feature = "ps-sweep4"))]
+                #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
                 let kind = if kind != Full::None && left_ms < need_ms { None } else { Some(kind) };
-                // `ps-sweep4`: never a full load (pick is always None; this
-                // makes it so even if the table's gate changed).
-                #[cfg(feature = "ps-sweep4")]
+                // `ps-sweep4` / `ps-sweep5`: never a full load (pick is
+                // always None; this makes it so even if the table's gate
+                // changed).
+                #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5"))]
                 let kind = {
                     let _ = (kind, need_ms);
                     Some(Full::None)
                 };
-                #[cfg(not(feature = "ps-sweep4"))]
+                #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
                 info!(
                     "PF s3 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
                     t::controls_agree(&recs),
@@ -1427,6 +1455,19 @@ mod sweep3 {
                 #[cfg(feature = "ps-sweep4")]
                 info!(
                     "PF s4 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                    t::controls_agree(&recs),
+                    pick.id(),
+                    match kind {
+                        Some(Full::None) => 0u8,
+                        Some(Full::Real) => 1,
+                        Some(Full::Comp) => 2,
+                        None => 3,
+                    },
+                    left_ms as u32
+                );
+                #[cfg(feature = "ps-sweep5")]
+                info!(
+                    "PF s5 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
                     t::controls_agree(&recs),
                     pick.id(),
                     match kind {
@@ -1464,7 +1505,7 @@ mod sweep3 {
         // guarded_sweep_planned has left nCONFIG low (or, refused at attempt
         // 0, released and disarmed); fpga_off keeps it so from here on.
         fpga_off();
-        #[cfg(not(feature = "ps-sweep4"))]
+        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
         info!(
             "PF s3 end {} ms={=u32} tripped={=bool} ncfg_low={=bool}",
             end,
@@ -1475,6 +1516,14 @@ mod sweep3 {
         #[cfg(feature = "ps-sweep4")]
         info!(
             "PF s4 end {} ms={=u32} tripped={=bool} ncfg_low={=bool}",
+            end,
+            (Instant::now() - t0).as_millis() as u32,
+            TRIPPED.load(Ordering::Relaxed),
+            NCONFIG_ARMED.load(Ordering::Relaxed)
+        );
+        #[cfg(feature = "ps-sweep5")]
+        info!(
+            "PF s5 end {} ms={=u32} tripped={=bool} ncfg_low={=bool}",
             end,
             (Instant::now() - t0).as_millis() as u32,
             TRIPPED.load(Ordering::Relaxed),
@@ -1500,7 +1549,8 @@ mod sweep3 {
 /// rest.
 ///
 /// `ps-sweep4`: header 17+2 -> 22 (`yc`), 16 attempt lines 464, the rest as
-/// above: <= 540 bytes.
+/// above: <= 540 bytes. `ps-sweep5`: the same header, 20 attempt lines 580:
+/// <= 656 bytes.
 #[cfg(feature = "ps-sweep3")]
 pub fn main_sweep3<S: PsSource>(
     present: bool,
@@ -1509,7 +1559,7 @@ pub fn main_sweep3<S: PsSource>(
     mut make_comp: impl FnMut() -> S,
 ) -> ! {
     let cyc = diag::calibrate();
-    #[cfg(not(feature = "ps-sweep4"))]
+    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5")))]
     info!(
         "PF s3 hdr rc={=u32} cc={=u32} n={=u8} cut={=u16} ns={=u16}",
         params::RBF_CKSUM,
@@ -1525,6 +1575,17 @@ pub fn main_sweep3<S: PsSource>(
         params::RBF_CKSUM,
         s3params::COMP_CKSUM,
         psload::sweep4::N as u8,
+        psload::sweep3::CUT as u16,
+        (cyc * 1000 / (bootcore::part::MCK_HZ / 1_000_000)) as u16,
+        s4params::CYC_CKSUM
+    );
+    // `yc`: here the cksum of OpenGDEMU.rbf[0..1024).
+    #[cfg(feature = "ps-sweep5")]
+    info!(
+        "PF s5 hdr rc={=u32} cc={=u32} n={=u8} cut={=u16} ns={=u16} yc={=u32}",
+        params::RBF_CKSUM,
+        s3params::COMP_CKSUM,
+        psload::sweep5::N as u8,
         psload::sweep3::CUT as u16,
         (cyc * 1000 / (bootcore::part::MCK_HZ / 1_000_000)) as u16,
         s4params::CYC_CKSUM
