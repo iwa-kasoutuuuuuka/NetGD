@@ -7,13 +7,16 @@
 //!
 //! The model under test (sweep 5 and the decompressed Cyclone II stream,
 //! EP2C5): after the 216-bit header the zero-nibble decompressor of
-//! [`crate::sweep5`] gives 32 zeros, 256 ones, then block 1 (output bits
-//! 288..632: 41 bytes of data and a CRC-16), ~3,007 bytes without a CRC, then
-//! 976-bit frames (from output bit 24,688) each ending in a CRC-16:
+//! [`crate::sweep5`] gives 32 zeros, 256 ones, block 1 (output bits 288..632:
+//! 41 bytes of data and a CRC-16), 0x80 x 79 (632..1264), six 3,904-bit units
+//! (1264..24,688; each a 976-bit frame with every byte written 4 times), then
+//! 976-bit frames (from output bit 24,688), each ending in a CRC-16:
 //! polynomial 0x8005, first output bit = highest degree, register preset so
 //! that data + CRC leaves 0 (augmented form: 0xCCE8; direct form: 0x2A7F).
 //! A failed check drops nSTATUS at the mask two groups after the group that
-//! holds the CRC's last bit, + 3 (sweep 5 #14: 942).
+//! holds the CRC's last bit, + 2 (sweep 5 #14: 942), or + 3 when the block
+//! ends exactly on a group boundary (frames: sweep 6 #2 17887, #3 16511).
+//! (Sweep 6 #7 showed that 632..24,688 is not CRC-free: 3294.)
 //!
 //! Views and the per-bit numbering are those of [`crate::sweep3`]: wire bit
 //! `k` is bit `k % 8` of rbf byte `k / 8`; every offset here is an rbf byte.
@@ -90,7 +93,7 @@ const _: () = assert!(NCFG_US == 1_000 && POST_US == 50, "the table below spells
 /// bits of #2..#7 are literal bits (output bit in brackets): #2 0x8a5 bit 3
 /// (30,047, frame 30's data), #3 0x80d bit 0 (25,648, frame 25's CRC), #4
 /// 0x55 bit 0 (304, the first literal of block 1), #5 0x71 bit 4 (616,
-/// block 1's CRC), #6 0x6f bit 4 (592), #7 0x8b bit 4 (888, no CRC there).
+/// block 1's CRC), #6 0x6f bit 4 (592), #7 0x8b bit 4 (888, a 0x80 byte: 3294 measured).
 #[rustfmt::skip]
 pub const ATTEMPTS: [Attempt; 21] = [
     Attempt { id: 0, src: Src::Real, ncfg_low_us: 1_000, post_nstatus_us: 50, cut: 1024, ops: &[] },

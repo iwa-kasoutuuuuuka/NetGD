@@ -477,12 +477,12 @@ class CrcModel(unittest.TestCase):
         t = psmodel.crc_trace(bits)
         self.assertTrue(t["ok"])
         self.assertIsNone(t["fail"])
-        self.assertEqual(psmodel.crc_predict(bits), {"crc": "none", "crc+1": "none"})
+        self.assertEqual(psmodel.crc_predict(bits), {"crc": "none"})
         # A flip in block 1: groups are 20 wire bits from H = 344; the CRC's
         # last bit (631) is in group 39, the drop at group 41's mask + 2.
         for f in (300, 500, 631):
             p = psmodel.crc_predict(self.synth_stream(flip=f))
-            self.assertEqual(p, {"crc": 344 + 41 * 20 + 2, "crc+1": 344 + 41 * 20 + 2}, f)
+            self.assertEqual(p, {"crc": 344 + 41 * 20 + 2}, f)
         # Outside block 1: nothing is checked.
         self.assertEqual(psmodel.crc_predict(self.synth_stream(flip=100))["crc"], "none")
         self.assertEqual(psmodel.crc_predict(self.synth_stream(flip=700))["crc"], "none")
@@ -514,13 +514,26 @@ class CrcReal(unittest.TestCase):
         self.assertEqual(len(out), n + 288)
         self.assertEqual(out[:288], [0] * 32 + [1] * 256)
         self.assertEqual(out[n:], [1] * 288)
-        bl = psmodel.blocks(len(out))
-        self.assertEqual(len(bl), 1 + psmodel.N_FRAMES)
-        self.assertTrue(all(psmodel.crc16(out[a:e]) == 0 for a, e in bl))
-        self.assertTrue(all(psmodel.crc16_aug(out[a:e]) == 0 for a, e in bl))
-        # The first 25 976-bit frames carry no CRC (they do not all pass).
-        bad = [k for k in range(25) if psmodel.crc16(out[288 + 976 * k:288 + 976 * (k + 1)]) != 0]
-        self.assertGreater(len(bad), 20)
+        bl = psmodel.blocks(out)
+        self.assertEqual(len(bl), 1 + psmodel.N_UNITS + psmodel.N_FRAMES)
+        self.assertEqual(bl[1][:2], (1264, 1264 + 3904))
+        self.assertEqual(bl[psmodel.N_UNITS][1], psmodel.FRAME0)
+        for a, e, st in bl:
+            bits_ = psmodel.block_bits(out, a, e, st)
+            self.assertEqual(len(bits_), 976 if st == 4 else e - a)
+            self.assertEqual(psmodel.crc16(bits_), 0)
+            self.assertEqual(psmodel.crc16_aug(bits_), 0)
+        # 632..1264: 0x80 x 79; each unit repeats every byte 4 times.
+        self.assertEqual(out[632:1264], [1, 0, 0, 0, 0, 0, 0, 0] * 79)
+        for a, e, st in bl[1:1 + psmodel.N_UNITS]:
+            for p in range(a, e, 32):
+                self.assertEqual(out[p:p + 8], out[p + 8:p + 16])
+                self.assertEqual(out[p:p + 8], out[p + 16:p + 24])
+                self.assertEqual(out[p:p + 8], out[p + 24:p + 32])
+        # A flipped 0x80 byte (sweep 6 #7) starts a unit early and fails.
+        out2 = list(out)
+        out2[888] = 0
+        self.assertEqual(psmodel.blocks(out2)[1][:2], (888, 888 + 3904))
 
     def test_spec6_is_what_the_model_computes(self):
         cyc = psmodel.load_cyc(n=psmodel.CYC_LEN6)

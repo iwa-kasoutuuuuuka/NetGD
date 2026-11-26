@@ -753,16 +753,27 @@ def main_dec(attempts, real, comp, cyc, log, spec=None):
 # ---- sweep 6: the frame / CRC model -------------------------------------------
 #
 # The decompressed Cyclone II (EP2C5) stream, after the 216-bit header and
-# the zero-nibble decompressor (dec_trace's groups): 32 zeros, 256 ones,
-# block 1 (output bits 288..632: 41 data bytes + CRC-16), 3,007 bytes with
-# no CRC, 1,271 frames of 976 bits (from bit 24,688, every one ending in a
-# CRC-16), 288 ones. The CRC: polynomial 0x8005, the first output bit the
-# highest degree, data + CRC leave 0 from the preset (direct form 0x2A7F =
-# augmented 0xCCE8). A failed check drops nSTATUS at a mask after the
-# group holding the CRC's last bit: clk = that mask's first wire bit + 2
-# (CRC_LAG). "crc": the mask two groups after it (sweep 5 #14: mask 41 at
-# wire 940, 942); "crc+1": the first group starting >= 24 output bits after
-# the CRC (the same for block 1, one group later for the 976-bit frames).
+# the zero-nibble decompressor (dec_trace's groups), output bits:
+#   0..288        32 zeros, 256 ones
+#   288..632      block 1 (41 data bytes + CRC-16)
+#   632..1264     0x80 x 79 (every byte starts with a 1 bit)
+#   1264..24688   6 units of 3,904 bits. Each unit is a 976-bit frame (960
+#                 data + CRC-16) stretched 4x: every byte of it written 4
+#                 times in a row (verified: all four copies are equal, and
+#                 taking every 4th byte, from any of the four phases, gives
+#                 a frame whose CRC-16 passes)
+#   24688..       976-bit frames x 1,271, each ending in a CRC-16
+#   last          288 ones
+# (the sweep-5 reading "632..24688 carry no CRC" was wrong: sweep 6 #7.) A
+# unit starts at the first byte of the run after 632 whose first bit is 0 (a
+# flipped 0x80 byte starts one early: #7). The CRC: polynomial 0x8005, the
+# first output bit the highest degree, data + CRC leave 0 from the preset
+# (direct form 0x2A7F = augmented 0xCCE8).
+# A failed check drops nSTATUS at a time set by the failing block's end e
+# (output bit): g = the first group starting at or after e, c = the clock
+# its last bit arrives (= the mask of the group after it): clk = c + 3 when
+# e is a group boundary, c + 2 when it is inside a group (the CRC_LAG pair).
+# Fits 942 (x4), 3294 (#7), 16511 (#3), 17887 (#2).
 
 TABLE6 = os.path.join(REPO, "common", "psload", "src", "sweep6.rs")
 CYC_LEN6 = 2304
@@ -775,10 +786,13 @@ BLOCK1 = (288, 632)
 FRAME0 = 24688
 FRAME_BITS = 976
 N_FRAMES = 1271
-CRC_VARIANTS = ("crc", "crc+1")
-# clk = wire index of that mask's first bit + 2 (= the last bit of the group
-# before it + 3; sweep 5 #14: mask 41 at wire 940 -> 942).
-CRC_LAG = 2
+UNIT0 = 1264
+UNIT_BITS = 3904
+N_UNITS = 6
+CRC_VARIANTS = ("crc",)
+# clk = the mask of the group after the first group at/after the block's end
+# + CRC_LAG[end is a group boundary] (sweep 5 #14: mask 41 at wire 940 -> 942).
+CRC_LAG = {False: 2, True: 3}
 
 ATT6_RE = re.compile(
     r"Attempt \{ id: (\d+), src: Src::(\w+), ncfg_low_us: ([\d_]+), post_nstatus_us: ([\d_]+), cut: ([\d_]+), ops: &\[(.*?)\] \},")
@@ -894,15 +908,35 @@ def crc16_aug(bits, init=CRC_AUG_INIT):
     return r
 
 
-def blocks(n_out):
-    """(start, end) of the checked blocks (output bits) that end by n_out."""
-    out = [BLOCK1] if BLOCK1[1] <= n_out else []
-    for k in range(N_FRAMES):
-        a = FRAME0 + FRAME_BITS * k
-        if a + FRAME_BITS > n_out:
+def blocks(out):
+    """(start, end, stride) of the checked blocks (output bits) that lie in
+    `out`. stride 4:
+    a stretched unit (every 4th byte, from its start, is the frame)."""
+    n_out = len(out)
+    res = [(BLOCK1[0], BLOCK1[1], 1)] if BLOCK1[1] <= n_out else []
+    a = BLOCK1[1]
+    while a + 8 <= n_out and out[a] == 1:        # the 0x80 run
+        a += 8
+    for _ in range(N_UNITS):
+        if a + UNIT_BITS > n_out:
             break
-        out.append((a, a + FRAME_BITS))
-    return out
+        res.append((a, a + UNIT_BITS, 4))
+        a += UNIT_BITS
+    for k in range(N_FRAMES):
+        s0 = FRAME0 + FRAME_BITS * k
+        if s0 + FRAME_BITS > n_out:
+            break
+        res.append((s0, s0 + FRAME_BITS, 1))
+    return res
+
+
+def block_bits(out, a, e, stride):
+    if stride == 1:
+        return out[a:e]
+    bits = []
+    for p in range(a, e, 8 * stride):
+        bits += out[p:p + 8]
+    return bits
 
 
 def crc_trace(bits):
@@ -914,32 +948,26 @@ def crc_trace(bits):
         return res
     out, src, groups = decompress(bits, t["H"])
     res.update(out=out, src=src, groups=groups)
-    for a, e in blocks(len(out)):
-        if crc16(out[a:e]) != 0:
+    for a, e, st in blocks(out):
+        if crc16(block_bits(out, a, e, st)) != 0:
             res["fail"] = (a, e)
             break
     return res
 
 
 def crc_predict(bits):
-    """{crc, crc+1: drop clk or 'none'} under the frame / CRC model."""
+    """{crc: drop clk or 'none'} under the frame / CRC model."""
     t = crc_trace(bits)
-    if not t["ok"]:
-        return {v: "none" for v in CRC_VARIANTS}
-    if t["fail"] is None:
+    if not t["ok"] or t["fail"] is None:
         return {v: "none" for v in CRC_VARIANTS}
     e = t["fail"][1]
     starts = [o for _, o in t["groups"]]
     g_last = max(k for k, o in enumerate(starts) if o <= e - 1)
-    out = {}
-    for v in CRC_VARIANTS:
-        if v == "crc":
-            g = g_last + 2
-        else:
-            g = next((k for k, o in enumerate(starts) if o >= e + 24), len(starts))
-        clk = t["groups"][g][0] + CRC_LAG if g < len(starts) else None
-        out[v] = clk if clk is not None and clk <= len(bits) else "none"
-    return out
+    g = g_last + 2           # the mask after the first group starting >= e
+    if g >= len(starts):
+        return {"crc": "none"}
+    clk = t["groups"][g][0] + CRC_LAG[starts[g_last + 1] == e]
+    return {"crc": clk if clk <= len(bits) else "none"}
 
 
 def decz_predict(bits, groups=DEC_GROUPS, lag=3):
@@ -967,7 +995,7 @@ def predict6(bits):
     return p
 
 
-PRED6_COLS = ("crc", "crc+1", "dec", "dec-z")
+PRED6_COLS = ("crc", "dec", "dec-z")
 
 # Sweep 5's run (sweep5_20261125.log), for the tests and the dec-z column.
 RUN5 = {0: 582, 1: 803, 2: 514, 3: "none", 4: 451, 5: "none", 6: "none", 7: 619, 8: 583, 9: 586,
@@ -979,37 +1007,37 @@ RUN5 = {0: 582, 1: 803, 2: 514, 3: "none", 4: 451, 5: "none", 6: "none", 7: 619,
 # The frame / CRC columns are the model for the genuine head (#1..#7, #15);
 # dec / dec-z for the synthetic streams (#8..#14, #16..#19) and the controls.
 SPEC6 = {
-    0: ["none", "none", 582, 582],
-    1: ["none", "none", 759, 759],
-    2: [17886, 17890, 759, 759],
-    3: [16510, 16514, 759, 759],
-    4: [942, 942, 759, 759],
-    5: [942, 942, 759, 759],
-    6: [942, 942, 759, 759],
-    7: ["none", "none", 759, 759],
-    8: [910, 910, 611, 611],
-    9: [510, 510, 451, 451],
-    10: [654, 654, 595, 599],
-    11: [642, 642, 583, 587],
-    12: [642, 642, 583, 587],
-    13: [702, 702, 643, 659],
-    14: [734, 734, 675, 699],
-    15: ["none", "none", 759, 759],
-    16: [1102, 1102, 803, 803],
-    17: [1102, 1102, 803, 803],
-    18: [670, 670, 611, 619],
-    19: [646, 646, 587, 591],
-    20: ["none", "none", 582, 582],
+    0: ["none", 582, 582],
+    1: ["none", 759, 759],
+    2: [17887, 759, 759],
+    3: [16511, 759, 759],
+    4: [942, 759, 759],
+    5: [942, 759, 759],
+    6: [942, 759, 759],
+    7: [3294, 759, 759],
+    8: [910, 611, 611],
+    9: [510, 451, 451],
+    10: [654, 595, 599],
+    11: [642, 583, 587],
+    12: [642, 583, 587],
+    13: [702, 643, 659],
+    14: [734, 675, 699],
+    15: ["none", 759, 759],
+    16: [1102, 803, 803],
+    17: [1102, 803, 803],
+    18: [670, 611, 619],
+    19: [646, 587, 591],
+    20: ["none", 582, 582],
 }
 # The reviewers' own numbers (scratch, 2026-11-26) where they differ from
 # the columns, and what each outcome says.
 ALT6 = {
     1: "a drop before 18,432 = something other than the CRC frames is checked",
-    2: "frame 30 (the first CRC frame with data; 25..29 are all zero): a drop at 17886/17890 = frame CRCs checked",
-    3: "frame 25's CRC field: 16510 / 16514 tells the lag after a group-aligned CRC (crc / crc+1)",
+    2: "frame 30 (the first CRC frame with data; 25..29 are all zero): measured 17887 (= frame end; crc lag +3 at a group boundary)",
+    3: "frame 25's CRC field: measured 16511 (the old lag +2 gave 16510)",
     4: "output bit 288 is a zero nibble: the flip is at 304, the first literal of block 1",
     6: "with #7: the drop stays at 942 for any flip inside block 1",
-    7: "no CRC over 632..24688 (Fable): none; a check there = a drop that moves with the flip",
+    7: "632..24688 is not CRC-free: a flipped 0x80 byte starts a stretched unit early, its CRC fails at 888 + 3904; measured 3294",
     8: "Fable: 795 or 835 (two counting rules)",
     9: "Fable: 811 or 771",
     10: "Opus (dec): 595",
@@ -1025,7 +1053,7 @@ ALT6 = {
 
 
 def main_dec6(attempts, real, comp, cyc, log):
-    print("sweep 6: frame / CRC model (crc, crc+1) and the 26-group rules (dec, dec-z); "
+    print("sweep 6: frame / CRC model (crc) and the 26-group rules (dec, dec-z); "
           "spec|computed, * = differs, = matches the run")
     head = f"{'#':>2} {'attempt':<46} {'cut':>4}" + "".join(f" {n:>13}" for n in PRED6_COLS)
     if log:
