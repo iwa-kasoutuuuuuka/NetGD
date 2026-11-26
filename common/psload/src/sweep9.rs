@@ -480,7 +480,7 @@ pub struct Report9 {
 }
 
 /// Where the clock stopped inside a byte.
-struct Cursor {
+pub(crate) struct Cursor {
     byte: u8,
     /// Bits of `byte` already sent (1..=8).
     sent: u8,
@@ -495,7 +495,7 @@ fn bit_of(p: &PsProfile, byte: u8, k: u8) -> bool {
     byte & (1 << i) != 0
 }
 
-fn bits_us(n: u32) -> u32 {
+pub(crate) fn bits_us(n: u32) -> u32 {
     (n as u64 * BUDGET_NS_PER_BIT / 1_000) as u32 + 1
 }
 
@@ -582,7 +582,7 @@ where
                 RS_REFUSED
             } else {
                 let code = match src.as_mut() {
-                    Some(s) => rest_of_file(p, pins, clk, raw_len, s, cur, &mut r),
+                    Some(s) => rest_of_file(p, pins, clk, raw_len, s, cur, &r.a, &mut r.rest),
                     None => RS_SHORT,
                 };
                 pins.release_data_outputs(false);
@@ -601,7 +601,7 @@ where
             } else if !pins.enable_data_outputs() {
                 RS_REFUSED
             } else {
-                let code = extra_clocks(p, pins, clk, &mut r);
+                let code = extra_clocks(p, pins, clk, &mut r.extra);
                 pins.release_data_outputs(false);
                 h.us += bits_us(r.extra);
                 code
@@ -638,13 +638,13 @@ fn phase<P: LinePins, M: FnMut(u8, u8) -> u32>(pins: &mut P, r: &mut Report9, ph
 }
 
 /// The hold so far (us, accounted) and the cost assumed for the next phase.
-struct Hold {
-    us: u32,
-    phase: u32,
+pub(crate) struct Hold {
+    pub(crate) us: u32,
+    pub(crate) phase: u32,
 }
 impl Hold {
     /// May `us` more, and a phase after it, still end inside the cap?
-    fn fits(&self, us: u32) -> bool {
+    pub(crate) fn fits(&self, us: u32) -> bool {
         self.us as u64 + us as u64 + self.phase as u64 <= HOLD_CAP_US as u64
     }
 }
@@ -661,7 +661,7 @@ fn c_phase<P: LinePins, M: FnMut(u8, u8) -> u32>(pins: &mut P, r: &mut Report9, 
 }
 
 /// Step 2 after the start: sweep 8's stream, keeping where it stopped.
-fn to_conf_done<P: LinePins, C: PsClock, S: PsSource>(
+pub(crate) fn to_conf_done<P: LinePins, C: PsClock, S: PsSource>(
     p: &PsProfile,
     pins: &mut P,
     clk: &mut C,
@@ -733,21 +733,24 @@ fn to_conf_done<P: LinePins, C: PsClock, S: PsSource>(
 }
 
 /// Phase B: the rest of the stopping byte, then the rest of the source;
-/// nSTATUS after every clock. `r.a.bytes` ends as the file's bytes sent.
-fn rest_of_file<P: LinePins, C: PsClock, S: PsSource>(
+/// nSTATUS after every clock. `a` is the load to CONF_DONE; `rest` counts
+/// the clocks sent here. (Also `crate::sweep10`.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rest_of_file<P: LinePins, C: PsClock, S: PsSource>(
     p: &PsProfile,
     pins: &mut P,
     clk: &mut C,
     raw_len: usize,
     src: &mut S,
     cur: Option<Cursor>,
-    r: &mut Report9,
+    a: &FullReport,
+    rest: &mut u32,
 ) -> u8 {
-    let mut bytes = r.a.bytes;
+    let mut bytes = a.bytes;
     if let Some(c) = cur {
         for k in c.sent..8 {
             send_bit(p, pins, clk, bit_of(p, c.byte, k));
-            r.rest += 1;
+            *rest += 1;
             if pins.tripped() {
                 return RS_TRIPPED;
             }
@@ -758,7 +761,7 @@ fn rest_of_file<P: LinePins, C: PsClock, S: PsSource>(
         bytes += 1;
     }
     // CONF_DONE came in the padding: the file is out already.
-    if r.a.pad != 0 {
+    if a.pad != 0 {
         return RS_OK;
     }
     for byte in &mut *src {
@@ -768,7 +771,7 @@ fn rest_of_file<P: LinePins, C: PsClock, S: PsSource>(
         }
         for k in 0..8u8 {
             send_bit(p, pins, clk, bit_of(p, byte, k));
-            r.rest += 1;
+            *rest += 1;
             if pins.tripped() {
                 return RS_TRIPPED;
             }
@@ -787,14 +790,14 @@ fn rest_of_file<P: LinePins, C: PsClock, S: PsSource>(
     }
 }
 
-/// Phase C.
-fn extra_clocks<P: LinePins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, r: &mut Report9) -> u8 {
-    while r.extra < EXTRA_CLOCKS {
+/// Phase C ([`EXTRA_CLOCKS`] DATA = 1 clocks; `extra` counts them).
+pub(crate) fn extra_clocks<P: LinePins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, extra: &mut u32) -> u8 {
+    while *extra < EXTRA_CLOCKS {
         if pins.tripped() {
             return RS_TRIPPED;
         }
         send_bit(p, pins, clk, true);
-        r.extra += 1;
+        *extra += 1;
         if pins.tripped() {
             return RS_TRIPPED;
         }

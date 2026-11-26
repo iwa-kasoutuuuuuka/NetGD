@@ -1,4 +1,9 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 host model).
+
+Sweep 10: the variant and expected-code tables of common/psload/src/sweep10.rs
+(with the ep2c5 code table when it is there), the decode bit, and synthetic
+sweep-10 logs: the per-line decode classes and the exit code (1 on an
+incomplete run).
 
 Sweep 9: the gate (sweep 8's #0 and #2), the candidate lines of
 common/psload/src/sweep9.rs, and synthetic sweep-9 logs: the per-line
@@ -977,6 +982,231 @@ class Sweep9(unittest.TestCase):
         log = psmodel.parse_log9(log9(tb=1))
         self.assertEqual(log["tb"][1]["ok"], True)
         self.assertEqual({s["tb"] for s in log["ph"].values()}, {1})
+
+
+def log10(code_of=None, gate_clks=(582, 12707), v=None, ran=None, drop_slot=None, short_slot=None, tail=None,
+          end=None, run=None, cfg=True, coll=None, skip=False):
+    """A synthetic sweep-10 log. code_of(i) -> the line's ten-char code
+    (default: the expected one); a '?' gives lv 0x30 (back between 20 us and
+    1 ms). v: {k: {field: value}} overrides of the v lines; tail(slot) -> the
+    text after drive= of a ph line; coll = (slot, i)."""
+    pins = psmodel.parse_pins9()
+    variants = psmodel.parse_variants10()
+    expect = psmodel.parse_expect10()
+    codes = ", ".join(str(c) for c, _, _ in pins)
+    lines = [
+        "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false",
+        f"PF s9 pins n=33 p=[{codes}] touch=[1, 2, 3] psr=[0, 0, 0] osr=[0, 0, 0] mdsr=[0, 0, 0] pusr=[0, 0, 0] odsr=[0, 0, 0]",
+        "PF s9 mcfg mhz=96 drive=144 settle=48 cp=[19, 96, 480, 1920, 9600, 96000] gap=4800 unmask_cp=3 "
+        "hold_cap_us=900000 hold_hard_ms=1000 extra=512",
+    ]
+    if cfg:
+        j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+        lines.append(f"PF s10 cfg nv=10 len=[{j(w['len'] for w in variants)}] ck=[{j(w['cksum'] for w in variants)}] "
+                     f"pred=[{j(w['done_clk'] for w in variants)}] tol=8 lz=[{j([4400] * 10)}] slots=12 "
+                     "var_ms=1825 budget_ms=18670")
+    lines += [
+        "PF tb at=0 demcr=0x00000000 ctrl=0x40000001 lsr=0x0 d=388 ok=true syst=true",
+        "PF tb at=1 demcr=0x00000000 ctrl=0x40000001 lsr=0x0 d=388 ok=true syst=true",
+        f"PF s9 a=0 r=0 clk={gate_clks[0]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
+        f"PF s9 a=1 r=0 clk={gate_clks[1]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
+    ]
+    fail = sum(1 << i for i, (c, w) in enumerate(zip(gate_clks, (582, 12707))) if c != w)
+    lines.append(f"PF s9 gate ctl=true pick={2 if not fail else 255} full={1 if not fail else 0} left_ms=29800 "
+                 f"fail={fail} need_ms=20670")
+    if skip:
+        lines.append("PF s9 full skipped: gate=0 sweep_done=true tripped=false (no measurement, nothing after the gate)")
+        lines.append("PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=0 restored=true")
+        return "\n".join(lines)
+    ran = (1 << 12) - 1 if ran is None else ran
+
+    def code(i):
+        if code_of:
+            return code_of(i)
+        c = expect[i][1]
+        return c or "0" * 10
+
+    def slot_lines(slot):
+        if drop_slot == slot:
+            return []
+        t = tail(slot) if tail else "dead=false tb=0"
+        out = [f"PF s10 ph={slot} pdsr=[1, 2, 3] us=36000 n=33 late=73 drive=191 {t}"]
+        f, lv, up = [], [], []
+        n = 32 if short_slot == slot else 33
+        for i in range(n):
+            ff = 8
+            if slot in (0, 11):
+                bit = "1"
+            else:
+                bit = code(i)[slot - 1]
+            if coll == (slot, i):
+                ff |= 1
+            f.append(ff)
+            lv.append({"1": 0x3F, "0": 0x00, "?": 0x30}[bit])
+            up.append({"1": 2, "0": 255, "?": 254}[bit])
+        j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+        out.append(f"INFO  PF s10 m ph={slot} f=[{j(f)}] lv=[{j(lv)}] up=[{j(up)}]")
+        return out
+
+    if ran & 1:
+        pass
+    vlines = []
+    for w in variants:
+        k = w["k"]
+        if not ran >> (k + 1) & 1:
+            continue
+        fl = {"r": 1, "clk": w["done_clk"], "dok": "true", "rc": 1, "xc": 1, "tripped": "false", "htrip": "false",
+              "meas": "true", "line": 3, "pred": w["done_clk"]}
+        fl.update((v or {}).get(k, {}))
+        vlines.append(f"PF s10 v k={k} r={fl['r']} clk={fl['clk']} pred={fl['pred']} dok={fl['dok']} bytes=48458 "
+                      f"pad=0 stop=3 rest=17 rc={fl['rc']} extra=512 xc={fl['xc']} hold_us=40000 "
+                      f"tripped={fl['tripped']} htrip={fl['htrip']} ms=1450 meas={fl['meas']} line={fl['line']} "
+                      "post=[3, 0, 0, 0]")
+        vlines += slot_lines(k + 1)
+    lines += vlines
+    for slot in (0, 11):
+        if ran >> slot & 1:
+            lines += slot_lines(slot)
+    rl = {"ran": ran, "nvar": 10, "nmeas": bin(ran >> 1 & 0x3FF).count("1"), "stop": 0, "at": 10,
+          "tripped": "false", "htrip": "false"}
+    rl.update(run or {})
+    lines.append(f"PF s10 run ran={rl['ran']} nvar={rl['nvar']} nmeas={rl['nmeas']} stop={rl['stop']} at={rl['at']} "
+                 f"tripped={rl['tripped']} htrip={rl['htrip']} ms=15000")
+    el = {"tripped": "false", "ncfg_low": "true", "restored": "true"}
+    el.update(end or {})
+    lines.append(f"PF s9 end Done ms=25000 tripped={el['tripped']} ncfg_low={el['ncfg_low']} cdtrip=false "
+                 f"full={rl['nmeas']} restored={el['restored']}")
+    return "\n".join(lines)
+
+
+class Sweep10(unittest.TestCase):
+    def test_tables(self):
+        variants = psmodel.parse_variants10()
+        self.assertEqual([v["done_clk"] for v in variants],
+                         [387671, 387703, 387815, 387955, 388019, 387827, 387959, 387863, 387843, 387975])
+        for v in variants:
+            self.assertEqual(v["done_clk"], v["hdr_bits"] - 17)
+        expect = psmodel.parse_expect10()
+        self.assertEqual(len(expect), 33)
+        self.assertEqual(expect[0], ("M11", "1101000011"))
+        self.assertEqual(expect[31], ("H16", None))
+        self.assertEqual(expect[32], ("R14", "0010111010"))
+        for b, c in expect:
+            if c is not None:
+                self.assertEqual(c.count("1"), 5, b)
+        self.assertEqual(len({c for _, c in expect if c}), 32, "one code per ball")
+
+    @unittest.skipUnless(os.path.exists(psmodel.CODE_CSV), "the code table is on the ep2c5 branch")
+    def test_expected_codes_are_the_code_tables(self):
+        codes, uncoded = psmodel.load_codes10()
+        by_ball = {b: c for c, b in codes.items()}
+        for b, c in psmodel.parse_expect10():
+            if c is None:
+                self.assertIn(b, uncoded)
+            else:
+                self.assertEqual(by_ball[b], c, b)
+
+    def test_code_bit(self):
+        cb = psmodel.code_bit10
+        self.assertIs(cb({"f": 8, "lv": 0x3F, "up": 2}), True)
+        self.assertIs(cb({"f": 8, "lv": 0x00, "up": 0xFFFF}), False)
+        self.assertIsNone(cb({"f": 8, "lv": 0x30, "up": 254}))
+        self.assertIsNone(cb({"f": 8, "lv": 0x0F, "up": 2}))
+        for f in (1, 2, 4, 16):
+            self.assertIsNone(cb({"f": f | 8, "lv": 0x3F, "up": 2}))
+        self.assertIs(cb({"f": 8 | 128, "lv": 0, "up": 0xFFFF}), False)
+        self.assertIsNone(cb(None))
+
+    def test_decode(self):
+        pins = psmodel.parse_pins9()
+        expect = psmodel.parse_expect10()
+        codes = {c: b for b, c in expect if c}
+
+        def code_of(i):
+            if i == 0:
+                return "1111111111"            # all-1
+            if i == 1:
+                return "0000000000"            # all-0
+            if i == 2:
+                return "1100000000"            # weight 2
+            if i == 3:
+                return "11010000?1"            # no bit in k8
+            if i == 4:
+                return expect[5][1]            # PB13 decodes as N12 (a swap)
+            if i == 5:
+                return "1111100000"            # weight 5, not a v5.5 candidate code
+            return expect[i][1] or "0" * 10
+        log = psmodel.parse_log10(log10(code_of))
+        self.assertEqual(psmodel.check10(psmodel.parse_table8(psmodel.TABLE9), pins, psmodel.parse_variants10(), log), [])
+        d = psmodel.decode10(expect, log, dict(codes, **{"1111100000": "C3"}))
+        self.assertEqual([x["cls"] for x in d[:6]], ["all-1", "all-0", "weight", "ambiguous", "ball", "ball"])
+        self.assertEqual(d[4]["ball"], "N12")
+        self.assertFalse(d[4]["match"])
+        self.assertEqual(d[5]["ball"], "C3")
+        self.assertIn("k8", d[3]["note"])
+        self.assertTrue(all(x["match"] and x["cls"] == "ball" for x in d[6:31]))
+        self.assertEqual((d[31]["cls"], d[31]["match"]), ("all-0", True), "PA21 on the clock ball H16")
+        self.assertEqual((d[32]["ball"], d[32]["match"]), ("R14", True))
+        self.assertEqual([x["u"] for x in d], [[True, True]] * 33)
+
+    def run10(self, text):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--sweep", "10", "--log", path, "--pcdir", os.path.join(HERE, "no-such-dir")])
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 10 loads the stage-0 streams")
+    def test_complete_run(self):
+        rc, out = self.run10(log10())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("classes: ball=32, all-0=1, all-1=0, weight=0, ambiguous=0, not-measured=0; match 33/33", out)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 10 loads the stage-0 streams")
+    def test_exit_codes(self):
+        cases = [
+            (dict(gate_clks=(582, 12708)), "gate mismatch"),
+            (dict(skip=True), "variants skipped"),
+            (dict(v={3: {"clk": 387955 + 9}}), "k3: CONF_DONE at clk 387964"),
+            (dict(v={3: {"clk": 387955 + 9, "dok": "false"}}), "off by +9"),
+            (dict(v={4: {"dok": "false"}}), "k4: firmware dok=False"),
+            (dict(v={2: {"r": 3}}), "k2: r=3"),
+            (dict(v={2: {"rc": 2}}), "k2: rest of the file rc=2"),
+            (dict(v={2: {"xc": 6}}), "k2: extra clocks xc=6"),
+            (dict(v={5: {"htrip": "true"}}), "k5: tripped=False htrip=True"),
+            (dict(v={5: {"line": 1}}), "k5: lines before M = 1"),
+            (dict(ran=(1 << 12) - 1 - (1 << 7)), "not every slot"),
+            (dict(ran=(1 << 12) - 1 - (1 << 11)), "not every slot"),
+            (dict(drop_slot=4), "k3: no ph line"),
+            (dict(short_slot=9), "k8: m line has 32 lines"),
+            (dict(tail=lambda s: "dead=true tb=2" if s == 6 else "dead=false tb=0"), "k5: dead=true"),
+            (dict(tail=lambda s: "dead=false tb=2" if s == 0 else "dead=false tb=0"), "M_U: tb=2"),
+            (dict(end={"restored": "false"}), "restored=False"),
+            (dict(end={"ncfg_low": "false"}), "ncfg_low=false"),
+            (dict(end={"tripped": "true"}), "end tripped"),
+            (dict(run={"nvar": 6, "stop": 1, "at": 6}), "6 variants started"),
+            (dict(run={"tripped": "true"}), "run tripped"),
+            (dict(cfg=False), "no s10 cfg line"),
+            # No line held in a variant: that variant is not in user mode.
+            (dict(code_of=lambda i: "1111111111"), "no line held low"),
+        ]
+        for kw, want in cases:
+            rc, out = self.run10(log10(**kw))
+            self.assertEqual(rc, 1, (kw, out[-600:]))
+            self.assertIn(want, out, kw)
+        # Ambiguous lines, a mismatch, a collision: reported, not an error.
+        rc, out = self.run10(log10(code_of=lambda i: "1111100000" if i == 0 else "0" * 9 + "?", coll=(3, 5)))
+        self.assertEqual(rc, 0, out[-600:])
+        self.assertIn("MISMATCH", out)
+        self.assertIn("collision in k2", out)
 
 
 if __name__ == "__main__":

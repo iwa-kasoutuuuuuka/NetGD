@@ -13,6 +13,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 7 [--log s7.txt]   # sweep 7 (genuine stream to frame 1268)
     python tools/pinfind/psmodel.py --sweep 8 [--d6] [--log s8.txt]   # sweep 8 (EP2C5 stage-0, gated full load)
     python tools/pinfind/psmodel.py --sweep 9 [--log s9.txt]   # sweep 9 (user mode: candidate-line measurement)
+    python tools/pinfind/psmodel.py --sweep 10 [--model] [--log s10.txt]   # sweep 10 (pull-up code: ball per line)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -1796,6 +1797,436 @@ def main_sweep9(attempts, pins, real, stg, log):
     return 0
 
 
+# ---- sweep 10 -------------------------------------------------------------------
+#
+# Sweep 10 (docs/research/ag16k-ps-plan-sweep10.md, Fable's "Run 2"): the
+# sweep-9 gate, then the ten pull-up code variants (common/psload/src/
+# sweep10.rs VARIANTS), each loaded to CONF_DONE, the rest of the file and
+# 512 DATA = 1 clocks, then measurement M on the 33 candidate lines; M_U
+# before and M_U2 after. A line's bit k is 1 if it came back fast (pull-up
+# on its ball) in variant k, 0 if it stayed low >= 1 ms (no pull-up, user
+# mode); the ten bits are its ball's code (tools/pinfind/ep2c5_pullcode.csv
+# on the ep2c5 branch).
+
+TABLE10 = os.path.join(REPO, "common", "psload", "src", "sweep10.rs")
+PULLCODE_DIR = os.path.join(REPO, "..", "OpenGDEmu-ep2c5", "out-ci", "pullcode-run2")
+CODE_CSV = os.path.join(REPO, "..", "OpenGDEmu-ep2c5", "tools", "pinfind", "ep2c5_pullcode.csv")
+NVAR10 = 10
+SLOT10_U, SLOT10_U2 = 0, NVAR10 + 1
+DONE_TOL10 = 8
+DONE_BEFORE_END10 = 17
+VAR10_RE = re.compile(r'Variant \{ k: (\d+), len: (\d+), cksum: (\d+), sha256: "([0-9a-f]{64})", '
+                      r'hdr_bits: (\d+), ff_tail: (\d+), done_clk: (\d+) \}')
+EXP10_RE = re.compile(r'Expect \{ ball: "(\w+)", code: (?:Some\("([01]{10})"\)|None) \}')
+CLASSES10 = ("ball", "all-0", "all-1", "weight", "ambiguous", "not-measured")
+
+
+def parse_variants10(path=TABLE10):
+    """sweep10.rs VARIANTS: [{k, len, cksum, sha256, hdr_bits, ff_tail, done_clk}]."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const VARIANTS"):]
+    body = body[:body.index("];")]
+    out = []
+    for g in VAR10_RE.findall(body):
+        out.append({"k": int(g[0]), "len": int(g[1]), "cksum": int(g[2]), "sha256": g[3],
+                    "hdr_bits": int(g[4]), "ff_tail": int(g[5]), "done_clk": int(g[6])})
+    if len(out) != NVAR10 or body.count("Variant {") != NVAR10 or [v["k"] for v in out] != list(range(NVAR10)):
+        raise ValueError(f"{path}: could not read every entry of VARIANTS")
+    return out
+
+
+def parse_expect10(path=TABLE10):
+    """sweep10.rs EXPECT: [(ball, code or None)], in CANDIDATES order."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const EXPECT"):]
+    body = body[:body.index("];")]
+    out = [(b, c or None) for b, c in EXP10_RE.findall(body)]
+    if len(out) != 33 or body.count("Expect {") != 33:
+        raise ValueError(f"{path}: could not read every entry of EXPECT")
+    return out
+
+
+def load_codes10(path=CODE_CSV):
+    """ep2c5_pullcode.csv: {code: ball} of the coded balls, and the uncoded
+    (dedicated clock) balls; ({}, []) if the file is not there."""
+    import csv
+    if not os.path.exists(path):
+        return {}, []
+    codes, uncoded = {}, []
+    with open(path, encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("in_code") == "yes" and row.get("code"):
+                codes[row["code"]] = row["ball"]
+            else:
+                uncoded.append(row["ball"])
+    return codes, uncoded
+
+
+def variant_files10(variants, pcdir):
+    """{k: (data or None, note)}: each file under pcdir, checked against the table."""
+    out = {}
+    for v in variants:
+        p = os.path.join(pcdir, f"pullcode-ep2c5-k{v['k']}-rbf", f"pullcode_k{v['k']}.rbf")
+        if not os.path.exists(p):
+            out[v["k"]] = (None, "missing")
+            continue
+        with open(p, "rb") as f:
+            d = f.read()
+        ok = len(d) == v["len"] and sha256(d) == v["sha256"] and posix_cksum(d) == v["cksum"]
+        hdr = int.from_bytes(d[0x15:0x19], "little") if len(d) > 0x19 else None
+        ff = len(d)
+        while ff > 0 and d[ff - 1] == 0xFF:
+            ff -= 1
+        ok = ok and hdr == v["hdr_bits"] and ff == v["ff_tail"]
+        out[v["k"]] = (d if ok else None, "ok" if ok else "DIFFERS from sweep10.rs")
+    return out
+
+
+def model_done10(d, ref_out_bit=None):
+    """Frame-model CONF_DONE clock: the wire bit of decompressed output bit
+    `ref_out_bit` (stage0.rbf's, at its measured 386,719), and whether every
+    CRC block passes."""
+    t = crc_trace(to_bits(d))
+    src = t["src"]
+    w = src[ref_out_bit] if ref_out_bit is not None and ref_out_bit < len(src) else None
+    return w, t["fail"] is None
+
+
+def code_bit10(r):
+    """psload::sweep10::code_bit: True fast, False held, None neither / not driven."""
+    if r is None or r["f"] & MF9_NOT_DRIVEN:
+        return None
+    fast = bool(r["lv"] >> FAST_CP9 & 1)
+    held = not r["lv"] >> HELD_CP9 & 1
+    if fast and not held:
+        return True
+    if held and not fast:
+        return False
+    return None
+
+
+CFG10_RE = re.compile(r"PF s10 cfg nv=(\d+) len=\[(.*?)\] ck=\[(.*?)\] pred=\[(.*?)\] tol=(\d+) lz=\[(.*?)\] "
+                      r"slots=(\d+) var_ms=(\d+) budget_ms=(\d+)")
+V10_RE = re.compile(
+    r"PF s10 v k=(\d+) r=(\d+) clk=(\d+) pred=(\d+) dok=(\w+) bytes=(\d+) pad=(\d+) stop=(\d+) rest=(\d+) "
+    r"rc=(\d+) extra=(\d+) xc=(\d+) hold_us=(\d+) tripped=(\w+) htrip=(\w+) ms=(\d+) meas=(\w+) line=(\d+) "
+    r"post=\[(.*?)\]")
+VNS10_RE = re.compile(r"PF s10 v k=(\d+) not started: left_ms=(\d+) need_ms=(\d+)")
+PH10_RE = re.compile(r"PF s10 ph=(\d+) pdsr=\[(.*?)\] us=(\d+) n=(\d+) late=(\d+) drive=(\d+) dead=(\w+) tb=(\d+)")
+M10_RE = re.compile(r"PF s10 m ph=(\d+) f=\[(.*?)\] lv=\[(.*?)\] up=\[(.*?)\]")
+RUN10_RE = re.compile(r"PF s10 run ran=(\d+) nvar=(\d+) nmeas=(\d+) stop=(\d+) at=(\d+) tripped=(\w+) "
+                      r"htrip=(\w+) ms=(\d+)")
+
+
+def parse_log10(text):
+    """parse_log9 (the gate, header, pins, end) plus the sweep-10 lines.
+    `m`: {(slot, i): {f, lv, up}} with up in 100 ns (0xFFFF: never high;
+    the log's 254 = 25.4 us or later)."""
+    out = parse_log9(text)
+    out.update({"cfg": None, "v": {}, "vns": {}, "ph10": {}, "m10": {}, "dup10": [], "run10": None, "bad10": []})
+    for line in text.splitlines():
+        m = M10_RE.search(line)
+        if m:
+            slot = int(m.group(1))
+            f, lv, up = ints(m.group(2)), ints(m.group(3)), ints(m.group(4))
+            if not len(f) == len(lv) == len(up):
+                out["bad10"].append(f"m line for slot {slot}: arrays of different lengths")
+            if slot in out["m10"]:
+                out["dup10"].append(slot)
+            out["m10"][slot] = len(f)
+            for i, (a, b, c) in enumerate(zip(f, lv, up)):
+                out["m"][(slot, i)] = {"f": a, "lv": b, "up": 0xFFFF if c == 255 else c}
+            continue
+        m = PH10_RE.search(line)
+        if m:
+            g = m.groups()
+            out["ph10"][int(g[0])] = {"pdsr": ints(g[1]), "us": int(g[2]), "n": int(g[3]), "late": int(g[4]),
+                                      "drive": int(g[5]), "dead": g[6] == "true", "tb": int(g[7])}
+            continue
+        m = V10_RE.search(line)
+        if m:
+            g = m.groups()
+            k = int(g[0])
+            out["v"][k] = {"r": int(g[1]), "clk": int(g[2]), "pred": int(g[3]), "dok": g[4] == "true",
+                           "bytes": int(g[5]), "pad": int(g[6]), "stop": int(g[7]), "rest": int(g[8]),
+                           "rc": int(g[9]), "extra": int(g[10]), "xc": int(g[11]), "hold_us": int(g[12]),
+                           "tripped": g[13] == "true", "htrip": g[14] == "true", "ms": int(g[15]),
+                           "meas": g[16] == "true", "line": int(g[17]), "post": ints(g[18])}
+            continue
+        m = VNS10_RE.search(line)
+        if m:
+            out["vns"][int(m.group(1))] = {"left_ms": int(m.group(2)), "need_ms": int(m.group(3))}
+            continue
+        m = CFG10_RE.search(line)
+        if m:
+            g = m.groups()
+            out["cfg"] = {"nv": int(g[0]), "len": ints(g[1]), "ck": ints(g[2]), "pred": ints(g[3]),
+                          "tol": int(g[4]), "lz": ints(g[5]), "slots": int(g[6]), "var_ms": int(g[7]),
+                          "budget_ms": int(g[8])}
+            continue
+        m = RUN10_RE.search(line)
+        if m:
+            g = m.groups()
+            out["run10"] = {"ran": int(g[0]), "nvar": int(g[1]), "nmeas": int(g[2]), "stop": int(g[3]),
+                            "at": int(g[4]), "tripped": g[5] == "true", "htrip": g[6] == "true", "ms": int(g[7])}
+    return out
+
+
+def decode10(expect, log, codes=None):
+    """One verdict per line: {code, cls, ball, want, match, u, note}.
+
+    code: ten chars, '1' fast / '0' held / '?' neither or not driven, char k
+    = variant k. cls: 'ball' (a weight-5 codeword), 'all-0', 'all-1',
+    'weight' (any other weight), 'ambiguous' (a '?'), 'not-measured'."""
+    codes = codes or {}
+    out = []
+    for i, (want_ball, want_code) in enumerate(expect):
+        bits = [code_bit10(log["m"].get((k + 1, i))) for k in range(NVAR10)]
+        code = "".join("?" if b is None else ("1" if b else "0") for b in bits)
+        want = want_code or "0" * NVAR10
+        u = [code_bit10(log["m"].get((s, i))) for s in (SLOT10_U, SLOT10_U2)]
+        note = []
+        if all(log["m"].get((k + 1, i)) is None for k in range(NVAR10)):
+            cls, ball = "not-measured", None
+        elif "?" in code:
+            cls, ball = "ambiguous", None
+            mids = [f"k{k}" for k, b in enumerate(bits) if b is None]
+            note.append("no bit in " + "/".join(mids))
+        elif code == "0" * NVAR10:
+            cls, ball = "all-0", "(no pull-up in any variant: a dedicated clock ball, or not a coded ball)"
+        elif code == "1" * NVAR10:
+            cls, ball = "all-1", "(fast in every variant: an outside pull-up / driver, or no user mode)"
+        elif code.count("1") == 5:
+            cls, ball = "ball", codes.get(code, "unknown codeword" if codes else "?")
+        else:
+            cls, ball = "weight", f"(weight {code.count('1')})"
+        if u != [True, True]:
+            note.append("not fast in " + "/".join(n for n, b in zip(("U", "U2"), u) if b is not True))
+        coll = [k for k in range(NVAR10) if (log["m"].get((k + 1, i)) or {}).get("f", 0) & MF9["collision"]]
+        if coll:
+            note.append("collision in " + "/".join(f"k{k}" for k in coll))
+        out.append({"code": code, "cls": cls, "ball": ball, "want": want, "want_ball": want_ball,
+                    "match": code == want, "u": u, "note": "; ".join(note)})
+    return out
+
+
+def check10(attempts, pins, variants, log):
+    """The run's completeness: a list of problems (empty = complete)."""
+    bad = []
+    fail = gate9(attempts, log["attempts"])
+    if fail:
+        bad.append(f"gate mismatch: fail={fail} (recomputed from the attempt lines)")
+    g = log.get("gate")
+    if g is None:
+        bad.append("no gate line")
+    elif g.get("fail") != fail:
+        bad.append(f"gate line fail={g.get('fail')} != recomputed {fail}")
+    if log.get("skip9") is not None:
+        bad.append(f"variants skipped: {log['skip9']}")
+    if log.get("pins") is None:
+        bad.append("no pins line")
+    elif log["pins"]["p"] != [c for c, _, _ in pins]:
+        bad.append("the firmware's pin list differs from sweep9.rs CANDIDATES")
+    if log.get("mcfg") is None:
+        bad.append("no mcfg line")
+    c = log.get("cfg")
+    if c is None:
+        bad.append("no s10 cfg line")
+    else:
+        if c["len"] != [v["len"] for v in variants] or c["ck"] != [v["cksum"] for v in variants]:
+            bad.append("the firmware's variants (len / cksum) differ from sweep10.rs VARIANTS")
+        if c["pred"] != [v["done_clk"] for v in variants]:
+            bad.append("the firmware's CONF_DONE predictions differ from sweep10.rs VARIANTS")
+    bad += log.get("bad10", [])
+    run = log.get("run10")
+    if run is None:
+        bad.append("no s10 run line")
+        if log.get("skip9") is None:
+            return bad
+    else:
+        if run["nvar"] != NVAR10 or run["stop"] != 0:
+            bad.append(f"run: {run['nvar']} variants started, stop={run['stop']} at k{run['at']} (not all ten)")
+        if run["nmeas"] != NVAR10:
+            bad.append(f"run: {run['nmeas']} variants measured, not ten")
+        if run["ran"] != (1 << (NVAR10 + 2)) - 1:
+            bad.append(f"run: ran={run['ran']:012b}b, not every slot")
+        if run["tripped"]:
+            bad.append("run tripped")
+        if run["htrip"]:
+            bad.append("the hold's SysTick cap tripped (htrip)")
+    for k in log.get("vns", {}):
+        bad.append(f"variant k{k} not started (time): {log['vns'][k]}")
+    for v in variants:
+        k = v["k"]
+        r = log["v"].get(k)
+        if r is None:
+            if run is not None:
+                bad.append(f"k{k}: no v line")
+            continue
+        if r["r"] != 1:
+            bad.append(f"k{k}: r={r['r']} ({FR.get(r['r'], r['r'])}), not 1 (CONF_DONE)")
+            continue
+        dok = abs(r["clk"] - v["done_clk"]) <= DONE_TOL10
+        if not dok:
+            bad.append(f"k{k}: CONF_DONE at clk {r['clk']}, predicted {v['done_clk']} (+-{DONE_TOL10}): "
+                       f"off by {r['clk'] - v['done_clk']:+d}")
+        if r["dok"] != dok:
+            bad.append(f"k{k}: firmware dok={r['dok']} != recomputed {dok}")
+        if r["pred"] != v["done_clk"]:
+            bad.append(f"k{k}: firmware pred={r['pred']} != table {v['done_clk']}")
+        if r["rc"] != 1:
+            bad.append(f"k{k}: rest of the file rc={r['rc']} ({RS9.get(r['rc'], r['rc'])}), not 1 (ok)")
+        if r["xc"] != 1:
+            bad.append(f"k{k}: extra clocks xc={r['xc']} ({RS9.get(r['xc'], r['xc'])}), not 1 (ok)")
+        if r["tripped"] or r["htrip"]:
+            bad.append(f"k{k}: tripped={r['tripped']} htrip={r['htrip']}")
+        if not r["meas"]:
+            bad.append(f"k{k}: not measured")
+        elif r["line"] != 3:
+            bad.append(f"k{k}: lines before M = {r['line']} (not nSTATUS and CONF_DONE high)")
+    ran = run["ran"] if run else 0
+    for slot in range(NVAR10 + 2):
+        if not ran >> slot & 1:
+            continue
+        s = log["ph10"].get(slot)
+        name = slot_name10(slot)
+        if s is None:
+            bad.append(f"{name}: no ph line")
+        elif s["dead"]:
+            bad.append(f"{name}: dead=true (no time base: nothing driven)")
+        elif s["tb"] == 2:
+            bad.append(f"{name}: tb=2 (time base lost: lines skipped)")
+        n = log["m10"].get(slot)
+        if n is None:
+            bad.append(f"{name}: no m line")
+        elif n != len(pins):
+            bad.append(f"{name}: m line has {n} lines, not {len(pins)}")
+    for slot in log["m10"]:
+        if not ran >> slot & 1:
+            bad.append(f"m line for slot {slot} that did not run")
+    if log["dup10"]:
+        bad.append(f"duplicated m lines for slots {log['dup10']}")
+    # Each variant is its own user-mode control: some line must be held low.
+    for k in range(NVAR10):
+        if ran >> (k + 1) & 1 and log["m10"].get(k + 1):
+            held = [i for i in range(len(pins)) if code_bit10(log["m"].get((k + 1, i))) is False]
+            if not held:
+                bad.append(f"k{k}: no line held low >= 1 ms (not in user mode?)")
+    e = log.get("end")
+    if e is None:
+        bad.append("no end line")
+    else:
+        if e.get("restored") is not True:
+            bad.append(f"end restored={e.get('restored')}: a candidate line is not as at boot")
+        if not e.get("ncfg_low"):
+            bad.append("end ncfg_low=false")
+        if e.get("tripped"):
+            bad.append("end tripped=true")
+    return bad
+
+
+def slot_name10(slot):
+    return "M_U" if slot == SLOT10_U else "M_U2" if slot == SLOT10_U2 else f"k{slot - 1}"
+
+
+def main_sweep10(attempts, pins, variants, expect, real, stg, log, pcdir=PULLCODE_DIR, code_csv=CODE_CSV,
+                 model=False):
+    print("sweep 10 (Run 2): gate = sweep 9's (sweep 8's #0 and #2); table|computed, * = differs, = matches the run")
+    for a in attempts:
+        p = predict7(to_bits(build8(a, real, stg)))
+        mdl = MODEL8[a["src"]]
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        flag = ("" if a["expect"] == p[mdl] else "*") + ("=" if m == p[mdl] else "")
+        print(f"{a['id']:>2} {describe8(a)[:40]:<40} {a['cut']:>6} {mdl} [{a['expect']}|{p[mdl]}{flag}]"
+              + (f"  measured {m}" if m is not None else ""))
+    files = variant_files10(variants, pcdir)
+    ref = None
+    if model:
+        t = crc_trace(to_bits(stg))
+        ref = max(o for o, s in enumerate(t["src"]) if s is not None and s <= 386_719)
+    print(f"variants (sweep10.rs VARIANTS; files in {pcdir}): CONF_DONE predicted = header bit count - "
+          f"{DONE_BEFORE_END10} (stage0: 386,719 of 386,736), +-{DONE_TOL10}"
+          + ("; model = the wire bit of stage0's CONF_DONE output bit" if model else ""))
+    print(f"{'k':>2} {'len':>6} {'sha256':<10} {'hdr_bits':>8} {'pred':>7} {'file':<8}" + (" model crc" if model else "")
+          + ("  measured" if log else ""))
+    for v in variants:
+        d, note = files[v["k"]]
+        line = (f"{v['k']:>2} {v['len']:>6} {v['sha256'][:8]:<10} {v['hdr_bits']:>8} {v['done_clk']:>7} "
+                f"{note[:8]:<8}")
+        if model:
+            if d is not None:
+                w, ok = model_done10(d, ref)
+                line += f" {w}{'' if w == v['done_clk'] else '*'} {'pass' if ok else 'FAIL'}"
+            else:
+                line += " - -"
+        if log and v["k"] in log["v"]:
+            r = log["v"][v["k"]]
+            line += f"  clk={r['clk']} ({r['clk'] - v['done_clk']:+d}) r={r['r']}"
+        print(line)
+    codes, uncoded = load_codes10(code_csv)
+    print(f"code table: {code_csv} ({len(codes)} coded balls, uncoded {uncoded})" if codes
+          else f"code table: {code_csv} not found (balls of unexpected codewords are not looked up)")
+    if codes:
+        by_ball = {bl: c for c, bl in codes.items()}
+        off = [(n, b, c) for (_, n, _), (b, c) in zip(pins, expect)
+               if (c is None and b not in uncoded) or (c is not None and by_ball.get(b) != c)]
+        print("expected codes vs the code table: " + ("all agree" if not off else f"DIFFER {off}"))
+    print("decode: bit k = 1 if the line was high by the 20 us read in variant k (pull-up), 0 if still low at "
+          "1 ms (no pull-up, user mode), else no bit ('?'); only a weight-5 codeword is a ball; all-0, all-1 and "
+          "other weights are classified apart")
+    print("expected (sweep10.rs EXPECT, v5.5 / Fable): " + " ".join(
+        f"{n}={b}" for (_, n, _), (b, _) in zip(pins, expect)))
+    if not log:
+        return 0
+    bad = check10(attempts, pins, variants, log)
+    if log["gate"]:
+        g = log["gate"]
+        print(f"gate (firmware): ctl={g['ctl']} pick={g['pick']} full={g['full']} fail={g.get('fail')}; "
+              f"recomputed fail={gate9(attempts, log['attempts'])}")
+    for miss in log["miss9"]:
+        print(f"  gate miss: {miss}")
+    for v in variants:
+        r = log["v"].get(v["k"])
+        if r:
+            print(f"  k{v['k']}: r={r['r']} clk={r['clk']} pred={r['pred']} dok={r['dok']} rest={r['rest']} "
+                  f"({RS9.get(r['rc'], r['rc'])}) extra={r['extra']} ({RS9.get(r['xc'], r['xc'])}) "
+                  f"hold_us={r['hold_us']} ms={r['ms']} meas={r['meas']} line={r['line']} post={r['post']}")
+    for slot, s in sorted(log["ph10"].items()):
+        print(f"  {slot_name10(slot):>4}: pdsr={[hex(x) for x in s['pdsr']]} us={s['us']} n={s['n']} "
+              f"late={s['late']} drive={s['drive']} dead={s['dead']} tb={TB9.get(s['tb'], s['tb'])}")
+    if log.get("run10"):
+        print(f"run: {log['run10']}")
+    verdicts = decode10(expect, log, codes)
+    print(f"{'i':>2} {'line':<5} {'signal':<12} {'U':>1} {'code k0..k9':<10} {'U2':>2}  {'class':<12} "
+          f"{'ball':<10} {'expected':<16} ok")
+    for i, ((_, name, nm), v) in enumerate(zip(pins, verdicts)):
+        u = ["?" if b is None else ("f" if b else "h") for b in v["u"]]
+        print(f"{i:>2} {name:<5} {nm:<12} {u[0]:>1} {v['code']:<10} {u[1]:>2}  {v['cls']:<12} "
+              f"{str(v['ball'])[:10]:<10} {v['want_ball'] + ' ' + v['want']:<16} "
+              f"{'=' if v['match'] else 'MISMATCH'}" + (f"  {v['note']}" if v["note"] else ""))
+    counts = {c: sum(1 for v in verdicts if v["cls"] == c) for c in CLASSES10}
+    print("classes: " + ", ".join(f"{c}={n}" for c, n in counts.items())
+          + f"; match {sum(v['match'] for v in verdicts)}/{len(verdicts)}")
+    balls = [v["ball"] for v in verdicts if v["cls"] == "ball"]
+    dupes = sorted({b for b in balls if balls.count(b) > 1})
+    if dupes:
+        print(f"WARNING: one ball for more than one line: {dupes}")
+    bad_restore = [(slot_name10(s), i) for (s, i), r in log["m"].items() if r["f"] & MF9["restore_bad"]]
+    if bad_restore:
+        print(f"WARNING: restore mismatch on {bad_restore}")
+    for at, t in sorted(log.get("tb", {}).items()):
+        print(f"time base at={at}: DEMCR before=0x{t['demcr']:08x} ok={t['ok']} systick={t['syst']}")
+    if log["end"]:
+        print(f"end: {log['end']}")
+    if bad:
+        for b in bad:
+            print(f"ERROR: {b}")
+        return 1
+    return 0
+
+
 # ---- the log -----------------------------------------------------------------
 
 
@@ -1938,14 +2369,16 @@ def main(argv=None):
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
                          "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
                          "7: the frame / CRC model on the sweep-7 table (genuine stream to frame 1268); "
                          "8: the same on the sweep-8 table (EP2C5 stage-0 stream, gated full load); "
                          "9: the sweep-9 gate, the candidate-line measurement and its classification "
-                         "(exit 1 on a gate mismatch or missing lines)")
+                         "(exit 1 on a gate mismatch or missing lines); "
+                         "10: the sweep-10 gate, the ten pull-up code variants and the decode of each line's ball "
+                         "(exit 1 on an incomplete run)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -1954,7 +2387,19 @@ def main(argv=None):
     ap.add_argument("--stg", default=STG, help="stage0.rbf for the EP2C5 (sweep 8; NETGD_STAGE0_EP2C5_RBF)")
     ap.add_argument("--d6", action="store_true", help="sweep 8 with the header patch DE -> D6 (ps-sweep8-d6)")
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
+    ap.add_argument("--pcdir", default=PULLCODE_DIR, help="sweep 10: out-ci/pullcode-run2 (the ten variant files)")
+    ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
+    ap.add_argument("--model", action="store_true",
+                    help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
     args = ap.parse_args(argv)
+
+    if args.sweep == 10:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log10(f.read())
+        return main_sweep10(parse_table8(args.table or TABLE9), parse_pins9(), parse_variants10(), parse_expect10(),
+                            load(args.real), load_stg(args.stg), log, args.pcdir, args.code, args.model)
 
     if args.sweep == 9:
         log = None

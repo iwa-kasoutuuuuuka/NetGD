@@ -1658,8 +1658,13 @@ mod sweep3 {
     /// `ps-sweep9`: the two gate attempts of `psload::sweep9` (sweep 8's #0
     /// and #2) and its phased full load with the candidate-line
     /// measurements (`full9`, `super::m9`).
-    #[cfg(feature = "ps-sweep9")]
+    #[cfg(all(feature = "ps-sweep9", not(feature = "ps-sweep10")))]
     use psload::sweep9 as t;
+    /// `ps-sweep10`: the same gate (`psload::sweep10` re-exports sweep 9),
+    /// this run's budget, and the ten pull-up code variants instead of the
+    /// phased load (`full10`, `super::v10`).
+    #[cfg(feature = "ps-sweep10")]
+    use psload::sweep10 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -1979,7 +1984,7 @@ mod sweep3 {
     /// (900 ms) and by the SysTick hook (`m9::HOLD_DEADLINE`, 1 s, armed
     /// at the start of `M_C0`). Everything is logged afterwards, with
     /// nCONFIG low. Returns the load's code (`FR_*`).
-    #[cfg(feature = "ps-sweep9")]
+    #[cfg(all(feature = "ps-sweep9", not(feature = "ps-sweep10")))]
     fn full9<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
         let t0 = Instant::now();
         let r = psload::sweep9::full_load(
@@ -1988,7 +1993,13 @@ mod sweep3 {
             clk,
             t::STG_LEN,
             || Src3 { inner: make_stg(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: true },
-            super::m9::phase,
+            |ph, l| {
+                if ph == psload::sweep9::PH_C0 {
+                    // CONF_DONE has just stopped the clock: the hold starts.
+                    super::m9::hold_start();
+                }
+                super::m9::phase(ph, l)
+            },
         );
         super::m9::hold_over();
         let ms = (Instant::now() - t0).as_millis() as u32;
@@ -2018,6 +2029,93 @@ mod sweep3 {
         }
         super::m9::log_results(r.ran);
         r.a.code
+    }
+
+    /// `ps-sweep10`: the ten pull-up code variants with measurement M after
+    /// each (`psload::sweep10::run10`, the measurement `super::m9::phase`),
+    /// never retried. `M_U` with nCONFIG low; per variant k: the stream to
+    /// the DCLK sample that sees CONF_DONE (the hold's SysTick cap armed
+    /// there, `m9::hold_start`), the rest of the file, 512 DATA = 1 clocks,
+    /// M, nCONFIG low, the post samples, then its log lines (nCONFIG low);
+    /// `M_U2`. A variant starts only if the deadline leaves its budget.
+    /// Returns the number of variants measured.
+    #[cfg(feature = "ps-sweep10")]
+    fn full10(clk: &mut cyclone::McuClock) -> u8 {
+        use psload::sweep10 as t10;
+        let t0 = Instant::now();
+        let vt0 = Cell::new(Instant::now());
+        let run = t10::run10(
+            &PROFILE,
+            &mut RegPins,
+            clk,
+            |k| Src3 { inner: super::v10::source(k), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false },
+            |k| {
+                // nCONFIG is low here (after M_U or the variant before).
+                let left_ms = DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed));
+                let need_ms = (t10::VAR_BUDGET_MS + t10::VAR_MARGIN_MS) as u32;
+                vt0.set(Instant::now());
+                if left_ms < need_ms {
+                    info!("PF s10 v k={=u8} not started: left_ms={=u32} need_ms={=u32}", k as u8, left_ms, need_ms);
+                    return false;
+                }
+                true
+            },
+            super::m9::hold_start,
+            super::m9::phase,
+            |r| {
+                // After nCONFIG low and the post samples.
+                let k = r.k as usize;
+                info!(
+                    "PF s10 v k={=u8} r={=u8} clk={=u32} pred={=u32} dok={=bool} bytes={=u32} pad={=u32} stop={=u8} rest={=u32} rc={=u8} extra={=u32} xc={=u8} hold_us={=u32} tripped={=bool} htrip={=bool} ms={=u32} meas={=bool} line={=u8} post={=[u8]}",
+                    r.k,
+                    r.a.code,
+                    r.a.clk,
+                    t10::VARIANTS[k].done_clk,
+                    r.done_ok,
+                    r.a.bytes,
+                    r.a.pad,
+                    r.a.stop,
+                    r.rest,
+                    r.rest_code,
+                    r.extra,
+                    r.extra_code,
+                    r.hold_us,
+                    r.a.tripped,
+                    super::m9::hold_tripped(),
+                    (Instant::now() - vt0.get()).as_millis() as u32,
+                    r.measured,
+                    r.line,
+                    &r.a.post[..]
+                );
+                if let Some(g) = r.a.guard {
+                    defmt::warn!("PF s10 v k={=u8} guard {}", r.k, g);
+                }
+                if r.measured {
+                    super::m9::log_slot10(t10::slot_of(k));
+                }
+            },
+        );
+        super::m9::hold_over();
+        let ms = (Instant::now() - t0).as_millis() as u32;
+        super::fpga_off();
+        for slot in [t10::SLOT_U, t10::SLOT_U2] {
+            if run.ran & (1 << slot) != 0 {
+                super::m9::log_slot10(slot);
+            }
+        }
+        info!(
+            "PF s10 run ran={=u16} nvar={=u8} nmeas={=u8} stop={=u8} at={=u8} tripped={=bool} htrip={=bool} ms={=u32}",
+            run.ran,
+            run.nvar,
+            run.nmeas,
+            run.stop,
+            run.at,
+            run.tripped,
+            super::m9::hold_tripped(),
+            ms
+        );
+        super::m9::log_collisions();
+        run.nmeas
     }
 
     /// The sweep, then nCONFIG low for good. Never returns.
@@ -2304,8 +2402,10 @@ mod sweep3 {
             if go8.get() == Some(true) && done && !tripped {
                 #[cfg(not(feature = "ps-sweep9"))]
                 let c = full8(&mut clk, &mut make_cyc);
-                #[cfg(feature = "ps-sweep9")]
+                #[cfg(all(feature = "ps-sweep9", not(feature = "ps-sweep10")))]
                 let c = full9(&mut clk, &mut make_cyc);
+                #[cfg(feature = "ps-sweep10")]
+                let c = full10(&mut clk);
                 c
             } else {
                 #[cfg(not(feature = "ps-sweep9"))]
@@ -2333,7 +2433,8 @@ mod sweep3 {
             full_code
         );
         // `ps-sweep9`: `restored` = every candidate line reads back its boot
-        // PUSR / MDSR / OSR / ODSR (after the final release).
+        // PUSR / MDSR / OSR / ODSR (after the final release). (`ps-sweep10`:
+        // the same line; `full` = variants measured, 0 if the gate closed.)
         #[cfg(feature = "ps-sweep9")]
         info!(
             "PF s9 end {} ms={=u32} tripped={=bool} ncfg_low={=bool} cdtrip={=bool} full={=u8} restored={=bool}",
@@ -2485,6 +2586,8 @@ pub fn main_sweep3<S: PsSource>(
     );
     #[cfg(feature = "ps-sweep9")]
     m9::log_boot();
+    #[cfg(feature = "ps-sweep10")]
+    v10::log_cfg();
     #[cfg(feature = "ps-sweep9")]
     tb::log(0, &tb_boot);
     // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
@@ -2518,6 +2621,15 @@ pub fn main_sweep3<S: PsSource>(
     if let Err(e) = guarded::precheck(false, true, s8params::STG8_LEN, s8params::STG8_CKSUM, &mut make_cyc) {
         error!("PF s8: the EP2C5 stage-0 stream failed its check");
         report_precheck(e);
+    }
+    // `ps-sweep10`: every pull-up code variant decodes whole, to its length
+    // and cksum, before anything is driven.
+    #[cfg(feature = "ps-sweep10")]
+    for k in 0..psload::sweep10::NVAR {
+        if let Err(e) = guarded::precheck(false, true, v10::PC_LEN[k], v10::PC_CKSUM[k], &mut || v10::source(k)) {
+            error!("PF s10: pull-up code variant k{=u8} failed its check", k as u8);
+            report_precheck(e);
+        }
     }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
     consume_arm();
@@ -2656,6 +2768,81 @@ fn confdone_trip(clk: u32) {
     }
 }
 
+// ---- ps-sweep10: the pull-up code variants -----------------------------
+
+/// `ps-sweep10`: the ten pull-up code bitstreams (build.rs
+/// `pullcode_streams`: LZMA in flash, never in the repository), checked
+/// against `psload::sweep10::VARIANTS`, and their sources.
+#[cfg(feature = "ps-sweep10")]
+mod v10 {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_sweep10.rs"));
+    use defmt::info;
+    use psload::sweep10 as t;
+
+    // The embedded files are the table's (length, cksum, ff tail; build.rs
+    // has checked the SHA-256 and the header against the same numbers).
+    const _: () = {
+        let mut k = 0;
+        while k < t::NVAR {
+            assert!(PC_LEN[k] == t::VARIANTS[k].len, "ps-sweep10: a variant's length differs from psload::sweep10");
+            assert!(PC_CKSUM[k] == t::VARIANTS[k].cksum, "ps-sweep10: a variant's cksum differs from psload::sweep10");
+            assert!(PC_FF_TAIL[k] == t::VARIANTS[k].ff_tail);
+            k += 1;
+        }
+    };
+
+    macro_rules! pc {
+        ($name:ident, $file:literal) => {
+            #[link_section = ".flash1"]
+            static $name: [u8; include_bytes!(concat!(env!("OUT_DIR"), $file)).len()] =
+                *include_bytes!(concat!(env!("OUT_DIR"), $file));
+        };
+    }
+    pc!(PC0, "/bitstream_pc0.lzma");
+    pc!(PC1, "/bitstream_pc1.lzma");
+    pc!(PC2, "/bitstream_pc2.lzma");
+    pc!(PC3, "/bitstream_pc3.lzma");
+    pc!(PC4, "/bitstream_pc4.lzma");
+    pc!(PC5, "/bitstream_pc5.lzma");
+    pc!(PC6, "/bitstream_pc6.lzma");
+    pc!(PC7, "/bitstream_pc7.lzma");
+    pc!(PC8, "/bitstream_pc8.lzma");
+    pc!(PC9, "/bitstream_pc9.lzma");
+    static STREAMS: [&[u8]; t::NVAR] = [&PC0, &PC1, &PC2, &PC3, &PC4, &PC5, &PC6, &PC7, &PC8, &PC9];
+
+    /// Variant k's stream (re-borrows the one LZMA scratch buffer: the
+    /// source before must be dropped).
+    pub fn source(k: usize) -> crate::cyclone::LzSource<'static> {
+        let scratch = lzma::Scratch::from_buf(crate::ide::loader_scratch())
+            .expect("CD_READ_BUF too small for the LZMA scratch");
+        crate::cyclone::LzSource(lzma::Decoder::new(STREAMS[k], PC_LEN[k], scratch))
+    }
+
+    /// `PF s10 cfg` (after the sweep-9 header lines).
+    pub fn log_cfg() {
+        let mut pred = [0u32; t::NVAR];
+        let mut lz = [0u32; t::NVAR];
+        let mut len = [0u32; t::NVAR];
+        for k in 0..t::NVAR {
+            pred[k] = t::VARIANTS[k].done_clk;
+            lz[k] = STREAMS[k].len() as u32;
+            len[k] = PC_LEN[k] as u32;
+        }
+        info!(
+            "PF s10 cfg nv={=u8} len={=[?]} ck={=[?]} pred={=[?]} tol={=u32} lz={=[?]} slots={=u8} var_ms={=u32} budget_ms={=u32}",
+            t::NVAR as u8,
+            &len[..],
+            &PC_CKSUM[..],
+            &pred[..],
+            t::DONE_TOL,
+            &lz[..],
+            t::NSLOT as u8,
+            t::VAR_BUDGET_MS as u32,
+            t::BUDGET_MS as u32
+        );
+    }
+}
+
 // ---- ps-sweep9: the candidate-line measurement ------------------------
 
 /// `ps-sweep9`: measurement M on the candidate lines (`psload::sweep9`
@@ -2789,8 +2976,15 @@ mod m9 {
             self.0.update(tb::systick_cvr())
         }
     }
-    static mut RES: [[PinRes; t::NPINS]; t::NPH] = [[PinRes::NONE; t::NPINS]; t::NPH];
-    static mut PH: [Ph; t::NPH] = [PH0; t::NPH];
+    /// Result slots: sweep 9's five phases, `ps-sweep10`'s twelve
+    /// measurements (`M_U`, one per variant, `M_U2`).
+    #[cfg(not(feature = "ps-sweep10"))]
+    pub const NSLOT: usize = t::NPH;
+    #[cfg(feature = "ps-sweep10")]
+    pub const NSLOT: usize = psload::sweep10::NSLOT;
+    const _: () = assert!(NSLOT >= t::NPH);
+    static mut RES: [[PinRes; t::NPINS]; NSLOT] = [[PinRes::NONE; t::NPINS]; NSLOT];
+    static mut PH: [Ph; NSLOT] = [PH0; NSLOT];
 
     /// The candidates' boot state (prepare_pins has run). First thing in
     /// the run, before any line is read or driven.
@@ -2891,6 +3085,12 @@ mod m9 {
             TRIPPED.store(true, Relaxed);
             HOLD_TRIPPED.store(true, Relaxed);
         }
+    }
+
+    /// CONF_DONE has stopped the clock: nCONFIG low within
+    /// [`t::HOLD_HARD_MS`] from now, or the tick hook ends the run.
+    pub fn hold_start() {
+        HOLD_DEADLINE.store(TICKS.load(Relaxed).saturating_add(t::HOLD_HARD_MS), Relaxed);
     }
 
     /// nCONFIG is low again: the hold cap is moot.
@@ -2998,11 +3198,9 @@ mod m9 {
     /// Measurement M on every candidate (the measure of
     /// `psload::sweep9::full_load`). Returns its time in us.
     pub fn phase(ph: u8, _lines: u8) -> u32 {
-        if ph == t::PH_C0 {
-            // CONF_DONE has just stopped the clock: the hold starts.
-            HOLD_DEADLINE.store(TICKS.load(Relaxed).saturating_add(t::HOLD_HARD_MS), Relaxed);
-        }
-        // (`sweep9b`: the hold ends in `assert_nconfig`, right at nCONFIG low.)
+        // The hold's SysTick cap is armed by the caller at CONF_DONE
+        // (`hold_start`: sweep 9 at `M_C0`, sweep 10 per variant); it ends
+        // in `assert_nconfig`, right at nCONFIG low (`sweep9b`).
         let k0 = TICKS.load(Relaxed);
         // `sweep9b`: the cycle counter made to count here (a host may have
         // cleared DEMCR since boot), else SysTick, else nothing is driven.
@@ -3022,6 +3220,10 @@ mod m9 {
         // sweep before needs it): nothing is driven.
         let dead = mode == t::TB_NONE || !super::RUN_ARMED.load(Relaxed);
         let mut ph_r = Ph { pdsr: super::pdsr_all(), dead, ..PH0 };
+        // Never past the slots (a bad index would be a bug: nothing driven).
+        if ph as usize >= NSLOT {
+            return 0;
+        }
         let res = unsafe { &mut (*core::ptr::addr_of_mut!(RES))[ph as usize] };
         for (i, &code) in t::CANDIDATES.iter().enumerate() {
             let port = (code / 32) as usize;
@@ -3095,10 +3297,47 @@ mod m9 {
                 info!("PF s9 m ph={=u8} i={=u8} f={=u8} lv={=u8} up={=u16}", ph as u8, i as u8, r.f, r.lv, r.up);
             }
         }
+        log_collisions();
+    }
+
+    pub fn log_collisions() {
         let coll = [COLL[0].load(Relaxed), COLL[1].load(Relaxed), COLL[2].load(Relaxed)];
         if coll != [0; 3] {
             warn!("PF s9 collisions {=[?]} (released at once, skipped afterwards)", &coll[..]);
         }
+    }
+
+    /// `ps-sweep10`: one measurement slot, packed: the phase line, then one
+    /// line with every candidate's `f`, `lv` and `up` (in CANDIDATES order;
+    /// `up` in 100 ns, 254 = 25.4 us or later, 255 = never high in the 1 ms
+    /// watch). After nCONFIG is low.
+    #[cfg(feature = "ps-sweep10")]
+    pub fn log_slot10(slot: u8) {
+        if slot as usize >= NSLOT {
+            return;
+        }
+        let s = unsafe { (*core::ptr::addr_of!(PH))[slot as usize] };
+        info!(
+            "PF s10 ph={=u8} pdsr={=[?]} us={=u32} n={=u8} late={=u32} drive={=u32} dead={=bool} tb={=u8}",
+            slot,
+            &s.pdsr[..],
+            s.us,
+            s.n,
+            s.late,
+            s.drive,
+            s.dead,
+            s.tb
+        );
+        let res = unsafe { &(*core::ptr::addr_of!(RES))[slot as usize] };
+        let mut f = [0u8; t::NPINS];
+        let mut lv = [0u8; t::NPINS];
+        let mut up = [0u8; t::NPINS];
+        for (i, r) in res.iter().enumerate() {
+            f[i] = r.f;
+            lv[i] = r.lv;
+            up[i] = if r.up == t::UP_NONE { 255 } else { r.up.min(254) as u8 };
+        }
+        info!("PF s10 m ph={=u8} f={=[u8]} lv={=[u8]} up={=[u8]}", slot, &f[..], &lv[..], &up[..]);
     }
 }
 

@@ -2776,6 +2776,16 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - ELF: `tools/pinfind/out/netgd-pinfind-sweep9b-f377fe36.elf`（SHA-256 cd2876fa…fb67）。PFGO + `probe-rs reset` の開始はそのままでよい。
 - 関連: `docs/research/ag16k-ps-plan-sweep9.md` §12、`mcu/netgd/src/pinfind.rs`（`tb`、`m9`）、`common/psload/src/sweep9.rs`、`tools/pinfind/psmodel.py`。
 
+### R197 sweep9b の結果と ps-sweep10（候補 33 本のボール、プルアップ符号 10 本）（Opus）
+
+- 担当: Opus。sweep9b の実機ログ（H:\PicoSWD\census\sweep9b_20261127.log）を runs doc §16 に記録し、Fable の「Run 2」を ps-sweep10 として実装した。
+- sweep9b: ゲート 582/12707、CONF_DONE clk 386719、33 本すべてが M_U・M_C0・M_U2 で 0.2 µs に戻り、M_C1・M_C2 で 1 ms 以上 Low。user mode はファイルの最後の 17 クロックの後。33 本は FPGA の user I/O。衝突なし。psmodel 終了コード 0。
+- ps-sweep10: sweep9 のゲートのあと、プルアップ符号 10 本（out-ci/pullcode-run2、長さ・sha256・cksum を build.rs と psload で固定）を順に全量ロード → 残り → 512 クロック → 測定 M → nCONFIG Low。M_U と M_U2。CONF_DONE の予測は「ヘッダのビット数 − 17」で、Fable の 10 個の値と一致し、psmodel のフレームモデル（--model）でも同じ。k3/k4/k5/k8 の半バイトのずれはヘッダのビット数がファイル長 × 8 − 4 のため。
+- 判定: 線ごとに 10 ビット（速い 1、1 ms 以上 Low 0、ほか ?）。重み 5 の符号語だけをボールとし、all-0・all-1・ほかの重み・? を分けて出す。予測（Fable、CSV と照合済み）との一致を表示。
+- ホストテスト: psload `tests/sweep10.rs` 9 件、`test_psmodel.py` `Sweep10` 6 件。既存のテストもすべて成功。
+- ELF: `tools/pinfind/out/netgd-pinfind-sweep10-f377fe36.elf`（SHA-256 6b11c415…f7a3、フラッシュ 96,996 B）。実機では未実行。
+- 関連: `docs/research/ag16k-ps-plan-sweep10.md`、`docs/research/ag16k-ps-runs-20261124.md` §16。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2831,3 +2841,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-22 | GDEMU.ini に時間のキーが無いときの切替の窓を 150 + 150 ms から 500 + 250 ms に改める（R126 の判断の訂正） | キーの無い SD で純正を測った値（R135） | Opus |
 | 2026-11-22 | GDEMU 6.0 の MCU はロックされている（GPNVM0 のセキュリティビット）とみなしてプロジェクトを進める。純正ファームのバックアップはできない前提。ERASE は実行しない（行うかどうか・いつ行うかはユーザーが決める） | SWD の DP が一切応答しない（R177）。データシート上はロックだけでは説明しきれないが、ユーザーが調査を打ち切り、ロック前提で進めることを指示 | ユーザー |
 | 2026-11-27 | pinfind のファームは DWT の CYCCNT を時間を計る直前に毎回自分で有効にして確かめ、だめなら SysTick で計る（sweep9b） | probe-rs はセッションを閉じるときに DEMCR を 0 にする。PFGO + reset の開始ではファーム起動後に CYCCNT が止まった（R196） | Opus |
+| 2026-11-27 | 全量ロードはファイルを最後まで送る（CONF_DONE で止めない）。ボールの対応はプルアップ符号 10 本を 1 回の電源で順にロードして読む（ps-sweep10） | sweep9b で user mode は CONF_DONE の後の残り 17 クロックで入ると分かった。予算 18.7 s で 30 s の制限に 1 回で収まる（R197） | Opus |
