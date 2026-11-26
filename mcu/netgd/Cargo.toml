@@ -143,6 +143,17 @@ ps-sweep5 = ["ps-sweep3"]
 # limits as ps-sweep3. Not with ps-sweep4 / ps-sweep5. Drives nothing new:
 #   cargo build --release --no-default-features --features ps-sweep6
 ps-sweep6 = ["ps-sweep3"]
+# The seventh sweep (docs/research/ag16k-ps-plan-sweep7.md, the genuine
+# Cyclone II stream almost to its end): the ps-sweep3 firmware with the table
+# of psload::sweep7 (7 cut attempts: two AG16K controls of 1024 bytes and the
+# genuine OpenGDEMU.rbf up to the end of frame 1268, 74,574 of its 74,685
+# bytes, some with one bit flipped). build.rs embeds only that prefix (LZMA,
+# never committed), so the last two frames and the trailing ff run are not in
+# the image; CONF_DONE cannot rise. Adds a CONF_DONE guard: PB1 is read with
+# PB2 after every DCLK, and high stops the clock, sinks nCONFIG and ends the
+# run. No full load. Not with ps-sweep4 / 5 / 6. Drives nothing new:
+#   cargo build --release --no-default-features --features ps-sweep7
+ps-sweep7 = ["ps-sweep3"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

@@ -1,4 +1,9 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 host model).
+
+Sweep 7: the table of common/psload/src/sweep7.rs against sweep7_golden.txt,
+the bounds (never the final frames), a log with a CONFDONE_TRIP line, and,
+with OpenGDEMU.rbf in the working tree, the cut points, the flipped bits and
+SPEC7.
 
 Sweep 6: the table of common/psload/src/sweep6.rs (lengths included) against
 sweep6_golden.txt, the CRC-16 and the frame / CRC model on synthetic bits,
@@ -557,6 +562,106 @@ class CrcReal(unittest.TestCase):
         with open(SWEEP5_LOG, encoding="utf-8", errors="replace") as f:
             log = psmodel.parse_log(f.read())
         self.assertEqual({i: psmodel.measured(r) for i, r in log["attempts"].items()}, psmodel.RUN5)
+
+
+GOLDEN7 = os.path.join(HERE, "sweep7_golden.txt")
+
+
+def synth_cyc7():
+    """The synthetic Cyclone II prefix of common/psload/tests/sweep7.rs."""
+    return bytes(((i * 29) ^ 0x3C) & 0xFF for i in range(psmodel.CYC_LEN7))
+
+
+class Sweep7Table(unittest.TestCase):
+    def test_parses_every_attempt(self):
+        t = psmodel.parse_table7()
+        self.assertEqual([a["id"] for a in t], list(range(7)))
+        self.assertTrue(all((a["ncfg"], a["post"]) == (1000, 50) for a in t))
+        self.assertEqual([a["src"] for a in t], ["Real", "Cyc", "Cyc", "Cyc", "Cyc", "Cyc", "Real"])
+        self.assertEqual([a["cut"] for a in t], [1024, 74574, 74574, 74574, 1024, 1024, 1024])
+        self.assertEqual([a["flips"] for a in t],
+                         [[], [], [(0x117F8, 2)], [(0x8E15, 0x40)], [(0x79, 0x10)], [(0xC2, 2)], []])
+        self.assertEqual(set(psmodel.SPEC7), set(range(7)))
+
+    def test_never_the_final_frames(self):
+        t = psmodel.parse_table7()
+        top = max(a["cut"] for a in t)
+        self.assertEqual(top, psmodel.CYC_LEN7)
+        self.assertLessEqual(top, psmodel.FRAME1269_END)
+        self.assertLess(top, psmodel.FF_TAIL)
+        self.assertLess(top, psmodel.CYC_FILE_LEN)
+        for a in t:
+            self.assertTrue(all(x and x & (x - 1) == 0 and at < a["cut"] for at, x in a["flips"]), a["id"])
+
+    def test_build_matches_the_rust_golden_crcs(self):
+        r, _ = synth()
+        y = synth_cyc7()
+        want = golden(GOLDEN7)
+        t = psmodel.parse_table7()
+        self.assertEqual(len(want), len(t))
+        for a in t:
+            d = psmodel.build7(a, r, y)
+            self.assertEqual(len(d), a["cut"])
+            self.assertEqual(psmodel.crc32(d), want[a["id"]], f"attempt {a['id']}")
+        self.assertEqual(want[0], golden(GOLDEN6)[0], "the control is sweep 6's")
+
+    def test_log_with_a_confdone_trip(self):
+        text = "\n".join([
+            "INFO  PF s7 hdr rc=2379527099 cc=1464191408 n=8 cut=74574 ns=2281 yc=1 fc=468522095",
+            "INFO  PF s7 a=0 r=0 clk=582 us=1700 w=161 pw=2251 pb2=false pb1=false pa23=true f=24",
+            "ERROR PF s7 CONFDONE_TRIP at clk 412345 a=1 bit=true (DCLK stopped, nCONFIG low, run ends)",
+            "INFO  PF s7 a=1 r=9 clk=412345 us=1200000 w=161 pw=4294967295 pb2=false pb1=true pa23=true f=81",
+            "INFO  PF s7 end Tripped { at: 1 } ms=1500 tripped=true ncfg_low=true cdtrip=true",
+        ])
+        log = psmodel.parse_log(text)
+        self.assertEqual(log["hdr"]["cut"], 74574)
+        self.assertEqual(log["cdtrip"], {"clk": 412345, "a": 1, "bit": True})
+        self.assertEqual(psmodel.measured(log["attempts"][1]), "confdone-trip")
+        self.assertEqual(psmodel.measured(log["attempts"][0]), 582)
+        self.assertTrue(log["end"]["cdtrip"] and log["end"]["tripped"])
+        # sweep 6's end line (no cdtrip) still reads.
+        e = psmodel.parse_log("PF s6 end Done ms=1312 tripped=false ncfg_low=true")["end"]
+        self.assertNotIn("cdtrip", e)
+        self.assertEqual(e["ms"], 1312)
+
+    def test_cksum(self):
+        self.assertEqual(psmodel.posix_cksum(b""), 4294967295)
+        self.assertEqual(psmodel.posix_cksum(b"123456789"), 930766865)
+
+
+@unittest.skipUnless(have(psmodel.REAL, psmodel.CYC),
+                     "the stage-0 stream / OpenGDEMU.rbf are not in the working tree")
+class Sweep7Real(unittest.TestCase):
+    def setUp(self):
+        self.real = psmodel.load(psmodel.REAL)
+        with open(psmodel.CYC, "rb") as f:
+            self.file = f.read()
+        self.cyc = self.file[:psmodel.CYC_LEN7]
+
+    def test_file_and_cut_points(self):
+        self.assertEqual((len(self.file), psmodel.posix_cksum(self.file)),
+                         (psmodel.CYC_FILE_LEN, psmodel.CYC_FILE_CKSUM))
+        cp = psmodel.cut_points(self.file)
+        self.assertEqual(cp[1268], psmodel.FRAME1268_END)
+        self.assertEqual(cp[1269], psmodel.FRAME1269_END)
+        self.assertEqual(cp[1270], psmodel.FF_TAIL)
+        self.assertEqual(cp["ff"], psmodel.FF_TAIL)
+        # The prefix holds frames 0..1268 whole and no more.
+        t = psmodel.crc_trace(psmodel.to_bits(self.cyc))
+        self.assertIsNone(t["fail"])
+        self.assertEqual(len(t["out"]), psmodel.FRAME0 + psmodel.FRAME_BITS * 1269)
+
+    def test_flips_are_literals_where_the_plan_says(self):
+        want = {2: (1_196_001, "frame 1200"), 3: (645_446, "frame 636"), 4: (696, "0x80 run"), 5: (1_873, "unit 0")}
+        for a in psmodel.parse_table7():
+            for at, x in a["flips"]:
+                _, o, blk = psmodel.flip_info(self.cyc, at, x)
+                self.assertEqual((o, blk), want[a["id"]], a["id"])
+
+    def test_spec7_is_what_the_model_computes(self):
+        for a in psmodel.parse_table7():
+            p = psmodel.predict7(psmodel.to_bits(psmodel.build7(a, self.real, self.cyc)))
+            self.assertEqual([p[c] for c in psmodel.PRED7_COLS], psmodel.SPEC7[a["id"]], f"#{a['id']}")
 
 
 if __name__ == "__main__":

@@ -450,9 +450,41 @@ fn pinfind_main() -> ! {
 static BITSTREAM_COMP_LZMA: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_comp.lzma")).len()] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_comp.lzma"));
 
+/// `ps-sweep7`: OpenGDEMU.rbf up to the end of frame 1268 (build.rs
+/// `cyc7_prefix`; the rest of the file is not in the image), the sweep's
+/// third source. Same flash section.
+#[cfg(feature = "ps-sweep7")]
+#[link_section = ".flash1"]
+static BITSTREAM_CYC7_LZMA: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_cyc7.lzma")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_cyc7.lzma"));
+
+/// `ps-sweep7`: as below, with the Cyclone II prefix as a third source.
+#[cfg(feature = "ps-sweep7")]
+fn pinfind_main() -> ! {
+    pinfind::main_sweep3(
+        BITSTREAM_PRESENT,
+        BITSTREAM_RAW_LEN,
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_LZMA, BITSTREAM_RAW_LEN, scratch))
+        },
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_COMP_LZMA, pinfind::COMP_RAW_LEN, scratch))
+        },
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_CYC7_LZMA, pinfind::CYC7_LEN, scratch))
+        },
+    )
+}
+
 /// `ps-sweep3`: as above, with both streams. Each source re-borrows the one
 /// LZMA scratch buffer; the sweep drops one before it makes the next.
-#[cfg(feature = "ps-sweep3")]
+#[cfg(all(feature = "ps-sweep3", not(feature = "ps-sweep7")))]
 fn pinfind_main() -> ! {
     pinfind::main_sweep3(
         BITSTREAM_PRESENT,

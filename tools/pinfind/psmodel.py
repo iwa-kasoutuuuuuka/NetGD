@@ -10,6 +10,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 4 --dec            # sweep 4 under the decompressor model
     python tools/pinfind/psmodel.py --sweep 5 [--log s5.txt]   # sweep 5 (decompressor model)
     python tools/pinfind/psmodel.py --sweep 6 [--log s6.txt]   # sweep 6 (frame / CRC model)
+    python tools/pinfind/psmodel.py --sweep 7 [--log s7.txt]   # sweep 7 (genuine stream to frame 1268)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -34,6 +35,15 @@ bits 288..632 with a CRC-16, 976-bit frames with a CRC-16 from bit 24,688;
 CRC-16 0x8005, preset 0x2A7F direct / 0xCCE8 augmented) and where a failed
 check drops; next to it sweep 5's 26-group rule (dec) and the same counted
 from the first zero mask (dec-z).
+
+Sweep 7 (docs/research/ag16k-ps-plan-sweep7.md): table common/psload/src/
+sweep7.rs (Src7::Real = the AG16K control, Src7::Cyc = OpenGDEMU.rbf from
+byte 0 with single-bit flips, `cut` up to the end of frame 1268, 74,574
+bytes; golden tools/pinfind/tests/sweep7_golden.txt). The frame / CRC model
+(crc_predict, with the stretched units and the +2 / +3 drop lag of b1cad3f0)
+for the genuine attempts, the 26-group rule (dec) for the controls; the
+cut points are checked against the file (cut_points), and a log's
+CONFDONE_TRIP line (the firmware's CONF_DONE guard) is reported.
 
 Plan: docs/research/ag16k-ps-plan-sweep3.md section 4. The attempt table is
 read from the firmware's own definition (common/psload/src/sweep3.rs,
@@ -130,7 +140,7 @@ SPEC = {
 }
 
 RC = {0: "drop", 1: "clean", 2: "configured", 3: "no-done", 4: "drop@check", 5: "early", 6: "short",
-      7: "decode", 8: "deadline"}
+      7: "decode", 8: "deadline", 9: "confdone-trip"}
 
 # ---- the table, from the Rust source --------------------------------------
 
@@ -1084,20 +1094,215 @@ def main_dec6(attempts, real, comp, cyc, log):
     return 0
 
 
+# ---- sweep 7: the genuine stream to the end of frame 1268 -------------------
+
+TABLE7 = os.path.join(REPO, "common", "psload", "src", "sweep7.rs")
+CYC_FILE_LEN = 74_685
+CYC_FILE_CKSUM = 468_522_095
+FRAME1268_END = 74_574           # bytes: all groups of frames 0..1268
+FRAME1269_END = 74_607
+FF_TAIL = 74_640                 # the trailing ff x 45 (output 1 x 288)
+CYC_LEN7 = FRAME1268_END         # the embedded prefix = the longest attempt
+# Bit time the plan's timing uses (sweep 6: 2.93 us over whole bytes).
+NS_PER_BIT7 = 2_930
+
+ATT7_RE = re.compile(
+    r"Attempt \{ id: (\d+), src: Src7::(\w+), ncfg_low_us: ([\d_]+), post_nstatus_us: ([\d_]+), "
+    r"cut: ([\d_]+), flips: &\[(.*?)\] \},")
+FLIP_RE = re.compile(r"Flip \{ at: (\w+), x: (\w+) \}")
+
+
+def parse_table7(path=TABLE7):
+    """sweep7.rs's ATTEMPTS: id, src ('Real' / 'Cyc'), ncfg, post, cut,
+    flips [(at, x)]."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const ATTEMPTS"):]
+    body = body[:body.index("];")]
+    out = []
+    for m in ATT7_RE.finditer(body):
+        flips = [(num(a), num(x)) for a, x in FLIP_RE.findall(m.group(6))]
+        out.append({"id": int(m.group(1)), "src": m.group(2), "ncfg": num(m.group(3)),
+                    "post": num(m.group(4)), "cut": num(m.group(5)), "flips": flips})
+    if [a["id"] for a in out] != list(range(len(out))) or body.count("Attempt {") != len(out):
+        raise ValueError(f"{path}: could not read every attempt of ATTEMPTS")
+    return out
+
+
+def build7(a, real, cyc):
+    """psload::sweep7::sent: the attempt's `cut` bytes (rbf view)."""
+    if a["src"] == "Real":
+        return bytes(real[:CUT])
+    d = bytearray(cyc[:a["cut"]])
+    if len(d) != a["cut"]:
+        raise ValueError(f"#{a['id']}: the Cyclone II source is shorter than {a['cut']} bytes")
+    for at, x in a["flips"]:
+        d[at] ^= x
+    return bytes(d)
+
+
+def describe7(a):
+    if a["src"] == "Real":
+        return "AG16K stage-0 1024 B (control)"
+    s = f"genuine {a['cut']:,} B"
+    for at, x in a["flips"]:
+        s += f", rbf[{at:#x}]^={x:#04x}"
+    return s
+
+
+def posix_cksum(data):
+    """POSIX cksum (build.rs posix_cksum)."""
+    def step(c, b):
+        c ^= b << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) if c & 0x80000000 else (c << 1)
+            c &= 0xFFFFFFFF
+        return c
+    crc = 0
+    for b in data:
+        crc = step(crc, b)
+    n = len(data)
+    while n:
+        crc = step(crc, n & 0xFF)
+        n >>= 8
+    return ~crc & 0xFFFFFFFF
+
+
+def cut_points(d):
+    """{frame k: bytes that hold every group up to frame k's end} for the
+    last frames, and 'ff': where the trailing ff run starts, from the whole
+    file `d`."""
+    import bisect
+    t = crc_trace(to_bits(d))
+    gs = t["groups"]
+    starts = [o for _, o in gs]
+    res = {}
+    for k in (1267, 1268, 1269, 1270):
+        e = FRAME0 + FRAME_BITS * (k + 1)
+        g = bisect.bisect_right(starts, e - 1) - 1
+        res[k] = (gs[g + 1][0] + 7) // 8
+    i = len(d)
+    while i > 0 and d[i - 1] == 0xFF:
+        i -= 1
+    res["ff"] = i
+    return res
+
+
+def flip_info(cyc, at, x):
+    """(wire bit, output bit or None if not a literal, block name) of the
+    single bit `x` of rbf byte `at` of the Cyclone II stream `cyc`."""
+    w = at * 8 + (x.bit_length() - 1)
+    t = crc_trace(to_bits(cyc))
+    o = next((k for k, s in enumerate(t["src"]) if s == w), None)
+    if o is None:
+        return w, None, "not a literal"
+    if o >= FRAME0:
+        blk = f"frame {(o - FRAME0) // FRAME_BITS}"
+    elif o >= UNIT0:
+        blk = f"unit {(o - UNIT0) // UNIT_BITS}"
+    elif o >= BLOCK1[1]:
+        blk = "0x80 run"
+    else:
+        blk = "block 1 / preamble"
+    return w, o, blk
+
+
+def predict7(bits):
+    """{crc, dec} for one attempt's wire bits."""
+    return {"crc": crc_predict(bits)["crc"], "dec": dec_predict(bits)["dec"]}
+
+
+PRED7_COLS = ("crc", "dec")
+# Which column is the model for each attempt kind.
+MODEL7 = {"Cyc": "crc", "Real": "dec"}
+
+# The predictions for sweep 7 (docs/research/ag16k-ps-plan-sweep7.md
+# section 3) per PRED7_COLS; psmodel computes them and the test checks the
+# two agree. crc is the model for the genuine attempts, dec for the controls
+# (the other column is for reference: sweep 6 #1 had dec 759 and no drop).
+SPEC7 = {
+    0: ["none", 582],
+    1: ["none", 759],
+    2: [573703, 759],
+    3: [291439, 759],
+    4: [3214, 759],
+    5: [3483, 759],
+    6: ["none", 582],
+}
+ALT7 = {
+    1: "a drop before 596,592 = a frame (or check) the chip does not take like an EP2C5 (the clock gives the place); "
+       "CONF_DONE must stay low (the guard ends the run if PB1 reads high)",
+    2: "frame 1200's data (output 1,196,001); the frame ends at 1,196,864 on a group boundary: lag +3 (Fable 573703, the same)",
+    3: "frame 636 (output 645,446); ends at 646,400 on a group boundary: +3 (Fable 291439, the same)",
+    4: "the 0x80 run (output 696): the unit starts at 696, its CRC fails at 4,600, inside a group: +2 (Fable 3214, the same)",
+    5: "stretched unit 0, copy 0 (output 1,873), unit end 5,168 on a boundary: +3; 3483 = the chip checks copy 0, none = another copy (Fable 3483)",
+}
+
+
+def main_dec7(attempts, real, cyc, log):
+    print("sweep 7: frame / CRC model (crc) for the genuine stream, 26-group rule (dec) for the controls; "
+          "spec|computed, * = differs, = matches the run, [ ] = the model for that attempt")
+    total = 0
+    head = f"{'#':>2} {'attempt':<40} {'cut':>6} {'ms':>5}" + "".join(f" {n:>15}" for n in PRED7_COLS)
+    if log:
+        head += "  measured"
+    print(head)
+    for a in attempts:
+        p = predict7(to_bits(build7(a, real, cyc)))
+        ms = a["cut"] * 8 * NS_PER_BIT7 // 1_000_000
+        total += ms
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        cells = []
+        for k, n in enumerate(PRED7_COLS):
+            sp = SPEC7.get(a["id"], [None] * len(PRED7_COLS))[k]
+            flag = "" if sp is None or sp == p[n] else "*"
+            if m is not None and p[n] == m:
+                flag += "="
+            v = ('-' if sp is None else str(sp)) + '|' + str(p[n]) + flag
+            if MODEL7[a["src"]] == n:
+                v = f"[{v}]"
+            cells.append(f" {v:>15}")
+        line = f"{a['id']:>2} {describe7(a)[:40]:<40} {a['cut']:>6} {ms:>5}" + "".join(cells)
+        if m is not None:
+            run = log["attempts"][a["id"]]
+            ns = run["us"] * 1000 // run["clk"] if run["clk"] else 0
+            line += f"  {m} clk={run['clk']} pb1={run['pb1']} ns/bit={ns}"
+        print(line)
+    print(f"streaming ~{total} ms at {NS_PER_BIT7} ns/bit (load limit 30,000 ms)")
+    for i, note in ALT7.items():
+        print(f"  #{i}: {note}")
+    if log:
+        if log.get("cdtrip"):
+            c = log["cdtrip"]
+            print(f"CONFDONE_TRIP at clk {c['clk']} in #{c['a']} (per-DCLK sample={c['bit']}): "
+                  "CONF_DONE rose; the firmware ended the run")
+        if log["gate"]:
+            g = log["gate"]
+            print(f"gate: controls agree={g['ctl']} pick={g['pick']} full={g['full']}")
+        if log["end"]:
+            print(f"end: {log['end']}")
+    return 0
+
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s[3-6] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s[3-6] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
-END_RE = re.compile(r"PF s[3-6] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)")
-HDR_RE = re.compile(r"PF s[3-6] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+    r"PF s[3-7] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[3-7] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
+END_RE = re.compile(r"PF s[3-7] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)(?: cdtrip=(\w+))?")
+HDR_RE = re.compile(r"PF s[3-7] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+CDTRIP_RE = re.compile(r"PF s7 CONFDONE_TRIP at clk (\d+) a=(\d+) bit=(\w+)")
 
 
 def parse_log(text):
     runs = {}
-    out = {"attempts": runs, "gate": None, "end": None, "hdr": None}
+    out = {"attempts": runs, "gate": None, "end": None, "hdr": None, "cdtrip": None}
     for line in text.splitlines():
+        m = CDTRIP_RE.search(line)
+        if m:
+            out["cdtrip"] = {"clk": int(m.group(1)), "a": int(m.group(2)), "bit": m.group(3) == "true"}
+            continue
         m = LINE_RE.search(line)
         if m:
             g = m.groups()
@@ -1114,6 +1319,8 @@ def parse_log(text):
         if m:
             out["end"] = {"why": m.group(1), "ms": int(m.group(2)), "tripped": m.group(3) == "true",
                           "ncfg_low": m.group(4) == "true"}
+            if m.group(5) is not None:
+                out["end"]["cdtrip"] = m.group(5) == "true"
             continue
         m = HDR_RE.search(line)
         if m:
@@ -1186,10 +1393,11 @@ def main(argv=None):
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
-                         "6: the frame / CRC model and the 26-group rules on the sweep-6 table")
+                         "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
+                         "7: the frame / CRC model on the sweep-7 table (genuine stream to frame 1268)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -1198,6 +1406,12 @@ def main(argv=None):
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
+    if args.sweep == 7:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log(f.read())
+        return main_dec7(parse_table7(args.table or TABLE7), load(args.real), load_cyc(args.cyc, CYC_LEN7), log)
     real, comp = load(args.real), load(args.comp)
     if args.sweep == 6:
         log = None
