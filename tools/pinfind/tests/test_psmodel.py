@@ -1079,6 +1079,9 @@ def log10(code_of=None, gate_clks=(582, 12707), v=None, ran=None, drop_slot=None
     return "\n".join(lines)
 
 
+BOOT = "[INFO ] CPU Booted!!!\n (netgd netgd/src/main.rs:57)\n"
+
+
 class Sweep10(unittest.TestCase):
     def test_tables(self):
         variants = psmodel.parse_variants10()
@@ -1207,6 +1210,29 @@ class Sweep10(unittest.TestCase):
         self.assertEqual(rc, 0, out[-600:])
         self.assertIn("MISMATCH", out)
         self.assertIn("collision in k2", out)
+
+    def test_select_run(self):
+        one = BOOT + log10() + chr(10)
+        self.assertEqual(psmodel.select_run(one), one)
+        warns = []
+        twice = one + one
+        self.assertEqual(twice.count("CPU Booted"), 2)
+        got = psmodel.select_run(twice, warns.append)
+        self.assertEqual(got.strip(), one.strip())
+        self.assertEqual(len(warns), 1)
+        self.assertIn("same run", warns[0])
+        with self.assertRaises(ValueError):
+            psmodel.select_run(one + BOOT + log10(gate_clks=(583, 12707)), warns.append)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 10 loads the stage-0 streams")
+    def test_duplicated_log(self):
+        one = BOOT + log10() + chr(10)
+        rc1, out1 = self.run10(one)
+        rc2, out2 = self.run10(one + one)
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertEqual(out1, out2)
+        rc3, out3 = self.run10(one + BOOT + log10(gate_clks=(583, 12707)))
+        self.assertEqual(rc3, 2)
 
 
 if __name__ == "__main__":

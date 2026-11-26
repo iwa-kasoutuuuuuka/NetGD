@@ -2244,6 +2244,25 @@ MISS_RE = re.compile(r"PF s8 gate miss (.*)")
 SKIP_RE = re.compile(r"PF s8 full skipped: (.*)")
 
 
+def select_run(text, warn=None):
+    """A log that holds the same run twice (a host-side RTT re-read) is
+    analysed as its last complete run. More than one "CPU Booted" block:
+    identical blocks -> a warning, differing blocks -> ValueError. A block is
+    complete when it has an "end" line (else the last block is used)."""
+    warn = warn or (lambda m: print("WARNING: " + m, file=sys.stderr))
+    parts = re.split(r"(?=^\[INFO \s*\] CPU Booted)", text, flags=re.M)
+    blocks = [b for b in parts if "CPU Booted" in b[:60]]
+    if len(blocks) <= 1:
+        return text
+    norm = [b.strip() for b in blocks]
+    if any(n != norm[0] for n in norm[1:]):
+        raise ValueError(f"the log has {len(blocks)} 'CPU Booted' blocks and they differ "
+                         "(several real boots; split the log and analyse one run)")
+    warn(f"the log holds the same run {len(blocks)} times (identical 'CPU Booted' blocks); analysing the last")
+    done = [b for b in blocks if END_RE.search(b)]
+    return (done or blocks)[-1]
+
+
 def parse_log(text):
     runs = {}
     out = {"attempts": runs, "gate": None, "end": None, "hdr": None, "cdtrip": None,
@@ -2393,11 +2412,19 @@ def main(argv=None):
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
     args = ap.parse_args(argv)
 
+    try:
+        return main_run(args)
+    except ValueError as e:
+        print("ERROR: " + str(e), file=sys.stderr)
+        return 2
+
+
+def main_run(args):
     if args.sweep == 10:
         log = None
         if args.log:
             with open(args.log, encoding="utf-8", errors="replace") as f:
-                log = parse_log10(f.read())
+                log = parse_log10(select_run(f.read()))
         return main_sweep10(parse_table8(args.table or TABLE9), parse_pins9(), parse_variants10(), parse_expect10(),
                             load(args.real), load_stg(args.stg), log, args.pcdir, args.code, args.model)
 
@@ -2405,7 +2432,7 @@ def main(argv=None):
         log = None
         if args.log:
             with open(args.log, encoding="utf-8", errors="replace") as f:
-                log = parse_log9(f.read())
+                log = parse_log9(select_run(f.read()))
         return main_sweep9(parse_table8(args.table or TABLE9), parse_pins9(), load(args.real), load_stg(args.stg), log)
     if args.sweep == 8:
         log = None
