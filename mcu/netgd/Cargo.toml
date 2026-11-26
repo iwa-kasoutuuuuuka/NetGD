@@ -154,6 +154,27 @@ ps-sweep6 = ["ps-sweep3"]
 # run. No full load. Not with ps-sweep4 / 5 / 6. Drives nothing new:
 #   cargo build --release --no-default-features --features ps-sweep7
 ps-sweep7 = ["ps-sweep3"]
+# The eighth sweep (docs/research/ag16k-ps-plan-sweep8.md, the first that may
+# let CONF_DONE rise): the ps-sweep3 firmware with the table of
+# psload::sweep8 (7 cut attempts: two AG16K controls of 1024 bytes and the
+# do-nothing, all-input EP2C5F256C8 stage-0 stream, stage0.rbf 48,342 bytes,
+# cut at 2304 bytes and at the end of frame 1268, 48,230 bytes, some with one
+# bit flipped), then, only if every attempt did exactly what psmodel
+# predicts, ONE full load of stage0.rbf (psload::sweep8::full_load: no retry,
+# nSTATUS and CONF_DONE sampled on every DCLK; CONF_DONE high -> DCLK stops,
+# 1 s hold with nCONFIG released, then nCONFIG low; else <= 64 DATA = 1
+# clocks, then nCONFIG low). build.rs reads stage0.rbf from
+# NETGD_STAGE0_EP2C5_RBF (default: the CI artefact in the sibling worktree
+# H:\OpenGDEmu-ep2c5\out-ci\run3\stage0-ep2c5-rbf) and refuses any file but
+# the one of the table (length 48,342, sha256 ad0325fa..., cksum); LZMA in
+# OUT_DIR, never committed. Same CONF_DONE guard as ps-sweep7 in the cut
+# attempts. Not with ps-sweep4 / 5 / 6 / 7:
+#   cargo build --release --no-default-features --features ps-sweep8
+ps-sweep8 = ["ps-sweep3"]
+# ps-sweep8 with the stage-0 header's option byte patched DE -> D6 (rbf
+# bytes 0x11, 0x1a, 0x23; the v5.5 OpenGDEMU.rbf's value) in every stage-0
+# byte sent. Off by default; for a later run only.
+ps-sweep8-d6 = ["ps-sweep8"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

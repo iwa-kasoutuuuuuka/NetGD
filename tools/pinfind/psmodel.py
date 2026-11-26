@@ -11,6 +11,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 5 [--log s5.txt]   # sweep 5 (decompressor model)
     python tools/pinfind/psmodel.py --sweep 6 [--log s6.txt]   # sweep 6 (frame / CRC model)
     python tools/pinfind/psmodel.py --sweep 7 [--log s7.txt]   # sweep 7 (genuine stream to frame 1268)
+    python tools/pinfind/psmodel.py --sweep 8 [--d6] [--log s8.txt]   # sweep 8 (EP2C5 stage-0, gated full load)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -1284,21 +1285,232 @@ def main_dec7(attempts, real, cyc, log):
     return 0
 
 
+# ---- sweep 8: the EP2C5 stage-0 stream, cut and (gated) whole -------------
+#
+# stage0.rbf: a do-nothing, all-input design for the EP2C5F256C8, built in
+# CI on another branch (never in this repository). The same frame layout as
+# OpenGDEMU.rbf (block 1, the 0x80 run, 6 stretched units, 1,271 frames:
+# 1,278 CRC blocks, all passing); only the header's option byte differs
+# (DE here, D6 in OpenGDEMU.rbf). The cut attempts end at frame 1268's end;
+# the full load (firmware, gated) sends it all.
+
+TABLE8 = os.path.join(REPO, "common", "psload", "src", "sweep8.rs")
+# Default: the CI artefact in the sibling worktree. Never the older file of
+# the same name in out-ci/stage0-ep2c5-rbf (48,363 bytes, sha256 9bbdb274...):
+# load_stg refuses anything but the one below.
+STG = os.environ.get("NETGD_STAGE0_EP2C5_RBF") or os.path.abspath(
+    os.path.join(REPO, "..", "OpenGDEmu-ep2c5", "out-ci", "run3", "stage0-ep2c5-rbf", "stage0.rbf"))
+STG_FILE_LEN = 48_342
+STG_FILE_SHA256 = "ad0325fa25c1c040bb5f464e5d42aebbc2983cdd4f711988bf72077ec461c775"
+STG_FILE_CKSUM = 1_021_383_474
+STG_FRAME1268_END = 48_230
+STG_FRAME1269_END = 48_263
+STG_FF_TAIL = 48_295
+HDR_OPT_AT = (0x11, 0x1A, 0x23)
+HDR_OPT_FILE, HDR_OPT_V55 = 0xDE, 0xD6
+FULL_PAD_CAP = 64
+NS_PER_BIT8 = NS_PER_BIT7
+
+ATT8_RE = re.compile(
+    r"Attempt \{ id: (\d+), src: Src8::(\w+), ncfg_low_us: ([\d_]+), post_nstatus_us: ([\d_]+), "
+    r"cut: ([\d_]+), flips: &\[(.*?)\], expect: (None|Some\(([\d_]+)\)) \},")
+MODEL8 = {"Stg": "crc", "Real": "dec"}
+FR = {1: "conf-done", 2: "drop", 3: "no-done", 4: "decode", 5: "short", 6: "rearm", 7: "tripped",
+      8: "done-at-start", 10: "guard"}
+ALT8 = {
+    1: "the stage-0 stream to 2304 bytes (frames 0..32 as sweep 6 #1 with OpenGDEMU.rbf): no drop",
+    2: "frame 9's data (0x603 bit 0, output 33,500): drop at 12707; the frame ends on a group boundary (+3)",
+    3: "frames 0..1268 whole: no drop, CONF_DONE low (the guard ends the run if PB1 reads high)",
+    4: "frame 621 (0x5e5e bit 0, output 630,836): 193535; ends on a group boundary (+3)",
+    5: "frame 1265 (0xbbd5 bit 0, output 1,259,376): 385067; ends on a group boundary (+3)",
+}
+
+
+def parse_table8(path=TABLE8):
+    """sweep8.rs's ATTEMPTS: id, src ('Real' / 'Stg'), ncfg, post, cut,
+    flips [(at, x)], expect (clk or 'none')."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const ATTEMPTS"):]
+    body = body[:body.index("];")]
+    out = []
+    for m in ATT8_RE.finditer(body):
+        flips = [(num(a), num(x)) for a, x in FLIP_RE.findall(m.group(6))]
+        out.append({"id": int(m.group(1)), "src": m.group(2), "ncfg": num(m.group(3)),
+                    "post": num(m.group(4)), "cut": num(m.group(5)), "flips": flips,
+                    "expect": "none" if m.group(7) == "None" else num(m.group(8))})
+    if [a["id"] for a in out] != list(range(len(out))) or body.count("Attempt {") != len(out):
+        raise ValueError(f"{path}: could not read every attempt of ATTEMPTS")
+    return out
+
+
+def sha256(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_stg(path=STG):
+    """stage0.rbf, whole; refuses any other file (length, sha256, cksum)."""
+    with open(path, "rb") as f:
+        d = f.read()
+    if len(d) != STG_FILE_LEN or sha256(d) != STG_FILE_SHA256 or posix_cksum(d) != STG_FILE_CKSUM:
+        raise ValueError(f"{path}: not the stage0.rbf of the sweep-8 table "
+                         f"(len {len(d)}, sha256 {sha256(d)[:16]}...)")
+    return d
+
+
+def d6_patch(d):
+    """The ps-sweep8-d6 header patch: DE -> D6 at 0x11, 0x1a, 0x23."""
+    d = bytearray(d)
+    for at in HDR_OPT_AT:
+        if at < len(d):
+            if d[at] != HDR_OPT_FILE:
+                raise ValueError(f"byte {at:#x} is {d[at]:#04x}, not DE")
+            d[at] = HDR_OPT_V55
+    return bytes(d)
+
+
+def build8(a, real, stg, d6=False):
+    """psload::sweep8::sent: the attempt's `cut` bytes (rbf view)."""
+    if a["src"] == "Real":
+        return bytes(real[:CUT])
+    d = bytearray(stg[:a["cut"]])
+    if len(d) != a["cut"]:
+        raise ValueError(f"#{a['id']}: the stage-0 source is shorter than {a['cut']} bytes")
+    for at, x in a["flips"]:
+        d[at] ^= x
+    return d6_patch(d) if d6 else bytes(d)
+
+
+def describe8(a):
+    if a["src"] == "Real":
+        return "AG16K stage-0 1024 B (control)"
+    s = f"stage0 {a['cut']:,} B"
+    for at, x in a["flips"]:
+        s += f", rbf[{at:#x}]^={x:#04x}"
+    return s
+
+
+def gate8(attempts, runs):
+    """psload::sweep8::gate on a log: the fail mask (bit i = attempt i off)."""
+    fail = 0
+    for a in attempts:
+        r = runs.get(a["id"])
+        if a["expect"] == "none":
+            ok = r is not None and r["r"] == 1 and r["pb2"] and r["clk"] == a["cut"] * 8
+        else:
+            ok = r is not None and r["r"] == 0 and r["clk"] == a["expect"]
+        if not ok:
+            fail |= 1 << a["id"]
+    return fail
+
+
+def main_dec8(attempts, real, stg, log, d6=False):
+    print("sweep 8: frame / CRC model (crc) for the EP2C5 stage-0 stream, 26-group rule (dec) for the controls; "
+          "table|computed, * = differs, = matches the run, [ ] = the model for that attempt"
+          + (" (d6: header DE -> D6)" if d6 else ""))
+    total = 0
+    head = f"{'#':>2} {'attempt':<40} {'cut':>6} {'ms':>5}" + "".join(f" {n:>15}" for n in PRED7_COLS)
+    if log:
+        head += "  measured"
+    print(head)
+    for a in attempts:
+        p = predict7(to_bits(build8(a, real, stg, d6)))
+        ms = a["cut"] * 8 * NS_PER_BIT8 // 1_000_000
+        total += ms
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        cells = []
+        for n in PRED7_COLS:
+            v = str(p[n])
+            if MODEL8[a["src"]] == n:
+                v = f"[{a['expect']}|{p[n]}{'' if a['expect'] == p[n] else '*'}{'=' if m == p[n] else ''}]"
+            cells.append(f" {v:>15}")
+        line = f"{a['id']:>2} {describe8(a)[:40]:<40} {a['cut']:>6} {ms:>5}" + "".join(cells)
+        if m is not None:
+            run = log["attempts"][a["id"]]
+            ns = run["us"] * 1000 // run["clk"] if run["clk"] else 0
+            line += f"  {m} clk={run['clk']} pb1={run['pb1']} ns/bit={ns}"
+        print(line)
+    for a in attempts:
+        for at, x in a["flips"]:
+            w, o, blk = flip_info(stg, at, x)
+            print(f"  #{a['id']}: rbf[{at:#x}] bit {x.bit_length() - 1}: wire {w}, output {o}, {blk}")
+    full = d6_patch(stg) if d6 else stg
+    t = crc_trace(to_bits(full))
+    nb = len(blocks(t["out"]))
+    ms_full = (len(full) * 8 + FULL_PAD_CAP) * NS_PER_BIT8 // 1_000_000
+    print(f"full load: {len(full):,} B = {len(full) * 8:,} clocks (+ <= {FULL_PAD_CAP} DATA=1), ~{ms_full} ms, "
+          f"{nb} CRC blocks, first failing: {t['fail']} (model: none; CONF_DONE is outside the model)")
+    print(f"streaming ~{total + ms_full} ms at {NS_PER_BIT8} ns/bit, + 1 s hold (load limit 30,000 ms)")
+    for i, note in ALT8.items():
+        print(f"  #{i}: {note}")
+    if log:
+        if log.get("cdtrip"):
+            c = log["cdtrip"]
+            print(f"CONFDONE_TRIP at clk {c['clk']} in #{c['a']} (per-DCLK sample={c['bit']}): "
+                  "CONF_DONE rose in a cut attempt; the firmware ended the run")
+        if log["gate"]:
+            g = log["gate"]
+            print(f"gate (firmware): controls agree={g['ctl']} pick={g['pick']} full={g['full']} "
+                  f"fail={g.get('fail')}; recomputed from the attempt lines: fail={gate8(attempts, log['attempts'])}")
+        for miss in log.get("miss", []):
+            print(f"  gate miss: {miss}")
+        if log.get("full"):
+            f = log["full"]
+            print(f"full load: r={f['r']} ({FR.get(f['r'], f['r'])}) clk={f['clk']} bytes={f['bytes']} pad={f['pad']} "
+                  f"stop={f['stop']} tripped={f['tripped']} ms={f['ms']} hold={f['hold']} post={f['post']} "
+                  f"(lines: bit 0 nSTATUS, bit 1 CONF_DONE)")
+        if log.get("done"):
+            print(f"CONF_DONE high at clk {log['done']['clk']} (data clocks {len(stg) * 8})")
+        if log.get("skip"):
+            print(f"full load skipped: {log['skip']}")
+        if log["end"]:
+            print(f"end: {log['end']}")
+    return 0
+
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s[3-7] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s[3-7] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)")
-END_RE = re.compile(r"PF s[3-7] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)(?: cdtrip=(\w+))?")
-HDR_RE = re.compile(r"PF s[3-7] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
-CDTRIP_RE = re.compile(r"PF s7 CONFDONE_TRIP at clk (\d+) a=(\d+) bit=(\w+)")
+    r"PF s[3-8] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[3-8] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)(?: fail=(\d+))?")
+END_RE = re.compile(r"PF s[3-8] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)(?: cdtrip=(\w+))?(?: full=(\d+))?")
+HDR_RE = re.compile(r"PF s[3-8] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+CDTRIP_RE = re.compile(r"PF s[78] CONFDONE_TRIP at clk (\d+) a=(\d+) bit=(\w+)")
+# sweep 8's full load
+FULL_RE = re.compile(r"PF s8 full r=(\d+) clk=(\d+) bytes=(\d+) pad=(\d+) stop=(\d+) tripped=(\w+) ms=(\d+) "
+                     r"hold=\[(.*?)\] post=\[(.*?)\]")
+DONE_RE = re.compile(r"PF s8 CONF_DONE high at clk (\d+)")
+MISS_RE = re.compile(r"PF s8 gate miss (.*)")
+SKIP_RE = re.compile(r"PF s8 full skipped: (.*)")
 
 
 def parse_log(text):
     runs = {}
-    out = {"attempts": runs, "gate": None, "end": None, "hdr": None, "cdtrip": None}
+    out = {"attempts": runs, "gate": None, "end": None, "hdr": None, "cdtrip": None,
+           "full": None, "done": None, "miss": [], "skip": None}
     for line in text.splitlines():
+        m = FULL_RE.search(line)
+        if m:
+            g = m.groups()
+            out["full"] = {"r": int(g[0]), "clk": int(g[1]), "bytes": int(g[2]), "pad": int(g[3]),
+                           "stop": int(g[4]), "tripped": g[5] == "true", "ms": int(g[6]),
+                           "hold": [int(v) for v in g[7].split(",") if v.strip()],
+                           "post": [int(v) for v in g[8].split(",") if v.strip()]}
+            continue
+        m = DONE_RE.search(line)
+        if m:
+            out["done"] = {"clk": int(m.group(1))}
+            continue
+        m = MISS_RE.search(line)
+        if m:
+            out["miss"].append(m.group(1))
+            continue
+        m = SKIP_RE.search(line)
+        if m:
+            out["skip"] = m.group(1)
+            continue
         m = CDTRIP_RE.search(line)
         if m:
             out["cdtrip"] = {"clk": int(m.group(1)), "a": int(m.group(2)), "bit": m.group(3) == "true"}
@@ -1314,6 +1526,8 @@ def parse_log(text):
         if m:
             out["gate"] = {"ctl": m.group(1) == "true", "pick": int(m.group(2)), "full": int(m.group(3)),
                            "left_ms": int(m.group(4))}
+            if m.group(5) is not None:
+                out["gate"]["fail"] = int(m.group(5))
             continue
         m = END_RE.search(line)
         if m:
@@ -1321,6 +1535,8 @@ def parse_log(text):
                           "ncfg_low": m.group(4) == "true"}
             if m.group(5) is not None:
                 out["end"]["cdtrip"] = m.group(5) == "true"
+            if m.group(6) is not None:
+                out["end"]["full"] = int(m.group(6))
             continue
         m = HDR_RE.search(line)
         if m:
@@ -1393,19 +1609,28 @@ def main(argv=None):
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
                          "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
-                         "7: the frame / CRC model on the sweep-7 table (genuine stream to frame 1268)")
+                         "7: the frame / CRC model on the sweep-7 table (genuine stream to frame 1268); "
+                         "8: the same on the sweep-8 table (EP2C5 stage-0 stream, gated full load)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
     ap.add_argument("--log", help="decoded RTT log (defmt-print / probe-rs output)")
     ap.add_argument("--e0", type=int, help="control drop clock (default: #0 of the log, else 580)")
+    ap.add_argument("--stg", default=STG, help="stage0.rbf for the EP2C5 (sweep 8; NETGD_STAGE0_EP2C5_RBF)")
+    ap.add_argument("--d6", action="store_true", help="sweep 8 with the header patch DE -> D6 (ps-sweep8-d6)")
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
+    if args.sweep == 8:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log(f.read())
+        return main_dec8(parse_table8(args.table or TABLE8), load(args.real), load_stg(args.stg), log, args.d6)
     if args.sweep == 7:
         log = None
         if args.log:

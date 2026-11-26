@@ -482,9 +482,41 @@ fn pinfind_main() -> ! {
     )
 }
 
+/// `ps-sweep8`: stage0.rbf for the EP2C5F256C8, whole (build.rs
+/// `stg8_stream`; never in the repository), the sweep's third source and the
+/// gated full load's. Same flash section.
+#[cfg(feature = "ps-sweep8")]
+#[link_section = ".flash1"]
+static BITSTREAM_STG8_LZMA: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_stg8.lzma")).len()] =
+    *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_stg8.lzma"));
+
+/// `ps-sweep8`: as below, with the EP2C5 stage-0 stream as a third source.
+#[cfg(feature = "ps-sweep8")]
+fn pinfind_main() -> ! {
+    pinfind::main_sweep3(
+        BITSTREAM_PRESENT,
+        BITSTREAM_RAW_LEN,
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_LZMA, BITSTREAM_RAW_LEN, scratch))
+        },
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_COMP_LZMA, pinfind::COMP_RAW_LEN, scratch))
+        },
+        || {
+            let scratch = lzma::Scratch::from_buf(ide::loader_scratch())
+                .expect("CD_READ_BUF too small for the LZMA scratch");
+            cyclone::LzSource(lzma::Decoder::new(&BITSTREAM_STG8_LZMA, pinfind::STG8_LEN, scratch))
+        },
+    )
+}
+
 /// `ps-sweep3`: as above, with both streams. Each source re-borrows the one
 /// LZMA scratch buffer; the sweep drops one before it makes the next.
-#[cfg(all(feature = "ps-sweep3", not(feature = "ps-sweep7")))]
+#[cfg(all(feature = "ps-sweep3", not(feature = "ps-sweep7"), not(feature = "ps-sweep8")))]
 fn pinfind_main() -> ! {
     pinfind::main_sweep3(
         BITSTREAM_PRESENT,

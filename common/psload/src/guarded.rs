@@ -230,7 +230,7 @@ where
     Ok(())
 }
 
-enum Wait {
+pub(crate) enum Wait {
     Seen,
     Timeout,
     Tripped,
@@ -238,7 +238,7 @@ enum Wait {
 
 /// Samples nSTATUS first and the deadline after, so a trip that makes
 /// `nstatus_high()` read low is never taken for a real low.
-fn wait_nstatus<P: GuardedPsPins, C: PsClock>(pins: &mut P, clk: &mut C, want_high: bool, timeout_us: u32) -> Wait {
+pub(crate) fn wait_nstatus<P: GuardedPsPins, C: PsClock>(pins: &mut P, clk: &mut C, want_high: bool, timeout_us: u32) -> Wait {
     for _ in 0..=timeout_us / POLL_STEP_US {
         let high = pins.nstatus_high();
         if pins.tripped() {

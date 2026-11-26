@@ -664,5 +664,115 @@ class Sweep7Real(unittest.TestCase):
             self.assertEqual([p[c] for c in psmodel.PRED7_COLS], psmodel.SPEC7[a["id"]], f"#{a['id']}")
 
 
+class Sweep8Table(unittest.TestCase):
+    def test_parses_every_attempt(self):
+        t = psmodel.parse_table8()
+        self.assertEqual([a["id"] for a in t], list(range(7)))
+        self.assertTrue(all((a["ncfg"], a["post"]) == (1000, 50) for a in t))
+        self.assertEqual([a["src"] for a in t], ["Real", "Stg", "Stg", "Stg", "Stg", "Stg", "Real"])
+        self.assertEqual([a["cut"] for a in t], [1024, 2304, 2304, 48230, 48230, 48230, 1024])
+        self.assertEqual([a["flips"] for a in t], [[], [], [(0x603, 1)], [], [(0x5E5E, 1)], [(0xBBD5, 1)], []])
+        self.assertEqual([a["expect"] for a in t], [582, "none", 12707, "none", 193535, 385067, 582])
+
+    def test_never_the_final_frames(self):
+        t = psmodel.parse_table8()
+        self.assertEqual(max(a["cut"] for a in t), psmodel.STG_FRAME1268_END)
+        self.assertLess(psmodel.STG_FRAME1268_END, psmodel.STG_FRAME1269_END)
+        self.assertLess(psmodel.STG_FRAME1269_END, psmodel.STG_FF_TAIL)
+        for a in t:
+            self.assertTrue(all(x and x & (x - 1) == 0 and at < a["cut"] and at not in psmodel.HDR_OPT_AT
+                                for at, x in a["flips"]), a["id"])
+
+    def test_build_and_d6(self):
+        r, _ = synth()
+        y = bytearray(((i * 29) ^ 0x3C) & 0xFF for i in range(psmodel.STG_FILE_LEN))
+        for at in psmodel.HDR_OPT_AT:
+            y[at] = psmodel.HDR_OPT_FILE
+        y = bytes(y)
+        for a in psmodel.parse_table8():
+            for d6 in (False, True):
+                d = psmodel.build8(a, r, y, d6)
+                self.assertEqual(len(d), a["cut"])
+                if a["src"] == "Real":
+                    self.assertEqual(d, r)
+                    continue
+                diff = [i for i in range(len(d)) if d[i] != y[i]]
+                want = sorted([at for at, _ in a["flips"]] + (list(psmodel.HDR_OPT_AT) if d6 else []))
+                self.assertEqual(diff, want, (a["id"], d6))
+        with self.assertRaises(ValueError):
+            psmodel.d6_patch(bytes(0x30))
+
+    def test_gate_on_a_log(self):
+        t = psmodel.parse_table8()
+        lines = []
+        for a in t:
+            if a["expect"] == "none":
+                lines.append(f"PF s8 a={a['id']} r=1 clk={a['cut'] * 8} us=1 w=1 pw=4294967295 pb2=true pb1=false pa23=true f=24")
+            else:
+                lines.append(f"PF s8 a={a['id']} r=0 clk={a['expect']} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24")
+        lines += [
+            "PF s8 gate ctl=true pick=7 full=1 left_ms=24000 fail=0 need_ms=4758",
+            "WARN  PF s8 CONF_DONE high at clk 386737 (bytes 48342, pad 1, lines 3): DCLK stopped",
+            "INFO  PF s8 full r=1 clk=386737 bytes=48342 pad=1 stop=3 tripped=false ms=2300 hold=[3, 3, 3, 3, 3] post=[0, 0, 0, 0]",
+            "PF s8 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=1",
+        ]
+        log = psmodel.parse_log("\n".join(lines))
+        self.assertEqual(psmodel.gate8(t, log["attempts"]), 0)
+        self.assertEqual(log["gate"]["fail"], 0)
+        self.assertEqual(log["done"], {"clk": 386737})
+        self.assertEqual(log["full"]["hold"], [3] * 5)
+        self.assertEqual(log["full"]["post"], [0] * 4)
+        self.assertEqual(log["end"]["full"], 1)
+        # One clock off on #4 closes the gate on bit 4; a missing #1 on bit 1.
+        log["attempts"][4]["clk"] += 1
+        del log["attempts"][1]
+        self.assertEqual(psmodel.gate8(t, log["attempts"]), (1 << 4) | (1 << 1))
+
+
+@unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "the stage-0 streams are not here")
+class Sweep8Real(unittest.TestCase):
+    def setUp(self):
+        self.real = psmodel.load(psmodel.REAL)
+        self.stg = psmodel.load_stg()
+
+    def test_file_and_cut_points(self):
+        self.assertEqual(psmodel.sha256(self.stg), psmodel.STG_FILE_SHA256)
+        self.assertEqual([self.stg[at] for at in psmodel.HDR_OPT_AT], [0xDE] * 3)
+        cp = psmodel.cut_points(self.stg)
+        self.assertEqual((cp[1268], cp[1269], cp[1270], cp["ff"]),
+                         (psmodel.STG_FRAME1268_END, psmodel.STG_FRAME1269_END, psmodel.STG_FF_TAIL,
+                          psmodel.STG_FF_TAIL))
+        for d in (self.stg, psmodel.d6_patch(self.stg)):
+            t = psmodel.crc_trace(psmodel.to_bits(d))
+            self.assertIsNone(t["fail"])
+            self.assertEqual(len(psmodel.blocks(t["out"])), 1278)
+        t = psmodel.crc_trace(psmodel.to_bits(self.stg[:psmodel.STG_FRAME1268_END]))
+        self.assertIsNone(t["fail"])
+        self.assertEqual(len(t["out"]), psmodel.FRAME0 + psmodel.FRAME_BITS * 1269)
+
+    def test_flips_are_literals_where_the_plan_says(self):
+        want = {2: (33_500, "frame 9"), 4: (630_836, "frame 621"), 5: (1_259_376, "frame 1265")}
+        for a in psmodel.parse_table8():
+            for at, x in a["flips"]:
+                _, o, blk = psmodel.flip_info(self.stg, at, x)
+                self.assertEqual((o, blk), want[a["id"]], a["id"])
+
+    def test_table_is_what_the_model_computes(self):
+        for d6 in (False, True):
+            for a in psmodel.parse_table8():
+                p = psmodel.predict7(psmodel.to_bits(psmodel.build8(a, self.real, self.stg, d6)))
+                self.assertEqual(p[psmodel.MODEL8[a["src"]]], a["expect"], f"#{a['id']} d6={d6}")
+
+    def test_refuses_another_file(self):
+        # The older, dangerous file of the same name (any renamed copy of it).
+        import glob
+        bad = os.path.join(os.path.dirname(os.path.dirname(psmodel.STG)), "..", "stage0-ep2c5-rbf")
+        for path in glob.glob(os.path.join(bad, "stage0.rbf*")):
+            with self.assertRaises(ValueError):
+                psmodel.load_stg(path)
+        with self.assertRaises(ValueError):
+            psmodel.load_stg(psmodel.REAL)
+
+
 if __name__ == "__main__":
     unittest.main()

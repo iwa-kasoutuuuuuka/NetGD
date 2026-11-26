@@ -39,6 +39,14 @@
 //! CONF_DONE guard: PB1 is read with PB2 after every DCLK (and at every byte
 //! check); high stops the clock, sinks nCONFIG and ends the run
 //! (`confdone_trip`, line `PF s7 CONFDONE_TRIP at clk N ...`).
+//! `ps-sweep8` with `psload::sweep8` (7 cut attempts: two AG16K controls and
+//! the do-nothing EP2C5F256C8 stage-0 stream, stage0.rbf, cut at 2304 bytes
+//! and at the end of frame 1268, from a third LZMA source that holds the
+//! whole file), lines `PF s8 ...`, the same CONF_DONE guard in the cut
+//! attempts, and then, only if every attempt did what psmodel predicts,
+//! one full load of stage0.rbf (`sweep3::full8`, `psload::sweep8::full_load`:
+//! PB1 / PB2 on every DCLK; CONF_DONE high stops the clock, 1 s hold with
+//! nCONFIG released, then nCONFIG low; lines `PF s8 gate`, `PF s8 full`).
 //!
 //! Nothing here is used by the normal firmware; the feature is off by default.
 //! Not run on hardware.
@@ -195,7 +203,7 @@ impl PsPins for RegPins {
     fn nstatus_high(&mut self) -> bool {
         !TRIPPED.load(Ordering::Relaxed) && pio(1).pdsr.read().bits() & NSTATUS_BIT != 0
     }
-    #[cfg(not(feature = "ps-sweep7"))]
+    #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     #[inline(always)]
     fn conf_done_high(&mut self) -> bool {
         pio(1).pdsr.read().bits() & CONF_DONE_BIT != 0
@@ -204,7 +212,9 @@ impl PsPins for RegPins {
     /// sweep is under way ([`CD_GUARD`]), a high read here (the handshake's
     /// check, every byte check, the end of the data) trips it at once
     /// ([`confdone_trip`]), before the loader can clock anything more.
-    #[cfg(feature = "ps-sweep7")]
+    /// (`ps-sweep8` likewise; its full load reads PB1 through
+    /// `LinePins::lines` instead, unguarded.)
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     #[inline(always)]
     fn conf_done_high(&mut self) -> bool {
         let high = pio(1).pdsr.read().bits() & CONF_DONE_BIT != 0;
@@ -239,7 +249,7 @@ impl PsPins for RegPins {
     /// (an ISR read clears every PIOB change flag, and the change detector
     /// would also flag the rise). A trip is not checked here: it sinks
     /// nCONFIG, nSTATUS follows, and the next byte check reads the trip.
-    #[cfg(all(feature = "ps-sweep3", not(feature = "ps-sweep7")))]
+    #[cfg(all(feature = "ps-sweep3", not(any(feature = "ps-sweep7", feature = "ps-sweep8"))))]
     #[inline(always)]
     fn bit_nstatus_ok(&mut self) -> bool {
         pio(1).pdsr.read().bits() & NSTATUS_BIT != 0
@@ -250,8 +260,8 @@ impl PsPins for RegPins {
     /// high trips the guard ([`confdone_trip`]: DCLK / DATA0 released, nCONFIG
     /// sunk) before this returns, and the `false` stops the byte loop, so no
     /// DCLK edge follows the sample that saw it. nSTATUS low alone is the
-    /// usual stop.
-    #[cfg(feature = "ps-sweep7")]
+    /// usual stop. (`ps-sweep8`: the same, in its cut attempts.)
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     #[inline(always)]
     fn bit_nstatus_ok(&mut self) -> bool {
         let b = pio(1).pdsr.read().bits();
@@ -353,6 +363,20 @@ impl GuardedPsPins for RegPins {
         if let GuardedError::Load(psload::PsError::NstatusDropped { .. }) = e {
             diag::after_release();
         }
+    }
+}
+
+/// `ps-sweep8`: the full load's per-DCLK sample. PB2 and PB1 from one PDSR
+/// load, as they are: no deadline masking (the load checks `tripped`) and
+/// no CONF_DONE guard (CONF_DONE high is what the full load waits for; it
+/// stops the clock itself).
+#[cfg(feature = "ps-sweep8")]
+impl psload::sweep8::LinePins for RegPins {
+    #[inline(always)]
+    fn lines(&mut self) -> u8 {
+        let b = pio(1).pdsr.read().bits();
+        (b & NSTATUS_BIT != 0) as u8 * psload::sweep8::L_NSTATUS
+            | (b & CONF_DONE_BIT != 0) as u8 * psload::sweep8::L_CONF_DONE
     }
 }
 
@@ -507,8 +531,8 @@ mod diag {
     #[cfg(feature = "ps-sweep3")]
     pub fn bit_drop(clocks: u32) {
         BIT_CLK.store(clocks, Relaxed);
-        // `ps-sweep7`: a per-DCLK CONF_DONE trip learns its clock here.
-        #[cfg(feature = "ps-sweep7")]
+        // `ps-sweep7` / `ps-sweep8`: a per-DCLK CONF_DONE trip learns its clock here.
+        #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
         if super::CD_TRIPPED.load(Relaxed) && super::CD_CLK.load(Relaxed) == NONE {
             super::CD_CLK.store(clocks, Relaxed);
         }
@@ -516,7 +540,7 @@ mod diag {
 
     /// `ps-sweep7`: byte checks made in this stream (each byte is checked
     /// before it is sent), for a byte-level CONF_DONE trip's clock.
-    #[cfg(feature = "ps-sweep7")]
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     #[inline(always)]
     pub fn bytes_checked() -> u32 {
         CHECKS.load(Relaxed)
@@ -853,12 +877,20 @@ mod diag {
         // the sweep, so at most one attempt has it): its own result code and
         // flag bit 6, and a line of its own before the attempt line. `clk`
         // is then the guard's clock.
-        #[cfg(feature = "ps-sweep7")]
+        #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
         let (code, clk, flags) = if super::CD_TRIPPED.load(Relaxed) {
             let c = super::CD_CLK.load(Relaxed);
             let by_bit = super::CD_BY_BIT.load(Relaxed);
+            #[cfg(feature = "ps-sweep7")]
             defmt::error!(
                 "PF s7 CONFDONE_TRIP at clk {=u32} a={=u8} bit={=bool} (DCLK stopped, nCONFIG low, run ends)",
+                c,
+                id as u8,
+                by_bit
+            );
+            #[cfg(feature = "ps-sweep8")]
+            defmt::error!(
+                "PF s8 CONFDONE_TRIP at clk {=u32} a={=u8} bit={=bool} (DCLK stopped, nCONFIG low, run ends)",
                 c,
                 id as u8,
                 by_bit
@@ -867,7 +899,7 @@ mod diag {
         } else {
             (code, clk, flags)
         };
-        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
+        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
         info!(
             "PF s3 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
             id as u8,
@@ -926,6 +958,20 @@ mod diag {
         #[cfg(feature = "ps-sweep7")]
         info!(
             "PF s7 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
+            id as u8,
+            code,
+            clk,
+            us(t),
+            w,
+            pw,
+            end_high,
+            end_valid && endb & CONF_DONE_BIT != 0,
+            PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
+            flags
+        );
+        #[cfg(feature = "ps-sweep8")]
+        info!(
+            "PF s8 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
             id as u8,
             code,
             clk,
@@ -1350,13 +1396,23 @@ mod s7params {
 /// The prefix's length (main.rs builds its decoder).
 #[cfg(feature = "ps-sweep7")]
 pub const CYC7_LEN: usize = s7params::CYC7_LEN;
+/// `ps-sweep8`: stage0.rbf's constants (`pinfind_sweep8.rs`; the stream
+/// itself is LZMA in flash, main.rs).
+#[cfg(feature = "ps-sweep8")]
+mod s8params {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_sweep8.rs"));
+}
+/// The stage-0 stream's length (main.rs builds its decoder).
+#[cfg(feature = "ps-sweep8")]
+pub const STG8_LEN: usize = s8params::STG8_LEN;
 #[cfg(any(
     all(feature = "ps-sweep4", feature = "ps-sweep5"),
     all(feature = "ps-sweep4", feature = "ps-sweep6"),
     all(feature = "ps-sweep5", feature = "ps-sweep6"),
-    all(feature = "ps-sweep7", any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6"))
+    all(feature = "ps-sweep7", any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6")),
+    all(feature = "ps-sweep8", any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7"))
 ))]
-compile_error!("ps-sweep4, ps-sweep5, ps-sweep6 and ps-sweep7 are separate builds: pick one");
+compile_error!("ps-sweep4, ps-sweep5, ps-sweep6, ps-sweep7 and ps-sweep8 are separate builds: pick one");
 
 /// `ps-sweep3`: one power-up, the 23 cut attempts of `psload::sweep3::ATTEMPTS`
 /// and the gated full load (attempt 23), on the same five lines as before.
@@ -1386,7 +1442,7 @@ mod sweep3 {
     use defmt::info;
     use embassy_time::Instant;
     use psload::guarded::{self, AttemptPlan};
-    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
+    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     use psload::sweep3 as t;
     /// `ps-sweep4`: the same run over the sweep-4 table.
     #[cfg(feature = "ps-sweep4")]
@@ -1401,6 +1457,11 @@ mod sweep3 {
     /// Cyclone II prefix as a third source, the CONF_DONE guard).
     #[cfg(feature = "ps-sweep7")]
     use psload::sweep7 as t;
+    /// `ps-sweep8`: the sweep-8 table (the EP2C5 stage-0 stream as a third
+    /// source, the CONF_DONE guard in the cut attempts) and its gated full
+    /// load (`full8`).
+    #[cfg(feature = "ps-sweep8")]
+    use psload::sweep8 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -1418,15 +1479,20 @@ mod sweep3 {
 
     /// Cut attempts: no padding (a stream the FPGA keeps ends right after
     /// its data as `ConfDoneTimeout { padding: 0 }`).
-    #[cfg(not(feature = "ps-sweep7"))]
+    #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     const PROFILE: PsProfile = PsProfile { pad_cap_clocks: 0, ..cyclone::PROFILE };
     /// `ps-sweep7`: and no trailing clocks at all, so a CONF_DONE seen high
     /// at a byte check or after the data is never followed by the
-    /// initialisation clocks the loader gives a finished load.
-    #[cfg(feature = "ps-sweep7")]
+    /// initialisation clocks the loader gives a finished load. (`ps-sweep8`:
+    /// the same for its cut attempts; its full load takes only this
+    /// profile's waits and bit time: `psload::sweep8::full_load` has its own
+    /// padding (<= 64 DATA = 1 clocks, watched) and no retry.)
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     const PROFILE: PsProfile = PsProfile { pad_cap_clocks: 0, extra_clocks: 0, ..cyclone::PROFILE };
-    #[cfg(feature = "ps-sweep7")]
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     const _: () = assert!(PROFILE.extra_clocks == 0 && PROFILE.pad_cap_clocks == 0);
+    #[cfg(feature = "ps-sweep8")]
+    const _: () = assert!(matches!(PROFILE.bit_order, BitOrder::LsbFirst), "stage0.rbf goes out bit 0 first");
     /// The bit time the full load's time check assumes. Runs 2-5: ~2.2-2.3
     /// us a bit in the bit loop, 2.8-3.1 us a bit over whole bytes (LZMA and
     /// the byte checks); a margin on top. The real stream: 15.5 s + margin
@@ -1467,30 +1533,54 @@ mod sweep3 {
         }
     };
 
+    /// `ps-sweep8`: the embedded stream is the table's file, whole; every
+    /// cut attempt stops at or before the end of frame 1268; the gate of a
+    /// sweep that did exactly what the model says is open, and closed for
+    /// any one attempt off.
+    #[cfg(feature = "ps-sweep8")]
+    const _: () = {
+        use super::s8params as p;
+        assert!(t::N == t::N_CUT + 1 && t::FULL == t::N_CUT);
+        assert!(p::STG8_LEN == t::STG_LEN && p::STG8_LEN == t::STG_FILE_LEN, "the whole file of the table");
+        assert!(p::STG8_CKSUM == t::STG_FILE_CKSUM, "the file of the table");
+        assert!(p::STG8_FRAME1268_END == t::FRAME1268_END && p::STG8_FRAME1269_END == t::FRAME1269_END);
+        assert!(p::STG8_FF_TAIL == t::FF_TAIL);
+        assert!(t::MAX_CUT <= p::STG8_FRAME1268_END && t::MAX_CUT < p::STG8_FF_TAIL);
+        let mut i = 0;
+        while i < t::ATTEMPTS.len() {
+            assert!(t::ATTEMPTS[i].cut as usize <= p::STG8_FRAME1268_END);
+            i += 1;
+        }
+    };
+    /// `ps-sweep8-d6`: the header patch (bytes 0x11, 0x1a, 0x23 DE -> D6)
+    /// on every stage-0 byte sent; off by default.
+    #[cfg(feature = "ps-sweep8")]
+    const D6: bool = cfg!(feature = "ps-sweep8-d6");
+
     static REAL_HEAD: [u8; CUT] = s3params::REAL_HEAD;
     static COMP_HEAD: [u8; CUT] = s3params::COMP_HEAD;
     /// The window cut attempts are built in: [`CUT`] bytes, `ps-sweep6`
     /// its longest attempt. (`ps-sweep7` has none: every attempt streams
     /// from its LZMA source.)
-    #[cfg(not(any(feature = "ps-sweep6", feature = "ps-sweep7")))]
+    #[cfg(not(any(feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     const BUF_LEN: usize = CUT;
     #[cfg(feature = "ps-sweep6")]
     const BUF_LEN: usize = t::MAX_CUT;
     /// The bytes of the current cut attempt (.bss, 1 KB; `ps-sweep6` 2.25 KB).
-    #[cfg(not(feature = "ps-sweep7"))]
+    #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     static mut BUF: [u8; BUF_LEN] = [0; BUF_LEN];
 
     /// Bytes cut attempt `a` sends: [`CUT`], `ps-sweep6` / `ps-sweep7` its
     /// own length.
-    #[cfg(not(any(feature = "ps-sweep6", feature = "ps-sweep7")))]
+    #[cfg(not(any(feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     fn cut_len(_a: &t::Attempt) -> usize {
         CUT
     }
-    #[cfg(any(feature = "ps-sweep6", feature = "ps-sweep7"))]
+    #[cfg(any(feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8"))]
     fn cut_len(a: &t::Attempt) -> usize {
         a.cut as usize
     }
-    #[cfg(not(feature = "ps-sweep7"))]
+    #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     const _: () = assert!(BUF_LEN >= CUT);
 
     /// What attempt 23 sends, once the gate has chosen.
@@ -1514,8 +1604,11 @@ mod sweep3 {
         len: u32,
         i: u32,
         last: u8,
-        #[cfg(feature = "ps-sweep7")]
+        #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
         flips: &'static [psload::sweep7::Flip],
+        /// `ps-sweep8`: a stage-0 stream source: [`D6`] applies.
+        #[cfg(feature = "ps-sweep8")]
+        stg: bool,
     }
 
     impl<S: PsSource> Iterator for Src3<S> {
@@ -1526,10 +1619,12 @@ mod sweep3 {
                 return None;
             }
             let real = self.inner.next()?;
-            #[cfg(not(feature = "ps-sweep7"))]
+            #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
             let b = if self.cut { unsafe { (*core::ptr::addr_of!(BUF))[self.i as usize] } } else { real };
             #[cfg(feature = "ps-sweep7")]
             let b = psload::sweep7::flip(self.flips, self.i, real);
+            #[cfg(feature = "ps-sweep8")]
+            let b = psload::sweep8::stg_byte(self.flips, self.i, real, D6 && self.stg);
             if self.i > 0 {
                 // LSB first: bit 7 is the last on DATA0 (`expect_prev_last_bit`).
                 diag::expect_prev_last_bit(self.last >> 7 & 1 != 0);
@@ -1561,23 +1656,118 @@ mod sweep3 {
         None
     }
 
+    /// `ps-sweep8`: the gate of the full load, asked once after #6's report
+    /// (the sweep then skips attempt FULL: `None`). `psload::sweep8::gate`
+    /// (every cut attempt exactly as predicted) and the time left before the
+    /// deadline hook against the full load's budget. Logs the verdict and
+    /// one line per attempt that missed.
+    #[cfg(feature = "ps-sweep8")]
+    fn gate8(recs: &[Rec; t::ATTEMPTS.len()], go: &Cell<Option<bool>>) -> Option<AttemptPlan> {
+        let fail = t::gate(recs);
+        let left_ms = DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed));
+        let need_ms = (t::BUDGET_FULL_MS + FULL_MARGIN_MS) as u32;
+        let ok = fail == 0 && left_ms >= need_ms;
+        info!(
+            "PF s8 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32} fail={=u8} need_ms={=u32}",
+            t::controls_agree(recs),
+            if fail == 0 { t::FULL as u8 } else { 255 },
+            if ok {
+                1u8
+            } else if fail != 0 {
+                0
+            } else {
+                3
+            },
+            left_ms,
+            fail,
+            need_ms
+        );
+        for (i, a) in t::ATTEMPTS.iter().enumerate() {
+            if fail & 1 << i != 0 {
+                let r = &recs[i];
+                info!(
+                    "PF s8 gate miss a={=u8} want_drop={=bool} want={=u32} ran={=bool} r={=u8} clk={=u32} pb2={=bool}",
+                    i as u8,
+                    a.expect.is_some(),
+                    a.expect.unwrap_or(a.cut * 8),
+                    r.ran,
+                    r.code,
+                    r.clk,
+                    r.end_nstatus_high
+                );
+            }
+        }
+        go.set(Some(ok));
+        None
+    }
+
+    /// `ps-sweep8`: the one full load of stage0.rbf (the whole embedded
+    /// stream, `D6` patched if the feature is on), never retried:
+    /// `psload::sweep8::full_load` with this sweep's profile (waits, bit
+    /// time), PB1 / PB2 read together after every DCLK (`LinePins`).
+    /// CONF_DONE high: the clock stops at that edge, DCLK / DATA0 go back to
+    /// inputs, the clock is logged, nCONFIG stays released 1 s (5 samples),
+    /// then is sunk; else (data and <= 64 DATA = 1 clocks out, or nSTATUS
+    /// low) nCONFIG is sunk at once. 4 samples after nCONFIG low. Returns
+    /// the result code (`FR_*`).
+    #[cfg(feature = "ps-sweep8")]
+    fn full8<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
+        let t0 = Instant::now();
+        let r = psload::sweep8::full_load(
+            &PROFILE,
+            &mut RegPins,
+            clk,
+            t::STG_LEN,
+            || Src3 { inner: make_stg(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: true },
+            |r| {
+                defmt::warn!(
+                    "PF s8 CONF_DONE high at clk {=u32} (bytes {=u32}, pad {=u32}, lines {=u8}): DCLK stopped, lines released; nCONFIG released 1 s, then low",
+                    r.clk,
+                    r.bytes,
+                    r.pad,
+                    r.stop
+                );
+            },
+        );
+        info!(
+            "PF s8 full r={=u8} clk={=u32} bytes={=u32} pad={=u32} stop={=u8} tripped={=bool} ms={=u32} hold={=[u8]} post={=[u8]}",
+            r.code,
+            r.clk,
+            r.bytes,
+            r.pad,
+            r.stop,
+            r.tripped,
+            (Instant::now() - t0).as_millis() as u32,
+            &r.hold[..],
+            &r.post[..]
+        );
+        if let Some(g) = r.guard {
+            defmt::warn!("PF s8 full guard {}", g);
+        }
+        r.code
+    }
+
     /// The sweep, then nCONFIG low for good. Never returns.
     pub fn run<S: PsSource>(
         raw_len: usize,
         mut make_real: impl FnMut() -> S,
         mut make_comp: impl FnMut() -> S,
-        #[cfg(feature = "ps-sweep7")] mut make_cyc: impl FnMut() -> S,
+        #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))] mut make_cyc: impl FnMut() -> S,
     ) -> ! {
         let t0 = Instant::now();
         cortex_m::asm::delay(bootcore::part::MCK_HZ / 500); // 2 ms: inputs settle
         // `ps-sweep7`: the CONF_DONE guard is live from here on (before the
         // first handshake, so every read of PB1 in the sweep is guarded).
-        #[cfg(feature = "ps-sweep7")]
+        #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
         super::CD_GUARD.store(true, Ordering::Relaxed);
         let mut clk = cyclone::McuClock;
         let recs: RefCell<[Rec; t::ATTEMPTS.len()]> = RefCell::new([Rec::default(); t::ATTEMPTS.len()]);
         let full = Cell::new(Full::None);
-        #[cfg(not(feature = "ps-sweep7"))]
+        // `ps-sweep8`: no attempt streams the compressed stream or the whole
+        // AG16K stream (the full load is stage0.rbf, `full8`).
+        #[cfg(feature = "ps-sweep8")]
+        let _ = (raw_len, &mut make_comp, &full);
+        #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
         let make_src = |i: u32| {
             if i < t::N_CUT {
                 let len = cut_len(&t::ATTEMPTS[i as usize]).min(BUF_LEN) as u32;
@@ -1613,135 +1803,176 @@ mod sweep3 {
                 Src3 { inner: make_real(), cut: false, len: 0, i: 0, last: 0, flips: &[] }
             }
         };
+        // `ps-sweep8`: as sweep 7, the stage-0 stream for the genuine
+        // attempts (`D6` patched if the feature is on). The sweep never
+        // asks for attempt `FULL` (its plan skips it): the full load is
+        // `full8`, after the sweep.
+        #[cfg(feature = "ps-sweep8")]
+        let make_src = |i: u32| {
+            let a = &t::ATTEMPTS[(i as usize).min(t::ATTEMPTS.len() - 1)];
+            match a.src {
+                t::Src8::Stg if i < t::N_CUT => {
+                    let len = cut_len(a).min(t::MAX_CUT) as u32;
+                    Src3 { inner: make_cyc(), cut: true, len, i: 0, last: 0, flips: a.flips, stg: true }
+                }
+                _ => {
+                    let len = cut_len(a).min(CUT) as u32;
+                    Src3 { inner: make_real(), cut: true, len, i: 0, last: 0, flips: &[], stg: false }
+                }
+            }
+        };
+        // `ps-sweep8`: the gate's verdict (set when the sweep asks for
+        // attempt FULL, i.e. after #6's report with no stop): the full load
+        // runs only if `Some(true)`.
+        #[cfg(feature = "ps-sweep8")]
+        let go8: Cell<Option<bool>> = Cell::new(None);
+        #[cfg(not(feature = "ps-sweep8"))]
+        let plan = |i: u32| {
+            if i < t::N_CUT {
+                let a = &t::ATTEMPTS[i as usize];
+                // Before the handshake: building takes ~0.1 ms.
+                #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
+                t::build(a, &REAL_HEAD, &COMP_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
+                #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6"))]
+                t::build(a, &REAL_HEAD, &COMP_HEAD, &CYC_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
+                return Some(AttemptPlan {
+                    raw_len: cut_len(a),
+                    ncfg_low_us: a.ncfg_low_us,
+                    post_nstatus_us: a.post_nstatus_us,
+                    pad_cap_clocks: 0,
+                });
+            }
+            let recs = recs.borrow();
+            let pick = t::pick(&recs);
+            let (kind, plan) = match pick {
+                Pick::Real { from } => {
+                    let a = &t::ATTEMPTS[from as usize];
+                    (Full::Real, AttemptPlan {
+                        raw_len,
+                        ncfg_low_us: a.ncfg_low_us,
+                        post_nstatus_us: a.post_nstatus_us,
+                        pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
+                    })
+                }
+                Pick::Comp => (Full::Comp, AttemptPlan {
+                    raw_len: s3params::COMP_RAW_LEN,
+                    ncfg_low_us: t::NCFG_US,
+                    post_nstatus_us: t::POST_US,
+                    pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
+                }),
+                Pick::None => (Full::None, AttemptPlan::from_profile(&PROFILE, 0)),
+            };
+            // Time left before the deadline hook, against the estimate.
+            let left_ms =
+                DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed)) as u64;
+            let need_ms = plan.raw_len as u64 * 8 * FULL_NS_PER_BIT / 1_000_000
+                + (plan.ncfg_low_us + plan.post_nstatus_us) as u64 / 1_000
+                + FULL_MARGIN_MS;
+            #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
+            let kind = if kind != Full::None && left_ms < need_ms { None } else { Some(kind) };
+            // `ps-sweep4` / `ps-sweep5`: never a full load (pick is
+            // always None; this makes it so even if the table's gate
+            // changed).
+            #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8"))]
+            let kind = {
+                let _ = (kind, need_ms);
+                Some(Full::None)
+            };
+            #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
+            info!(
+                "PF s3 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                t::controls_agree(&recs),
+                pick.id(),
+                match kind {
+                    Some(Full::None) => 0u8,
+                    Some(Full::Real) => 1,
+                    Some(Full::Comp) => 2,
+                    None => 3,
+                },
+                left_ms as u32
+            );
+            #[cfg(feature = "ps-sweep4")]
+            info!(
+                "PF s4 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                t::controls_agree(&recs),
+                pick.id(),
+                match kind {
+                    Some(Full::None) => 0u8,
+                    Some(Full::Real) => 1,
+                    Some(Full::Comp) => 2,
+                    None => 3,
+                },
+                left_ms as u32
+            );
+            #[cfg(feature = "ps-sweep5")]
+            info!(
+                "PF s5 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                t::controls_agree(&recs),
+                pick.id(),
+                match kind {
+                    Some(Full::None) => 0u8,
+                    Some(Full::Real) => 1,
+                    Some(Full::Comp) => 2,
+                    None => 3,
+                },
+                left_ms as u32
+            );
+            #[cfg(feature = "ps-sweep6")]
+            info!(
+                "PF s6 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                t::controls_agree(&recs),
+                pick.id(),
+                match kind {
+                    Some(Full::None) => 0u8,
+                    Some(Full::Real) => 1,
+                    Some(Full::Comp) => 2,
+                    None => 3,
+                },
+                left_ms as u32
+            );
+            #[cfg(feature = "ps-sweep7")]
+            info!(
+                "PF s7 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
+                t::controls_agree(&recs),
+                pick.id(),
+                match kind {
+                    Some(Full::None) => 0u8,
+                    Some(Full::Real) => 1,
+                    Some(Full::Comp) => 2,
+                    None => 3,
+                },
+                left_ms as u32
+            );
+            match kind {
+                Some(k @ (Full::Real | Full::Comp)) => {
+                    full.set(k);
+                    Some(plan)
+                }
+                _ => None,
+            }
+        };
+        // `ps-sweep8`: the cut attempts' own waits, no build (every attempt
+        // streams its LZMA source); attempt FULL is the gate (`gate8`),
+        // which always skips it here: the full load is `full8`, below.
+        #[cfg(feature = "ps-sweep8")]
+        let plan = |i: u32| {
+            if i < t::N_CUT {
+                let a = &t::ATTEMPTS[i as usize];
+                return Some(AttemptPlan {
+                    raw_len: cut_len(a),
+                    ncfg_low_us: a.ncfg_low_us,
+                    post_nstatus_us: a.post_nstatus_us,
+                    pad_cap_clocks: 0,
+                });
+            }
+            gate8(&recs.borrow(), &go8)
+        };
         let end = guarded::guarded_sweep_planned(
             &PROFILE,
             &mut RegPins,
             &mut clk,
             t::N,
-            |i| {
-                if i < t::N_CUT {
-                    let a = &t::ATTEMPTS[i as usize];
-                    // Before the handshake: building takes ~0.1 ms.
-                    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
-                    t::build(a, &REAL_HEAD, &COMP_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
-                    #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6"))]
-                    t::build(a, &REAL_HEAD, &COMP_HEAD, &CYC_HEAD, unsafe { &mut *core::ptr::addr_of_mut!(BUF) });
-                    return Some(AttemptPlan {
-                        raw_len: cut_len(a),
-                        ncfg_low_us: a.ncfg_low_us,
-                        post_nstatus_us: a.post_nstatus_us,
-                        pad_cap_clocks: 0,
-                    });
-                }
-                let recs = recs.borrow();
-                let pick = t::pick(&recs);
-                let (kind, plan) = match pick {
-                    Pick::Real { from } => {
-                        let a = &t::ATTEMPTS[from as usize];
-                        (Full::Real, AttemptPlan {
-                            raw_len,
-                            ncfg_low_us: a.ncfg_low_us,
-                            post_nstatus_us: a.post_nstatus_us,
-                            pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
-                        })
-                    }
-                    Pick::Comp => (Full::Comp, AttemptPlan {
-                        raw_len: s3params::COMP_RAW_LEN,
-                        ncfg_low_us: t::NCFG_US,
-                        post_nstatus_us: t::POST_US,
-                        pad_cap_clocks: cyclone::PROFILE.pad_cap_clocks,
-                    }),
-                    Pick::None => (Full::None, AttemptPlan::from_profile(&PROFILE, 0)),
-                };
-                // Time left before the deadline hook, against the estimate.
-                let left_ms =
-                    DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed)) as u64;
-                let need_ms = plan.raw_len as u64 * 8 * FULL_NS_PER_BIT / 1_000_000
-                    + (plan.ncfg_low_us + plan.post_nstatus_us) as u64 / 1_000
-                    + FULL_MARGIN_MS;
-                #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
-                let kind = if kind != Full::None && left_ms < need_ms { None } else { Some(kind) };
-                // `ps-sweep4` / `ps-sweep5`: never a full load (pick is
-                // always None; this makes it so even if the table's gate
-                // changed).
-                #[cfg(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7"))]
-                let kind = {
-                    let _ = (kind, need_ms);
-                    Some(Full::None)
-                };
-                #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
-                info!(
-                    "PF s3 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
-                    t::controls_agree(&recs),
-                    pick.id(),
-                    match kind {
-                        Some(Full::None) => 0u8,
-                        Some(Full::Real) => 1,
-                        Some(Full::Comp) => 2,
-                        None => 3,
-                    },
-                    left_ms as u32
-                );
-                #[cfg(feature = "ps-sweep4")]
-                info!(
-                    "PF s4 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
-                    t::controls_agree(&recs),
-                    pick.id(),
-                    match kind {
-                        Some(Full::None) => 0u8,
-                        Some(Full::Real) => 1,
-                        Some(Full::Comp) => 2,
-                        None => 3,
-                    },
-                    left_ms as u32
-                );
-                #[cfg(feature = "ps-sweep5")]
-                info!(
-                    "PF s5 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
-                    t::controls_agree(&recs),
-                    pick.id(),
-                    match kind {
-                        Some(Full::None) => 0u8,
-                        Some(Full::Real) => 1,
-                        Some(Full::Comp) => 2,
-                        None => 3,
-                    },
-                    left_ms as u32
-                );
-                #[cfg(feature = "ps-sweep6")]
-                info!(
-                    "PF s6 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
-                    t::controls_agree(&recs),
-                    pick.id(),
-                    match kind {
-                        Some(Full::None) => 0u8,
-                        Some(Full::Real) => 1,
-                        Some(Full::Comp) => 2,
-                        None => 3,
-                    },
-                    left_ms as u32
-                );
-                #[cfg(feature = "ps-sweep7")]
-                info!(
-                    "PF s7 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32}",
-                    t::controls_agree(&recs),
-                    pick.id(),
-                    match kind {
-                        Some(Full::None) => 0u8,
-                        Some(Full::Real) => 1,
-                        Some(Full::Comp) => 2,
-                        None => 3,
-                    },
-                    left_ms as u32
-                );
-                match kind {
-                    Some(k @ (Full::Real | Full::Comp)) => {
-                        full.set(k);
-                        Some(plan)
-                    }
-                    _ => None,
-                }
-            },
+            plan,
             make_src,
             |i, r| {
                 let rec = diag::log3(i, r);
@@ -1753,7 +1984,7 @@ mod sweep3 {
         // guarded_sweep_planned has left nCONFIG low (or, refused at attempt
         // 0, released and disarmed); fpga_off keeps it so from here on.
         fpga_off();
-        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
+        #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
         info!(
             "PF s3 end {} ms={=u32} tripped={=bool} ncfg_low={=bool}",
             end,
@@ -1784,6 +2015,41 @@ mod sweep3 {
             (Instant::now() - t0).as_millis() as u32,
             TRIPPED.load(Ordering::Relaxed),
             NCONFIG_ARMED.load(Ordering::Relaxed)
+        );
+        // `ps-sweep8`: the gated full load, at most once: only if the gate
+        // said go (every cut attempt as predicted, time left), the sweep ran
+        // to its end (nCONFIG held low) and nothing tripped.
+        #[cfg(feature = "ps-sweep8")]
+        let full_code = {
+            let done = matches!(end, guarded::SweepEnd::Done);
+            let tripped = TRIPPED.load(Ordering::Relaxed);
+            if go8.get() == Some(true) && done && !tripped {
+                full8(&mut clk, &mut make_cyc)
+            } else {
+                info!(
+                    "PF s8 full skipped: gate={=u8} sweep_done={=bool} tripped={=bool}",
+                    match go8.get() {
+                        None => 2u8,
+                        Some(false) => 0,
+                        Some(true) => 1,
+                    },
+                    done,
+                    tripped
+                );
+                0
+            }
+        };
+        #[cfg(feature = "ps-sweep8")]
+        fpga_off();
+        #[cfg(feature = "ps-sweep8")]
+        info!(
+            "PF s8 end {} ms={=u32} tripped={=bool} ncfg_low={=bool} cdtrip={=bool} full={=u8}",
+            end,
+            (Instant::now() - t0).as_millis() as u32,
+            TRIPPED.load(Ordering::Relaxed),
+            NCONFIG_ARMED.load(Ordering::Relaxed),
+            super::CD_TRIPPED.load(Ordering::Relaxed),
+            full_code
         );
         // `ps-sweep7`: `cdtrip` = the CONF_DONE guard ended the run (then
         // `tripped` is true too, and the end is `Tripped`).
@@ -1827,10 +2093,10 @@ pub fn main_sweep3<S: PsSource>(
     raw_len: usize,
     mut make_real: impl FnMut() -> S,
     mut make_comp: impl FnMut() -> S,
-    #[cfg(feature = "ps-sweep7")] mut make_cyc: impl FnMut() -> S,
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))] mut make_cyc: impl FnMut() -> S,
 ) -> ! {
     let cyc = diag::calibrate();
-    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7")))]
+    #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     info!(
         "PF s3 hdr rc={=u32} cc={=u32} n={=u8} cut={=u16} ns={=u16}",
         params::RBF_CKSUM,
@@ -1887,6 +2153,21 @@ pub fn main_sweep3<S: PsSource>(
         s7params::CYC7_CKSUM,
         s7params::CYC7_FILE_CKSUM
     );
+    // `ps-sweep8`: `cut` is the longest cut attempt (48230), `sc` / `sl` the
+    // cksum / length of the embedded stage0.rbf (whole: the full load sends
+    // it all), `d6` the header patch.
+    #[cfg(feature = "ps-sweep8")]
+    info!(
+        "PF s8 hdr rc={=u32} cc={=u32} n={=u8} cut={=u32} ns={=u16} sc={=u32} sl={=u32} d6={=bool}",
+        params::RBF_CKSUM,
+        s3params::COMP_CKSUM,
+        psload::sweep8::N as u8,
+        psload::sweep8::MAX_CUT as u32,
+        (cyc * 1000 / (bootcore::part::MCK_HZ / 1_000_000)) as u16,
+        s8params::STG8_CKSUM,
+        s8params::STG8_LEN as u32,
+        cfg!(feature = "ps-sweep8-d6")
+    );
     let already_ran = unsafe { core::ptr::read_volatile(GPBR3) } == RAN_MAGIC;
     if let Err(e) = guarded::precheck(already_ran, present, raw_len, params::RBF_CKSUM, &mut make_real) {
         report_precheck(e);
@@ -1910,6 +2191,13 @@ pub fn main_sweep3<S: PsSource>(
         error!("PF s7: the Cyclone II prefix failed its check");
         report_precheck(e);
     }
+    // `ps-sweep8`: stage0.rbf decodes whole, to its length and cksum (the
+    // file's, before any D6 patch), before anything is driven.
+    #[cfg(feature = "ps-sweep8")]
+    if let Err(e) = guarded::precheck(false, true, s8params::STG8_LEN, s8params::STG8_CKSUM, &mut make_cyc) {
+        error!("PF s8: the EP2C5 stage-0 stream failed its check");
+        report_precheck(e);
+    }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
 
     info!("PF waiting {} s, PS lines all inputs, before loading (attach probes now)", PRE_LOAD_WAIT_S);
@@ -1918,9 +2206,9 @@ pub fn main_sweep3<S: PsSource>(
 
     embassy_atsam3::systick::set_tick_hook(on_tick);
     set_deadline_ms(LOAD_LIMIT_MS);
-    #[cfg(not(feature = "ps-sweep7"))]
+    #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     sweep3::run(raw_len, make_real, make_comp);
-    #[cfg(feature = "ps-sweep7")]
+    #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
     sweep3::run(raw_len, make_real, make_comp, make_cyc)
 }
 
@@ -1990,22 +2278,22 @@ fn set_deadline_ms(ms: u32) {
     DEADLINE.store(TICKS.load(Ordering::Relaxed).saturating_add(ms), Ordering::Relaxed);
 }
 
-// ---- ps-sweep7: CONF_DONE guard -----------------------------------------
+// ---- ps-sweep7 / ps-sweep8: CONF_DONE guard ---------------------------
 
 /// The guard is live (set once at the start of the sweep, before the first
 /// handshake; never cleared).
-#[cfg(feature = "ps-sweep7")]
+#[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
 static CD_GUARD: AtomicBool = AtomicBool::new(false);
 /// PB1 (CONF_DONE) has read high during the sweep.
-#[cfg(feature = "ps-sweep7")]
+#[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
 static CD_TRIPPED: AtomicBool = AtomicBool::new(false);
 /// The trip's clock: the DCLK count after which the per-bit sample read it
 /// (`diag::bit_drop`), or 8 x byte checks for a byte-level read. u32::MAX
 /// until known.
-#[cfg(feature = "ps-sweep7")]
+#[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
 static CD_CLK: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The trip came from the per-DCLK sample (else a byte-level read).
-#[cfg(feature = "ps-sweep7")]
+#[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
 static CD_BY_BIT: AtomicBool = AtomicBool::new(false);
 
 /// `ps-sweep7`: CONF_DONE read high. Does what the deadline hook does, at
@@ -2018,7 +2306,7 @@ static CD_BY_BIT: AtomicBool = AtomicBool::new(false);
 /// initialisation clocks (the sweep-7 profile has no trailing clocks, and the
 /// lines are inputs anyway). `clk` = u32::MAX for the per-bit sample (the
 /// count follows in `diag::bit_drop`).
-#[cfg(feature = "ps-sweep7")]
+#[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
 #[inline(never)]
 #[cold]
 fn confdone_trip(clk: u32) {
