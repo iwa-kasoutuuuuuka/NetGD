@@ -4,8 +4,9 @@
 //!
 //! Order, and what each failure leaves behind:
 //!
-//! 1. [`precheck`]: run marker, bitstream present, full decode, length, CRC.
-//!    No line is an output yet.
+//! 1. [`precheck_armed`]: arm word (see [`arm_check`]), bitstream present,
+//!    full decode, length, CRC. No line is an output yet. The caller then
+//!    overwrites the arm word with [`RAN_MAGIC`] before it waits or drives.
 //! 2. [`guarded_load`] records the run (so a reset cannot start a second one),
 //!    then does the nCONFIG/nSTATUS handshake. Only nCONFIG moves, and only
 //!    by sinking it low: released, the line is an input held up by a pull-up.
@@ -15,6 +16,25 @@
 //!    ([`GuardedError::final_nconfig`]).
 
 use crate::{stream, LoadStats, PsClock, PsError, PsPins, PsProfile, PsSource};
+
+/// The arm word a host writes over SWD (GPBR3 on the GDEMU 6.0) to allow
+/// exactly one run: the bytes "PFGO" in memory order, `0x4F47_4650`.
+pub const ARM_MAGIC: u32 = u32::from_le_bytes(*b"PFGO");
+/// What the run writes over [`ARM_MAGIC`] once its precheck has passed, before
+/// anything is driven: the bytes "PFRN", `0x4E52_4650`.
+pub const RAN_MAGIC: u32 = u32::from_le_bytes(*b"PFRN");
+
+/// Is this boot allowed to run? Only [`ARM_MAGIC`] is: [`RAN_MAGIC`] is a run
+/// that already started ([`PrecheckError::AlreadyRan`]), anything else (0 on
+/// a cold backup domain, garbage) was never armed
+/// ([`PrecheckError::NotArmed`]).
+pub const fn arm_check(word: u32) -> Result<(), PrecheckError> {
+    match word {
+        ARM_MAGIC => Ok(()),
+        RAN_MAGIC => Err(PrecheckError::AlreadyRan),
+        w => Err(PrecheckError::NotArmed { word: w }),
+    }
+}
 
 /// Polling step of the handshake. The bounds are counted in delays, not read
 /// from the system tick, so they hold even if the tick has stopped.
@@ -86,7 +106,10 @@ pub enum NconfigFinal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PrecheckError {
+    /// The arm word holds [`RAN_MAGIC`]: this arm was already used.
     AlreadyRan,
+    /// The arm word is neither [`ARM_MAGIC`] nor [`RAN_MAGIC`].
+    NotArmed { word: u32 },
     NoBitstream,
     Decode { produced: u32 },
     Length { got: u32, want: u32 },
@@ -192,7 +215,26 @@ impl Default for Cksum {
     }
 }
 
+/// [`arm_check`] on `arm_word`, then [`precheck`]. The check of a run's
+/// primary bitstream; a refused arm builds no source.
+pub fn precheck_armed<S, F>(
+    arm_word: u32,
+    present: bool,
+    raw_len: usize,
+    want_cksum: u32,
+    make_source: &mut F,
+) -> Result<(), PrecheckError>
+where
+    S: PsSource,
+    F: FnMut() -> S,
+{
+    arm_check(arm_word)?;
+    precheck(false, present, raw_len, want_cksum, make_source)
+}
+
 /// Every check that needs no line to move. Decodes the whole bitstream once.
+/// `already_ran = false` for a run's further sources, whose arm the primary
+/// check ([`precheck_armed`]) has already decided.
 pub fn precheck<S, F>(
     already_ran: bool,
     present: bool,

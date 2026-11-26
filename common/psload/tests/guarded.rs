@@ -676,6 +676,63 @@ fn cksum_matches_posix() {
 }
 
 #[test]
+fn arm_words() {
+    assert_eq!(ARM_MAGIC, 0x4F47_4650);
+    assert_eq!(ARM_MAGIC.to_le_bytes(), *b"PFGO");
+    assert_eq!(RAN_MAGIC, 0x4E52_4650);
+    assert_eq!(RAN_MAGIC.to_le_bytes(), *b"PFRN");
+    assert_eq!(arm_check(ARM_MAGIC), Ok(()));
+    assert_eq!(arm_check(RAN_MAGIC), Err(PrecheckError::AlreadyRan));
+    assert_eq!(arm_check(0), Err(PrecheckError::NotArmed { word: 0 }));
+    // The big-endian spelling of "PFGO" is not the arm word.
+    assert_eq!(arm_check(0x5046_474F), Err(PrecheckError::NotArmed { word: 0x5046_474F }));
+    // A spread of other values (xorshift32): none arms.
+    let mut x: u32 = 0x1234_5678;
+    for _ in 0..100_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if x != ARM_MAGIC && x != RAN_MAGIC {
+            assert_eq!(arm_check(x), Err(PrecheckError::NotArmed { word: x }));
+        }
+    }
+    for w in [u32::MAX, 1, ARM_MAGIC ^ 1, ARM_MAGIC ^ 0x8000_0000, !ARM_MAGIC, RAN_MAGIC ^ 1] {
+        assert_eq!(arm_check(w), Err(PrecheckError::NotArmed { word: w }));
+    }
+}
+
+#[test]
+fn precheck_armed_paths() {
+    let good = cksum(&[0xA5; LEN]);
+    let made = std::cell::Cell::new(0);
+    let mut mk = || {
+        made.set(made.get() + 1);
+        src(LEN)
+    };
+    // Armed: the checks run, and pass.
+    assert_eq!(precheck_armed(ARM_MAGIC, true, LEN, good, &mut mk), Ok(()));
+    // Armed but a bad bitstream still refuses.
+    assert_eq!(
+        precheck_armed(ARM_MAGIC, true, LEN, good ^ 1, &mut mk),
+        Err(PrecheckError::Cksum { got: good, want: good ^ 1 })
+    );
+    assert_eq!(precheck_armed(ARM_MAGIC, false, LEN, good, &mut mk), Err(PrecheckError::NoBitstream));
+    assert_eq!(made.get(), 2);
+    // Not armed: refused before any source is built.
+    assert_eq!(precheck_armed(RAN_MAGIC, true, LEN, good, &mut mk), Err(PrecheckError::AlreadyRan));
+    assert_eq!(precheck_armed(0, true, LEN, good, &mut mk), Err(PrecheckError::NotArmed { word: 0 }));
+    assert_eq!(
+        precheck_armed(0xDEAD_BEEF, true, LEN, good, &mut mk),
+        Err(PrecheckError::NotArmed { word: 0xDEAD_BEEF })
+    );
+    assert_eq!(
+        precheck_armed(0x5046_474F, true, LEN, good, &mut mk),
+        Err(PrecheckError::NotArmed { word: 0x5046_474F })
+    );
+    assert_eq!(made.get(), 2, "a refused arm builds no source");
+}
+
+#[test]
 fn precheck_paths() {
     let good = cksum(&[0xA5; LEN]);
     let mut made = 0;

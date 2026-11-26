@@ -52,7 +52,7 @@
 //! Not run on hardware.
 //!
 //! Safety, MCU side (LOG R143; order in `psload::guarded`):
-//! * Until every software check has passed (GPBR3, bitstream present, full
+//! * Until every software check has passed (GPBR3 arm word, bitstream present, full
 //!   decode, length, CRC) PA23, PA24 and PA25 are inputs. `McuPins::new`,
 //!   which would drive them, is not called in this build.
 //! * PA25 (nCONFIG) only ever sinks: its output latch stays 0 and it moves by
@@ -71,10 +71,19 @@
 //! * A failed load is not retried; a SysTick hook ends the load or the run at
 //!   its time limit; panic, HardFault and the default handler release the
 //!   lines the same way.
-//! * One run per power-up: a flag in GPBR3 (kept across resets, cleared when
-//!   the backup domain loses power), set before the first drive, makes a
-//!   second boot refuse. Clear it by removing power, or over SWD:
-//!   `probe-rs write --chip ATSAM3U2E b32 0x400E129C 0`.
+//! * One run per host arm: a boot runs only if GPBR3 (0x400E129C, kept across
+//!   resets, cleared when the backup domain loses power: on this board by a
+//!   cold boot of the Dreamcast) holds `PFGO` (0x4F474650), written by the
+//!   host over SWD before a reset. Anything else halts with every line an
+//!   input: `PFRN` (0x4E524650) is an arm already used, 0 or any other word
+//!   was never armed. So a power-on with this build in flash does nothing.
+//!   Right after the precheck passes, before the wait and before any drive,
+//!   the run overwrites `PFGO` with `PFRN` (`consume_arm`); a later reset
+//!   then refuses until the host arms again:
+//!   `probe-rs write --chip ATSAM3U2E --protocol swd --speed 100 b32 0x400E129C 0x4F474650`,
+//!   then `probe-rs reset ...`. Every drive is also gated on that consume
+//!   (`RUN_ARMED`): `mark_run_started` halts, and nCONFIG / DCLK / DATA0
+//!   refuse to become outputs, before it.
 //! * Not covered: a debugger halting the core; and an MCU reset while the
 //!   FPGA is configured. The refused boot may not drive PA25, so the FPGA
 //!   stays configured: the log says so when CONF_DONE reads high. Power off.
@@ -142,10 +151,33 @@ const REPORT_S: u64 = 10;
 const STUCK_LOW_MS: u32 = 500;
 const STUCK_LOW_CYCLES: u32 = STUCK_LOW_MS * (bootcore::part::MCK_HZ / 1000);
 
-/// GPBR3: "a pin-finder run started since the backup domain powered up".
-/// GPBR0 / GPBR1 belong to the resident (bootcore::boot).
+/// GPBR3: the one-shot arm word. The host writes [`ARM_MAGIC`] ("PFGO",
+/// 0x4F474650) over SWD to allow one run; the run replaces it with
+/// [`RAN_MAGIC`] ("PFRN", 0x4E524650) before anything is driven. Any other
+/// value (0 after a cold boot) refuses. GPBR0 / GPBR1 belong to the resident
+/// (bootcore::boot).
 const GPBR3: *mut u32 = 0x400E_129C as *mut u32;
-const RAN_MAGIC: u32 = u32::from_le_bytes(*b"PFRN");
+use psload::guarded::{ARM_MAGIC, RAN_MAGIC};
+const _: () = assert!(ARM_MAGIC == 0x4F47_4650 && RAN_MAGIC == 0x4E52_4650);
+
+/// Set only by [`consume_arm`]: this boot found GPBR3 armed, passed its
+/// precheck and has replaced the arm with [`RAN_MAGIC`]. Nothing drives a PS
+/// line before.
+static RUN_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The precheck passed on an armed GPBR3: use the arm up (GPBR3 = `PFRN`)
+/// before the wait and before any line is driven, and allow the drives.
+fn consume_arm() {
+    unsafe { core::ptr::write_volatile(GPBR3, RAN_MAGIC) };
+    cortex_m::asm::dsb();
+    let back = unsafe { core::ptr::read_volatile(GPBR3) };
+    if back != RAN_MAGIC {
+        error!("PF GPBR3 reads 0x{=u32:08x} after writing PFRN", back);
+        halt("GPBR3 did not take PFRN; not running");
+    }
+    RUN_ARMED.store(true, Ordering::SeqCst);
+    info!("PF armed: GPBR3 was PFGO, now PFRN (0x{=u32:08x}); one run", back);
+}
 
 fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
@@ -285,11 +317,18 @@ impl GuardedPsPins for RegPins {
         TRIPPED.load(Ordering::Relaxed)
     }
     fn mark_run_started(&mut self) {
+        if !RUN_ARMED.load(Ordering::SeqCst) {
+            halt("a load started without a consumed arm (GPBR3); not running");
+        }
         unsafe { core::ptr::write_volatile(GPBR3, RAN_MAGIC) };
         cortex_m::asm::dsb();
     }
     #[inline(always)]
     fn assert_nconfig(&mut self) {
+        // Not before the arm was consumed: nothing is driven on a refused boot.
+        if !RUN_ARMED.load(Ordering::Relaxed) {
+            return;
+        }
         NCONFIG_ARMED.store(true, Ordering::Relaxed);
         let a = pio(0);
         unsafe {
@@ -337,7 +376,7 @@ impl GuardedPsPins for RegPins {
     /// finds the lines enabled and releases them.
     fn enable_data_outputs(&mut self) -> bool {
         cortex_m::interrupt::free(|_| {
-            if TRIPPED.load(Ordering::Relaxed) {
+            if TRIPPED.load(Ordering::Relaxed) || !RUN_ARMED.load(Ordering::Relaxed) {
                 return false;
             }
             let a = pio(0);
@@ -2086,7 +2125,8 @@ mod sweep3 {
 /// <= 656 bytes. `ps-sweep6`: the same header, 21 attempt lines 609: <= 685
 /// bytes. `ps-sweep7`: header 26+2 -> 33 (`cut` a u32, `fc`), 7 attempt
 /// lines 203, a CONFDONE_TRIP line 10+2 -> 15 at most, gate 12, end 12+2 ->
-/// 17: <= 306 bytes.
+/// 17: <= 306 bytes. Each also logs `PF armed` after the precheck (index +
+/// u32, 6+2 -> 9): add 9 to every total (ps-sweep3 <= 778).
 #[cfg(feature = "ps-sweep3")]
 pub fn main_sweep3<S: PsSource>(
     present: bool,
@@ -2168,8 +2208,10 @@ pub fn main_sweep3<S: PsSource>(
         s8params::STG8_LEN as u32,
         cfg!(feature = "ps-sweep8-d6")
     );
-    let already_ran = unsafe { core::ptr::read_volatile(GPBR3) } == RAN_MAGIC;
-    if let Err(e) = guarded::precheck(already_ran, present, raw_len, params::RBF_CKSUM, &mut make_real) {
+    // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
+    // was built. Every PS line is still an input.
+    let arm = unsafe { core::ptr::read_volatile(GPBR3) };
+    if let Err(e) = guarded::precheck_armed(arm, present, raw_len, params::RBF_CKSUM, &mut make_real) {
         report_precheck(e);
     }
     if let Err(e) = guarded::precheck(false, true, COMP_RAW_LEN, s3params::COMP_CKSUM, &mut make_comp) {
@@ -2199,6 +2241,7 @@ pub fn main_sweep3<S: PsSource>(
         report_precheck(e);
     }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
+    consume_arm();
 
     info!("PF waiting {} s, PS lines all inputs, before loading (attach probes now)", PRE_LOAD_WAIT_S);
     let w0 = Instant::now();
@@ -2362,7 +2405,15 @@ fn report_precheck(e: PrecheckError) -> ! {
             if RegPins.conf_done_high() {
                 error!("PF precheck: CONF_DONE (PB1) reads high: the FPGA may still be configured from the earlier run. Remove power now.");
             }
-            halt("precheck: a pin-finder run already started since power-up (GPBR3); remove power, or clear it with `probe-rs write --chip ATSAM3U2E b32 0x400E129C 0`")
+            error!("PF not armed (GPBR3=0x{=u32:08x}): write PFGO over SWD and reset", RAN_MAGIC);
+            halt("precheck: GPBR3 is PFRN, this arm already ran; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run again")
+        }
+        PrecheckError::NotArmed { word } => {
+            if RegPins.conf_done_high() {
+                error!("PF precheck: CONF_DONE (PB1) reads high: the FPGA may be configured. Remove power now.");
+            }
+            error!("PF not armed (GPBR3=0x{=u32:08x}): write PFGO over SWD and reset", word);
+            halt("precheck: GPBR3 not armed; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run")
         }
         PrecheckError::NoBitstream => {
             halt("precheck: no bitstream in this firmware (fpga/pinfind/output/pinfind_ag16k.rbf was missing at build time)")
@@ -2509,13 +2560,14 @@ pub fn main<S: PsSource>(
         params::N_DRIVE
     );
 
-    // One run per power-up, and a bitstream that decodes to what was built.
-    // Every PS line is still an input.
-    let already_ran = unsafe { core::ptr::read_volatile(GPBR3) } == RAN_MAGIC;
-    if let Err(e) = guarded::precheck(already_ran, present, raw_len, params::RBF_CKSUM, &mut make_source) {
+    // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
+    // was built. Every PS line is still an input.
+    let arm = unsafe { core::ptr::read_volatile(GPBR3) };
+    if let Err(e) = guarded::precheck_armed(arm, present, raw_len, params::RBF_CKSUM, &mut make_source) {
         report_precheck(e);
     }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
+    consume_arm();
 
     #[cfg(all(feature = "ps-slow", not(feature = "ps-sweep")))]
     diag::announce(raw_len);
