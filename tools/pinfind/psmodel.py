@@ -12,6 +12,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 6 [--log s6.txt]   # sweep 6 (frame / CRC model)
     python tools/pinfind/psmodel.py --sweep 7 [--log s7.txt]   # sweep 7 (genuine stream to frame 1268)
     python tools/pinfind/psmodel.py --sweep 8 [--d6] [--log s8.txt]   # sweep 8 (EP2C5 stage-0, gated full load)
+    python tools/pinfind/psmodel.py --sweep 9 [--log s9.txt]   # sweep 9 (user mode: candidate-line measurement)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -1469,15 +1470,284 @@ def main_dec8(attempts, real, stg, log, d6=False):
     return 0
 
 
+# ---- sweep 9 --------------------------------------------------------------------
+#
+# Sweep 9 (docs/research/ag16k-ps-plan-sweep9.md, Fable's "Run 1"): the gate
+# is sweep 8's #0 and #2 (common/psload/src/sweep9.rs ATTEMPTS, the same
+# table format), then one phased full load of stage0.rbf with measurement M
+# on the 33 candidate MCU lines (sweep9.rs CANDIDATES): pull-up off,
+# open-drain low ~1.5 us, released, read at CP_NS9; phases M_U (nCONFIG
+# low), M_C0 (at CONF_DONE), M_C1 (after the rest of the file), M_C2 (after
+# 512 DATA = 1 clocks), M_U2 (nCONFIG low again).
+
+TABLE9 = os.path.join(REPO, "common", "psload", "src", "sweep9.rs")
+PIN9_RE = re.compile(r"pin\(([ABC]), (\d+)\), // (\S+)")
+PH9 = ("U", "C0", "C1", "C2", "U2")
+PH9_U, PH9_C = (0, 4), (1, 2, 3)
+CP_NS9 = (200, 1_000, 5_000, 20_000, 100_000, 1_000_000)
+# fast: high by the 20 us read; held: still low at the 1 ms read.
+FAST_CP9, HELD_CP9 = 3, 5
+MF9 = {"collision": 1, "skip_coll": 2, "skip_state": 4, "pre_high": 8, "skip_trip": 16, "restore_bad": 32,
+       "watch_cap": 64}
+MF9_NOT_DRIVEN = MF9["collision"] | MF9["skip_coll"] | MF9["skip_state"] | MF9["skip_trip"]
+RS9 = {0: "not-run", 1: "ok", 2: "nstatus-low", 3: "refused", 4: "decode", 5: "short", 6: "hold-cap", 7: "tripped"}
+INIT9 = {"C0": "user mode at CONF_DONE: no initialisation clocks needed",
+         "C1": "user mode after the file's last clocks (the rest of the ff tail)",
+         "C2": f"user mode only after up to 512 extra DATA=1 clocks (initialisation clocks)"}
+CLASSES9 = ("fpga-io+usermode", "no-usermode", "not-fpga-or-clock", "collision")
+PRED9 = (
+    "FPGA user I/O (weak pull-up while unconfigured / configuring): high within us in M_U and M_U2 "
+    "(the 20 us read high).",
+    "If the stage-0 (all inputs, no pull-up) entered user mode: low for >= 1 ms (the 1000 us read low) in "
+    "M_C0/M_C1/M_C2 from the phase on which it entered; the first such phase is the init style.",
+    "Lines with no FPGA pull-up (not on an FPGA I/O, or a dedicated clock input): slow in every phase "
+    "(low at 20 us in M_U too).",
+    "A high read while the MCU pulls low is a collision: something drives the line; it is released at once "
+    "and skipped for the rest of the run.",
+)
+
+
+def parse_pins9(path=TABLE9):
+    """sweep9.rs CANDIDATES: [(code, 'PB9', 'D0')], in table order."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    body = text[text.index("pub const CANDIDATES"):]
+    body = body[:body.index("];")]
+    out = []
+    for port, bit, nm in PIN9_RE.findall(body):
+        code = "ABC".index(port) * 32 + int(bit)
+        out.append((code, f"P{port}{int(bit)}", nm))
+    if len(out) != 33 or body.count("pin(") != len(out):
+        raise ValueError(f"{path}: could not read every line of CANDIDATES")
+    return out
+
+
+def gate9(attempts, runs):
+    """psload::sweep9::gate on a log (both attempts drop exactly at expect)."""
+    fail = 0
+    for a in attempts:
+        r = runs.get(a["id"])
+        if not (r is not None and r["r"] == 0 and r["clk"] == a["expect"]):
+            fail |= 1 << a["id"]
+    return fail
+
+
+def ints(s):
+    return [int(v, 0) for v in re.split(r"[,\s]+", s.strip()) if v]
+
+
+PINS9_LOG_RE = re.compile(r"PF s9 pins n=(\d+) p=\[(.*?)\] touch=\[(.*?)\]")
+FULL9_RE = re.compile(
+    r"PF s9 full r=(\d+) clk=(\d+) bytes=(\d+) pad=(\d+) stop=(\d+) rest=(\d+) rc=(\d+) extra=(\d+) xc=(\d+) "
+    r"hold_us=(\d+) tripped=(\w+) htrip=(\w+) ms=(\d+) ran=(\d+) lines=\[(.*?)\] at=\[(.*?)\] post=\[(.*?)\]")
+PH9_LOG_RE = re.compile(r"PF s9 ph=(\d+) pdsr=\[(.*?)\] us=(\d+) n=(\d+) late=(\d+) drive=(\d+) dead=(\w+)")
+M9_RE = re.compile(r"PF s9 m ph=(\d+) i=(\d+) f=(\d+) lv=(\d+) up=(\d+)")
+SKIP9_RE = re.compile(r"PF s9 full skipped: (.*)")
+MISS9_RE = re.compile(r"PF s9 gate miss (.*)")
+COLL9_RE = re.compile(r"PF s9 collisions")
+
+
+def parse_log9(text):
+    """parse_log plus the sweep-9 lines."""
+    out = parse_log(text)
+    out.update({"pins": None, "full9": None, "ph": {}, "m": {}, "skip9": None, "miss9": [], "dup": []})
+    for line in text.splitlines():
+        m = M9_RE.search(line)
+        if m:
+            ph, i, f, lv, up = (int(v) for v in m.groups())
+            if (ph, i) in out["m"]:
+                out["dup"].append((ph, i))
+            out["m"][(ph, i)] = {"f": f, "lv": lv, "up": up}
+            continue
+        m = PH9_LOG_RE.search(line)
+        if m:
+            g = m.groups()
+            out["ph"][int(g[0])] = {"pdsr": ints(g[1]), "us": int(g[2]), "n": int(g[3]), "late": int(g[4]),
+                                    "drive": int(g[5]), "dead": g[6] == "true"}
+            continue
+        m = FULL9_RE.search(line)
+        if m:
+            g = m.groups()
+            out["full9"] = {"r": int(g[0]), "clk": int(g[1]), "bytes": int(g[2]), "pad": int(g[3]),
+                            "stop": int(g[4]), "rest": int(g[5]), "rc": int(g[6]), "extra": int(g[7]),
+                            "xc": int(g[8]), "hold_us": int(g[9]), "tripped": g[10] == "true",
+                            "htrip": g[11] == "true", "ms": int(g[12]), "ran": int(g[13]),
+                            "lines": ints(g[14]), "at": ints(g[15]), "post": ints(g[16])}
+            continue
+        m = PINS9_LOG_RE.search(line)
+        if m:
+            out["pins"] = {"n": int(m.group(1)), "p": ints(m.group(2)), "touch": ints(m.group(3))}
+            continue
+        m = SKIP9_RE.search(line)
+        if m:
+            out["skip9"] = m.group(1)
+            continue
+        m = MISS9_RE.search(line)
+        if m:
+            out["miss9"].append(m.group(1))
+    return out
+
+
+def fast9(r):
+    return r is not None and not r["f"] & MF9_NOT_DRIVEN and bool(r["lv"] >> FAST_CP9 & 1)
+
+
+def held9(r):
+    return r is not None and not r["f"] & MF9_NOT_DRIVEN and not r["lv"] >> HELD_CP9 & 1
+
+
+def classify9(pins, log):
+    """One verdict per line: (class, init phase or None, note)."""
+    ran = log["full9"]["ran"] if log.get("full9") else 0
+    out = []
+    for i, (code, name, nm) in enumerate(pins):
+        res = {ph: log["m"].get((ph, i)) for ph in range(5) if ran >> ph & 1}
+        coll = [PH9[ph] for ph, r in res.items() if r and r["f"] & MF9["collision"]]
+        if coll:
+            out.append(("collision", None, "collided in " + "/".join(coll)))
+            continue
+        us = [ph for ph in PH9_U if ph in res]
+        cs = [ph for ph in PH9_C if ph in res]
+        if not us or not all(fast9(res[ph]) for ph in us):
+            slow = [PH9[ph] for ph in us if not fast9(res[ph])]
+            out.append(("not-fpga-or-clock", None, "slow in " + ("/".join(slow) or "no U phase")))
+            continue
+        held = [ph for ph in cs if held9(res[ph])]
+        if held:
+            out.append(("fpga-io+usermode", PH9[held[0]], "held low >= 1 ms in " + "/".join(PH9[p] for p in held)))
+        else:
+            mid = [PH9[ph] for ph in cs if not fast9(res[ph])]
+            note = "fast in every C phase" if cs and not mid else ("no C phase" if not cs else "C rise 20 us..1 ms in " + "/".join(mid))
+            out.append(("no-usermode", None, note))
+    return out
+
+
+def check9(attempts, pins, log):
+    """The run's completeness: a list of problems (empty = complete)."""
+    bad = []
+    fail = gate9(attempts, log["attempts"])
+    if fail:
+        bad.append(f"gate mismatch: fail={fail} (recomputed from the attempt lines)")
+    g = log.get("gate")
+    if g is None:
+        bad.append("no gate line")
+    elif g.get("fail") != fail:
+        bad.append(f"gate line fail={g.get('fail')} != recomputed {fail}")
+    if log.get("skip9") is not None:
+        bad.append(f"full load skipped: {log['skip9']}")
+    if log.get("pins") is None:
+        bad.append("no pins line")
+    elif log["pins"]["p"] != [c for c, _, _ in pins]:
+        bad.append("the firmware's pin list differs from sweep9.rs CANDIDATES")
+    f = log.get("full9")
+    if f is None:
+        bad.append("no full line")
+        return bad
+    if not f["ran"] >> 0 & 1 or not f["ran"] >> 4 & 1:
+        bad.append(f"ran={f['ran']}: M_U or M_U2 missing")
+    for ph in range(5):
+        if not f["ran"] >> ph & 1:
+            continue
+        if ph not in log["ph"]:
+            bad.append(f"phase {PH9[ph]}: no ph line")
+        missing = [i for i in range(len(pins)) if (ph, i) not in log["m"]]
+        if missing:
+            bad.append(f"phase {PH9[ph]}: {len(missing)} m lines missing ({missing[:5]}...)")
+    for ph, i in log["m"]:
+        if not f["ran"] >> ph & 1:
+            bad.append(f"m line for phase {ph} that did not run")
+            break
+    if log["dup"]:
+        bad.append(f"{len(log['dup'])} duplicated m lines")
+    if log.get("end") is None:
+        bad.append("no end line")
+    return bad
+
+
+def fmt_lv9(r):
+    if r is None:
+        return "-"
+    if r["f"] & MF9["collision"]:
+        return "COLL"
+    if r["f"] & MF9_NOT_DRIVEN:
+        return "skip"
+    s = "".join("1" if r["lv"] >> k & 1 else "0" for k in range(6))
+    up = "-" if r["up"] == 0xFFFF else f"{r['up'] / 10:g}"
+    return f"{s}/{up}"
+
+
+def main_sweep9(attempts, pins, real, stg, log):
+    print("sweep 9 (Run 1): gate = sweep 8's #0 and #2 (crc for the stage-0, dec for the control); "
+          "table|computed, * = differs, = matches the run")
+    for a in attempts:
+        p = predict7(to_bits(build8(a, real, stg)))
+        mdl = MODEL8[a["src"]]
+        m = measured(log["attempts"][a["id"]]) if log and a["id"] in log["attempts"] else None
+        flag = ("" if a["expect"] == p[mdl] else "*") + ("=" if m == p[mdl] else "")
+        print(f"{a['id']:>2} {describe8(a)[:40]:<40} {a['cut']:>6} {mdl} [{a['expect']}|{p[mdl]}{flag}]"
+              + (f"  measured {m}" if m is not None else ""))
+    print(f"full load: {len(stg):,} B to CONF_DONE (sweep 8: clk 386,719, 17 short of {len(stg) * 8:,}), "
+          f"then the rest of the file, then 512 DATA=1 clocks")
+    print("measurement M per line: MCU pull-up off, open-drain low 1.5 us (collision check 0.5..1.5 us), released, "
+          "reads at " + ", ".join(f"{c / 1000:g} us" for c in CP_NS9) + "; phases " + " ".join(PH9))
+    print("lines (sweep9.rs CANDIDATES, the v5.5 mapping): " + " ".join(f"{i}:{n}={nm}" for i, (_, n, nm) in enumerate(pins)))
+    print("predictions:")
+    for s in PRED9:
+        print("  - " + s)
+    for k, v in INIT9.items():
+        print(f"  - first held phase {k}: {v}")
+    if not log:
+        return 0
+    bad = check9(attempts, pins, log)
+    if log["gate"]:
+        g = log["gate"]
+        print(f"gate (firmware): ctl={g['ctl']} pick={g['pick']} full={g['full']} fail={g.get('fail')}; "
+              f"recomputed fail={gate9(attempts, log['attempts'])}")
+    for miss in log["miss9"]:
+        print(f"  gate miss: {miss}")
+    f = log.get("full9")
+    if f:
+        print(f"full load: r={f['r']} ({FR.get(f['r'], f['r'])}) clk={f['clk']} bytes={f['bytes']} pad={f['pad']} "
+              f"stop={f['stop']} | rest={f['rest']} ({RS9.get(f['rc'], f['rc'])}) | extra={f['extra']} "
+              f"({RS9.get(f['xc'], f['xc'])}) | hold_us={f['hold_us']} htrip={f['htrip']} tripped={f['tripped']} "
+              f"ms={f['ms']} ran={f['ran']:05b}b lines={f['lines']} post={f['post']}")
+        for ph, s in sorted(log["ph"].items()):
+            print(f"  {PH9[ph]:>2}: pdsr={[hex(v) for v in s['pdsr']]} us={s['us']} n={s['n']} late={s['late']} cyc "
+                  f"drive={s['drive']} cyc dead={s['dead']}")
+        verdicts = classify9(pins, log)
+        print(f"{'i':>2} {'line':<5} {'signal':<12} " + " ".join(f"{p:>12}" for p in PH9) + "  class")
+        for i, ((code, name, nm), (cls, init, note)) in enumerate(zip(pins, verdicts)):
+            cells = " ".join(f"{fmt_lv9(log['m'].get((ph, i)) if f['ran'] >> ph & 1 else None):>12}" for ph in range(5))
+            print(f"{i:>2} {name:<5} {nm:<12} {cells}  {cls}" + (f" ({init})" if init else "") + f"  {note}")
+        counts = {c: sum(1 for v in verdicts if v[0] == c) for c in CLASSES9}
+        print("classes: " + ", ".join(f"{c}={n}" for c, n in counts.items()))
+        inits = {}
+        for cls, init, _ in verdicts:
+            if init:
+                inits[init] = inits.get(init, 0) + 1
+        for k, n in sorted(inits.items()):
+            print(f"init style: {n} line(s) first held in M_{k}: {INIT9[k]}")
+        bad_restore = [(PH9[ph], i) for (ph, i), r in log["m"].items() if r["f"] & MF9["restore_bad"]]
+        if bad_restore:
+            print(f"WARNING: restore mismatch on {bad_restore}")
+    if log["end"]:
+        print(f"end: {log['end']}")
+    if bad:
+        for b in bad:
+            print(f"ERROR: {b}")
+        return 1
+    return 0
+
+
 # ---- the log -----------------------------------------------------------------
 
 
 LINE_RE = re.compile(
-    r"PF s[3-8] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
-GATE_RE = re.compile(r"PF s[3-8] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)(?: fail=(\d+))?")
-END_RE = re.compile(r"PF s[3-8] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)(?: cdtrip=(\w+))?(?: full=(\d+))?")
-HDR_RE = re.compile(r"PF s[3-8] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
-CDTRIP_RE = re.compile(r"PF s[78] CONFDONE_TRIP at clk (\d+) a=(\d+) bit=(\w+)")
+    r"PF s[3-9] a=(\d+) r=(\d+) clk=(\d+) us=(\d+) w=(\d+) pw=(\d+) pb2=(\w+) pb1=(\w+) pa23=(\w+) f=(\d+)")
+GATE_RE = re.compile(r"PF s[3-9] gate ctl=(\w+) pick=(\d+) full=(\d+) left_ms=(\d+)(?: fail=(\d+))?")
+END_RE = re.compile(r"PF s[3-9] end (.*?) ms=(\d+) tripped=(\w+) ncfg_low=(\w+)(?: cdtrip=(\w+))?(?: full=(\d+))?(?: restored=(\w+))?")
+HDR_RE = re.compile(r"PF s[3-9] hdr rc=(\d+) cc=(\d+) n=(\d+) cut=(\d+) ns=(\d+)")
+CDTRIP_RE = re.compile(r"PF s[789] CONFDONE_TRIP at clk (\d+) a=(\d+) bit=(\w+)")
 # sweep 8's full load
 FULL_RE = re.compile(r"PF s8 full r=(\d+) clk=(\d+) bytes=(\d+) pad=(\d+) stop=(\d+) tripped=(\w+) ms=(\d+) "
                      r"hold=\[(.*?)\] post=\[(.*?)\]")
@@ -1537,6 +1807,8 @@ def parse_log(text):
                 out["end"]["cdtrip"] = m.group(5) == "true"
             if m.group(6) is not None:
                 out["end"]["full"] = int(m.group(6))
+            if m.group(7) is not None:
+                out["end"]["restored"] = m.group(7) == "true"
             continue
         m = HDR_RE.search(line)
         if m:
@@ -1609,12 +1881,14 @@ def main(argv=None):
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
                          "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
                          "7: the frame / CRC model on the sweep-7 table (genuine stream to frame 1268); "
-                         "8: the same on the sweep-8 table (EP2C5 stage-0 stream, gated full load)")
+                         "8: the same on the sweep-8 table (EP2C5 stage-0 stream, gated full load); "
+                         "9: the sweep-9 gate, the candidate-line measurement and its classification "
+                         "(exit 1 on a gate mismatch or missing lines)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -1625,6 +1899,12 @@ def main(argv=None):
     ap.add_argument("--dump", type=int, help="print one attempt's first 0x60 bytes (.bin view)")
     args = ap.parse_args(argv)
 
+    if args.sweep == 9:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log9(f.read())
+        return main_sweep9(parse_table8(args.table or TABLE9), parse_pins9(), load(args.real), load_stg(args.stg), log)
     if args.sweep == 8:
         log = None
         if args.log:

@@ -47,6 +47,15 @@
 //! one full load of stage0.rbf (`sweep3::full8`, `psload::sweep8::full_load`:
 //! PB1 / PB2 on every DCLK; CONF_DONE high stops the clock, 1 s hold with
 //! nCONFIG released, then nCONFIG low; lines `PF s8 gate`, `PF s8 full`).
+//! `ps-sweep9` (on top of `ps-sweep8`) with `psload::sweep9`: a gate of two
+//! of sweep 8's attempts (#0 and #2), then one phased full load of
+//! stage0.rbf (`sweep3::full9`) with measurement M on the 33 candidate MCU
+//! lines (`m9`: pull-up off, open-drain low ~1.5 us, released, read at
+//! 0.2 .. 1000 us on the DWT cycle counter, restored to the boot state) in
+//! five phases: nCONFIG low, at CONF_DONE, after the rest of the file, after
+//! 512 DATA = 1 clocks, nCONFIG low again. Lines `PF s9 ...`; the
+//! measurement lines are logged after nCONFIG is low. Every exit path
+//! (`fpga_off`) also restores the candidate lines (`m9::release_all`).
 //!
 //! Nothing here is used by the normal firmware; the feature is off by default.
 //! Not run on hardware.
@@ -927,9 +936,16 @@ mod diag {
                 id as u8,
                 by_bit
             );
-            #[cfg(feature = "ps-sweep8")]
+            #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
             defmt::error!(
                 "PF s8 CONFDONE_TRIP at clk {=u32} a={=u8} bit={=bool} (DCLK stopped, nCONFIG low, run ends)",
+                c,
+                id as u8,
+                by_bit
+            );
+            #[cfg(feature = "ps-sweep9")]
+            defmt::error!(
+                "PF s9 CONFDONE_TRIP at clk {=u32} a={=u8} bit={=bool} (DCLK stopped, nCONFIG low, run ends)",
                 c,
                 id as u8,
                 by_bit
@@ -1008,9 +1024,23 @@ mod diag {
             PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
             flags
         );
-        #[cfg(feature = "ps-sweep8")]
+        #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
         info!(
             "PF s8 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
+            id as u8,
+            code,
+            clk,
+            us(t),
+            w,
+            pw,
+            end_high,
+            end_valid && endb & CONF_DONE_BIT != 0,
+            PA23_HIGH_N.load(Relaxed) == PA23_EXPECT.load(Relaxed),
+            flags
+        );
+        #[cfg(feature = "ps-sweep9")]
+        info!(
+            "PF s9 a={=u8} r={=u8} clk={=u32} us={=u32} w={=u32} pw={=u32} pb2={=bool} pb1={=bool} pa23={=bool} f={=u8}",
             id as u8,
             code,
             clk,
@@ -1499,8 +1529,13 @@ mod sweep3 {
     /// `ps-sweep8`: the sweep-8 table (the EP2C5 stage-0 stream as a third
     /// source, the CONF_DONE guard in the cut attempts) and its gated full
     /// load (`full8`).
-    #[cfg(feature = "ps-sweep8")]
+    #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
     use psload::sweep8 as t;
+    /// `ps-sweep9`: the two gate attempts of `psload::sweep9` (sweep 8's #0
+    /// and #2) and its phased full load with the candidate-line
+    /// measurements (`full9`, `super::m9`).
+    #[cfg(feature = "ps-sweep9")]
+    use psload::sweep9 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -1706,17 +1741,29 @@ mod sweep3 {
         let left_ms = DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed));
         let need_ms = (t::BUDGET_FULL_MS + FULL_MARGIN_MS) as u32;
         let ok = fail == 0 && left_ms >= need_ms;
+        let full = if ok {
+            1u8
+        } else if fail != 0 {
+            0
+        } else {
+            3
+        };
+        #[cfg(not(feature = "ps-sweep9"))]
         info!(
             "PF s8 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32} fail={=u8} need_ms={=u32}",
             t::controls_agree(recs),
             if fail == 0 { t::FULL as u8 } else { 255 },
-            if ok {
-                1u8
-            } else if fail != 0 {
-                0
-            } else {
-                3
-            },
+            full,
+            left_ms,
+            fail,
+            need_ms
+        );
+        #[cfg(feature = "ps-sweep9")]
+        info!(
+            "PF s9 gate ctl={=bool} pick={=u8} full={=u8} left_ms={=u32} fail={=u8} need_ms={=u32}",
+            t::controls_agree(recs),
+            if fail == 0 { t::FULL as u8 } else { 255 },
+            full,
             left_ms,
             fail,
             need_ms
@@ -1724,8 +1771,20 @@ mod sweep3 {
         for (i, a) in t::ATTEMPTS.iter().enumerate() {
             if fail & 1 << i != 0 {
                 let r = &recs[i];
+                #[cfg(not(feature = "ps-sweep9"))]
                 info!(
                     "PF s8 gate miss a={=u8} want_drop={=bool} want={=u32} ran={=bool} r={=u8} clk={=u32} pb2={=bool}",
+                    i as u8,
+                    a.expect.is_some(),
+                    a.expect.unwrap_or(a.cut * 8),
+                    r.ran,
+                    r.code,
+                    r.clk,
+                    r.end_nstatus_high
+                );
+                #[cfg(feature = "ps-sweep9")]
+                info!(
+                    "PF s9 gate miss a={=u8} want_drop={=bool} want={=u32} ran={=bool} r={=u8} clk={=u32} pb2={=bool}",
                     i as u8,
                     a.expect.is_some(),
                     a.expect.unwrap_or(a.cut * 8),
@@ -1749,7 +1808,7 @@ mod sweep3 {
     /// then is sunk; else (data and <= 64 DATA = 1 clocks out, or nSTATUS
     /// low) nCONFIG is sunk at once. 4 samples after nCONFIG low. Returns
     /// the result code (`FR_*`).
-    #[cfg(feature = "ps-sweep8")]
+    #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
     fn full8<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
         let t0 = Instant::now();
         let r = psload::sweep8::full_load(
@@ -1784,6 +1843,57 @@ mod sweep3 {
             defmt::warn!("PF s8 full guard {}", g);
         }
         r.code
+    }
+
+    /// `ps-sweep9`: the one phased full load of stage0.rbf with the
+    /// candidate-line measurements (`psload::sweep9::full_load`, the
+    /// measurement `super::m9::phase`), never retried. `M_U` with nCONFIG
+    /// low; the stream to the DCLK sample that sees CONF_DONE; `M_C0`; the
+    /// rest of the file (real bits, nSTATUS watched); `M_C1`; 512 DATA = 1
+    /// clocks; `M_C2`; nCONFIG low, the post samples; `M_U2`. The hold
+    /// (CONF_DONE to nCONFIG low) is capped twice: by psload's accounting
+    /// (900 ms) and by the SysTick hook (`m9::HOLD_DEADLINE`, 1 s, armed
+    /// at the start of `M_C0`). Everything is logged afterwards, with
+    /// nCONFIG low. Returns the load's code (`FR_*`).
+    #[cfg(feature = "ps-sweep9")]
+    fn full9<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
+        let t0 = Instant::now();
+        let r = psload::sweep9::full_load(
+            &PROFILE,
+            &mut RegPins,
+            clk,
+            t::STG_LEN,
+            || Src3 { inner: make_stg(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: true },
+            super::m9::phase,
+        );
+        super::m9::hold_over();
+        let ms = (Instant::now() - t0).as_millis() as u32;
+        super::fpga_off();
+        info!(
+            "PF s9 full r={=u8} clk={=u32} bytes={=u32} pad={=u32} stop={=u8} rest={=u32} rc={=u8} extra={=u32} xc={=u8} hold_us={=u32} tripped={=bool} htrip={=bool} ms={=u32} ran={=u8} lines={=[u8]} at={=[?]} post={=[u8]}",
+            r.a.code,
+            r.a.clk,
+            r.a.bytes,
+            r.a.pad,
+            r.a.stop,
+            r.rest,
+            r.rest_code,
+            r.extra,
+            r.extra_code,
+            r.hold_us,
+            r.a.tripped,
+            super::m9::hold_tripped(),
+            ms,
+            r.ran,
+            &r.lines[..],
+            &r.at_us[..],
+            &r.a.post[..]
+        );
+        if let Some(g) = r.a.guard {
+            defmt::warn!("PF s9 full guard {}", g);
+        }
+        super::m9::log_results(r.ran);
+        r.a.code
     }
 
     /// The sweep, then nCONFIG low for good. Never returns.
@@ -2062,16 +2172,24 @@ mod sweep3 {
         let full_code = {
             let done = matches!(end, guarded::SweepEnd::Done);
             let tripped = TRIPPED.load(Ordering::Relaxed);
+            let gate = match go8.get() {
+                None => 2u8,
+                Some(false) => 0,
+                Some(true) => 1,
+            };
             if go8.get() == Some(true) && done && !tripped {
-                full8(&mut clk, &mut make_cyc)
+                #[cfg(not(feature = "ps-sweep9"))]
+                let c = full8(&mut clk, &mut make_cyc);
+                #[cfg(feature = "ps-sweep9")]
+                let c = full9(&mut clk, &mut make_cyc);
+                c
             } else {
+                #[cfg(not(feature = "ps-sweep9"))]
+                info!("PF s8 full skipped: gate={=u8} sweep_done={=bool} tripped={=bool}", gate, done, tripped);
+                #[cfg(feature = "ps-sweep9")]
                 info!(
-                    "PF s8 full skipped: gate={=u8} sweep_done={=bool} tripped={=bool}",
-                    match go8.get() {
-                        None => 2u8,
-                        Some(false) => 0,
-                        Some(true) => 1,
-                    },
+                    "PF s9 full skipped: gate={=u8} sweep_done={=bool} tripped={=bool} (no measurement, nothing after the gate)",
+                    gate,
                     done,
                     tripped
                 );
@@ -2080,7 +2198,7 @@ mod sweep3 {
         };
         #[cfg(feature = "ps-sweep8")]
         fpga_off();
-        #[cfg(feature = "ps-sweep8")]
+        #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
         info!(
             "PF s8 end {} ms={=u32} tripped={=bool} ncfg_low={=bool} cdtrip={=bool} full={=u8}",
             end,
@@ -2089,6 +2207,19 @@ mod sweep3 {
             NCONFIG_ARMED.load(Ordering::Relaxed),
             super::CD_TRIPPED.load(Ordering::Relaxed),
             full_code
+        );
+        // `ps-sweep9`: `restored` = every candidate line reads back its boot
+        // PUSR / MDSR / OSR / ODSR (after the final release).
+        #[cfg(feature = "ps-sweep9")]
+        info!(
+            "PF s9 end {} ms={=u32} tripped={=bool} ncfg_low={=bool} cdtrip={=bool} full={=u8} restored={=bool}",
+            end,
+            (Instant::now() - t0).as_millis() as u32,
+            TRIPPED.load(Ordering::Relaxed),
+            NCONFIG_ARMED.load(Ordering::Relaxed),
+            super::CD_TRIPPED.load(Ordering::Relaxed),
+            full_code,
+            super::m9::all_restored()
         );
         // `ps-sweep7`: `cdtrip` = the CONF_DONE guard ended the run (then
         // `tripped` is true too, and the end is `Tripped`).
@@ -2135,6 +2266,10 @@ pub fn main_sweep3<S: PsSource>(
     mut make_comp: impl FnMut() -> S,
     #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))] mut make_cyc: impl FnMut() -> S,
 ) -> ! {
+    // `ps-sweep9`: the candidate lines' boot state (prepare_pins has run),
+    // before anything else; the restore paths put them back to it.
+    #[cfg(feature = "ps-sweep9")]
+    m9::capture_boot();
     let cyc = diag::calibrate();
     #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     info!(
@@ -2196,7 +2331,7 @@ pub fn main_sweep3<S: PsSource>(
     // `ps-sweep8`: `cut` is the longest cut attempt (48230), `sc` / `sl` the
     // cksum / length of the embedded stage0.rbf (whole: the full load sends
     // it all), `d6` the header patch.
-    #[cfg(feature = "ps-sweep8")]
+    #[cfg(all(feature = "ps-sweep8", not(feature = "ps-sweep9")))]
     info!(
         "PF s8 hdr rc={=u32} cc={=u32} n={=u8} cut={=u32} ns={=u16} sc={=u32} sl={=u32} d6={=bool}",
         params::RBF_CKSUM,
@@ -2208,6 +2343,22 @@ pub fn main_sweep3<S: PsSource>(
         s8params::STG8_LEN as u32,
         cfg!(feature = "ps-sweep8-d6")
     );
+    // `ps-sweep9`: the same header (`n` = 3: two gate attempts and the full
+    // load); then the candidate lines and their boot state (`m9`).
+    #[cfg(feature = "ps-sweep9")]
+    info!(
+        "PF s9 hdr rc={=u32} cc={=u32} n={=u8} cut={=u32} ns={=u16} sc={=u32} sl={=u32} d6={=bool}",
+        params::RBF_CKSUM,
+        s3params::COMP_CKSUM,
+        psload::sweep9::N as u8,
+        psload::sweep9::MAX_CUT as u32,
+        (cyc * 1000 / (bootcore::part::MCK_HZ / 1_000_000)) as u16,
+        s8params::STG8_CKSUM,
+        s8params::STG8_LEN as u32,
+        cfg!(feature = "ps-sweep8-d6")
+    );
+    #[cfg(feature = "ps-sweep9")]
+    m9::log_boot();
     // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
     // was built. Every PS line is still an input.
     let arm = unsafe { core::ptr::read_volatile(GPBR3) };
@@ -2259,6 +2410,10 @@ pub fn main_sweep3<S: PsSource>(
 /// From any context; idempotent.
 #[inline(always)]
 pub fn fpga_off() {
+    // `ps-sweep9`: every candidate line back to its boot state first (a
+    // no-op before the capture; only lines the measurement may touch).
+    #[cfg(feature = "ps-sweep9")]
+    m9::release_all();
     guarded::fault_release(&mut RegPins, NCONFIG_ARMED.load(Ordering::Relaxed));
 }
 
@@ -2315,6 +2470,9 @@ fn on_tick() {
         fpga_off();
         TRIPPED.store(true, Ordering::Relaxed);
     }
+    // `ps-sweep9`: the hold's own cap (CONF_DONE to nCONFIG low <= 1 s).
+    #[cfg(feature = "ps-sweep9")]
+    m9::on_tick(t);
 }
 
 fn set_deadline_ms(ms: u32) {
@@ -2358,6 +2516,388 @@ fn confdone_trip(clk: u32) {
     if !CD_TRIPPED.swap(true, Ordering::Relaxed) {
         CD_BY_BIT.store(clk == u32::MAX, Ordering::Relaxed);
         CD_CLK.store(clk, Ordering::Relaxed);
+    }
+}
+
+// ---- ps-sweep9: the candidate-line measurement ------------------------
+
+/// `ps-sweep9`: measurement M on the candidate lines (`psload::sweep9`
+/// `CANDIDATES`, the v5.5 SMC bus, IRQn, RSTn and the two 48 MHz clock
+/// candidates), and the restore paths.
+///
+/// Per line, one at a time, with PRIMASK set from the setup to the 20 us
+/// read: `CODR` (latch 0, still an input), `MDER` (open drain), `PUDR`
+/// (pull-up off), `OER`: the line is pulled low, never driven high (the
+/// latch is 0 and the driver open-drain). From 0.5 us to 1.5 us after `OER`
+/// every read must be low; a high read is a collision: `ODR` at once, the
+/// line restored and skipped for the rest of the run. Else `ODR` at 1.5 us,
+/// then the line is read in a loop on the DWT cycle counter; the level at
+/// 0.2 / 1 / 5 / 20 / 100 / 1000 us and the first high read are kept. Then
+/// the line goes back to exactly its boot PUSR / MDSR / OSR / ODSR
+/// (`restore_one`), which is checked. 50 us to the next line.
+///
+/// Only lines that were plain PIO inputs at boot (PSR 1, OSR 0, MDSR 0) are
+/// ever touched (`TOUCH`); the restore of those never enables an output
+/// or multi-drive. `release_all` (from `fpga_off`: deadline hook, hold cap,
+/// CONF_DONE guard, panic, HardFault, halt) does the same for every touched
+/// line: `ODR` first, then latch, multi-drive and pull-up as at boot.
+///
+/// Results stay in RAM ([`RES`], [`PH`]) and are logged after nCONFIG is
+/// low (`log_results`): no RTT write inside the hold.
+#[cfg(feature = "ps-sweep9")]
+mod m9 {
+    use super::{fpga_off, pio, TICKS, TRIPPED};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use cortex_m::interrupt;
+    use cortex_m::peripheral::DWT;
+    use cortex_m::register::primask;
+    use defmt::{info, warn};
+    use psload::sweep9 as t;
+    use psload::sweep9::PinRes;
+
+    const MHZ: u32 = bootcore::part::MCK_HZ / 1_000_000;
+    const _: () = assert!(MHZ == 96, "the cycle constants below assume a 96 MHz MCK");
+    const fn cyc(ns: u32) -> u32 {
+        (ns as u64 * MHZ as u64 / 1_000) as u32
+    }
+    const DRIVE_CYC: u32 = cyc(t::DRIVE_NS);
+    const SETTLE_CYC: u32 = cyc(t::SETTLE_NS);
+    const CP_CYC: [u32; t::NCP] = {
+        let mut c = [0u32; t::NCP];
+        let mut k = 0;
+        while k < t::NCP {
+            c[k] = cyc(t::CP_NS[k]);
+            k += 1;
+        }
+        c
+    };
+    const GAP_CYC: u32 = t::GAP_US * MHZ;
+
+    // The only bits ever written here: candidates, never a forbidden or a PS
+    // line (psload::sweep9 checks the table; this checks the masks used).
+    const _: () = {
+        let mut p = 0;
+        while p < 3 {
+            assert!(t::CAND_MASK[p] & t::FORBIDDEN_MASK[p] == 0);
+            p += 1;
+        }
+        assert!(t::CAND_MASK[0] & (super::NCONFIG_BIT | super::DATA0_BIT | super::DCLK_BIT) == 0);
+        assert!(t::CAND_MASK[1] & (super::NSTATUS_BIT | super::CONF_DONE_BIT) == 0);
+        // PA0, PA1, PA3..PA8, PA11, PA12, PA20; PB18.
+        assert!(t::CAND_MASK[0] & 0x0010_19FB == 0);
+        assert!(t::CAND_MASK[1] & (1 << 18) == 0);
+    };
+
+    const Z: AtomicU32 = AtomicU32::new(0);
+    /// Boot state, masked to the candidates, per port.
+    static BOOT_PSR: [AtomicU32; 3] = [Z; 3];
+    static BOOT_OSR: [AtomicU32; 3] = [Z; 3];
+    static BOOT_MDSR: [AtomicU32; 3] = [Z; 3];
+    static BOOT_PUSR: [AtomicU32; 3] = [Z; 3];
+    static BOOT_ODSR: [AtomicU32; 3] = [Z; 3];
+    /// Candidates that were plain PIO inputs at boot: the only lines driven
+    /// or restored. 0 until [`capture_boot`].
+    static TOUCH: [AtomicU32; 3] = [Z; 3];
+    /// Lines that collided: never driven again.
+    static COLL: [AtomicU32; 3] = [Z; 3];
+    /// The SysTick cap of the hold (tick count), armed at `M_C0`.
+    static HOLD_DEADLINE: AtomicU32 = AtomicU32::new(u32::MAX);
+    static HOLD_TRIPPED: AtomicBool = AtomicBool::new(false);
+
+    /// One phase's summary.
+    #[derive(Clone, Copy)]
+    struct Ph {
+        pdsr: [u32; 3],
+        us: u32,
+        /// Lines driven.
+        n: u8,
+        /// Latest read after its checkpoint, in cycles (all lines).
+        late: u32,
+        /// Longest pulse, OER to ODR, in cycles.
+        drive: u32,
+        /// The cycle counter did not move: nothing driven.
+        dead: bool,
+    }
+    const PH0: Ph = Ph { pdsr: [0; 3], us: 0, n: 0, late: 0, drive: 0, dead: false };
+    static mut RES: [[PinRes; t::NPINS]; t::NPH] = [[PinRes::NONE; t::NPINS]; t::NPH];
+    static mut PH: [Ph; t::NPH] = [PH0; t::NPH];
+
+    /// The candidates' boot state (prepare_pins has run). First thing in
+    /// the run, before any line is read or driven.
+    pub fn capture_boot() {
+        for port in 0..3 {
+            let p = pio(port);
+            let m = t::CAND_MASK[port];
+            let psr = p.psr.read().bits() & m;
+            let osr = p.osr.read().bits() & m;
+            let mdsr = p.mdsr.read().bits() & m;
+            BOOT_PSR[port].store(psr, Relaxed);
+            BOOT_OSR[port].store(osr, Relaxed);
+            BOOT_MDSR[port].store(mdsr, Relaxed);
+            BOOT_PUSR[port].store(p.pusr.read().bits() & m, Relaxed);
+            BOOT_ODSR[port].store(p.odsr.read().bits() & m, Relaxed);
+            TOUCH[port].store(psr & !osr & !mdsr & m, Relaxed);
+        }
+    }
+
+    /// The table and the boot state (after the header).
+    pub fn log_boot() {
+        let ld = |a: &[AtomicU32; 3]| [a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed)];
+        info!(
+            "PF s9 pins n={=u8} p={=[u8]} touch={=[?]} psr={=[?]} osr={=[?]} mdsr={=[?]} pusr={=[?]} odsr={=[?]}",
+            t::NPINS as u8,
+            &t::CANDIDATES[..],
+            &ld(&TOUCH)[..],
+            &ld(&BOOT_PSR)[..],
+            &ld(&BOOT_OSR)[..],
+            &ld(&BOOT_MDSR)[..],
+            &ld(&BOOT_PUSR)[..],
+            &ld(&BOOT_ODSR)[..]
+        );
+        info!(
+            "PF s9 mcfg mhz={=u32} drive={=u32} settle={=u32} cp={=[?]} gap={=u32} unmask_cp={=u8} hold_cap_us={=u32} hold_hard_ms={=u32} extra={=u32}",
+            MHZ,
+            DRIVE_CYC,
+            SETTLE_CYC,
+            &CP_CYC[..],
+            GAP_CYC,
+            t::MASK_UNTIL_CP as u8,
+            t::HOLD_CAP_US,
+            t::HOLD_HARD_MS,
+            t::EXTRA_CLOCKS
+        );
+    }
+
+    /// One line back to its boot state: output off first, then the latch,
+    /// multi-drive and pull-up as captured. `m`: bits of `port` in TOUCH.
+    #[inline(always)]
+    fn restore(port: usize, m: u32) {
+        if m == 0 {
+            return;
+        }
+        let p = pio(port);
+        let odsr = BOOT_ODSR[port].load(Relaxed);
+        let mdsr = BOOT_MDSR[port].load(Relaxed);
+        let pusr = BOOT_PUSR[port].load(Relaxed);
+        unsafe {
+            // TOUCH lines had OSR = 0 and MDSR = 0 at boot.
+            p.odr.write_with_zero(|w| w.bits(m));
+            p.sodr.write_with_zero(|w| w.bits(odsr & m));
+            p.codr.write_with_zero(|w| w.bits(!odsr & m));
+            p.mder.write_with_zero(|w| w.bits(mdsr & m));
+            p.mddr.write_with_zero(|w| w.bits(!mdsr & m));
+            p.pudr.write_with_zero(|w| w.bits(pusr & m));
+            p.puer.write_with_zero(|w| w.bits(!pusr & m));
+        }
+    }
+
+    /// Every touched line to its boot state. Any context, idempotent.
+    #[inline(always)]
+    pub fn release_all() {
+        for port in 0..3 {
+            restore(port, TOUCH[port].load(Relaxed));
+        }
+    }
+
+    /// Do `port`'s bits `m` read back their boot state?
+    fn restored(port: usize, m: u32) -> bool {
+        let p = pio(port);
+        p.osr.read().bits() & m == BOOT_OSR[port].load(Relaxed) & m
+            && p.mdsr.read().bits() & m == BOOT_MDSR[port].load(Relaxed) & m
+            && p.pusr.read().bits() & m == BOOT_PUSR[port].load(Relaxed) & m
+            && p.odsr.read().bits() & m == BOOT_ODSR[port].load(Relaxed) & m
+    }
+
+    /// Every candidate as at boot (the end line).
+    pub fn all_restored() -> bool {
+        (0..3).all(|port| restored(port, t::CAND_MASK[port]))
+    }
+
+    /// The tick hook's part: the hold cap.
+    #[inline(always)]
+    pub fn on_tick(now: u32) {
+        if now >= HOLD_DEADLINE.load(Relaxed) {
+            fpga_off();
+            TRIPPED.store(true, Relaxed);
+            HOLD_TRIPPED.store(true, Relaxed);
+        }
+    }
+
+    /// nCONFIG is low again: the hold cap is moot.
+    pub fn hold_over() {
+        HOLD_DEADLINE.store(u32::MAX, Relaxed);
+    }
+
+    pub fn hold_tripped() -> bool {
+        HOLD_TRIPPED.load(Relaxed)
+    }
+
+    /// One line, driven. Returns the result, the latest checkpoint read and
+    /// the pulse length (cycles). Interrupts masked from the setup to the
+    /// [`t::MASK_UNTIL_CP`] read (about 20 us), as they were before after.
+    #[inline(never)]
+    fn drive_one(port: usize, m: u32, mut res: PinRes) -> (PinRes, u32, u32) {
+        let p = pio(port);
+        let was_masked = primask::read().is_inactive();
+        interrupt::disable();
+        let mut unmasked = false;
+        let mut late = 0u32;
+        let drive;
+        if TRIPPED.load(Relaxed) {
+            if !was_masked {
+                unsafe { interrupt::enable() };
+            }
+            res.f |= t::MF_SKIP_TRIP;
+            return (res, 0, 0);
+        }
+        unsafe {
+            p.codr.write_with_zero(|w| w.bits(m));
+            p.mder.write_with_zero(|w| w.bits(m));
+            p.pudr.write_with_zero(|w| w.bits(m));
+            let t0 = DWT::cycle_count();
+            p.oer.write_with_zero(|w| w.bits(m));
+            let mut coll = false;
+            let mut n = 0u32;
+            loop {
+                let e = DWT::cycle_count().wrapping_sub(t0);
+                if e >= SETTLE_CYC && p.pdsr.read().bits() & m != 0 {
+                    coll = true;
+                    break;
+                }
+                n += 1;
+                if e >= DRIVE_CYC || n >= t::DRIVE_ITER_MAX {
+                    break;
+                }
+            }
+            p.odr.write_with_zero(|w| w.bits(m));
+            let t1 = DWT::cycle_count();
+            drive = t1.wrapping_sub(t0);
+            if coll {
+                res.f |= t::MF_COLLISION;
+                COLL[port].fetch_or(m, Relaxed);
+                restore(port, m);
+                if !was_masked {
+                    interrupt::enable();
+                }
+                return (res, 0, drive);
+            }
+            // The watch: reads only (no division or call in the loop; the
+            // first high read is converted to 100 ns units afterwards).
+            let mut k = 0usize;
+            let mut iters = 0u32;
+            let mut up = u32::MAX;
+            loop {
+                let e = DWT::cycle_count().wrapping_sub(t1);
+                let v = p.pdsr.read().bits() & m != 0;
+                if v && up == u32::MAX {
+                    up = e;
+                }
+                while k < t::NCP && e >= CP_CYC[k] {
+                    if v {
+                        res.lv |= 1 << k;
+                    }
+                    late = late.max(e - CP_CYC[k]);
+                    k += 1;
+                }
+                if !unmasked && k > t::MASK_UNTIL_CP {
+                    unmasked = true;
+                    if !was_masked {
+                        interrupt::enable();
+                    }
+                }
+                if k >= t::NCP {
+                    break;
+                }
+                iters += 1;
+                if iters >= t::WATCH_ITER_MAX {
+                    res.f |= t::MF_WATCH_CAP;
+                    break;
+                }
+            }
+            restore(port, m);
+            if up != u32::MAX {
+                res.up = (up as u64 * 10 / MHZ as u64).min(0xfffe) as u16;
+            }
+        }
+        if !unmasked && !was_masked {
+            unsafe { interrupt::enable() };
+        }
+        (res, late, drive)
+    }
+
+    /// Measurement M on every candidate (the measure of
+    /// `psload::sweep9::full_load`). Returns its time in us.
+    pub fn phase(ph: u8, _lines: u8) -> u32 {
+        if ph == t::PH_C0 {
+            // CONF_DONE has just stopped the clock: the hold starts.
+            HOLD_DEADLINE.store(TICKS.load(Relaxed).saturating_add(t::HOLD_HARD_MS), Relaxed);
+        } else if ph == t::PH_U2 {
+            // nCONFIG is low again (full_load sank it before the post samples).
+            hold_over();
+        }
+        let c0 = DWT::cycle_count();
+        cortex_m::asm::delay(64);
+        // A dead cycle counter (no timing) or a run without a consumed arm
+        // (cannot happen: the sweep before needs it) drives nothing.
+        let dead = DWT::cycle_count() == c0 || !super::RUN_ARMED.load(Relaxed);
+        let mut ph_r = Ph { pdsr: super::pdsr_all(), dead, ..PH0 };
+        let res = unsafe { &mut (*core::ptr::addr_of_mut!(RES))[ph as usize] };
+        for (i, &code) in t::CANDIDATES.iter().enumerate() {
+            let port = (code / 32) as usize;
+            let m = 1u32 << (code % 32);
+            let mut r = PinRes::NONE;
+            if pio(port).pdsr.read().bits() & m != 0 {
+                r.f |= t::MF_PRE_HIGH;
+            }
+            r = if TOUCH[port].load(Relaxed) & m == 0 {
+                PinRes { f: r.f | t::MF_SKIP_STATE, ..r }
+            } else if COLL[port].load(Relaxed) & m != 0 {
+                PinRes { f: r.f | t::MF_SKIP_COLL, ..r }
+            } else if dead || TRIPPED.load(Relaxed) {
+                PinRes { f: r.f | t::MF_SKIP_TRIP, ..r }
+            } else {
+                let (r, late, drive) = drive_one(port, m, r);
+                ph_r.late = ph_r.late.max(late);
+                ph_r.drive = ph_r.drive.max(drive);
+                ph_r.n += (r.f & t::MF_SKIP_TRIP == 0) as u8;
+                let r = if restored(port, m) { r } else { PinRes { f: r.f | t::MF_RESTORE_BAD, ..r } };
+                cortex_m::asm::delay(GAP_CYC);
+                r
+            };
+            res[i] = r;
+        }
+        ph_r.us = DWT::cycle_count().wrapping_sub(c0) / MHZ;
+        unsafe { (*core::ptr::addr_of_mut!(PH))[ph as usize] = ph_r };
+        ph_r.us
+    }
+
+    /// Every measured phase: one line for the phase, one per line
+    /// (`psmodel --sweep 9 --log`). After nCONFIG is low.
+    pub fn log_results(ran: u8) {
+        for ph in 0..t::NPH {
+            if ran & (1 << ph) == 0 {
+                continue;
+            }
+            let s = unsafe { (*core::ptr::addr_of!(PH))[ph] };
+            info!(
+                "PF s9 ph={=u8} pdsr={=[?]} us={=u32} n={=u8} late={=u32} drive={=u32} dead={=bool}",
+                ph as u8,
+                &s.pdsr[..],
+                s.us,
+                s.n,
+                s.late,
+                s.drive,
+                s.dead
+            );
+            let res = unsafe { &(*core::ptr::addr_of!(RES))[ph] };
+            for (i, r) in res.iter().enumerate() {
+                info!("PF s9 m ph={=u8} i={=u8} f={=u8} lv={=u8} up={=u16}", ph as u8, i as u8, r.f, r.lv, r.up);
+            }
+        }
+        let coll = [COLL[0].load(Relaxed), COLL[1].load(Relaxed), COLL[2].load(Relaxed)];
+        if coll != [0; 3] {
+            warn!("PF s9 collisions {=[?]} (released at once, skipped afterwards)", &coll[..]);
+        }
     }
 }
 

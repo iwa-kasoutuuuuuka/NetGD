@@ -187,6 +187,9 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_PS_SWEEP7").is_some() {
         cyc7_prefix(&out_dir);
     }
+    if std::env::var_os("CARGO_FEATURE_PS_SWEEP9").is_some() {
+        sweep9_rtt();
+    }
     if std::env::var_os("CARGO_FEATURE_PS_SWEEP8").is_some() {
         stg8_stream(&out_dir);
     }
@@ -499,6 +502,22 @@ fn cyc7_prefix(out_dir: &Path) {
         ),
     )
     .expect("write pinfind_sweep7.rs");
+}
+
+/// RTT budget of `ps-sweep9` (docs/research/ag16k-ps-plan-sweep9.md 6):
+/// at most ~2.9 KB of log, written mostly after the run, which the 1 KB
+/// default of defmt-rtt would drop if no host reads during the run.
+const SWEEP9_RTT_MIN: usize = 4096;
+
+/// `ps-sweep9`: refuse a build whose RTT buffer cannot hold the run's log.
+fn sweep9_rtt() {
+    println!("cargo:rerun-if-env-changed=DEFMT_RTT_BUFFER_SIZE");
+    let v = std::env::var("DEFMT_RTT_BUFFER_SIZE").unwrap_or_default();
+    let n: usize = v.trim().parse().unwrap_or(0);
+    assert!(
+        n >= SWEEP9_RTT_MIN,
+        "ps-sweep9: set DEFMT_RTT_BUFFER_SIZE={SWEEP9_RTT_MIN} (or more); got {v:?}: the run logs ~2.9 KB"
+    );
 }
 
 /// `ps-sweep8`: stage0.rbf, whole, as a third LZMA source

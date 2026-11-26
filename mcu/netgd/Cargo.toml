@@ -175,6 +175,21 @@ ps-sweep8 = ["ps-sweep3"]
 # bytes 0x11, 0x1a, 0x23; the v5.5 OpenGDEMU.rbf's value) in every stage-0
 # byte sent. Off by default; for a later run only.
 ps-sweep8-d6 = ["ps-sweep8"]
+# The ninth run (docs/research/ag16k-ps-plan-sweep9.md, Fable's "Run 1"):
+# does the EP2C5 stage-0 enter user mode? The ps-sweep8 firmware with the
+# two-attempt gate of psload::sweep9 (sweep 8's #0 AG16K control at 582 and
+# #2 stage0[0..2304) + 0x603 bit 0 at 12707, both exact or nothing else
+# runs), then one phased full load of stage0.rbf with measurement M on the 33
+# v5.5 candidate MCU lines (SMC D0-D15 / A0-A8 / NRD / NWE / NCS3 / NBS1,
+# IRQn PA22, RSTn PA30, clock PA21 / PA28), one line at a time: pull-up off,
+# open-drain low ~1.5 us (never driven high; a high read is a collision,
+# released at once), released, read at 0.2 .. 1000 us, restored to its boot
+# state. Phases: M_U (nCONFIG low), load to CONF_DONE, M_C0, the rest of the
+# file, M_C1, 512 DATA = 1 clocks, M_C2, nCONFIG low, M_U2. The hold
+# (CONF_DONE -> nCONFIG low) is capped at 900 ms (accounted) and 1 s
+# (SysTick). Needs a 4 KB RTT buffer (build.rs refuses less):
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-sweep9
+ps-sweep9 = ["ps-sweep8"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

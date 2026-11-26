@@ -1,4 +1,8 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 host model).
+
+Sweep 9: the gate (sweep 8's #0 and #2), the candidate lines of
+common/psload/src/sweep9.rs, and synthetic sweep-9 logs: the per-line
+classification and the exit code (1 on a gate mismatch or missing lines).
 
 Sweep 7: the table of common/psload/src/sweep7.rs against sweep7_golden.txt,
 the bounds (never the final frames), a log with a CONFDONE_TRIP line, and,
@@ -772,6 +776,134 @@ class Sweep8Real(unittest.TestCase):
                 psmodel.load_stg(path)
         with self.assertRaises(ValueError):
             psmodel.load_stg(psmodel.REAL)
+
+
+def log9(lv_by_phase=None, coll=None, gate_clks=(582, 12707), ran=31, drop=None, skip=False):
+    """A synthetic sweep-9 log. lv_by_phase(ph, i) -> lv; coll = (ph, i)."""
+    pins = psmodel.parse_pins9()
+    codes = ", ".join(str(c) for c, _, _ in pins)
+    lines = [
+        "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false",
+        f"PF s9 pins n=33 p=[{codes}] touch=[1, 2, 3] psr=[0, 0, 0] osr=[0, 0, 0] mdsr=[0, 0, 0] pusr=[0, 0, 0] odsr=[0, 0, 0]",
+        f"PF s9 a=0 r=0 clk={gate_clks[0]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
+        f"PF s9 a=1 r=0 clk={gate_clks[1]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
+    ]
+    fail = sum(1 << i for i, (c, w) in enumerate(zip(gate_clks, (582, 12707))) if c != w)
+    lines.append(f"PF s9 gate ctl=true pick={2 if not fail else 255} full={1 if not fail else 0} left_ms=24000 fail={fail} need_ms=5000")
+    if skip:
+        lines.append("PF s9 full skipped: gate=0 sweep_done=true tripped=false (no measurement, nothing after the gate)")
+        lines.append("PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=0 restored=true")
+        return "\n".join(lines)
+    lines.append("PF s9 full r=1 clk=386719 bytes=48339 pad=0 stop=3 rest=17 rc=1 extra=512 xc=1 hold_us=110000 "
+                 f"tripped=false htrip=false ms=3000 ran={ran} lines=[0, 3, 3, 3, 0] at=[0, 0, 35069, 70120, 0] post=[3, 0, 0, 0]")
+    for ph in range(5):
+        if not ran >> ph & 1:
+            continue
+        lines.append(f"PF s9 ph={ph} pdsr=[1, 2, 3] us=35000 n=33 late=40 drive=150 dead=false")
+        for i in range(33):
+            if drop == (ph, i):
+                continue
+            f = 8
+            lv = lv_by_phase(ph, i) if lv_by_phase else 0x3F
+            if coll == (ph, i):
+                f |= 1
+            elif coll and coll[1] == i and ph > coll[0]:
+                f |= 2
+            lines.append(f"INFO  PF s9 m ph={ph} i={i} f={f} lv={lv} up=3")
+    lines.append("PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=1 restored=true")
+    return "\n".join(lines)
+
+
+class Sweep9(unittest.TestCase):
+    def test_gate_is_sweep8s_0_and_2(self):
+        t9 = psmodel.parse_table8(psmodel.TABLE9)
+        t8 = psmodel.parse_table8()
+        self.assertEqual(len(t9), 2)
+        for a, k in zip(t9, (0, 2)):
+            b = dict(t8[k], id=a["id"])
+            self.assertEqual(a, b)
+
+    def test_pins(self):
+        pins = psmodel.parse_pins9()
+        names = [n for _, n, _ in pins]
+        want = ([f"PB{b}" for b in range(9, 17)] + [f"PB{b}" for b in range(25, 32)] + ["PB6", "PB7", "PB8"]
+                + [f"PC{b}" for b in range(7)] + ["PB19", "PB23", "PC17", "PC15", "PA22", "PA30", "PA21", "PA28"])
+        self.assertEqual(names, want)
+        for f in ("PA0", "PA1", "PA3", "PA4", "PA5", "PA6", "PA7", "PA8", "PA11", "PA12", "PA20", "PB18",
+                  "PA23", "PA24", "PA25", "PB1", "PB2"):
+            self.assertNotIn(f, names)
+        # pins2asf's v5.5 map agrees on every SMC / IRQn / RSTn line.
+        sys.path.insert(0, os.path.join(HERE, ".."))
+        import pins2asf
+        for n in names:
+            if n not in ("PA21", "PA28"):
+                self.assertIn(n, pins2asf.MCU_MAP, n)
+
+    def run9(self, text):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--sweep", "9", "--log", path])
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
+    def test_classes(self):
+        pins = psmodel.parse_pins9()
+
+        def lv(ph, i):
+            if i < 10:      # FPGA I/O, user mode at CONF_DONE: held in every C phase
+                return 0x3F if ph in (0, 4) else 0x00
+            if i < 15:      # FPGA I/O, user mode only after the extra clocks
+                return 0x3F if ph != 3 else 0x00
+            if i < 20:      # FPGA I/O, never user mode
+                return 0x3E
+            if i < 25:      # no FPGA pull-up: slow everywhere
+                return 0x00
+            if i < 28:      # rises late (20 us..1 ms) in U: not counted as an FPGA pull-up
+                return 0x30
+            return 0x3F if ph != 2 else 0x00   # first held in C1
+        log = psmodel.parse_log9(log9(lv, coll=(0, 32)))
+        self.assertEqual(psmodel.check9(psmodel.parse_table8(psmodel.TABLE9), pins, log), [])
+        v = psmodel.classify9(pins, log)
+        self.assertEqual([c for c, _, _ in v[:10]], ["fpga-io+usermode"] * 10)
+        self.assertEqual({i for _, i, _ in v[:10]}, {"C0"})
+        self.assertEqual({(c, i) for c, i, _ in v[10:15]}, {("fpga-io+usermode", "C2")})
+        self.assertEqual({c for c, _, _ in v[15:20]}, {"no-usermode"})
+        self.assertEqual({c for c, _, _ in v[20:28]}, {"not-fpga-or-clock"})
+        self.assertEqual({(c, i) for c, i, _ in v[28:32]}, {("fpga-io+usermode", "C1")})
+        self.assertEqual(v[32][0], "collision")
+        rc, out = self.run9(log9(lv, coll=(0, 32)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("classes: fpga-io+usermode=19, no-usermode=5, not-fpga-or-clock=8, collision=1", out)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
+    def test_exit_codes(self):
+        rc, out = self.run9(log9())
+        self.assertEqual(rc, 0, out)
+        # Gate: one clock off, or a skipped full load.
+        rc, out = self.run9(log9(gate_clks=(582, 12708)))
+        self.assertEqual(rc, 1)
+        self.assertIn("gate mismatch", out)
+        rc, out = self.run9(log9(gate_clks=(583, 12707), skip=True))
+        self.assertEqual(rc, 1)
+        # A missing m line, a missing phase.
+        rc, out = self.run9(log9(drop=(2, 7)))
+        self.assertEqual(rc, 1)
+        self.assertIn("m lines missing", out)
+        rc, out = self.run9(log9(ran=0b01111))
+        self.assertEqual(rc, 1)
+        # No full line at all.
+        text = "\n".join(l for l in log9().splitlines() if "s9 full" not in l)
+        rc, out = self.run9(text)
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

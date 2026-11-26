@@ -365,7 +365,7 @@ pub struct FullReport {
 }
 
 impl FullReport {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         FullReport {
             code: 0,
             clk: 0,
@@ -467,7 +467,8 @@ where
 }
 
 /// Step 1: 0 = the outputs are enabled and the first DCLK may go out.
-fn start<P: LinePins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, r: &mut FullReport) -> u8 {
+/// (Also `crate::sweep9`'s full load.)
+pub(crate) fn start<P: LinePins, C: PsClock>(p: &PsProfile, pins: &mut P, clk: &mut C, r: &mut FullReport) -> u8 {
     clk.delay_us(guarded::SWEEP_RESET_US);
     pins.release_nconfig();
     match guarded::wait_nstatus(pins, clk, true, p.nstatus_high_timeout_us) {

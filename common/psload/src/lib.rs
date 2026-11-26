@@ -22,6 +22,7 @@ pub mod sweep5;
 pub mod sweep6;
 pub mod sweep7;
 pub mod sweep8;
+pub mod sweep9;
 
 /// The five lines the loader drives or watches. Levels are logical: `true` is
 /// electrically high. Reads take `&mut self` so a simulator can advance with
