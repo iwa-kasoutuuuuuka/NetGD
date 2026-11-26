@@ -235,3 +235,41 @@ run は、10 s 待ってから約 4 s で終わる (ゲート約 0.3 s、全量�
 - 残りの 17 クロック (と追加の 512) を送る間に CONF_DONE が下がるなどの変化は、各フェーズ直前の `lines` と `ph` 行の `pdsr` でしか見えない。
 - 測定中、各線は最大約 22 µs の間、割り込みを止める。SysTick は遅れるだけで、失われない。
 - ファームの接続部分 (`m9`、`full9`) にホストテストはない。`cargo check`/ビルド、逆アセンブル (駆動窓に呼び出しなし、OER→ODR の順)、psload の模型テストで確かめただけ。
+
+## 12. sweep9b: 実機 2 回の `dead=true` の原因と修正 (2026-11-27)
+
+sweep9 を実機で 2 回実行し、5 フェーズすべてが `dead=true`・`n=0` だった (どの線も駆動していない。安全側の結果)。
+試行行の `us`/`w`/`pw` も 0 だった。ログは `H:\PicoSWD\census\sweep9_20261127.log` と `..._20261127b.log` (同一内容)。
+
+- 原因: ファームは DWT の CYCCNT を起動直後に 1 回だけ有効にしていた (`diag::calibrate`、sweep9 ELF の 0x809f6: DEMCR |= TRCENA、DWT_CTRL |= CYCCNTENA。ほかに DEMCR を書く箇所はない)。
+  手順 4 の `probe-rs reset` は SYSRESETREQ の後でセッションを閉じ、probe-rs 0.32 の `Session::drop` → `debug_core_stop` が **DEMCR = 0** を書く
+  (`probe-rs-0.32.0/src/architecture/arm/sequences.rs:909`、`session.rs:1066`)。SWD 100 kHz ではこの書き込みはファームの起動より後になる。
+  TRCENA が 0 になると CYCCNT は止まり、DWT の読み値も意味を失う (実行後の SWD 読みで DEMCR = 0、DWT_CTRL = 0xb95788ad)。
+  SYSRESETREQ は DEMCR も DWT も初期化しないので、ファームが再び有効にするまで止まったまま。
+- 根拠: hdr 行の `ns=2270` は calibrate の時点で CYCCNT が進んでいたことを示す (止まっていれば 145)。10 s 待った後の試行行で `us=0`、各フェーズの `dead=true`。
+  sweep8 (電源投入直後、probe-rs を使わずに開始) は同じコードで `us=1835` など。sweep8 と sweep9 の cfg の差 (cae49abe..8a8c4ab7、116159e2) で
+  calibrate や初期化が飛ばされた箇所はない。PFGO 方式 (116159e2) で開始が電源投入から `probe-rs reset` に変わったことが差になった。
+- 修正 (`mcu/netgd/src/pinfind.rs` `tb`、`psload::sweep9` の時刻基準の節):
+  - `tb::ensure`: TRCENA を立て、DWT のロックがあれば (LSR.SLI かつ SLK) LAR に 0xC5ACCE55、必要なら CYCCNT = 0、CYCCNTENA を立て、
+    256 サイクルの空回しで CYCCNT が 128..16384 進むことを確かめる (`counter_moved`)。
+  - 起動時 (`PF tb at=0`)、10 s の待ちの後 (`PF tb at=1`、CYCCNT = 0 から)、各フェーズの頭、各線の前 (TRCENA が落ちていたら再設定) で呼ぶ。
+    ストリームの開始 (`diag::stream_start`) では確認なしで再設定するだけ。
+  - それでも CYCCNT が進まなければ、そのフェーズは SysTick (コアクロック、1 ms の再ロード) の現在値を積算して計る (`DownAcc`、`tb=1`、線の `f` の bit 7)。
+    SysTick も使えなければ何も駆動しない (`dead=true`、`tb=2`)。駆動窓は従来どおり `DRIVE_ITER_MAX` (48 回) でも打ち切る。
+  - フェーズの `us` は SysTick の ms 以上にする (`phase_us`)。CYCCNT が途中で止まっても hold の積算が短く見えない。
+  - hold の SysTick 上限 (`hold_over`) は nCONFIG を Low にした直後 (`assert_nconfig`) に外す (従来は post 標本の後の M_U2)。
+- psmodel `check9` を厳しくした: `r≠1`、`ran≠31`、`rc≠1`、`xc≠1`、`tripped`/`htrip`、`dead=true`、`tb=2`、end の `restored` が true でない、
+  `ncfg_low=false`、end の `tripped=true`、mcfg 行がない、のどれでも終了コード 1。全フェーズで駆動されなかった線は `not-measured`。
+- ELF: `tools\pinfind\out\netgd-pinfind-sweep9b-f377fe36.elf` (SHA-256 cd2876faa23a0cc978b6b1caa1a41627092648164edc40e526c671176825fb67)。実機では未実行。
+
+### 手順 (sweep9b)
+
+§10 と同じ。`$E` を sweep9b の ELF にする。PFGO を書いてから `probe-rs reset` で始める方法のままでよい
+(reset のセッションが閉じて DEMCR が 0 になっても、ファームが 10 s の待ちの後と各フェーズで有効にし直す)。
+
+```powershell
+$E = 'H:\OpenGDEmu-stage0\tools\pinfind\out\netgd-pinfind-sweep9b-f377fe36.elf'
+```
+
+ログで見るところ: `PF tb at=1 ... ok=true` (demcr=0x00000000 なら probe-rs が消していたことの確認)、各 `ph` 行の `dead=false tb=0`、試行行の `us`/`w`/`pw` が 0 でないこと。
+`tb=1` は SysTick で計ったという注記 (結果は使える)。

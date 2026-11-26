@@ -1488,13 +1488,15 @@ CP_NS9 = (200, 1_000, 5_000, 20_000, 100_000, 1_000_000)
 # fast: high by the 20 us read; held: still low at the 1 ms read.
 FAST_CP9, HELD_CP9 = 3, 5
 MF9 = {"collision": 1, "skip_coll": 2, "skip_state": 4, "pre_high": 8, "skip_trip": 16, "restore_bad": 32,
-       "watch_cap": 64}
+       "watch_cap": 64, "systick": 128}
 MF9_NOT_DRIVEN = MF9["collision"] | MF9["skip_coll"] | MF9["skip_state"] | MF9["skip_trip"]
 RS9 = {0: "not-run", 1: "ok", 2: "nstatus-low", 3: "refused", 4: "decode", 5: "short", 6: "hold-cap", 7: "tripped"}
 INIT9 = {"C0": "user mode at CONF_DONE: no initialisation clocks needed",
          "C1": "user mode after the file's last clocks (the rest of the ff tail)",
          "C2": f"user mode only after up to 512 extra DATA=1 clocks (initialisation clocks)"}
-CLASSES9 = ("fpga-io+usermode", "no-usermode", "not-fpga-or-clock", "collision")
+CLASSES9 = ("fpga-io+usermode", "no-usermode", "not-fpga-or-clock", "collision", "not-measured")
+# sweep9b: tb= of a phase line (sweep9.rs TB_*): the DWT cycle counter, SysTick, none.
+TB9 = {0: "dwt", 1: "systick", 2: "none"}
 PRED9 = (
     "FPGA user I/O (weak pull-up while unconfigured / configuring): high within us in M_U and M_U2 "
     "(the 20 us read high).",
@@ -1540,7 +1542,11 @@ PINS9_LOG_RE = re.compile(r"PF s9 pins n=(\d+) p=\[(.*?)\] touch=\[(.*?)\]")
 FULL9_RE = re.compile(
     r"PF s9 full r=(\d+) clk=(\d+) bytes=(\d+) pad=(\d+) stop=(\d+) rest=(\d+) rc=(\d+) extra=(\d+) xc=(\d+) "
     r"hold_us=(\d+) tripped=(\w+) htrip=(\w+) ms=(\d+) ran=(\d+) lines=\[(.*?)\] at=\[(.*?)\] post=\[(.*?)\]")
-PH9_LOG_RE = re.compile(r"PF s9 ph=(\d+) pdsr=\[(.*?)\] us=(\d+) n=(\d+) late=(\d+) drive=(\d+) dead=(\w+)")
+PH9_LOG_RE = re.compile(r"PF s9 ph=(\d+) pdsr=\[(.*?)\] us=(\d+) n=(\d+) late=(\d+) drive=(\d+) dead=(\w+)"
+                        r"(?: tb=(\d+))?")
+MCFG9_RE = re.compile(r"PF s9 mcfg mhz=(\d+)")
+TB9_RE = re.compile(r"PF tb at=(\d+) demcr=0x([0-9a-fA-F]+) ctrl=0x([0-9a-fA-F]+) lsr=0x([0-9a-fA-F]+) d=(\d+) "
+                    r"ok=(\w+) syst=(\w+)")
 M9_RE = re.compile(r"PF s9 m ph=(\d+) i=(\d+) f=(\d+) lv=(\d+) up=(\d+)")
 SKIP9_RE = re.compile(r"PF s9 full skipped: (.*)")
 MISS9_RE = re.compile(r"PF s9 gate miss (.*)")
@@ -1550,7 +1556,8 @@ COLL9_RE = re.compile(r"PF s9 collisions")
 def parse_log9(text):
     """parse_log plus the sweep-9 lines."""
     out = parse_log(text)
-    out.update({"pins": None, "full9": None, "ph": {}, "m": {}, "skip9": None, "miss9": [], "dup": []})
+    out.update({"pins": None, "full9": None, "ph": {}, "m": {}, "skip9": None, "miss9": [], "dup": [],
+                "mcfg": None, "tb": {}})
     for line in text.splitlines():
         m = M9_RE.search(line)
         if m:
@@ -1563,7 +1570,18 @@ def parse_log9(text):
         if m:
             g = m.groups()
             out["ph"][int(g[0])] = {"pdsr": ints(g[1]), "us": int(g[2]), "n": int(g[3]), "late": int(g[4]),
-                                    "drive": int(g[5]), "dead": g[6] == "true"}
+                                    "drive": int(g[5]), "dead": g[6] == "true",
+                                    "tb": int(g[7]) if g[7] is not None else None}
+            continue
+        m = MCFG9_RE.search(line)
+        if m:
+            out["mcfg"] = {"mhz": int(m.group(1))}
+            continue
+        m = TB9_RE.search(line)
+        if m:
+            g = m.groups()
+            out["tb"][int(g[0])] = {"demcr": int(g[1], 16), "ctrl": int(g[2], 16), "lsr": int(g[3], 16),
+                                    "d": int(g[4]), "ok": g[5] == "true", "syst": g[6] == "true"}
             continue
         m = FULL9_RE.search(line)
         if m:
@@ -1602,6 +1620,10 @@ def classify9(pins, log):
     out = []
     for i, (code, name, nm) in enumerate(pins):
         res = {ph: log["m"].get((ph, i)) for ph in range(5) if ran >> ph & 1}
+        if res and all(r is None or (r["f"] & MF9_NOT_DRIVEN and not r["f"] & MF9["collision"])
+                       for r in res.values()):
+            out.append(("not-measured", None, "never driven (skipped in every phase)"))
+            continue
         coll = [PH9[ph] for ph, r in res.items() if r and r["f"] & MF9["collision"]]
         if coll:
             out.append(("collision", None, "collided in " + "/".join(coll)))
@@ -1639,12 +1661,32 @@ def check9(attempts, pins, log):
         bad.append("no pins line")
     elif log["pins"]["p"] != [c for c, _, _ in pins]:
         bad.append("the firmware's pin list differs from sweep9.rs CANDIDATES")
+    if log.get("mcfg") is None:
+        bad.append("no mcfg line")
     f = log.get("full9")
     if f is None:
         bad.append("no full line")
         return bad
     if not f["ran"] >> 0 & 1 or not f["ran"] >> 4 & 1:
         bad.append(f"ran={f['ran']}: M_U or M_U2 missing")
+    # sweep9b strictness (Fable): a run is complete only if the whole plan ran.
+    if f["r"] != 1:
+        bad.append(f"full r={f['r']} ({FR.get(f['r'], f['r'])}), not 1 (CONF_DONE)")
+    if f["ran"] != 31:
+        bad.append(f"ran={f['ran']:05b}b, not all five phases (31)")
+    if f["rc"] != 1:
+        bad.append(f"rest of the file rc={f['rc']} ({RS9.get(f['rc'], f['rc'])}), not 1 (ok)")
+    if f["xc"] != 1:
+        bad.append(f"extra clocks xc={f['xc']} ({RS9.get(f['xc'], f['xc'])}), not 1 (ok)")
+    if f["tripped"]:
+        bad.append("full load tripped")
+    if f["htrip"]:
+        bad.append("the hold's SysTick cap tripped (htrip)")
+    for ph, s in sorted(log["ph"].items()):
+        if s["dead"]:
+            bad.append(f"phase {PH9[ph]}: dead=true (no time base: nothing driven)")
+        elif s.get("tb") == 2:
+            bad.append(f"phase {PH9[ph]}: tb=2 (time base lost: lines skipped)")
     for ph in range(5):
         if not f["ran"] >> ph & 1:
             continue
@@ -1659,8 +1701,16 @@ def check9(attempts, pins, log):
             break
     if log["dup"]:
         bad.append(f"{len(log['dup'])} duplicated m lines")
-    if log.get("end") is None:
+    e = log.get("end")
+    if e is None:
         bad.append("no end line")
+    else:
+        if e.get("restored") is not True:
+            bad.append(f"end restored={e.get('restored')}: a candidate line is not as at boot")
+        if not e.get("ncfg_low"):
+            bad.append("end ncfg_low=false")
+        if e.get("tripped"):
+            bad.append("end tripped=true")
     return bad
 
 
@@ -1712,8 +1762,11 @@ def main_sweep9(attempts, pins, real, stg, log):
               f"({RS9.get(f['xc'], f['xc'])}) | hold_us={f['hold_us']} htrip={f['htrip']} tripped={f['tripped']} "
               f"ms={f['ms']} ran={f['ran']:05b}b lines={f['lines']} post={f['post']}")
         for ph, s in sorted(log["ph"].items()):
+            tbn = "-" if s.get("tb") is None else TB9.get(s["tb"], s["tb"])
             print(f"  {PH9[ph]:>2}: pdsr={[hex(v) for v in s['pdsr']]} us={s['us']} n={s['n']} late={s['late']} cyc "
-                  f"drive={s['drive']} cyc dead={s['dead']}")
+                  f"drive={s['drive']} cyc dead={s['dead']} tb={tbn}")
+            if s.get("tb") == 1:
+                print(f"  NOTE: phase {PH9[ph]} timed on SysTick (the DWT cycle counter did not count)")
         verdicts = classify9(pins, log)
         print(f"{'i':>2} {'line':<5} {'signal':<12} " + " ".join(f"{p:>12}" for p in PH9) + "  class")
         for i, ((code, name, nm), (cls, init, note)) in enumerate(zip(pins, verdicts)):
@@ -1730,6 +1783,10 @@ def main_sweep9(attempts, pins, real, stg, log):
         bad_restore = [(PH9[ph], i) for (ph, i), r in log["m"].items() if r["f"] & MF9["restore_bad"]]
         if bad_restore:
             print(f"WARNING: restore mismatch on {bad_restore}")
+    for at, t in sorted(log.get("tb", {}).items()):
+        print(f"time base at={at} ({'boot' if at == 0 else 'run start'}): DEMCR before=0x{t['demcr']:08x} "
+              f"DWT_CTRL before=0x{t['ctrl']:08x} LSR=0x{t['lsr']:x} moved {t['d']} cyc ok={t['ok']} "
+              f"systick={t['syst']}")
     if log["end"]:
         print(f"end: {log['end']}")
     if bad:

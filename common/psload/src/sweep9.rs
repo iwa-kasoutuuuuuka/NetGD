@@ -308,8 +308,98 @@ pub const MF_SKIP_TRIP: u8 = 1 << 4;
 pub const MF_RESTORE_BAD: u8 = 1 << 5;
 /// The watch ended on its iteration backstop before the last read.
 pub const MF_WATCH_CAP: u8 = 1 << 6;
+/// `sweep9b`: the line was timed on SysTick (the DWT cycle counter was off
+/// or did not count; see [`TB_SYSTICK`]).
+pub const MF_SYSTICK: u8 = 1 << 7;
 /// `up=`: never read high in the watch.
 pub const UP_NONE: u16 = 0xffff;
+
+// ---- the time base (sweep9b) -------------------------------------------------------
+//
+// Sweep 9 ran twice with every phase `dead=true`: the firmware enabled the
+// DWT cycle counter once, at boot (`DEMCR.TRCENA`, `DWT_CTRL.CYCCNTENA`),
+// and the host's `probe-rs reset` then ended its session, which writes
+// `DEMCR = 0` (probe-rs 0.32 `debug_core_stop`), after the firmware had
+// already booted: the counter stopped for the rest of the run. The firmware
+// now (re)enables and checks the counter before every timed stretch, and
+// times a phase on SysTick (the core clock, 1 ms reload) when the counter
+// still does not count. These are the pure parts.
+
+/// `tb=` of a phase line: the time base of its measurement.
+pub const TB_DWT: u8 = 0;
+/// SysTick's current value, accumulated over its reloads ([`DownAcc`]).
+pub const TB_SYSTICK: u8 = 1;
+/// Neither counts: nothing is driven (`dead=true`).
+pub const TB_NONE: u8 = 2;
+
+/// DEMCR (0xE000EDFC) bit 24.
+pub const DEMCR_TRCENA: u32 = 1 << 24;
+/// DWT_CTRL (0xE0001000) bit 0.
+pub const DWT_CYCCNTENA: u32 = 1 << 0;
+/// The CoreSight lock key for DWT_LAR (0xE0001FB0).
+pub const LAR_KEY: u32 = 0xC5AC_CE55;
+/// DWT_LSR (0xE0001FB4): SLI (lock implemented) and SLK (locked).
+pub const LSR_SLI: u32 = 1 << 0;
+pub const LSR_SLK: u32 = 1 << 1;
+
+/// The aliveness check spins this long (`cortex_m::asm::delay`).
+pub const ALIVE_SPIN: u32 = 256;
+/// A counter that moved by this much across [`ALIVE_SPIN`] counts the core
+/// clock: at least half the spin and at most 64 x (flash wait states, an
+/// interrupt). A stopped counter (0), or the garbage a DWT read returns
+/// with TRCENA off, fails.
+pub fn counter_moved(c0: u32, c1: u32) -> bool {
+    let d = c1.wrapping_sub(c0);
+    d >= ALIVE_SPIN / 2 && d <= ALIVE_SPIN * 64
+}
+
+/// SysTick CSR (0xE000E010): ENABLE, CLKSOURCE (the core clock).
+pub const SYST_ENABLE: u32 = 1 << 0;
+pub const SYST_CLKSOURCE: u32 = 1 << 2;
+/// The SysTick fallback needs the counter running on the core clock with a
+/// reload of at least this (two reads must stay under one period apart;
+/// the loops read every few dozen cycles).
+pub const SYST_MIN_RELOAD: u32 = 9_599;
+/// Can [`DownAcc`] time on this SysTick (CSR, RVR)?
+pub fn systick_usable(csr: u32, rvr: u32) -> bool {
+    csr & (SYST_ENABLE | SYST_CLKSOURCE) == SYST_ENABLE | SYST_CLKSOURCE
+        && (SYST_MIN_RELOAD..=0x00FF_FFFF).contains(&rvr)
+}
+
+/// Core cycles from SysTick's current value (CVR counts down from RVR to 0,
+/// then reloads), accumulated read by read. Exact as long as two reads are
+/// less than one period (RVR + 1 cycles) apart; it never reads TICKS, so a
+/// masked stretch (no SysTick exception) does not matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownAcc {
+    prev: u32,
+    acc: u32,
+    period: u32,
+}
+impl DownAcc {
+    pub fn new(cvr: u32, rvr: u32) -> Self {
+        DownAcc { prev: cvr, acc: 0, period: rvr.wrapping_add(1) }
+    }
+    /// Cycles since [`DownAcc::new`].
+    #[inline(always)]
+    pub fn update(&mut self, cvr: u32) -> u32 {
+        let d = if cvr <= self.prev { self.prev - cvr } else { self.prev + (self.period - cvr) };
+        self.prev = cvr;
+        self.acc = self.acc.wrapping_add(d);
+        self.acc
+    }
+}
+
+/// A phase's time in us for the hold accounting: never less than the
+/// SysTick milliseconds that passed (`ticks`; rounded up by one more when
+/// the cycle counter did not time the whole phase), so a counter that stops
+/// halfway cannot make a phase look shorter than it was.
+pub fn phase_us(cyc_us: Option<u32>, ticks: u32) -> u32 {
+    match cyc_us {
+        Some(us) => us.max(ticks.saturating_mul(1_000)),
+        None => ticks.saturating_add(1).saturating_mul(1_000),
+    }
+}
 
 /// One line in one phase. `lv` bit `k` = the level at [`CP_NS`]`[k]`; `up`
 /// the first high read after the release, in 100 ns ([`UP_NONE`]: none).

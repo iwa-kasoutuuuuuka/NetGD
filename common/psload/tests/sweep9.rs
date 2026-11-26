@@ -448,3 +448,87 @@ fn the_hold_cap() {
     assert_eq!((r.rest_code, r.extra_code), (RS_HOLD, RS_HOLD));
     assert_eq!(r.ran, (1 << PH_U) | (1 << PH_C0) | (1 << PH_U2));
 }
+
+// ---- sweep9b: the time base ----------------------------------------------------
+
+#[test]
+fn alive_check_rejects_a_stopped_or_garbage_counter() {
+    // Counting: ~1-4 cycles a spin cycle.
+    assert!(counter_moved(1000, 1000 + ALIVE_SPIN));
+    assert!(counter_moved(u32::MAX - 10, ALIVE_SPIN * 2), "wraps");
+    assert!(counter_moved(0, ALIVE_SPIN / 2));
+    // Stopped (sweep 9: DEMCR cleared by the host after boot).
+    assert!(!counter_moved(0x1234, 0x1234));
+    assert!(!counter_moved(0, 0));
+    // A few cycles only, or garbage (the post-run SWD read 0xb95788ad).
+    assert!(!counter_moved(0, 3));
+    assert!(!counter_moved(0, 0xb957_88ad));
+    assert!(!counter_moved(0xb957_88ad, 0x1000_0000));
+    assert!(!counter_moved(100, 99), "backwards");
+}
+
+#[test]
+fn systick_fallback_needs_core_clock_and_a_long_reload() {
+    let on = SYST_ENABLE | SYST_CLKSOURCE | 2; // TICKINT too
+    assert!(systick_usable(on, 95_999));
+    assert!(!systick_usable(on & !SYST_ENABLE, 95_999), "stopped");
+    assert!(!systick_usable(on & !SYST_CLKSOURCE, 95_999), "external clock (MCK/8)");
+    assert!(!systick_usable(on, 999), "reload too short");
+    assert!(!systick_usable(on, 0x0100_0000), "not a 24-bit reload");
+}
+
+#[test]
+fn down_counter_accumulates_across_reloads() {
+    const RVR: u32 = 95_999; // 1 ms at 96 MHz
+    // A model SysTick: CVR after `t` cycles from `start`.
+    let cvr = |start: u32, t: u64| -> u32 {
+        let p = RVR as u64 + 1;
+        let pos = (p - 1 - start as u64 + t) % p; // cycles since the last reload
+        (p - 1 - pos) as u32
+    };
+    for start in [0u32, 1, 17, 48_000, RVR] {
+        let mut a = DownAcc::new(cvr(start, 0), RVR);
+        let mut t = 0u64;
+        // Steps of 1..=40_000 cycles (always < one period), 2.5 ms in total,
+        // through two reloads; and one long run of 1 ms + 1.5 us windows.
+        for step in [1u64, 19, 144, 40_000, 39_999, 96_000 - 1, 13, 25_000, 40_000] {
+            t += step;
+            assert_eq!(a.update(cvr(start, t)) as u64, t, "start {start} t {t}");
+        }
+    }
+    // The drive window: 1.5 us (144 cycles) crossing a reload exactly.
+    let mut a = DownAcc::new(50, RVR);
+    assert_eq!(a.update(0), 50);
+    assert_eq!(a.update(RVR), 51);
+    assert_eq!(a.update(RVR - 92), 51 + 92);
+    // Unchanged value: no time.
+    assert_eq!(a.update(RVR - 92), 143);
+}
+
+#[test]
+fn phase_time_never_under_the_systick_ms() {
+    // DWT timed the whole phase: the larger of the two.
+    assert_eq!(phase_us(Some(35_123), 35), 35_123);
+    assert_eq!(phase_us(Some(10), 35), 35_000, "a counter that stopped halfway");
+    // Not (wholly) on DWT: the ms rounded up.
+    assert_eq!(phase_us(None, 0), 1_000);
+    assert_eq!(phase_us(None, 35), 36_000);
+    assert_eq!(phase_us(None, u32::MAX), u32::MAX);
+    // A dead phase that drives nothing still counts at least 1 ms.
+    assert!(phase_us(None, 0) > 0);
+}
+
+#[test]
+fn line_flags_stay_distinct() {
+    let all = [MF_COLLISION, MF_SKIP_COLL, MF_SKIP_STATE, MF_PRE_HIGH, MF_SKIP_TRIP, MF_RESTORE_BAD, MF_WATCH_CAP, MF_SYSTICK];
+    let mut seen = 0u8;
+    for f in all {
+        assert_eq!(f.count_ones(), 1);
+        assert_eq!(seen & f, 0);
+        seen |= f;
+    }
+    assert_eq!(seen, 0xff);
+    assert_eq!((TB_DWT, TB_SYSTICK, TB_NONE), (0, 1, 2));
+    assert_eq!(DEMCR_TRCENA, 1 << 24);
+    assert_eq!(LAR_KEY, 0xC5AC_CE55);
+}

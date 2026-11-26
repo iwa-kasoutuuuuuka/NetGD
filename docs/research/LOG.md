@@ -2766,6 +2766,16 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - ホストテストとローカル CI（43/43）は成功。通常の 2E イメージは be721235 と同一。実機では未実行。
 - Fable の判定は、統合は GO、stage 0 の実機実行は NO-GO。ビットストリームが未生成で、Dreamcast に挿したままでは未使用ピンが G1 と衝突した場合に電流が制限されない。
 
+### R196 sweep9 の実機 2 回がすべて dead=true だった原因と sweep9b（Opus）
+
+- 担当: Opus。問い: sweep9 の 2 回の実行で全フェーズ `dead=true`、試行行の `us`/`w`/`pw` が 0 だったのはなぜか。
+- 結論: ファームは DWT の CYCCNT を起動時に 1 回だけ有効にしていた（sweep9 ELF 0x809f6、`diag::calibrate`）。PFGO 方式の `probe-rs reset` はリセット後にセッションを閉じ、probe-rs 0.32 の `debug_core_stop` が DEMCR = 0 を書く（`probe-rs-0.32.0/src/architecture/arm/sequences.rs:909`、`session.rs:1066`）。これでファームの起動後に TRCENA が落ち、CYCCNT は実行の終わりまで止まった。SYSRESETREQ は DEMCR を初期化しない。sweep8 は電源投入から始めたので起きなかった。cfg の差で初期化が飛んだ箇所はない。
+- 根拠: hdr の `ns=2270`（calibrate 時点では進んでいた）、待ちの後の `us=0`、実行後の SWD 読み DEMCR=0・DWT_CTRL=0xb95788ad（TRCENA=0 での無意味な値）。信頼度: 確認済み（ソースと逆アセンブル、ログ）。実機での再現は未実施。
+- 修正（sweep9b）: `tb::ensure`（TRCENA、ロックがあれば LAR、CYCCNT=0、CYCCNTENA、進むことの確認）を起動時・10 s 待ちの後・各フェーズ・各線の前で行う。進まなければ SysTick の現在値の積算で計り（`tb=1`）、SysTick も使えなければ何も駆動しない。フェーズの us は SysTick の ms 以上。hold の上限は nCONFIG Low の直後に外す。psmodel `check9` を厳しくした（r・ran・rc・xc・tripped・htrip・dead・tb=2・restored・ncfg_low・mcfg 行）。
+- ホストテスト: psload `tests/sweep9.rs` に時刻基準の 5 件、`test_psmodel.py` に厳しい check9・sweep9 の死んだ実行・SysTick の注記。すべて成功。
+- ELF: `tools/pinfind/out/netgd-pinfind-sweep9b-f377fe36.elf`（SHA-256 cd2876fa…fb67）。PFGO + `probe-rs reset` の開始はそのままでよい。
+- 関連: `docs/research/ag16k-ps-plan-sweep9.md` §12、`mcu/netgd/src/pinfind.rs`（`tb`、`m9`）、`common/psload/src/sweep9.rs`、`tools/pinfind/psmodel.py`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2820,3 +2830,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-22 | CD_READ の期待セクタ種別を純正と同じく検査する（GDI に 0x28、CDI に 0x24 は 5/64/00） | GD-ROM と CDI の両方で純正の規則を確認した（R119・R134）。純正と本物のドライブも同じく断る | ユーザー（取り込みを指示） |
 | 2026-11-22 | GDEMU.ini に時間のキーが無いときの切替の窓を 150 + 150 ms から 500 + 250 ms に改める（R126 の判断の訂正） | キーの無い SD で純正を測った値（R135） | Opus |
 | 2026-11-22 | GDEMU 6.0 の MCU はロックされている（GPNVM0 のセキュリティビット）とみなしてプロジェクトを進める。純正ファームのバックアップはできない前提。ERASE は実行しない（行うかどうか・いつ行うかはユーザーが決める） | SWD の DP が一切応答しない（R177）。データシート上はロックだけでは説明しきれないが、ユーザーが調査を打ち切り、ロック前提で進めることを指示 | ユーザー |
+| 2026-11-27 | pinfind のファームは DWT の CYCCNT を時間を計る直前に毎回自分で有効にして確かめ、だめなら SysTick で計る（sweep9b） | probe-rs はセッションを閉じるときに DEMCR を 0 にする。PFGO + reset の開始ではファーム起動後に CYCCNT が止まった（R196） | Opus |

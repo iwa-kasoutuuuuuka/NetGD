@@ -188,6 +188,119 @@ fn consume_arm() {
     info!("PF armed: GPBR3 was PFGO, now PFRN (0x{=u32:08x}); one run", back);
 }
 
+/// The DWT cycle counter as a time base, made to count by the firmware
+/// itself before every timed stretch (`sweep9b`). Sweep 9 enabled it once at
+/// boot; the host's `probe-rs reset` ends its session after the reset, and
+/// probe-rs' `debug_core_stop` writes DEMCR = 0 then: TRCENA off, CYCCNT
+/// stopped (and DWT reads garbage) for the rest of the run, so every
+/// measurement phase was `dead=true`. A SYSRESETREQ does not reset DEMCR
+/// or the DWT; only a power-on reset does, and nothing touched them after a
+/// cold boot (sweep 8). Pure parts and constants: `psload::sweep9`.
+#[allow(dead_code)]
+mod tb {
+    use core::ptr::{read_volatile, write_volatile};
+    use psload::sweep9 as t;
+
+    const DEMCR: *mut u32 = 0xE000_EDFC as *mut u32;
+    const DWT_CTRL: *mut u32 = 0xE000_1000 as *mut u32;
+    const DWT_CYCCNT: *mut u32 = 0xE000_1004 as *mut u32;
+    const DWT_LAR: *mut u32 = 0xE000_1FB0 as *mut u32;
+    const DWT_LSR: *const u32 = 0xE000_1FB4 as *const u32;
+    const SYST_CSR: *const u32 = 0xE000_E010 as *const u32;
+    const SYST_RVR: *const u32 = 0xE000_E014 as *const u32;
+    const SYST_CVR: *const u32 = 0xE000_E018 as *const u32;
+
+    /// What [`ensure`] found and whether the counter counts afterwards.
+    #[derive(Clone, Copy)]
+    pub struct Report {
+        /// DEMCR before; DWT_CTRL before (read with TRCENA on); DWT_LSR.
+        pub demcr: u32,
+        pub ctrl: u32,
+        pub lsr: u32,
+        /// CYCCNT moved by `d` over [`t::ALIVE_SPIN`] ([`t::counter_moved`]).
+        pub d: u32,
+        pub ok: bool,
+    }
+
+    /// DEMCR.TRCENA on, the DWT unlocked if it has a lock (the M3 has none:
+    /// LSR.SLI = 0), CYCCNT = 0 if `reset` (only where no CYCCNT time is in
+    /// flight), CYCCNTENA on, then CYCCNT must move over a short spin.
+    #[inline(never)]
+    pub fn ensure(reset: bool) -> Report {
+        unsafe {
+            let demcr = read_volatile(DEMCR);
+            write_volatile(DEMCR, demcr | t::DEMCR_TRCENA);
+            cortex_m::asm::dsb();
+            cortex_m::asm::isb();
+            let lsr = read_volatile(DWT_LSR);
+            if lsr & t::LSR_SLI != 0 && lsr & t::LSR_SLK != 0 {
+                write_volatile(DWT_LAR, t::LAR_KEY);
+                cortex_m::asm::dsb();
+            }
+            let ctrl = read_volatile(DWT_CTRL);
+            if reset {
+                write_volatile(DWT_CYCCNT, 0);
+            }
+            write_volatile(DWT_CTRL, ctrl | t::DWT_CYCCNTENA);
+            cortex_m::asm::dsb();
+            cortex_m::asm::isb();
+            let c0 = read_volatile(DWT_CYCCNT);
+            cortex_m::asm::delay(t::ALIVE_SPIN);
+            let c1 = read_volatile(DWT_CYCCNT);
+            Report { demcr, ctrl, lsr, d: c1.wrapping_sub(c0), ok: t::counter_moved(c0, c1) }
+        }
+    }
+
+    /// TRCENA and CYCCNTENA set again if TRCENA was cleared, no check (a few
+    /// cycles: for the start of a stream, where the PS timing runs).
+    #[inline(always)]
+    pub fn reassert() {
+        unsafe {
+            let d = read_volatile(DEMCR);
+            if d & t::DEMCR_TRCENA == 0 {
+                write_volatile(DEMCR, d | t::DEMCR_TRCENA);
+                cortex_m::asm::dsb();
+                write_volatile(DWT_CTRL, read_volatile(DWT_CTRL) | t::DWT_CYCCNTENA);
+            }
+        }
+    }
+
+    /// Both enable bits still set (per line of a measurement phase).
+    #[inline(always)]
+    pub fn enabled() -> bool {
+        unsafe {
+            read_volatile(DEMCR) & t::DEMCR_TRCENA != 0 && read_volatile(DWT_CTRL) & t::DWT_CYCCNTENA != 0
+        }
+    }
+
+    /// SysTick runs on the core clock with a long reload: the fallback.
+    pub fn systick_ok() -> bool {
+        unsafe { t::systick_usable(read_volatile(SYST_CSR), read_volatile(SYST_RVR)) }
+    }
+    #[inline(always)]
+    pub fn systick_rvr() -> u32 {
+        unsafe { read_volatile(SYST_RVR) & 0x00FF_FFFF }
+    }
+    #[inline(always)]
+    pub fn systick_cvr() -> u32 {
+        unsafe { read_volatile(SYST_CVR) & 0x00FF_FFFF }
+    }
+
+    /// `PF tb` line (`at`: 0 boot / calibrate, 1 after the pre-load wait).
+    pub fn log(at: u8, r: &Report) {
+        defmt::info!(
+            "PF tb at={=u8} demcr=0x{=u32:08x} ctrl=0x{=u32:08x} lsr=0x{=u32:x} d={=u32} ok={=bool} syst={=bool}",
+            at,
+            r.demcr,
+            r.ctrl,
+            r.lsr,
+            r.d,
+            r.ok,
+            systick_ok()
+        );
+    }
+}
+
 fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
         match port {
@@ -344,6 +457,10 @@ impl GuardedPsPins for RegPins {
             a.codr.write_with_zero(|w| w.bits(NCONFIG_BIT));
             a.oer.write_with_zero(|w| w.bits(NCONFIG_BIT));
         }
+        // `ps-sweep9` (sweep9b): nCONFIG is low, the hold is over; its
+        // SysTick cap goes at once, not after the post samples.
+        #[cfg(feature = "ps-sweep9")]
+        m9::hold_over();
     }
     /// Masked so the deadline hook cannot sink it between the check and the
     /// release; after a trip nCONFIG stays low.
@@ -532,9 +649,13 @@ mod diag {
     /// loop (and, `ps-sweep3`, the per-bit PB2 sample). The LZMA decoder and
     /// the byte checks come on top (once per byte).
     pub fn calibrate() -> u32 {
-        let mut cp = unsafe { cortex_m::Peripherals::steal() };
-        cp.DCB.enable_trace();
-        cp.DWT.enable_cycle_counter();
+        calibrate_tb().0
+    }
+
+    /// [`calibrate`], and what `super::tb::ensure` (CYCCNT reset: nothing is
+    /// timed yet) found.
+    pub fn calibrate_tb() -> (u32, super::tb::Report) {
+        let tbr = super::tb::ensure(true);
         const CAL_BITS: u32 = 256;
         /// The port writes, bit select and loop per bit, on top of the no-op
         /// loops (~15 cycles in the stream loop, less the calibration loop's own).
@@ -553,7 +674,7 @@ mod diag {
             psload::PsClock::nops(&mut clk, p.nops_data);
             psload::PsClock::nops(&mut clk, p.nops_clk_high);
         }
-        DWT::cycle_count().wrapping_sub(c0) / CAL_BITS + PIN_CYCLES + SAMPLE_CYCLES
+        (DWT::cycle_count().wrapping_sub(c0) / CAL_BITS + PIN_CYCLES + SAMPLE_CYCLES, tbr)
     }
 
     /// Every statistic is per stream: a sweep streams several times. (The
@@ -562,6 +683,9 @@ mod diag {
     #[inline(always)]
     pub fn stream_start() {
         reset();
+        // `sweep9b`: a host that detached since (probe-rs writes DEMCR = 0)
+        // has stopped CYCCNT; start it again.
+        super::tb::reassert();
         let t0 = DWT::cycle_count();
         T0.store(t0, Relaxed);
         W_CYC.store(t0.wrapping_sub(REL_CYC.load(Relaxed)), Relaxed);
@@ -2270,7 +2394,9 @@ pub fn main_sweep3<S: PsSource>(
     // before anything else; the restore paths put them back to it.
     #[cfg(feature = "ps-sweep9")]
     m9::capture_boot();
-    let cyc = diag::calibrate();
+    let (cyc, tb_boot) = diag::calibrate_tb();
+    #[cfg(not(feature = "ps-sweep9"))]
+    let _ = tb_boot;
     #[cfg(not(any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7", feature = "ps-sweep8")))]
     info!(
         "PF s3 hdr rc={=u32} cc={=u32} n={=u8} cut={=u16} ns={=u16}",
@@ -2359,6 +2485,8 @@ pub fn main_sweep3<S: PsSource>(
     );
     #[cfg(feature = "ps-sweep9")]
     m9::log_boot();
+    #[cfg(feature = "ps-sweep9")]
+    tb::log(0, &tb_boot);
     // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
     // was built. Every PS line is still an input.
     let arm = unsafe { core::ptr::read_volatile(GPBR3) };
@@ -2397,6 +2525,15 @@ pub fn main_sweep3<S: PsSource>(
     info!("PF waiting {} s, PS lines all inputs, before loading (attach probes now)", PRE_LOAD_WAIT_S);
     let w0 = Instant::now();
     while (Instant::now() - w0).as_secs() < PRE_LOAD_WAIT_S {}
+
+    // `sweep9b`: the cycle counter again, now that the host's reset session
+    // is long over (probe-rs clears DEMCR when it ends, after our boot), and
+    // CYCCNT from 0: nothing is timed before this.
+    let tb_run = tb::ensure(true);
+    #[cfg(feature = "ps-sweep9")]
+    tb::log(1, &tb_run);
+    #[cfg(not(feature = "ps-sweep9"))]
+    let _ = tb_run;
 
     embassy_atsam3::systick::set_tick_hook(on_tick);
     set_deadline_ms(LOAD_LIMIT_MS);
@@ -2546,7 +2683,7 @@ fn confdone_trip(clk: u32) {
 /// low (`log_results`): no RTT write inside the hold.
 #[cfg(feature = "ps-sweep9")]
 mod m9 {
-    use super::{fpga_off, pio, TICKS, TRIPPED};
+    use super::{fpga_off, pio, tb, TICKS, TRIPPED};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
     use cortex_m::interrupt;
     use cortex_m::peripheral::DWT;
@@ -2615,10 +2752,43 @@ mod m9 {
         late: u32,
         /// Longest pulse, OER to ODR, in cycles.
         drive: u32,
-        /// The cycle counter did not move: nothing driven.
+        /// No time base counted (or no consumed arm): nothing driven.
         dead: bool,
+        /// `sweep9b`: the worst time base of the phase (`t::TB_*`).
+        tb: u8,
     }
-    const PH0: Ph = Ph { pdsr: [0; 3], us: 0, n: 0, late: 0, drive: 0, dead: false };
+    const PH0: Ph = Ph { pdsr: [0; 3], us: 0, n: 0, late: 0, drive: 0, dead: false, tb: t::TB_NONE };
+
+    /// `sweep9b`: the time base of one drive and watch, in core cycles since
+    /// `start` (the DWT cycle counter, or SysTick's current value).
+    trait Clk {
+        fn start(&mut self);
+        fn el(&mut self) -> u32;
+    }
+    struct DwtClk(u32);
+    impl Clk for DwtClk {
+        #[inline(always)]
+        fn start(&mut self) {
+            self.0 = DWT::cycle_count();
+        }
+        #[inline(always)]
+        fn el(&mut self) -> u32 {
+            DWT::cycle_count().wrapping_sub(self.0)
+        }
+    }
+    /// SysTick (core clock, reload ~1 ms): every loop pass reads it, far
+    /// more often than once a period (`t::DownAcc`). `.1`: the reload.
+    struct SysClk(t::DownAcc, u32);
+    impl Clk for SysClk {
+        #[inline(always)]
+        fn start(&mut self) {
+            self.0 = t::DownAcc::new(tb::systick_cvr(), self.1);
+        }
+        #[inline(always)]
+        fn el(&mut self) -> u32 {
+            self.0.update(tb::systick_cvr())
+        }
+    }
     static mut RES: [[PinRes; t::NPINS]; t::NPH] = [[PinRes::NONE; t::NPINS]; t::NPH];
     static mut PH: [Ph; t::NPH] = [PH0; t::NPH];
 
@@ -2736,7 +2906,7 @@ mod m9 {
     /// the pulse length (cycles). Interrupts masked from the setup to the
     /// [`t::MASK_UNTIL_CP`] read (about 20 us), as they were before after.
     #[inline(never)]
-    fn drive_one(port: usize, m: u32, mut res: PinRes) -> (PinRes, u32, u32) {
+    fn drive_one<C: Clk>(clk: &mut C, port: usize, m: u32, mut res: PinRes) -> (PinRes, u32, u32) {
         let p = pio(port);
         let was_masked = primask::read().is_inactive();
         interrupt::disable();
@@ -2754,12 +2924,12 @@ mod m9 {
             p.codr.write_with_zero(|w| w.bits(m));
             p.mder.write_with_zero(|w| w.bits(m));
             p.pudr.write_with_zero(|w| w.bits(m));
-            let t0 = DWT::cycle_count();
+            clk.start();
             p.oer.write_with_zero(|w| w.bits(m));
             let mut coll = false;
             let mut n = 0u32;
             loop {
-                let e = DWT::cycle_count().wrapping_sub(t0);
+                let e = clk.el();
                 if e >= SETTLE_CYC && p.pdsr.read().bits() & m != 0 {
                     coll = true;
                     break;
@@ -2770,8 +2940,8 @@ mod m9 {
                 }
             }
             p.odr.write_with_zero(|w| w.bits(m));
-            let t1 = DWT::cycle_count();
-            drive = t1.wrapping_sub(t0);
+            let t1 = clk.el();
+            drive = t1;
             if coll {
                 res.f |= t::MF_COLLISION;
                 COLL[port].fetch_or(m, Relaxed);
@@ -2787,7 +2957,7 @@ mod m9 {
             let mut iters = 0u32;
             let mut up = u32::MAX;
             loop {
-                let e = DWT::cycle_count().wrapping_sub(t1);
+                let e = clk.el().wrapping_sub(t1);
                 let v = p.pdsr.read().bits() & m != 0;
                 if v && up == u32::MAX {
                     up = e;
@@ -2831,15 +3001,26 @@ mod m9 {
         if ph == t::PH_C0 {
             // CONF_DONE has just stopped the clock: the hold starts.
             HOLD_DEADLINE.store(TICKS.load(Relaxed).saturating_add(t::HOLD_HARD_MS), Relaxed);
-        } else if ph == t::PH_U2 {
-            // nCONFIG is low again (full_load sank it before the post samples).
-            hold_over();
         }
+        // (`sweep9b`: the hold ends in `assert_nconfig`, right at nCONFIG low.)
+        let k0 = TICKS.load(Relaxed);
+        // `sweep9b`: the cycle counter made to count here (a host may have
+        // cleared DEMCR since boot), else SysTick, else nothing is driven.
+        let sys_ok = tb::systick_ok();
+        let mut mode = if tb::ensure(false).ok {
+            t::TB_DWT
+        } else if sys_ok {
+            t::TB_SYSTICK
+        } else {
+            t::TB_NONE
+        };
+        let mut worst = mode;
+        // The cycle counter timed the whole phase (for `us`).
+        let mut dwt_whole = mode == t::TB_DWT;
         let c0 = DWT::cycle_count();
-        cortex_m::asm::delay(64);
-        // A dead cycle counter (no timing) or a run without a consumed arm
-        // (cannot happen: the sweep before needs it) drives nothing.
-        let dead = DWT::cycle_count() == c0 || !super::RUN_ARMED.load(Relaxed);
+        // No time base, or a run without a consumed arm (cannot happen: the
+        // sweep before needs it): nothing is driven.
+        let dead = mode == t::TB_NONE || !super::RUN_ARMED.load(Relaxed);
         let mut ph_r = Ph { pdsr: super::pdsr_all(), dead, ..PH0 };
         let res = unsafe { &mut (*core::ptr::addr_of_mut!(RES))[ph as usize] };
         for (i, &code) in t::CANDIDATES.iter().enumerate() {
@@ -2856,7 +3037,24 @@ mod m9 {
             } else if dead || TRIPPED.load(Relaxed) {
                 PinRes { f: r.f | t::MF_SKIP_TRIP, ..r }
             } else {
-                let (r, late, drive) = drive_one(port, m, r);
+                // The counter lost mid-phase (a host detached): on again,
+                // else the rest of the phase on SysTick.
+                if mode == t::TB_DWT && !tb::enabled() {
+                    dwt_whole = false;
+                    if !tb::ensure(false).ok {
+                        mode = if sys_ok { t::TB_SYSTICK } else { t::TB_NONE };
+                        worst = worst.max(mode);
+                    }
+                }
+                let (r, late, drive) = match mode {
+                    t::TB_DWT => drive_one(&mut DwtClk(0), port, m, r),
+                    t::TB_SYSTICK => {
+                        let mut c = SysClk(t::DownAcc::new(0, 0), tb::systick_rvr());
+                        let (r, l, d) = drive_one(&mut c, port, m, r);
+                        (PinRes { f: r.f | t::MF_SYSTICK, ..r }, l, d)
+                    }
+                    _ => (PinRes { f: r.f | t::MF_SKIP_TRIP, ..r }, 0, 0),
+                };
                 ph_r.late = ph_r.late.max(late);
                 ph_r.drive = ph_r.drive.max(drive);
                 ph_r.n += (r.f & t::MF_SKIP_TRIP == 0) as u8;
@@ -2866,7 +3064,9 @@ mod m9 {
             };
             res[i] = r;
         }
-        ph_r.us = DWT::cycle_count().wrapping_sub(c0) / MHZ;
+        let cyc_us = if dwt_whole && tb::enabled() { Some(DWT::cycle_count().wrapping_sub(c0) / MHZ) } else { None };
+        ph_r.us = t::phase_us(cyc_us, TICKS.load(Relaxed).wrapping_sub(k0));
+        ph_r.tb = worst;
         unsafe { (*core::ptr::addr_of_mut!(PH))[ph as usize] = ph_r };
         ph_r.us
     }
@@ -2880,14 +3080,15 @@ mod m9 {
             }
             let s = unsafe { (*core::ptr::addr_of!(PH))[ph] };
             info!(
-                "PF s9 ph={=u8} pdsr={=[?]} us={=u32} n={=u8} late={=u32} drive={=u32} dead={=bool}",
+                "PF s9 ph={=u8} pdsr={=[?]} us={=u32} n={=u8} late={=u32} drive={=u32} dead={=bool} tb={=u8}",
                 ph as u8,
                 &s.pdsr[..],
                 s.us,
                 s.n,
                 s.late,
                 s.drive,
-                s.dead
+                s.dead,
+                s.tb
             );
             let res = unsafe { &(*core::ptr::addr_of!(RES))[ph] };
             for (i, r) in res.iter().enumerate() {

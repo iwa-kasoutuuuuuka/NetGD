@@ -778,13 +778,23 @@ class Sweep8Real(unittest.TestCase):
             psmodel.load_stg(psmodel.REAL)
 
 
-def log9(lv_by_phase=None, coll=None, gate_clks=(582, 12707), ran=31, drop=None, skip=False):
-    """A synthetic sweep-9 log. lv_by_phase(ph, i) -> lv; coll = (ph, i)."""
+def log9(lv_by_phase=None, coll=None, gate_clks=(582, 12707), ran=31, drop=None, skip=False,
+         full=None, ph_tail=None, end=None, mcfg=True, tb=0):
+    """A synthetic sweep-9(b) log. lv_by_phase(ph, i) -> lv; coll = (ph, i).
+    full: {field: value} overrides of the full line; ph_tail(ph) -> the text
+    after drive= of a phase line; end: overrides of the end line."""
     pins = psmodel.parse_pins9()
     codes = ", ".join(str(c) for c, _, _ in pins)
     lines = [
         "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false",
         f"PF s9 pins n=33 p=[{codes}] touch=[1, 2, 3] psr=[0, 0, 0] osr=[0, 0, 0] mdsr=[0, 0, 0] pusr=[0, 0, 0] odsr=[0, 0, 0]",
+    ]
+    if mcfg:
+        lines.append("PF s9 mcfg mhz=96 drive=144 settle=48 cp=[19, 96, 480, 1920, 9600, 96000] gap=4800 unmask_cp=3 "
+                     "hold_cap_us=900000 hold_hard_ms=1000 extra=512")
+    lines += [
+        "PF tb at=0 demcr=0x00000000 ctrl=0x40000000 lsr=0x0 d=260 ok=true syst=true",
+        "PF tb at=1 demcr=0x00000000 ctrl=0x40000001 lsr=0x0 d=260 ok=true syst=true",
         f"PF s9 a=0 r=0 clk={gate_clks[0]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
         f"PF s9 a=1 r=0 clk={gate_clks[1]} us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24",
     ]
@@ -794,12 +804,16 @@ def log9(lv_by_phase=None, coll=None, gate_clks=(582, 12707), ran=31, drop=None,
         lines.append("PF s9 full skipped: gate=0 sweep_done=true tripped=false (no measurement, nothing after the gate)")
         lines.append("PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=0 restored=true")
         return "\n".join(lines)
-    lines.append("PF s9 full r=1 clk=386719 bytes=48339 pad=0 stop=3 rest=17 rc=1 extra=512 xc=1 hold_us=110000 "
-                 f"tripped=false htrip=false ms=3000 ran={ran} lines=[0, 3, 3, 3, 0] at=[0, 0, 35069, 70120, 0] post=[3, 0, 0, 0]")
+    fl = {"r": 1, "rc": 1, "xc": 1, "tripped": "false", "htrip": "false"}
+    fl.update(full or {})
+    lines.append(f"PF s9 full r={fl['r']} clk=386719 bytes=48339 pad=0 stop=3 rest=17 rc={fl['rc']} extra=512 "
+                 f"xc={fl['xc']} hold_us=110000 tripped={fl['tripped']} htrip={fl['htrip']} ms=3000 ran={ran} "
+                 "lines=[0, 3, 3, 3, 0] at=[0, 0, 35069, 70120, 0] post=[3, 0, 0, 0]")
     for ph in range(5):
         if not ran >> ph & 1:
             continue
-        lines.append(f"PF s9 ph={ph} pdsr=[1, 2, 3] us=35000 n=33 late=40 drive=150 dead=false")
+        tail = ph_tail(ph) if ph_tail else f"dead=false tb={tb}"
+        lines.append(f"PF s9 ph={ph} pdsr=[1, 2, 3] us=35000 n=33 late=40 drive=150 {tail}")
         for i in range(33):
             if drop == (ph, i):
                 continue
@@ -809,8 +823,13 @@ def log9(lv_by_phase=None, coll=None, gate_clks=(582, 12707), ran=31, drop=None,
                 f |= 1
             elif coll and coll[1] == i and ph > coll[0]:
                 f |= 2
+            if tb == 1:
+                f |= 128
             lines.append(f"INFO  PF s9 m ph={ph} i={i} f={f} lv={lv} up=3")
-    lines.append("PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=1 restored=true")
+    el = {"tripped": "false", "ncfg_low": "true", "restored": "true"}
+    el.update(end or {})
+    lines.append(f"PF s9 end Done ms=9000 tripped={el['tripped']} ncfg_low={el['ncfg_low']} cdtrip=false full=1 "
+                 f"restored={el['restored']}")
     return "\n".join(lines)
 
 
@@ -882,7 +901,8 @@ class Sweep9(unittest.TestCase):
         self.assertEqual(v[32][0], "collision")
         rc, out = self.run9(log9(lv, coll=(0, 32)))
         self.assertEqual(rc, 0, out)
-        self.assertIn("classes: fpga-io+usermode=19, no-usermode=5, not-fpga-or-clock=8, collision=1", out)
+        self.assertIn("classes: fpga-io+usermode=19, no-usermode=5, not-fpga-or-clock=8, collision=1, "
+                      "not-measured=0", out)
 
     @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
     def test_exit_codes(self):
@@ -904,6 +924,59 @@ class Sweep9(unittest.TestCase):
         text = "\n".join(l for l in log9().splitlines() if "s9 full" not in l)
         rc, out = self.run9(text)
         self.assertEqual(rc, 1)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
+    def test_check9_strict(self):
+        """sweep9b: every incomplete or unsafe-looking run exits 1 (Fable's check9 list)."""
+        cases = [
+            (dict(full={"r": 3}), "full r=3"),
+            (dict(full={"r": 2}), "full r=2"),
+            (dict(ran=0b11011), "not all five phases"),
+            (dict(full={"rc": 2}), "rest of the file rc=2"),
+            (dict(full={"rc": 6}), "rest of the file rc=6"),
+            (dict(full={"xc": 6}), "extra clocks xc=6"),
+            (dict(full={"xc": 0}), "extra clocks xc=0"),
+            (dict(full={"tripped": "true"}), "full load tripped"),
+            (dict(full={"htrip": "true"}), "htrip"),
+            (dict(ph_tail=lambda ph: "dead=true tb=2" if ph == 2 else "dead=false tb=0"), "C1: dead=true"),
+            (dict(ph_tail=lambda ph: "dead=true"), "U: dead=true"),           # the sweep-9 format
+            (dict(ph_tail=lambda ph: "dead=false tb=2" if ph == 4 else "dead=false tb=0"), "U2: tb=2"),
+            (dict(end={"restored": "false"}), "restored=False"),
+            (dict(end={"ncfg_low": "false"}), "ncfg_low=false"),
+            (dict(end={"tripped": "true"}), "end tripped"),
+            (dict(mcfg=False), "no mcfg line"),
+        ]
+        for kw, want in cases:
+            rc, out = self.run9(log9(**kw))
+            self.assertEqual(rc, 1, (kw, out[-400:]))
+            self.assertIn(want, out, kw)
+        # The end line without restored= (not a sweep-9 firmware).
+        text = log9().replace(" restored=true", "")
+        rc, out = self.run9(text)
+        self.assertEqual(rc, 1)
+        self.assertIn("restored=None", out)
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
+    def test_sweep9_dead_run_fails(self):
+        """The two real sweep-9 runs (2026-11-27): every phase dead=true, us=0; exit 1, not-measured."""
+        log = log9(ph_tail=lambda ph: "dead=true").replace("us=1 w=1 pw=10", "us=0 w=0 pw=0")
+        log = "\n".join(l for l in log.splitlines() if not l.startswith("PF tb"))
+        log = "\n".join(l.replace(" f=8 lv=63 up=3", " f=24 lv=0 up=65535") for l in log.splitlines())
+        rc, out = self.run9(log)
+        self.assertEqual(rc, 1)
+        self.assertIn("not-measured=33", out)
+        parsed = psmodel.parse_log9(log)
+        self.assertEqual({s["tb"] for s in parsed["ph"].values()}, {None})
+
+    @unittest.skipUnless(have(psmodel.REAL, psmodel.STG), "main --sweep 9 loads the stage-0 streams")
+    def test_systick_fallback_is_a_note(self):
+        rc, out = self.run9(log9(tb=1))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("timed on SysTick", out)
+        self.assertIn("tb=systick", out)
+        log = psmodel.parse_log9(log9(tb=1))
+        self.assertEqual(log["tb"][1]["ok"], True)
+        self.assertEqual({s["tb"] for s in log["ph"].values()}, {1})
 
 
 if __name__ == "__main__":
