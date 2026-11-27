@@ -1,4 +1,8 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 / 11 host model).
+
+Sweep 11: the tables of common/psload/src/sweep11.rs, the decode model of
+scan_core.v, and synthetic sweep-11 logs: pass / fail per expectation and
+the --strict exit code.
 
 Sweep 10: the variant and expected-code tables of common/psload/src/sweep10.rs
 (with the ep2c5 code table when it is there), the decode bit, and synthetic
@@ -1233,6 +1237,143 @@ class Sweep10(unittest.TestCase):
         self.assertEqual(out1, out2)
         rc3, out3 = self.run10(one + BOOT + log10(gate_clks=(583, 12707)))
         self.assertEqual(rc3, 2)
+
+
+def log11(word=None, t1=None, j2_hz=11_289_600, tog=None, t2a_fc=4096, ab=0, drop=()):
+    """A synthetic sweep-11 log of a perfect run. word(addr, want) -> the
+    T0 word read; t1(k, raw) -> the raw index line k moved (None: none);
+    tog: {DC name: toggles}; drop: line keys left out."""
+    tab = psmodel.parse_table11()
+    scan = tab["scan"]
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    L = {}
+    L["hdr"] = "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false"
+    L["cfg"] = (f"PF s11 cfg len={scan['len']} ck={scan['cksum']} pred={scan['done_clk']} tol=8 lz=42394 "
+                f"hold_ms=8000 tests_ms=4500 budget_ms=12000 t0n={len(tab['t0'])} ntest={len(tab['tl'])}")
+    L["bus"] = ("PF s11 bus addr=[40, 64, 65, 66, 67, 68, 69, 70] ncs=81 nrd=51 data=[41] test=[39] "
+                "drive=[1, 2, 3] touch=[1, 2, 3] cyc=[384, 96, 288, 48, 384, 192] t1=[1920, 9600]")
+    L["tb"] = "PF tb at=1 demcr=0x00000000 ctrl=0x40000001 lsr=0x0 d=388 ok=true syst=true"
+    L["a0"] = "PF s9 a=0 r=0 clk=582 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["a1"] = "PF s9 a=1 r=0 clk=12707 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["gate"] = "PF s9 gate ctl=true pick=2 full=1 left_ms=29800 fail=0 need_ms=14000"
+    L["load"] = (f"PF s11 load r=1 clk={scan['done_clk']} pred={scan['done_clk']} dok=true bytes=68794 pad=0 stop=3 "
+                 "rest=17 rc=1 extra=512 xc=1 hold_us=3700000 tripped=false htrip=false ms=6000 meas=true line=3 "
+                 "post=[3, 0, 0, 0]")
+    words = []
+    for a in tab["t0"]:
+        want = psmodel.model11(a)
+        words.append(word(a, want) if word else want)
+    nbad = sum(w != psmodel.model11(a) for a, w in zip(tab["t0"], words))
+    L["t0"] = (f"PF s11 t0 n={len(words)} nbad={nbad} dbits=0x0000 unst=0 id={'true' if nbad == 0 else 'false'} "
+               f"a=[{j(tab['t0'])}] w=[{j(words)}]")
+    base = [0xFFFF] * 9
+    for i, what in psmodel.BUS_RAW11.items():
+        n = i // 16
+        lvl = ((0x60 + n) >> what & 1) if what < 8 else 0
+        if not lvl:
+            base[n] &= ~(1 << (i % 16))
+    L["t1base"] = f"PF s11 t1 base=[{j(base)}] unst=0"
+    for k, t in enumerate(tab["tl"]):
+        raw = t1(k, t["raw"]) if t1 else t["raw"]
+        d = [0] * 9
+        if raw is not None:
+            d[raw // 16] |= 1 << (raw % 16)
+        L[f"t1_{k}"] = f"PF s11 t1 l={k} pin={t['pin']} d=[{j(d)}] b=[{j([0] * 9)}]"
+    L["t2a"] = f"PF s11 t2a n=4096 fc={t2a_fc} wc=4091 st=0x500a want_fc=4096 want_wc=4091"
+    d = [0, 0, 0, j2_hz // 10, 0, 0, 0, 0]
+    for r in range(3):
+        L[f"t2b{r}"] = (f"PF s11 t2b r={r} d=[{j(d)}] cyc=[{j([9_600_000] * 8)}] "
+                        f"hz=[{j([x * 10 for x in d])}]")
+    wc = [0, 0, 0, (j2_hz << 22) // 48_000_000, 0, 1 << 22, 0, 0]
+    L["t2c"] = (f"PF s11 t2c done=true wc=[{j(wc)}] hz=[{j([(x * 48_000_000) >> 22 for x in wc])}] cyc=8388608 "
+                "ref_hz=48000000 st=0x5010 fc=4194400")
+    names = [n for n, _ in tab["dc"]]
+    togs = [(tog or {}).get(n, 0) for n in names]
+    L["t3"] = f"PF s11 t3 st=0x5000 ot=144000000 cyc=288000000 wcnt=0 tog=[{j(togs)}]"
+    s0 = [0] * 9
+    s1 = [0xFFFF] * 9
+    for n, ri in tab["dc"]:
+        if (tog or {}).get(n):
+            s0[ri // 16] |= 1 << (ri % 16)
+    L["t3s"] = f"PF s11 t3 s0=[{j(s0)}] s1=[{j(s1)}]"
+    L["t3c"] = f"PF s11 t3 cap=[{j([0] * 16)}] raw=[{j(base)}]"
+    L["sum"] = ("PF s11 sum ab=0 done=15 id=true t0bad=0 t1match=9/9 t2a_fc=4096 j2_hz=11289600 "
+                "t3_ot=144000000 quiet_bad=0")
+    L["tests"] = f"PF s11 tests ab={ab} done=15 id=true tb=true us=3700000 restored=true"
+    L["end9"] = "PF s9 end Done ms=9000 tripped=false ncfg_low=true cdtrip=false full=1 restored=true"
+    L["end"] = "PF s11 end restored=true"
+    return "\n".join("[INFO ] " + v for k, v in L.items() if k not in drop)
+
+
+class Sweep11(unittest.TestCase):
+    def run11(self, text, strict=True):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--sweep", "11", "--log", path] + (["--strict"] if strict else []))
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    def test_tables(self):
+        tab = psmodel.parse_table11()
+        self.assertEqual(tab["scan"]["done_clk"], 550351)
+        self.assertEqual(len(tab["t0"]), 63)
+        self.assertEqual([t["name"] for t in tab["tl"]][-2:], ["PA26", "PB18"])
+        self.assertEqual((tab["tl"][-2]["raw"], tab["tl"][-1]["raw"]), (37, None))
+        self.assertEqual(tab["dc"][22], ("WRn", 126))
+        for a in tab["t0"]:
+            self.assertIsNotNone(psmodel.model11(a))
+
+    def test_model_matches_the_rust_test_values(self):
+        m = psmodel.model11
+        self.assertEqual((m(0x00), m(0x03), m(0x05), m(0x07), m(0x06)), (0xC0DE, 0x3F21, 0x5CA1, 22, None))
+        self.assertEqual((m(0x10), m(0x80), m(0x33), m(0x5F), m(0x0B), m(0xFF)),
+                         (0xB410, 0xB780, 0x0008, 0x7FFF, 0xA50B, 0xA5FF))
+        self.assertEqual((m(0x60), m(0x69), m(0xB0), m(0xB1), m(0xF7), m(0xF8)),
+                         (None, 0xA569, None, 0xA5B1, None, 0xA5F8))
+
+    def test_perfect_run(self):
+        rc, out = self.run11(log11())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("PASS T1: PA26 -> N8", out)
+        self.assertIn("PASS T1: PB18 -> no ball", out)
+        self.assertIn("PASS T2b: 11.2896 MHz on J2 or J1: on J2", out)
+
+    def test_faults(self):
+        def a3_stuck_1(a, w):
+            m = psmodel.model11(a | 0x04)
+            return w if m is None else m
+        cases = [
+            (dict(word=lambda a, w: w & ~(1 << 3)), "FAIL T0: D3: stuck 0"),
+            (dict(word=a3_stuck_1), "A3 stuck 1"),
+            (dict(t1=lambda k, raw: 36 if raw == 37 else raw), "FAIL T1: PA26 -> N8: changed: 36"),
+            (dict(t1=lambda k, raw: 12 if raw is None else raw), "FAIL T1: PB18 -> no ball"),
+            (dict(j2_hz=11_000_000), "FAIL T2b: 11.2896 MHz on J2 or J1: on no clock"),
+            (dict(t2a_fc=4097), "FAIL T2a: H16 free-running count"),
+            (dict(tog={"INTRQ": 3}), "FAIL T3: INTRQ quiet"),
+            (dict(ab=2), "FAIL tests: no abort"),
+            (dict(drop=("load",)), "FAIL load: no s11 load line"),
+            (dict(drop=("end",)), "FAIL end: drive lines restored"),
+        ]
+        for kw, want in cases:
+            rc, out = self.run11(log11(**kw))
+            self.assertEqual(rc, 1, (kw, out[-800:]))
+            self.assertIn(want, out, kw)
+            rc, out = self.run11(log11(**kw), strict=False)
+            self.assertEqual(rc, 0, kw)
+
+    def test_missing_tests_are_skipped_not_failed(self):
+        rc, out = self.run11(log11(drop=("t2a", "t2c", "t3", "t3s", "t3c")))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SKIP T3", out)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 8 [--d6] [--log s8.txt]   # sweep 8 (EP2C5 stage-0, gated full load)
     python tools/pinfind/psmodel.py --sweep 9 [--log s9.txt]   # sweep 9 (user mode: candidate-line measurement)
     python tools/pinfind/psmodel.py --sweep 10 [--model] [--log s10.txt]   # sweep 10 (pull-up code: ball per line)
+    python tools/pinfind/psmodel.py --sweep 11 [--strict] [--log s11.txt]  # sweep 11 (scan core tests T0..T3)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -89,6 +90,7 @@ The plan's own table ("spec") is printed next to each model; '*' marks a
 computed prediction that does not agree with it (at byte level).
 """
 import argparse
+import csv
 import os
 import re
 import sys
@@ -2383,12 +2385,425 @@ def table_rows(attempts, real, comp, e0, log=None):
     return rows
 
 
+# ---- sweep 11: the scan core tests ------------------------------------------------
+
+
+TABLE11 = os.path.join(REPO, "common", "psload", "src", "sweep11.rs")
+SCAN_CSV = os.path.join(REPO, "..", "OpenGDEmu-ep2c5", "tools", "pinfind", "ep2c5_scan.csv")
+SCAN11_RE = re.compile(r"pub const SCAN: Scan = Scan \{\s*len: (\d+),\s*cksum: (\d+),\s*sha256: \"([0-9a-f]+)\",\s*"
+                       r"hdr_bits: (\d+),\s*ff_tail: (\d+),\s*done_clk: (\d+),")
+TLINE11_RE = re.compile(r"TestLine \{ pin: pin\(([ABC]), (\d+)\), name: \"(\w+)\", ball: \"([\w-]+)\", raw: (\w+) \}")
+DC11_RE = re.compile(r"\(\"(\w+)\", (\d+)\)")
+# The firmware's tolerances for a pass (psmodel's, not the firmware's).
+J2_HZ11 = 11_289_600
+PCK0_HZ11 = 48_000_000
+FREQ_TOL11 = 0.01        # T2b / T2c: J2 within 1 %
+REF_TOL11 = 0.01         # T2c: H16 (PCK0) by the DWT within 1 %
+OT_TOL11 = 0.02          # T3: oticks within 2 % of 3 s x 48 MHz
+T2A_PULSES11, T2A_LAG11 = 4096, 5
+WIN11 = 1 << 22
+T3_OBS_MS11 = 3000
+DC_OUT_ONLY11 = ("INTRQ", "DMARQ", "IORDY", "SCK", "SDAT", "LRCK", "EMPH")
+BUS_RAW11 = {47: 0, 35: 1, 34: 2, 33: 3, 32: 4, 31: 5, 30: 6, 29: 7, 41: 8, 61: 9}
+RAW0_11, NRAW11 = 0x60, 9
+CLOCKS11 = ("H1", "H2", "J1", "J2", "H15", "H16", "J15", "J16")
+
+
+def model11(addr):
+    """scan_core.v's read mux for the words that depend on neither time nor
+    pins (None otherwise); the one-hot override first, as in the Verilog
+    (it is the last assignment there)."""
+    onehot = {0x01: 0xB001, 0x02: 0xB102, 0x04: 0xB204, 0x08: 0xB308,
+              0x10: 0xB410, 0x20: 0xB520, 0x40: 0xB640, 0x80: 0xB780}
+    if addr in onehot:
+        return onehot[addr]
+    echo = 0xA500 | addr
+    hi, lo = addr >> 4, addr & 15
+    if hi == 0:
+        return {0: 0xC0DE, 3: 0x3F21, 5: 0x5CA1, 6: None, 7: 22}.get(lo, echo)
+    if hi == 3:
+        return 1 << lo
+    if hi == 5:
+        return ~(1 << lo) & 0xFFFF
+    if hi in (6, 7, 9):
+        return None if lo <= 8 else echo
+    if hi in (0xA, 0xC, 0xD, 0xE):
+        return None
+    if hi == 0xB:
+        return None if lo == 0 else echo
+    if hi == 0xF:
+        return None if lo <= 7 else echo
+    return echo
+
+
+def parse_table11(path=TABLE11):
+    """sweep11.rs: SCAN, T0_ADDRS, TEST_LINES, DC."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = SCAN11_RE.search(text)
+    if not m:
+        raise ValueError(f"{path}: no SCAN")
+    g = m.groups()
+    scan = {"len": int(g[0]), "cksum": int(g[1]), "sha256": g[2], "hdr_bits": int(g[3]), "ff_tail": int(g[4]),
+            "done_clk": int(g[5])}
+    body = text[text.index("pub const T0_ADDRS"):]
+    body = body[body.index("= [") + 3:body.index("];")]
+    t0 = ints(body)
+    body = text[text.index("pub const TEST_LINES"):]
+    body = body[:body.index("];")]
+    tl = []
+    for port, bit, name, ball, raw in TLINE11_RE.findall(body):
+        tl.append({"pin": "ABC".index(port) * 32 + int(bit), "name": name, "ball": ball,
+                   "raw": None if raw == "NO_RAW" else int(raw)})
+    if body.count("TestLine {") != len(tl):
+        raise ValueError(f"{path}: could not read every TEST_LINES entry")
+    body = text[text.index("pub const DC: [(&str, u8); 33]"):]
+    body = body[body.index("= [") + 3:body.index("];")]
+    dc = [(n, int(r)) for n, r in DC11_RE.findall(body)]
+    if len(dc) != 33:
+        raise ValueError(f"{path}: could not read DC")
+    return {"scan": scan, "t0": t0, "tl": tl, "dc": dc}
+
+
+def load_balls11(path=SCAN_CSV):
+    """raw index -> ball (ep2c5_scan.csv), or {} if the file is not there."""
+    if not os.path.exists(path):
+        return {}
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if r["raw"] != "":
+                out[int(r["raw"])] = r["ball"]
+    return out
+
+
+def bits_of(words):
+    """Raw indices of the set bits of a 9-word raw vector."""
+    return [16 * n + b for n, w in enumerate(words) for b in range(16) if w >> b & 1]
+
+
+S11 = {
+    "cfg": re.compile(r"PF s11 cfg len=(\d+) ck=(\d+) pred=(\d+) tol=(\d+) lz=(\d+) hold_ms=(\d+) tests_ms=(\d+) "
+                      r"budget_ms=(\d+) t0n=(\d+) ntest=(\d+)"),
+    "bus": re.compile(r"PF s11 bus addr=\[(.*?)\] ncs=(\d+) nrd=(\d+) data=\[(.*?)\] test=\[(.*?)\] drive=\[(.*?)\] "
+                      r"touch=\[(.*?)\]"),
+    "load": re.compile(r"PF s11 load r=(\d+) clk=(\d+) pred=(\d+) dok=(\w+) bytes=(\d+) pad=(\d+) stop=(\d+) "
+                       r"rest=(\d+) rc=(\d+) extra=(\d+) xc=(\d+) hold_us=(\d+) tripped=(\w+) htrip=(\w+) ms=(\d+) "
+                       r"meas=(\w+) line=(\d+) post=\[(.*?)\]"),
+    "t0": re.compile(r"PF s11 t0 n=(\d+) nbad=(\d+) dbits=0x([0-9a-fA-F]+) unst=(\d+) id=(\w+) a=\[(.*?)\] "
+                     r"w=\[(.*?)\]"),
+    "t1base": re.compile(r"PF s11 t1 base=\[(.*?)\] unst=(\d+)"),
+    "t1": re.compile(r"PF s11 t1 l=(\d+) pin=(\d+) d=\[(.*?)\] b=\[(.*?)\]"),
+    "t2a": re.compile(r"PF s11 t2a n=(\d+) fc=(\d+) wc=(\d+) st=0x([0-9a-fA-F]+)"),
+    "t2b": re.compile(r"PF s11 t2b r=(\d+) d=\[(.*?)\] cyc=\[(.*?)\] hz=\[(.*?)\]"),
+    "t2c": re.compile(r"PF s11 t2c done=(\w+) wc=\[(.*?)\] hz=\[(.*?)\] cyc=(\d+) ref_hz=(\d+) "
+                      r"st=0x([0-9a-fA-F]+) fc=(\d+)"),
+    "t3": re.compile(r"PF s11 t3 st=0x([0-9a-fA-F]+) ot=(\d+) cyc=(\d+) wcnt=(\d+) tog=\[(.*?)\]"),
+    "t3s": re.compile(r"PF s11 t3 s0=\[(.*?)\] s1=\[(.*?)\]"),
+    "t3c": re.compile(r"PF s11 t3 cap=\[(.*?)\] raw=\[(.*?)\]"),
+    "tests": re.compile(r"PF s11 tests ab=(\d+) done=(\d+) id=(\w+) tb=(\w+) us=(\d+) restored=(\w+)"),
+    "sum": re.compile(r"PF s11 sum (.*)"),
+    "end": re.compile(r"PF s11 end restored=(\w+)"),
+}
+AB11 = {0: "none", 1: "trip", 2: "lines (nSTATUS / CONF_DONE not high)", 3: "dead (every T0 word 0xFFFF)",
+        4: "time base", 5: "a drive line was not a plain PIO input at boot"}
+
+
+def parse_log11(text):
+    """parse_log9 (gate, header, end) plus the sweep-11 lines."""
+    out = parse_log9(text)
+    s = {"t1": {}, "t2b": {}}
+    for line in text.splitlines():
+        for key, rx in S11.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            if key == "cfg":
+                s[key] = dict(zip(("len", "ck", "pred", "tol", "lz", "hold_ms", "tests_ms", "budget_ms", "t0n",
+                                   "ntest"), (int(v) for v in g)))
+            elif key == "bus":
+                s[key] = {"addr": ints(g[0]), "ncs": int(g[1]), "nrd": int(g[2]), "data": ints(g[3]),
+                          "test": ints(g[4]), "drive": ints(g[5]), "touch": ints(g[6])}
+            elif key == "load":
+                s[key] = {"r": int(g[0]), "clk": int(g[1]), "pred": int(g[2]), "dok": g[3] == "true",
+                          "rc": int(g[8]), "xc": int(g[10]), "hold_us": int(g[11]), "tripped": g[12] == "true",
+                          "htrip": g[13] == "true", "ms": int(g[14]), "meas": g[15] == "true", "line": int(g[16]),
+                          "post": ints(g[17])}
+            elif key == "t0":
+                s[key] = {"n": int(g[0]), "nbad": int(g[1]), "dbits": int(g[2], 16), "unst": int(g[3]),
+                          "id": g[4] == "true", "a": ints(g[5]), "w": ints(g[6])}
+            elif key == "t1base":
+                s[key] = {"base": ints(g[0]), "unst": int(g[1])}
+            elif key == "t1":
+                s["t1"][int(g[0])] = {"pin": int(g[1]), "d": ints(g[2]), "b": ints(g[3])}
+            elif key == "t2a":
+                s[key] = {"n": int(g[0]), "fc": int(g[1]), "wc": int(g[2]), "st": int(g[3], 16)}
+            elif key == "t2b":
+                s["t2b"][int(g[0])] = {"d": ints(g[1]), "cyc": ints(g[2]), "hz": ints(g[3])}
+            elif key == "t2c":
+                s[key] = {"done": g[0] == "true", "wc": ints(g[1]), "hz": ints(g[2]), "cyc": int(g[3]),
+                          "ref_hz": int(g[4]), "st": int(g[5], 16), "fc": int(g[6])}
+            elif key == "t3":
+                s[key] = {"st": int(g[0], 16), "ot": int(g[1]), "cyc": int(g[2]), "wcnt": int(g[3]),
+                          "tog": ints(g[4])}
+            elif key == "t3s":
+                s[key] = {"s0": ints(g[0]), "s1": ints(g[1])}
+            elif key == "t3c":
+                s[key] = {"cap": ints(g[0]), "raw": ints(g[1])}
+            elif key == "tests":
+                s[key] = {"ab": int(g[0]), "done": int(g[1]), "id": g[2] == "true", "tb": g[3] == "true",
+                          "us": int(g[4]), "restored": g[5] == "true"}
+            elif key == "sum":
+                s[key] = g[0]
+            elif key == "end":
+                s[key] = {"restored": g[0] == "true"}
+            break
+    out["s11"] = s
+    return out
+
+
+def t0_diagnose11(addrs, words):
+    """T0: mismatches [(addr, got, want)], per-bit data faults, and the
+    address-line explanations that fit every mismatch."""
+    bad = [(a, w, model11(a)) for a, w in zip(addrs, words) if model11(a) is not None and w != model11(a)]
+    data = {}
+    for i in range(16):
+        ones = [w >> i & 1 for a, w in zip(addrs, words) if model11(a) is not None]
+        want = [model11(a) >> i & 1 for a in addrs if model11(a) is not None]
+        if ones == want:
+            continue
+        if all(v == 0 for v in ones):
+            data[i] = "stuck 0"
+        elif all(v == 1 for v in ones):
+            data[i] = "stuck 1"
+        else:
+            data[i] = f"{sum(o != x for o, x in zip(ones, want))} wrong"
+    # Data swaps: bits i, j exchanged in every mismatching word.
+    swaps = []
+    if bad:
+        for i in range(16):
+            for j in range(i + 1, 16):
+                def sw(v):
+                    bi, bj = v >> i & 1, v >> j & 1
+                    return v & ~((1 << i) | (1 << j)) | bi << j | bj << i
+                if all(sw(want) == got for _, got, want in bad):
+                    swaps.append(f"D{i}<->D{j}")
+    # Address faults: A(b+1) stuck at v, or A(b1+1) <-> A(b2+1), fitting
+    # every read (the good ones too).
+    addr = []
+    if bad:
+        for b in range(8):
+            for v in (0, 1):
+                def f(a):
+                    return a & ~(1 << b) | v << b
+                if all(model11(f(a)) == w for a, w in zip(addrs, words) if model11(f(a)) is not None) \
+                        and all(model11(f(a)) is not None for a, _, _ in bad):
+                    addr.append(f"A{b + 1} stuck {v}")
+        for b1 in range(8):
+            for b2 in range(b1 + 1, 8):
+                def g(a):
+                    x, y = a >> b1 & 1, a >> b2 & 1
+                    return a & ~((1 << b1) | (1 << b2)) | x << b2 | y << b1
+                if all(model11(g(a)) == w for a, w in zip(addrs, words) if model11(g(a)) is not None) \
+                        and all(model11(g(a)) is not None for a, _, _ in bad):
+                    addr.append(f"A{b1 + 1}<->A{b2 + 1}")
+    return bad, data, swaps, addr
+
+
+def check11(attempts, tab, log, balls=None):
+    """[(name, verdict, detail)], verdict PASS / FAIL / INFO / SKIP."""
+    balls = balls or {}
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    def skip(name, detail):
+        res.append((name, "SKIP", detail))
+
+    s = log["s11"]
+    fail = gate9(attempts, log["attempts"])
+    g = log.get("gate")
+    add("gate", fail == 0 and g is not None and g.get("fail") == 0,
+        f"recomputed fail={fail}, line fail={None if g is None else g.get('fail')}")
+    scan = tab["scan"]
+    c = s.get("cfg")
+    add("cfg", c is not None and c["len"] == scan["len"] and c["ck"] == scan["cksum"] and c["pred"] == scan["done_clk"]
+        and c["t0n"] == len(tab["t0"]) and c["ntest"] == len(tab["tl"]),
+        "firmware SCAN / T0 / TEST_LINES = sweep11.rs" if c else "no s11 cfg line")
+    b = s.get("bus")
+    if b:
+        add("bus touch", b["touch"] == b["drive"], f"drive={b['drive']} touch={b['touch']}")
+    ld = s.get("load")
+    if ld is None:
+        add("load", False, "no s11 load line" + (f" (skipped: {log['skip9']})" if log.get("skip9") else ""))
+    else:
+        add("load: CONF_DONE", ld["r"] == 1 and ld["dok"] and abs(ld["clk"] - scan["done_clk"]) <= 8,
+            f"r={ld['r']} clk={ld['clk']} pred={scan['done_clk']} ({ld['clk'] - scan['done_clk']:+d})")
+        add("load: rest + extra clocks", ld["rc"] == 1 and ld["xc"] == 1, f"rc={ld['rc']} xc={ld['xc']}")
+        add("load: tests ran", ld["meas"] and ld["line"] == 3, f"meas={ld['meas']} line={ld['line']}")
+        add("load: no trip", not ld["tripped"] and not ld["htrip"],
+            f"tripped={ld['tripped']} htrip={ld['htrip']} hold_us={ld['hold_us']}")
+    ts = s.get("tests")
+    if ts:
+        add("tests: no abort", ts["ab"] == 0, f"ab={ts['ab']} ({AB11.get(ts['ab'], '?')}) done={ts['done']:#x}")
+        add("tests: lines restored", ts["restored"], "")
+        add("time base (DWT)", ts["tb"], "")
+    elif ld and ld["meas"]:
+        add("tests line", False, "no s11 tests line")
+
+    # T0
+    t0 = s.get("t0")
+    if t0 is None:
+        skip("T0", "no t0 line")
+    else:
+        add("T0: address table", t0["a"] == tab["t0"][:t0["n"]] and t0["n"] == len(tab["t0"]),
+            f"n={t0['n']} of {len(tab['t0'])}")
+        bad, data, swaps, addr = t0_diagnose11(t0["a"], t0["w"])
+        add("T0: ID words (0x00, 0x05)", t0["id"], "")
+        add("T0: every word as modelled", not bad,
+            "; ".join(f"{a:#04x} got {w:#06x} want {x:#06x}" for a, w, x in bad[:12])
+            + (f" (+{len(bad) - 12})" if len(bad) > 12 else ""))
+        for i in range(16):
+            add(f"T0: D{i}", i not in data, data.get(i, ""))
+        if swaps:
+            info("T0: data swaps that explain it", ", ".join(swaps))
+        if bad:
+            info("T0: address faults that explain it", ", ".join(addr) or "none of the single faults")
+        add("T0: samples stable", t0["unst"] == 0, f"unstable reads {t0['unst']}")
+
+    # T1
+    tb = s.get("t1base")
+    if tb is None:
+        skip("T1", "no t1 base line")
+    else:
+        base = tb["base"]
+        for n in range(NRAW11):
+            addr = RAW0_11 + n
+            for i, what in BUS_RAW11.items():
+                if i // 16 != n:
+                    continue
+                want = (addr >> what & 1) if what < 8 else 0
+                nm = f"A{what + 1}" if what < 8 else ("NCS3" if what == 8 else "NRD")
+                got = base[n] >> (i % 16) & 1
+                add(f"T1: {nm} on raw {i} ({balls.get(i, '?')}) during the read of {addr:#04x}", got == want,
+                    f"read {got}, want {want}")
+        for k, t in enumerate(tab["tl"]):
+            r = s["t1"].get(k)
+            if r is None:
+                add(f"T1: {t['name']}", False, "not measured")
+                continue
+            bits = bits_of([d & ~b & 0xFFFF for d, b in zip(r["d"], r["b"])])
+            noise = bits_of(r["b"])
+            want = [] if t["raw"] is None else [t["raw"]]
+            where = ", ".join(f"{i} ({balls.get(i, '?')})" for i in bits) or "no ball"
+            add(f"T1: {t['name']} -> {t['ball'] if t['raw'] is not None else 'no ball'}", bits == want,
+                f"changed: {where}" + (f"; noise (changed back too): {bits_of(r['b'])}" if noise else ""))
+        add("T1: samples stable", tb["unst"] == 0, f"unstable reads {tb['unst']}")
+
+    # T2
+    a = s.get("t2a")
+    if a is None:
+        skip("T2a", "not run (ID not read, or aborted)")
+    else:
+        add("T2a: H16 free-running count", a["n"] == T2A_PULSES11 and a["fc"] == T2A_PULSES11,
+            f"pulses {a['n']}, fc {a['fc']} (want {T2A_PULSES11})")
+        add("T2a: H16 windowed count", T2A_PULSES11 - 8 <= a["wc"] <= T2A_PULSES11,
+            f"wc {a['wc']} (model {T2A_PULSES11 - T2A_LAG11})")
+        add("T2a: window running, not done", a["st"] & 0x18 == 0x08 and a["st"] & 0xF000 == 0x5000,
+            f"status {a['st']:#06x}")
+    if not s["t2b"]:
+        skip("T2b", "no t2b lines")
+    else:
+        hz = {ci: sorted(r["hz"][ci] for r in s["t2b"].values()) for ci in range(8)}
+        med = {ci: v[len(v) // 2] for ci, v in hz.items()}
+        info("T2b: free-running Hz (median of reps)", ", ".join(f"{CLOCKS11[ci]} {med[ci]}" for ci in range(8)))
+        j = [ci for ci in range(8) if abs(med[ci] - J2_HZ11) <= J2_HZ11 * FREQ_TOL11]
+        add("T2b: 11.2896 MHz on J2 or J1", any(CLOCKS11[ci] in ("J2", "J1") for ci in j),
+            "on " + (", ".join(CLOCKS11[ci] for ci in j) or "no clock"))
+        add("T2b: H16 idle (PA21 not clocked)", med[5] == 0, f"H16 {med[5]} Hz")
+    c2 = s.get("t2c")
+    if c2 is None:
+        skip("T2c", "not run")
+    else:
+        add("T2c: window done", c2["done"], f"status {c2['st']:#06x}")
+        add("T2c: H16 windowed count = 2^22", c2["wc"][5] == WIN11, f"wc {c2['wc'][5]}")
+        add("T2c: PCK0 by the DWT = 48 MHz", abs(c2["ref_hz"] - PCK0_HZ11) <= PCK0_HZ11 * REF_TOL11,
+            f"ref_hz {c2['ref_hz']}")
+        info("T2c: windowed Hz", ", ".join(f"{CLOCKS11[ci]} {c2['hz'][ci]}" for ci in range(8)))
+        j = [ci for ci in range(8) if abs(c2["hz"][ci] - J2_HZ11) <= J2_HZ11 * FREQ_TOL11]
+        add("T2c: 11.2896 MHz on J2 or J1", any(CLOCKS11[ci] in ("J2", "J1") for ci in j),
+            "on " + (", ".join(CLOCKS11[ci] for ci in j) or "no clock"))
+
+    # T3
+    t3 = s.get("t3")
+    if t3 is None:
+        skip("T3", "not run")
+    else:
+        want = T3_OBS_MS11 * PCK0_HZ11 // 1000
+        add("T3: oticks = 3 s x 48 MHz", abs(t3["ot"] - want) <= want * OT_TOL11, f"oticks {t3['ot']} (want ~{want})")
+        add("T3: observation off at the reads", t3["st"] & 0x24 == 0, f"status {t3['st']:#06x}")
+        names = [n for n, _ in tab["dc"]]
+        tog = dict(zip(names, t3["tog"]))
+        for n in DC_OUT_ONLY11:
+            add(f"T3: {n} quiet (drive output)", tog.get(n) == 0, f"toggles {tog.get(n)}")
+        info("T3: toggles", ", ".join(f"{n} {v}" for n, v in tog.items() if v) or "none")
+        info("T3: CS0 WRn falls (wcnt)", f"{t3['wcnt']} (captures {t3['st'] >> 8 & 15})")
+        cap_n = t3["st"] >> 8 & 15
+        add("T3: captures = min(wcnt, 8)", cap_n == min(t3["wcnt"], 8), f"cap_n {cap_n} wcnt {t3['wcnt']}")
+        ss = s.get("t3s")
+        if ss:
+            lv = []
+            for n, ri in tab["dc"]:
+                s0 = ss["s0"][ri // 16] >> (ri % 16) & 1
+                s1 = ss["s1"][ri // 16] >> (ri % 16) & 1
+                lv.append(f"{n}={'T' if s0 and s1 else ('0' if s0 else ('1' if s1 else '-'))}")
+            info("T3: DC levels while armed (0 / 1 / T both)", " ".join(lv))
+            for n in DC_OUT_ONLY11:
+                ri = dict(tab["dc"])[n]
+                both = ss["s0"][ri // 16] >> (ri % 16) & 1 and ss["s1"][ri // 16] >> (ri % 16) & 1
+                add(f"T3: {n} one level only", not both, "")
+        cc = s.get("t3c")
+        if cc and cap_n:
+            info("T3: captures (data, {CSn1,A2..0})",
+                 ", ".join(f"{cc['cap'][2 * k]:#06x}/{cc['cap'][2 * k + 1] & 15:x}" for k in range(cap_n)))
+    e = s.get("end")
+    add("end: drive lines restored", e is not None and e["restored"], "" if e else "no s11 end line")
+    end = log.get("end")
+    add("end: nCONFIG low, restored", end is not None and end.get("ncfg_low") and end.get("restored"),
+        "" if end else "no end line")
+    return res
+
+
+def main_sweep11(attempts, tab, log, strict=False, scan_csv=SCAN_CSV):
+    scan = tab["scan"]
+    print(f"sweep 11 (Run 3): the scan core, len {scan['len']} sha256 {scan['sha256'][:8]} "
+          f"CONF_DONE predicted {scan['done_clk']} (header bits {scan['hdr_bits']} - 17)")
+    print(f"T0: {len(tab['t0'])} reads; T1: {len(tab['tl'])} test lines: "
+          + ", ".join(f"{t['name']}->{t['ball']}" for t in tab["tl"]))
+    if log is None:
+        return 0
+    balls = load_balls11(scan_csv)
+    res = check11(attempts, tab, log, balls)
+    for name, v, detail in res:
+        print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    print(f"summary: {npass} pass, {nfail} fail, {sum(v == 'SKIP' for _, v, _ in res)} skipped"
+          + (f"; firmware: {log['s11']['sum']}" if log["s11"].get("sum") else ""))
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10, 11), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
                          "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
@@ -2397,7 +2812,9 @@ def main(argv=None):
                          "9: the sweep-9 gate, the candidate-line measurement and its classification "
                          "(exit 1 on a gate mismatch or missing lines); "
                          "10: the sweep-10 gate, the ten pull-up code variants and the decode of each line's ball "
-                         "(exit 1 on an incomplete run)")
+                         "(exit 1 on an incomplete run); "
+                         "11: the sweep-11 scan core tests T0..T3, pass / fail per expectation "
+                         "(exit 1 with --strict on any fail)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -2410,6 +2827,8 @@ def main(argv=None):
     ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
     ap.add_argument("--model", action="store_true",
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
+    ap.add_argument("--strict", action="store_true", help="sweep 11: exit 1 on any failed expectation")
+    ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     args = ap.parse_args(argv)
 
     try:
@@ -2420,6 +2839,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.sweep == 11:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log11(select_run(f.read()))
+        return main_sweep11(parse_table8(args.table or TABLE9), parse_table11(), log, args.strict, args.scan_csv)
     if args.sweep == 10:
         log = None
         if args.log:
