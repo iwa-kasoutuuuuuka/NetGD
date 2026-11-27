@@ -3385,7 +3385,7 @@ SR4 = {
     "load": r4re("load", f"r={_N}", f"clk={_N}", f"pred={_N}", f"dok={_B}", f"bytes={_N}", f"pad={_N}",
                  f"stop={_N}", f"rest={_N}", f"rc={_N}", f"extra={_N}", f"xc={_N}", f"hold_us={_N}",
                  f"tripped={_B}", f"htrip={_B}", f"ms={_N}", f"meas={_B}", f"line={_N}", f"post={_L}"),
-    "pre": r4re("pre", f"n={_N}", f"bad={_N}", f"unst={_N}", f"w={_L}"),
+    "pre": r4re("pre", f"n={_N}", f"bad={_N}", f"unst={_N}", f"h16={_B}", f"w={_L}"),
     "init": r4re("init", f"st_on={_X}", f"st_clr={_X}", f"stage={_X}", f"seq={_X}", f"lv2={_X}", f"flt={_X}",
                  f"held={_X}"),
     "g0": r4re("g0", f"a={_L}", f"b={_L}"),
@@ -3419,7 +3419,7 @@ def parse_log_r4(text):
                              "xc": int(g[10]), "hold_us": int(g[11]), "tripped": tf(g[12]), "htrip": tf(g[13]),
                              "ms": int(g[14]), "meas": tf(g[15]), "line": int(g[16]), "post": ints(g[17])}
             elif key == "pre":
-                s["pre"] = {"n": int(g[0]), "bad": int(g[1]), "unst": int(g[2]), "w": ints(g[3])}
+                s["pre"] = {"n": int(g[0]), "bad": int(g[1]), "unst": int(g[2]), "h16": tf(g[3]), "w": ints(g[4])}
             elif key == "init":
                 s["init"] = dict(zip(("st_on", "st_clr", "stage", "seq", "lv2", "flt", "held"),
                                      (int(x, 16) for x in g)))
@@ -3494,6 +3494,8 @@ def check_r4(attempts, tab, log):
         add("pre-H16 words (ID, version, status 0, walking 1, echo, commands -> status)",
             p["n"] == len(tab["pre"]) and not bad and p["bad"] == 0, f"n={p['n']} " + (", ".join(bad) or "all as modelled"))
         add("pre-H16 reads stable", p["unst"] == 0, f"unst={p['unst']}")
+        add("status 0 (H16 stopped) before every pre read of 0x40..0xFF", not p["h16"],
+            "status was not 0: those reads were not issued" if p["h16"] else "yes")
     ini = s.get("init")
     if ini is None:
         add("init words", False, "no r4 init line")

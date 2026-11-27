@@ -1589,7 +1589,7 @@ class Sweep12(unittest.TestCase):
 
 
 def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=None, g0_alt=30, fin=None,
-           tests=None, pre_word=None):
+           tests=None, pre_word=None, h16=False):
     """A synthetic Run-B log of a perfect walk. stop=(walk index, ab, nsteps
     done): the walk stops in that ball (its step nsteps has the failure
     of step_over). step_over(i, k, [st_arm, st, pulses, follow, mis]) ->
@@ -1614,7 +1614,7 @@ def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=N
     pre = [psmodel.pre_model_r4(a) for a in tab["pre"]]
     if pre_word:
         pre = [pre_word(a, w) for a, w in zip(tab["pre"], pre)]
-    L["pre"] = f"PF r4 pre n={len(pre)} bad=0 unst=0 w=[{j(pre)}]"
+    L["pre"] = f"PF r4 pre n={len(pre)} bad=0 unst=0 h16={'true' if h16 else 'false'} w=[{j(pre)}]"
     iv = {"st_on": "0x01c0", "st_clr": "0x01c0", "stage": "0x001f", "seq": "0x0000", "lv2": "0x8000",
           "flt": "0x0000", "held": "0x01e0"}
     iv.update(init or {})
@@ -1778,6 +1778,7 @@ class Run4(unittest.TestCase):
             (dict(init={"stage": "0x0000"}), "FAIL configuration words"),
             (dict(pre_word=lambda a, w: w ^ 1 if a == 0x33 else w), "FAIL pre-H16 words"),
             (dict(g0_alt=0), "FAIL G0: AltStatus polling"),
+            (dict(h16=True), "FAIL status 0 (H16 stopped) before every pre read of 0x40..0xFF"),
             (dict(drop=("load",)), "FAIL load: no r4 load line"),
             (dict(drop=("end",)), "FAIL end: drive lines restored: no r4 end line"),
             (dict(fin={"rst": 1}), "FAIL final: no DC_RSTn fall"),

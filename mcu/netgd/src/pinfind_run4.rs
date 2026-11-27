@@ -76,6 +76,8 @@ struct Res {
     pre_n: u8,
     pre_bad: u8,
     pre_unst: u8,
+    /// The status was not 0 before a pre read of 0x40..0xFF (not issued).
+    pre_h16: bool,
     st_on: u16,
     st_clr: u16,
     stage0: u16,
@@ -105,6 +107,7 @@ impl Res {
             pre_n: 0,
             pre_bad: 0,
             pre_unst: 0,
+            pre_h16: false,
             st_on: 0,
             st_clr: 0,
             stage0: 0,
@@ -166,6 +169,20 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
 
     // The pre-H16 words (combinational; no command can execute).
     for (i, &a) in t::PRE_ADDRS.iter().enumerate() {
+        // A read of 0x40..0xFF is a command: only while the status says
+        // H16 is stopped (status 0: nothing synchronised, no command can
+        // execute), checked right before each such read.
+        if a >= 0x40 {
+            match read(t::W_ST) {
+                Some((t::ST_PRE, true)) => {}
+                Some(_) => {
+                    r.pre_bad = r.pre_bad.saturating_add(1);
+                    r.pre_h16 = true;
+                    return t::AB_PRE;
+                }
+                None => return t::AB_TRIP,
+            }
+        }
         let Some((w, st)) = read(a) else { return t::AB_TRIP };
         r.pre[i] = w;
         r.pre_n = i as u8 + 1;
@@ -237,7 +254,7 @@ fn rdw(a: u8) -> Result<u16, u8> {
 /// A command read (executed by g1gate at the end of the read). Only the
 /// whitelisted addresses.
 fn cmd(a: u8) -> Result<(), u8> {
-    if !t::cmd_allowed(a) {
+    if !t::cmd_allowed(a, SOURCE_ON) {
         return Err(t::AB_CMD);
     }
     read(a).ok_or(t::AB_TRIP)?;
@@ -246,6 +263,13 @@ fn cmd(a: u8) -> Result<(), u8> {
 
 fn fail<T>(ab: u8) -> Result<T, u8> {
     s11::master_release();
+    Err(ab)
+}
+
+/// R14 released at once, then the engine stopped (STOP), then `ab`.
+fn stop<T>(ab: u8) -> Result<T, u8> {
+    s11::master_release();
+    let _ = cmd(t::C_STOP);
     Err(ab)
 }
 
@@ -434,7 +458,7 @@ fn step(dwt: bool, e: &t::Ball, k: usize, out: &mut [u16; NSTEP_W]) -> Result<()
     let st_arm = rdw(t::W_ST)?;
     out[0] = st_arm;
     if st_arm & t::ST_FAULT != 0 {
-        return fail(t::AB_FAULT);
+        return stop(t::AB_FAULT);
     }
     if t::st_ref(st_arm) != 0 || st_arm & (t::ST_ARMED | t::ST_DONE) == 0 {
         return fail(t::AB_REFUSED);
@@ -442,9 +466,7 @@ fn step(dwt: bool, e: &t::Ball, k: usize, out: &mut [u16; NSTEP_W]) -> Result<()
     if st_arm & t::ST_ARMED != 0 {
         let (a0, a1) = t::act_words(e.b, mode, w, e.rest, n);
         if rdw(t::W_ACT0)? != a0 || rdw(t::W_ACT1)? != a1 {
-            s11::master_release();
-            let _ = cmd(t::C_STOP);
-            return Err(t::AB_STAGE);
+            return stop(t::AB_STAGE);
         }
     }
     let exp = if e.long { t::E_LONG_MS } else { t::E_SHORT_MS };
@@ -455,12 +477,24 @@ fn step(dwt: bool, e: &t::Ball, k: usize, out: &mut [u16; NSTEP_W]) -> Result<()
         check()?;
         st = rdw(t::W_ST)?;
         if let Some(ab) = t::health(st) {
-            return fail(ab);
+            return stop(ab);
+        }
+        // Per pulse: pulses first, then follow (both only grow; a pulse
+        // ending between the two reads makes follow larger, never
+        // smaller). One poll per 0.5 ms, pulses 1 ms apart: at most one
+        // non-followed pulse before R14 is released.
+        let p = rdw(t::W_PULSES)?;
+        let f = rdw(t::W_FOLLOW)?;
+        let m = rdw(t::W_MIS)?;
+        out[2] = p;
+        out[3] = f;
+        out[4] = m.wrapping_sub(mis0);
+        if let Some(ab) = t::poll_verdict(p, f, m.wrapping_sub(mis0)) {
+            out[1] = st;
+            return stop(ab);
         }
         if s11::now(dwt).wrapping_sub(c0) > lim {
-            s11::master_release();
-            let _ = cmd(t::C_STOP);
-            return Err(t::AB_HANG);
+            return stop(t::AB_HANG);
         }
     }
     let pulses = rdw(t::W_PULSES)?;
@@ -481,10 +515,11 @@ pub fn log_results() {
     let r = res();
     let gap = || cortex_m::asm::delay(C_LOG_GAP);
     info!(
-        "PF r4 pre n={=u8} bad={=u8} unst={=u8} w={=[?]}",
+        "PF r4 pre n={=u8} bad={=u8} unst={=u8} h16={=bool} w={=[?]}",
         r.pre_n,
         r.pre_bad,
         r.pre_unst,
+        r.pre_h16,
         &r.pre[..r.pre_n as usize]
     );
     if r.done & 2 != 0 {

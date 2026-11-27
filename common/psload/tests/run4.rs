@@ -22,21 +22,31 @@ fn pre_words() {
 
 #[test]
 fn commands_never_phase_c_core_or_groups() {
-    for a in 0u8..=255 {
-        let ok = cmd_allowed(a);
-        if (0x40..=0x7F).contains(&a) || a == 0xA0 || a == 0xA3 || (0xB4..=0xBF).contains(&a) || (0x98..=0x9F).contains(&a) {
-            assert!(!ok, "{a:#x} must never be issued");
-        }
-        if a < 0x40 {
-            assert!(!ok, "{a:#x} is not a command");
+    for on in [false, true] {
+        for a in 0u8..=255 {
+            let ok = cmd_allowed(a, on);
+            if (0x40..=0x7F).contains(&a)
+                || [0xA0, 0xA3, 0xA7, 0xB2].contains(&a)
+                || (0xB4..=0xBF).contains(&a)
+                || (0x98..=0x9F).contains(&a)
+            {
+                assert!(!ok, "{a:#x} must never be issued");
+            }
+            if a < 0x40 {
+                assert!(!ok, "{a:#x} is not a command");
+            }
         }
     }
+    // INTRQ / DMARQ staging only with ps-run4-source.
+    assert!(!cmd_allowed(0x80, false) && !cmd_allowed(0x81, false));
+    assert!(cmd_allowed(0x80, true) && cmd_allowed(0x81, true) && cmd_allowed(0x82, false));
     // Every command one walk step issues is allowed.
     for e in WALK.iter() {
         for k in 0..NSTEP {
             let (m, w, n) = step_of(e, k);
             for a in [c_ball(e.b), c_mode(m), c_w(w), c_rest(e.rest), c_exp(e.long), c_n(n), C_ARM, C_STOP] {
-                assert!(cmd_allowed(a), "{} step {k}: {a:#x}", e.name);
+                assert!(cmd_allowed(a, true), "{} step {k}: {a:#x}", e.name);
+                assert_eq!(cmd_allowed(a, false), !(e.source && a == c_ball(e.b)), "{} step {k}: {a:#x}", e.name);
             }
             assert!(m == MODE_LEVEL || m == MODE_OPP);
         }
@@ -111,6 +121,16 @@ fn judge_each_failure() {
     assert_eq!(judge(&Step { mis: 1, ..good(15) }, 15), AB_MISMATCH);
     // A short step that finished before the status read after the ARM.
     assert_eq!(judge(&Step { st_arm: ST_HELD | ST_DONE, ..good(1) }, 1), AB_NONE);
+}
+
+#[test]
+fn poll_verdict_per_pulse() {
+    assert_eq!(poll_verdict(0, 0, 0), None);
+    assert_eq!(poll_verdict(3, 3, 0), None);
+    assert_eq!(poll_verdict(3, 4, 0), None, "a pulse ended between the two reads");
+    assert_eq!(poll_verdict(4, 3, 0), Some(AB_FOLLOW));
+    assert_eq!(poll_verdict(1, 1, 1), Some(AB_MISMATCH));
+    assert_eq!(poll_verdict(2, 1, 1), Some(AB_FOLLOW), "follow first");
 }
 
 #[test]

@@ -238,7 +238,6 @@ pub const fn c_n(n: u8) -> u8 {
 }
 pub const C_ARM: u8 = 0xB0;
 pub const C_STOP: u8 = 0xB1;
-pub const C_RELEASE: u8 = 0xB2;
 pub const C_CLEAR: u8 = 0xB3;
 
 /// Engine modes this run uses (mode 0 passive is not needed: the MCU
@@ -246,16 +245,32 @@ pub const C_CLEAR: u8 = 0xB3;
 pub const MODE_LEVEL: u8 = 1;
 pub const MODE_OPP: u8 = 2;
 
-/// The only command addresses the firmware may read. NOT allowed:
-/// 0x40..0x7F (Phase C pattern / mask), 0xA3 (mode 3, Phase C), 0xB4 /
-/// 0xB5 (core_run), 0xB8..0xBF (group enables), balls >= 24.
-pub const fn cmd_allowed(a: u8) -> bool {
-    matches!(a, 0x80..=0x97 | 0xA1 | 0xA2 | 0xA4..=0xA7 | 0xA8..=0xAB | 0xB0..=0xB3 | 0xC0..=0xFF)
+/// The only command addresses the firmware may read (`source_on` =
+/// `ps-run4-source`). Allowed: balls 2..23 (0 INTRQ / 1 DMARQ only with
+/// `source_on`), modes 1 / 2, W 0..2, rest, expiry, ARM, STOP, CLEAR, N.
+/// NOT allowed: 0x40..0x7F (Phase C pattern / mask), 0xA0 / 0xA3 (modes 0 /
+/// 3), 0xA7 (W 3, unused), 0xB2 (RELEASE, unused), 0xB4 / 0xB5 (core_run),
+/// 0xB8..0xBF (group enables), balls >= 24.
+pub const fn cmd_allowed(a: u8, source_on: bool) -> bool {
+    match a {
+        0x80 | 0x81 => source_on,
+        0x82..=0x97 | 0xA1 | 0xA2 | 0xA4..=0xA6 | 0xA8..=0xAB | 0xB0 | 0xB1 | 0xB3 | 0xC0..=0xFF => true,
+        _ => false,
+    }
 }
 const _: () = {
-    assert!(!cmd_allowed(0xA3) && !cmd_allowed(0xA0) && !cmd_allowed(0xB4) && !cmd_allowed(0xB5));
-    assert!(!cmd_allowed(0x40) && !cmd_allowed(0x7F) && !cmd_allowed(0x98) && !cmd_allowed(0xB9) && !cmd_allowed(0xBE));
-    assert!(cmd_allowed(c_mode(MODE_LEVEL)) && cmd_allowed(c_mode(MODE_OPP)) && cmd_allowed(C_ARM));
+    let mut s = 0;
+    while s < 2 {
+        let on = s == 1;
+        assert!(!cmd_allowed(0xA3, on) && !cmd_allowed(0xA0, on) && !cmd_allowed(0xB4, on) && !cmd_allowed(0xB5, on));
+        assert!(!cmd_allowed(0x40, on) && !cmd_allowed(0x7F, on) && !cmd_allowed(0x98, on) && !cmd_allowed(0xB9, on));
+        assert!(!cmd_allowed(0xA7, on) && !cmd_allowed(0xB2, on) && !cmd_allowed(0xBE, on));
+        assert!(cmd_allowed(c_mode(MODE_LEVEL), on) && cmd_allowed(c_mode(MODE_OPP), on) && cmd_allowed(C_ARM, on));
+        assert!(cmd_allowed(C_STOP, on) && cmd_allowed(C_CLEAR, on));
+        s += 1;
+    }
+    assert!(!cmd_allowed(c_ball(0), false) && !cmd_allowed(c_ball(1), false));
+    assert!(cmd_allowed(c_ball(0), true) && cmd_allowed(c_ball(1), true));
 };
 
 // ---- the G1 balls and the walk ---------------------------------------------------------------
@@ -406,8 +421,11 @@ const _: () = {
         assert!(is_data(e.b) == e.long, "DATA waits for 60 Hz reads (long expiry), others are short");
         assert!(e.b != 2 || e.w == W_0US5, "IORDY pulses are 0.5 us");
         assert!(e.b == 2 || e.w == W_1US);
-        assert!(cmd_allowed(c_ball(e.b)) && cmd_allowed(c_w(e.w)) && cmd_allowed(c_w(W_PROBE)));
-        assert!(cmd_allowed(c_n(e.n_lvl)) && cmd_allowed(c_n(e.n_probe)) && cmd_allowed(c_n(e.n_opp)));
+        // A sourcing ball's staging needs the source flag; every other
+        // command of a step is allowed either way.
+        assert!(cmd_allowed(c_ball(e.b), true) && cmd_allowed(c_ball(e.b), false) == !e.source);
+        assert!(cmd_allowed(c_w(e.w), false) && cmd_allowed(c_w(W_PROBE), false));
+        assert!(cmd_allowed(c_n(e.n_lvl), false) && cmd_allowed(c_n(e.n_probe), false) && cmd_allowed(c_n(e.n_opp), false));
         if e.source && first_src == NBALL {
             first_src = i;
         }
@@ -579,6 +597,19 @@ pub struct Step {
     pub faults: u32,
     /// Mismatching samples during the step (0x0F after - before).
     pub mis: u16,
+}
+
+/// While the engine runs (read every poll, pulses before follow): a
+/// pulse the pad did not follow, or any mismatching sample, stops the walk
+/// at once.
+pub const fn poll_verdict(pulses: u16, follow: u16, mis: u16) -> Option<u8> {
+    if follow < pulses {
+        Some(AB_FOLLOW)
+    } else if STOP_ON_MISMATCH && mis != 0 {
+        Some(AB_MISMATCH)
+    } else {
+        None
+    }
 }
 
 /// The verdict on one step with N-1 = `n`: 0 = pass, else the abort code.
