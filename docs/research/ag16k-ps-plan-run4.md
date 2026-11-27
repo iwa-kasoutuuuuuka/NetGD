@@ -159,6 +159,7 @@ Offline first (no hardware; each item has a CI gate):
 Hardware (each one run, one power-on, user present, census restored afterwards):
 
 7. **Run A (s12, scan2 v0..v2)** -> verdict for B4 and the v1 load signature of every G1 ball.
+   - **DONE 2026-11-28: result H1** (91 pass, 0 fail; see `ag16k-ps-runs-20261124.md` §19).
 8. **Run A2 (optional)** -> DATA / WRn / CSn0 map from the BIOS's own writes.
 9. **Run B (v55g walk)** only if Run A gave H1 and nothing in v1 contradicts the map.
 10. **Run C (status answers)**, then the NetGD main firmware with v55g.
