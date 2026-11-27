@@ -341,8 +341,36 @@ where
     D: FnOnce(),
     M: FnMut(u8, u8) -> u32,
 {
-    let raw_len = VARIANTS[k].len;
-    let mut r = Report10::new(k as u8);
+    load_measure(p, pins, clk, k as u8, VARIANTS[k].len, VARIANTS[k].done_clk, slot_of(k), make_source, on_done, measure)
+}
+
+/// [`variant_load`] for any whole-file stream: `tag` goes into
+/// [`Report10::k`], `raw_len` is the file's length, `done_clk` the
+/// predicted CONF_DONE clock (checked within [`DONE_TOL`]), `slot` the
+/// measurement's slot (`measure(slot, lines)`). Same steps, same caps
+/// (`ps-sweep11` loads its scan core with it).
+#[allow(clippy::too_many_arguments)]
+pub fn load_measure<P, C, S, F, D, M>(
+    p: &PsProfile,
+    pins: &mut P,
+    clk: &mut C,
+    tag: u8,
+    raw_len: usize,
+    done_clk: u32,
+    slot: u8,
+    make_source: F,
+    on_done: D,
+    measure: &mut M,
+) -> Report10
+where
+    P: LinePins,
+    C: PsClock,
+    S: PsSource,
+    F: FnOnce() -> S,
+    D: FnOnce(),
+    M: FnMut(u8, u8) -> u32,
+{
+    let mut r = Report10::new(tag);
     // 1.
     r.a.code = s8::start(p, pins, clk, &mut r.a);
     let mut src = None;
@@ -359,7 +387,7 @@ where
 
     // 2.
     if r.a.code == FR_DONE {
-        r.done_ok = done_ok(k, r.a.clk);
+        r.done_ok = r.a.clk + DONE_TOL >= done_clk && r.a.clk <= done_clk + DONE_TOL;
         on_done();
         let mut h = s9::Hold { us: 0, phase: PHASE_MAX_US };
         let left = (raw_len as u32 * 8).saturating_sub(r.a.clk) + 8;
@@ -397,7 +425,7 @@ where
             let l = pins.lines();
             r.line = l;
             r.measured = true;
-            let t = measure(slot_of(k), l);
+            let t = measure(slot, l);
             h.us = h.us.saturating_add(t);
         }
         r.hold_us = h.us;
