@@ -554,6 +554,8 @@ fn pck0_on() -> bool {
             let a = pa.absr.read().bits();
             pa.absr.write_with_zero(|w| w.bits(a | PA21_BIT));
             PCK_ON.store(true, Relaxed);
+            // Multi-drive off, or PCK0 could only pull low (H16 would stay low).
+            pa.mddr.write_with_zero(|w| w.bits(PA21_BIT));
             pa.pdr.write_with_zero(|w| w.bits(PA21_BIT));
         }
     });
@@ -566,6 +568,8 @@ fn pck0_off() {
         let pa = pio(0);
         pa.odr.write_with_zero(|w| w.bits(PA21_BIT));
         pa.per.write_with_zero(|w| w.bits(PA21_BIT));
+        // Back to the open-drain idle (multi-drive on).
+        pa.mder.write_with_zero(|w| w.bits(PA21_BIT));
         if PCK_ON.swap(false, Relaxed) {
             pmc().pmc_scdr.write_with_zero(|w| w.pck0().set_bit());
             let a = pa.absr.read().bits();

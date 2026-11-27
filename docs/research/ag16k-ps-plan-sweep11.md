@@ -90,7 +90,7 @@ RTT: about 2.5 KB in all; the 4 KB buffer (build.rs refuses less) holds it even 
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-sweep11   (mcu/netgd; target/openmenu.map backed up and restored)
 ```
 
-- ELF: `tools\pinfind\out\sweep11.elf` (not committed), sha256 `a8cbf02aab0caf024a5b07926b355339b6cf0b773db5885f6b81e5196c8f0a4a`, 956,700 B file.
+- ELF: `tools\pinfind\out\sweep11.elf` (not committed), sha256 `7060d88b94571b7e1099a51b4c06ed212855fcbc512ae260d0d9a71942050c9b`, 957,700 B file.
 - Flash 98,656 B of 128 KB (vector 184 + text 34,824 + rodata 5,068 + data 96 + flash1 58,484). RAM .data 96 + .bss 1,204 + .uninit 4,096 (RTT).
 
 Hardware steps: as sweep 10 (§12 of its plan), with this ELF; the Dreamcast powered and idle at the BIOS menu for T3; then
