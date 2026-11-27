@@ -7,7 +7,7 @@ Plan: `ag16k-ps-plan-run4.md` section 3 (Run B). Previous run: ps-sweep12 (Run A
 One power-on. The ps-sweep9 gate first (#0 AG16K control 582, #1 stage0 prefix 12707, both exact, or nothing else runs), then one full load of v55g, then, inside the hold, the walk:
 
 1. PA30 low (R9, core held in reset; `core_run` is never set either), PA26 low (N8, wrapper mode: the core never sees CS).
-2. **Pre-H16 words** (H16 stopped, every register at its configuration value, no command can execute): `PRE_ADDRS` = ID 0x5C55, version 1, status 0x0000, the 16 walking-1 words, `{0xA5, addr}` echoes, three command addresses (they read the status, 0), ID again. Every address line 0 and 1. Any wrong word (`ab=10`), unstable read (`ab=13`) or a dead bus (`ab=3`) ends here: no PCK0.
+2. **Pre-H16 words** (H16 stopped, every register at its configuration value, no command can execute): `PRE_ADDRS` = ID 0x5C55, version 1, status 0x0000, the 16 walking-1 words, `{0xA5, addr}` echoes, three command addresses (they read the status, 0), ID again. Every address line 0 and 1. Right before each of the three command-address reads (0x40 / 0x80 / 0xFF) the status is read again and must be 0 with a stable read (H16 stopped, no command can execute); otherwise that read is not issued (`ab=10`, `h16=true` in the log). Any wrong word (`ab=10`), unstable read (`ab=13`) or a dead bus (`ab=3`) ends here: no PCK0.
 3. PCK0 on PA21 (sweep 11's `pck0_on`, MDDR before PDR).
 4. Status must reach **0x01C0** (wrapper, DC_RSTn, alive) within 10 ms; clear (0xB3); status 0x01C0, staging 0x001F, seq 0, 0x1A = 0x8000, fault words and first-fault 0.
 5. **R14 low** (PA28). Status must be **0x01E0**.
@@ -16,7 +16,7 @@ One power-on. The ps-sweep9 gate first (#0 AG16K control 582, #1 stage0 prefix 1
    - **level**: mode 1, drive the rest level, 4 ms (4 reads on DATA). Only right after the rest level was read back.
    - **probe**: mode 2, opposite level, **0.25 us**, 4 pulses (2 reads on DATA).
    - **full**: mode 2, opposite level, 16 pulses: IORDY 0.5 us, others 1 us, DATA one AltStatus read strobe each.
-   Before each ARM: the six staging commands (ball, mode, W, rest, expiry, N), then 0x09 / 0x0B read back as commanded, the ball's live level = rest, status healthy and not armed. After the ARM: status must show armed with ARM result 0, and 0x1B / 0x1C (active settings) must match. Then the status every 0.5 ms until disarmed; then pulses, follow, faults, mismatches; the verdict (`psload::run4::judge`).
+   Before each ARM: the six staging commands (ball, mode, W, rest, expiry, N), then 0x09 / 0x0B read back as commanded, the ball's live level = rest, status healthy and not armed. After the ARM: status must show armed with ARM result 0, and 0x1B / 0x1C (active settings) must match. Then every 0.5 ms until disarmed: status, pulses, follow, mismatches (`psload::run4::poll_verdict`, pulses read before follow). Any fault / health problem, **any pulse the pad did not follow** (follow < pulses) or any mismatching sample: R14 released at once, then STOP, then the stop. Pulses are 1 ms apart (AltStatus reads 17 ms), so at most one non-followed pulse is driven after the probe. After the disarm: pulses, follow, faults, mismatches; the verdict (`psload::run4::judge`).
 8. Every exit (pass or fail): **R14 released first**, PCK0 off (the J2 watchdog removes every enable a second way), the final words (`FIN`, reads below 0x40 only, combinational), `release_all` (PA26, PA30, bus), nCONFIG low.
 
 Walk order (sinking first, `cyclone2-drive-limits.md`): G3 IORDY A6, G4 DATA0..7, G5 DATA8..15, G6 CDCLK E1 / SCK A3 / SDAT B3 / LRCK F3 / EMPH D8, then G1 INTRQ B4, G2 DMARQ D11. **G1 and G2 (sourcing, near the -25 mA abs-max) are OFF in this build**: they are walked only with the cargo feature `ps-run4-source` (`SOURCE_ON`, logged as `src=` in `cfg` and `tests`). Default build: 22 balls, ~12.4 s.
@@ -39,7 +39,7 @@ Any of these stops the whole walk at once (R14 released before anything else, th
 | 20 | fault latched (status bit 4, 0x03 / 0x04) |
 | 21 | engine expired before its N pulses / reads |
 | 22 | done, but the count is not N |
-| 23 | **the pad did not follow every pulse** (follow < pulses): hard fail, also without a fault (mid-rail contention may never trip the latch) |
+| 23 | **the pad did not follow every pulse** (follow < pulses): hard fail, also without a fault (mid-rail contention may never trip the latch); checked on every poll during the step, not only at its end |
 | 24 | a mismatching sample without a fault |
 | 25 | still armed past expiry + 50 ms (STOP sent) |
 | 26 | a command outside the whitelist (cannot happen: firmware bug guard) |
@@ -47,7 +47,7 @@ Any of these stops the whole walk at once (R14 released before anything else, th
 ## 3. Safety
 
 - Unchanged from sweep 11 / 12: PFGO arm; only `DRIVE_MASK` lines, open drain low only; D0..D15 never outputs; PA21 push-pull only as PCK0 (422e4d92 order kept); every bus cycle with interrupts masked and only if nothing has tripped; `release_all` from `fpga_off` (deadline hook, hold cap, panic, HardFault, halt) and at the end of the tests. `release_all` now starts with `master_release` (PA28 ODR) under `ps-run4`.
-- **Commands.** Every wrapper read of 0x40..0xFF is a command. The firmware issues them only through `cmd`, which refuses anything outside `psload::run4::cmd_allowed`: ball 0..23, modes 1 / 2, W, rest, expiry, N, ARM, STOP, RELEASE, CLEAR. Never: 0x40..0x7F (Phase C pattern / mask), 0xA3 (mode 3), 0xA0 (mode 0), 0xB4 / 0xB5 (core_run), 0xB8..0xBF (group enables). Status and data reads are all below 0x40. **Phase C does not run in this build** (host test `commands_never_phase_c_core_or_groups`).
+- **Commands.** Every wrapper read of 0x40..0xFF is a command. The firmware issues them only through `cmd`, which refuses anything outside `psload::run4::cmd_allowed(a, SOURCE_ON)`: balls 2..23 (0x80 INTRQ / 0x81 DMARQ only with `ps-run4-source`), modes 1 / 2, W 0..2, rest, expiry, N, ARM, STOP, CLEAR. Never: 0x40..0x7F (Phase C pattern / mask), 0xA0 / 0xA3 (modes 0 / 3), 0xA7 (W 3), 0xB2 (RELEASE, unused), 0xB4 / 0xB5 (core_run), 0xB8..0xBF (group enables). Status and data reads are all below 0x40. **Phase C does not run in this build** (host test `commands_never_phase_c_core_or_groups`).
 - **Debugger.** The bus is bit-banged GPIO (the SMC does not own the pins in this build), so a debugger memory access cannot produce a bus cycle. Still: no SWD / RTT memory window may be pointed at the SMC NCS3 range, and nothing but RTT reading should run on the probe while PA28 is low.
 - The pulse engine needs no group enable (`eng_oe = e_arm & e_drive & e_mask & qual`); the guards are R14, the fault latch, the expiry, the firmware's sequencing and the stop rules. No group enable is ever issued.
 - DATA steps use the long expiry (2.80 s; reads at 60 Hz), bounded by N; the others the short one (43.7 ms).
@@ -60,7 +60,7 @@ Any of these stops the whole walk at once (R14 released before anything else, th
 PF r4 cfg len= ck= pred= tol= lz= hold_ms= tests_ms= walk_ms= budget_ms= limit_ms= nball= src= npre=
 PF s11 bus ...
 PF r4 load r= clk= pred= dok= ... meas= line= post=[4]
-PF r4 pre n= bad= unst= w=[30]
+PF r4 pre n= bad= unst= h16= w=[30]
 PF r4 init st_on=0x st_clr=0x stage=0x seq=0x lv2=0x flt=0x held=0x
 PF r4 g0 a=[10] b=[10]                    snapshot = ALT RDO WR DMACK RST INTRQ MIS VALID_LO LV0 LV1
 PF r4 b i=<walk idx> ball=<g1gate idx> ab= ns=<steps> st=[5 x ns] s=[10 x snapshots]
@@ -86,8 +86,8 @@ psmodel recomputes every check and the step verdict from `run4.rs` (V55G, WALK, 
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run4   (mcu/netgd; target/openmenu.map backed up and restored)
 ```
 
-- ELF `tools\pinfind\out\run4.elf` (not committed), sha256 `ef8e8cca237f725ad7472aae5bf7a82e8a1c2680e83c602d401fd88c94c831ce`, `run4.txt` beside it.
-- Flash **110,252 B** of 128 KB (vector 184 + text 32,808 + rodata 4,820 + data 96 + flash1 72,344: AG16K stream 1,699, stage0.rbf 3,294, v55g 67,348 LZMA). 12.6 KB free in the 122,880-byte application region. RAM .data 96 + .bss 4,204 + .uninit 4,096.
+- ELF `tools\pinfind\out\run4.elf` (not committed), sha256 `dab017840003b516e1cebe5e5bbd616ade5cea3d049e2199e582d345d8c4f500` (after the review hardening, de24aeb3: status check before the pre command reads, per-pulse follow, tighter whitelist; the first build fcd8c0f2 was ef8e8cca...), `run4.txt` beside it.
+- Flash **110,544 B** of 128 KB (vector 184 + text 33,100 + rodata 4,820 + data 96 + flash1 72,344: AG16K stream 1,699, stage0.rbf 3,294, v55g 67,348 LZMA). 12.3 KB free in the 122,880-byte application region. RAM .data 96 + .bss 4,204 + .uninit 4,096.
 - build.rs `v55g_stream`: `NETGD_V55G_RBF` or `out-ci/v55g-run1/v55g-ep2c5-rbf/v55g.rbf`; length, SHA-256, cksum, DE option byte, header bit count 695,988, ff tail 86,952 pinned; the firmware decodes the stream to its length and cksum before anything is driven. No rbf bytes in the repository.
 - A ps-sweep12 build from the same tree links to the same section sizes as `sweep12.elf`.
 
