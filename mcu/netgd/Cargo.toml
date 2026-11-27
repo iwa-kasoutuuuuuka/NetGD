@@ -211,6 +211,20 @@ ps-sweep10 = ["ps-sweep9"]
 # per test line. nCONFIG low after. Hold capped at 8 s (SysTick). 4 KB RTT:
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-sweep11
 ps-sweep11 = ["ps-sweep9"]
+# The twelfth run (docs/research/ag16k-ps-plan-sweep12.md, Run A of
+# docs/research/ag16k-ps-plan-run4.md): the ps-sweep9 gate, then the three
+# EP2C5F256 scan2 variants (psload::sweep12::VARIANTS: v0 pull-up on, v1
+# pull-up off on the DC_* balls + C4/C5, v2 bus hold) one after the other,
+# each a full load, the sweep-11 T0 regression (a mismatch ends that
+# variant), one 5.6 s g1x window with PCK0 on H16 plus the scan core's own
+# G1 observation, the readout, nCONFIG low. Input only on the Dreamcast
+# side; the MCU drives only sweep 11's bus / PA21 lines, open drain. build.rs
+# `scan2_streams`: out-ci/scan2-run1 (length / sha256 / cksum pinned, never
+# committed), v0 LZMA + v1 / v2 as compressed prefixes over v0; the
+# compressed AG16K stream of ps-sweep3 is not embedded. Hold capped at 9 s
+# per variant (SysTick), deadline 45 s after the 10 s wait. 4 KB RTT:
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-sweep12
+ps-sweep12 = ["ps-sweep9"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

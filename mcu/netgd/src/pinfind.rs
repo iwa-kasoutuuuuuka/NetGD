@@ -135,7 +135,11 @@ const NSTATUS_BIT: u32 = 1 << 2; // PB2
 const PRE_LOAD_WAIT_S: u64 = 10;
 /// The configuration of the FPGA may take this long (estimated 1-3 s,
 /// ag16k-config.md 4-3); past it the tick hook drives nCONFIG low.
+#[cfg(not(feature = "ps-sweep12"))]
 const LOAD_LIMIT_MS: u32 = 30_000;
+/// `ps-sweep12`: three loads and three 5.6 s windows (psload::sweep12).
+#[cfg(feature = "ps-sweep12")]
+const LOAD_LIMIT_MS: u32 = psload::sweep12::LOAD_LIMIT_MS;
 /// Stop scanning after this long whatever happens.
 const RUN_LIMIT_S: u64 = 120;
 /// Stop this long after the last frame on any pin.
@@ -1606,8 +1610,12 @@ pub const STG8_LEN: usize = s8params::STG8_LEN;
     all(feature = "ps-sweep8", any(feature = "ps-sweep4", feature = "ps-sweep5", feature = "ps-sweep6", feature = "ps-sweep7"))
 ))]
 compile_error!("ps-sweep4, ps-sweep5, ps-sweep6, ps-sweep7 and ps-sweep8 are separate builds: pick one");
-#[cfg(all(feature = "ps-sweep10", feature = "ps-sweep11"))]
-compile_error!("ps-sweep10 and ps-sweep11 are separate builds: pick one");
+#[cfg(any(
+    all(feature = "ps-sweep10", feature = "ps-sweep11"),
+    all(feature = "ps-sweep10", feature = "ps-sweep12"),
+    all(feature = "ps-sweep11", feature = "ps-sweep12")
+))]
+compile_error!("ps-sweep10, ps-sweep11 and ps-sweep12 are separate builds: pick one");
 
 /// `ps-sweep3`: one power-up, the 23 cut attempts of `psload::sweep3::ATTEMPTS`
 /// and the gated full load (attempt 23), on the same five lines as before.
@@ -1660,7 +1668,7 @@ mod sweep3 {
     /// `ps-sweep9`: the two gate attempts of `psload::sweep9` (sweep 8's #0
     /// and #2) and its phased full load with the candidate-line
     /// measurements (`full9`, `super::m9`).
-    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11"))))]
+    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
     use psload::sweep9 as t;
     /// `ps-sweep10`: the same gate (`psload::sweep10` re-exports sweep 9),
     /// this run's budget, and the ten pull-up code variants instead of the
@@ -1672,6 +1680,11 @@ mod sweep3 {
     /// `super::v11`, `super::s11`).
     #[cfg(feature = "ps-sweep11")]
     use psload::sweep11 as t;
+    /// `ps-sweep12`: the same gate (`psload::sweep12` re-exports sweep 11
+    /// and so sweep 9), this run's budget, and the three scan2 variants
+    /// with their tests (`full12`, `super::v12`, `super::s12`).
+    #[cfg(feature = "ps-sweep12")]
+    use psload::sweep12 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -1991,7 +2004,7 @@ mod sweep3 {
     /// (900 ms) and by the SysTick hook (`m9::HOLD_DEADLINE`, 1 s, armed
     /// at the start of `M_C0`). Everything is logged afterwards, with
     /// nCONFIG low. Returns the load's code (`FR_*`).
-    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11"))))]
+    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
     fn full9<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
         let t0 = Instant::now();
         let r = psload::sweep9::full_load(
@@ -2178,6 +2191,94 @@ mod sweep3 {
             super::s11::log_results();
         }
         r.measured as u8
+    }
+
+    /// `ps-sweep12`: the three scan2 variants, v0, v1, v2, each with
+    /// `psload::sweep10::load_measure` (sweep 8's start, the stream to the
+    /// DCLK sample that sees CONF_DONE with the hold's SysTick cap armed
+    /// there, the rest of the file, 512 DATA = 1 clocks, the tests
+    /// `super::s12::tests`, nCONFIG low, the post samples), then its log
+    /// lines (nCONFIG low). A variant starts only if the deadline leaves
+    /// its budget, and only if nothing has tripped. Returns the number of
+    /// variants whose tests ran.
+    #[cfg(feature = "ps-sweep12")]
+    fn full12(clk: &mut cyclone::McuClock) -> u8 {
+        use psload::sweep12 as t12;
+        let t0 = Instant::now();
+        let mut nmeas = 0u8;
+        let mut nvar = 0u8;
+        let mut stop = t12::STOP_NONE;
+        for k in 0..t12::NVAR {
+            let left_ms = DEADLINE.load(Ordering::Relaxed).saturating_sub(TICKS.load(Ordering::Relaxed));
+            let need_ms = (t12::VAR_BUDGET_MS + t12::VAR_MARGIN_MS) as u32;
+            if TRIPPED.load(Ordering::Relaxed) {
+                stop = t12::STOP_TRIP;
+                break;
+            }
+            if left_ms < need_ms {
+                info!("PF s12 v v={=u8} not started: left_ms={=u32} need_ms={=u32}", k as u8, left_ms, need_ms);
+                stop = t12::STOP_TIME;
+                break;
+            }
+            let vt0 = Instant::now();
+            nvar += 1;
+            let r = psload::sweep10::load_measure(
+                &PROFILE,
+                &mut RegPins,
+                clk,
+                t12::TAG0 + k as u8,
+                t12::VARIANTS[k].len,
+                t12::VARIANTS[k].done_clk,
+                t12::SLOT,
+                || Src3 { inner: super::v12::source(k), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false },
+                || super::m9::hold_start_ms(t12::HOLD_HARD_MS),
+                &mut |_slot, l| super::s12::tests(k, l),
+            );
+            super::m9::hold_over();
+            let ms = (Instant::now() - vt0).as_millis() as u32;
+            // nCONFIG is low (load_measure's step 3); the bus lines released.
+            super::s11::release_all();
+            info!(
+                "PF s12 load v={=u8} r={=u8} clk={=u32} pred={=u32} dok={=bool} bytes={=u32} pad={=u32} stop={=u8} rest={=u32} rc={=u8} extra={=u32} xc={=u8} hold_us={=u32} tripped={=bool} htrip={=bool} ms={=u32} meas={=bool} line={=u8} post={=[u8]}",
+                k as u8,
+                r.a.code,
+                r.a.clk,
+                t12::VARIANTS[k].done_clk,
+                r.done_ok,
+                r.a.bytes,
+                r.a.pad,
+                r.a.stop,
+                r.rest,
+                r.rest_code,
+                r.extra,
+                r.extra_code,
+                r.hold_us,
+                r.a.tripped,
+                super::m9::hold_tripped(),
+                ms,
+                r.measured,
+                r.line,
+                &r.a.post[..]
+            );
+            if let Some(g) = r.a.guard {
+                defmt::warn!("PF s12 load v={=u8} guard {}", k as u8, g);
+            }
+            if r.measured {
+                nmeas += 1;
+                super::s12::log_results();
+            }
+        }
+        super::fpga_off();
+        info!(
+            "PF s12 run nvar={=u8} nmeas={=u8} stop={=u8} tripped={=bool} htrip={=bool} ms={=u32}",
+            nvar,
+            nmeas,
+            stop,
+            TRIPPED.load(Ordering::Relaxed),
+            super::m9::hold_tripped(),
+            (Instant::now() - t0).as_millis() as u32
+        );
+        nmeas
     }
 
     /// The sweep, then nCONFIG low for good. Never returns.
@@ -2464,12 +2565,14 @@ mod sweep3 {
             if go8.get() == Some(true) && done && !tripped {
                 #[cfg(not(feature = "ps-sweep9"))]
                 let c = full8(&mut clk, &mut make_cyc);
-                #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11"))))]
+                #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
                 let c = full9(&mut clk, &mut make_cyc);
                 #[cfg(feature = "ps-sweep10")]
                 let c = full10(&mut clk);
                 #[cfg(feature = "ps-sweep11")]
                 let c = full11(&mut clk);
+                #[cfg(feature = "ps-sweep12")]
+                let c = full12(&mut clk);
                 c
             } else {
                 #[cfg(not(feature = "ps-sweep9"))]
@@ -2512,6 +2615,8 @@ mod sweep3 {
         );
         #[cfg(feature = "ps-sweep11")]
         info!("PF s11 end restored={=bool}", super::s11::all_restored());
+        #[cfg(feature = "ps-sweep12")]
+        info!("PF s12 end restored={=bool}", super::s11::all_restored());
         // `ps-sweep7`: `cdtrip` = the CONF_DONE guard ended the run (then
         // `tripped` is true too, and the end is `Tripped`).
         #[cfg(feature = "ps-sweep7")]
@@ -2561,7 +2666,7 @@ pub fn main_sweep3<S: PsSource>(
     // before anything else; the restore paths put them back to it.
     #[cfg(feature = "ps-sweep9")]
     m9::capture_boot();
-    #[cfg(feature = "ps-sweep11")]
+    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
     s11::capture_boot();
     let (cyc, tb_boot) = diag::calibrate_tb();
     #[cfg(not(feature = "ps-sweep9"))]
@@ -2658,6 +2763,8 @@ pub fn main_sweep3<S: PsSource>(
     v10::log_cfg();
     #[cfg(feature = "ps-sweep11")]
     v11::log_cfg();
+    #[cfg(feature = "ps-sweep12")]
+    v12::log_cfg();
     #[cfg(feature = "ps-sweep9")]
     tb::log(0, &tb_boot);
     // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
@@ -2666,14 +2773,20 @@ pub fn main_sweep3<S: PsSource>(
     if let Err(e) = guarded::precheck_armed(arm, present, raw_len, params::RBF_CKSUM, &mut make_real) {
         report_precheck(e);
     }
+    // `ps-sweep12`: the compressed stream is not embedded (never sent by
+    // this run): neither checked nor read.
+    #[cfg(not(feature = "ps-sweep12"))]
     if let Err(e) = guarded::precheck(false, true, COMP_RAW_LEN, s3params::COMP_CKSUM, &mut make_comp) {
         error!("PF s3: the compressed stream failed its check");
         report_precheck(e);
     }
+    #[cfg(feature = "ps-sweep12")]
+    let _ = &mut make_comp;
     if let Some(at) = sweep3::check_head(make_real(), &s3params::REAL_HEAD) {
         error!("PF s3: real stream head differs at {=u16}", at);
         halt("precheck: head table");
     }
+    #[cfg(not(feature = "ps-sweep12"))]
     if let Some(at) = sweep3::check_head(make_comp(), &s3params::COMP_HEAD) {
         error!("PF s3: compressed stream head differs at {=u16}", at);
         halt("precheck: head table");
@@ -2708,6 +2821,16 @@ pub fn main_sweep3<S: PsSource>(
         error!("PF s11: the scan core stream failed its check");
         report_precheck(e);
     }
+    // `ps-sweep12`: every scan2 variant (v0 itself, v1 / v2 rebuilt from v0
+    // and their prefixes, the firmware's own `Patched` path) decodes whole,
+    // to its length and cksum, before anything is driven.
+    #[cfg(feature = "ps-sweep12")]
+    for k in 0..psload::sweep12::NVAR {
+        if let Err(e) = guarded::precheck(false, true, v12::S2_LEN[k], v12::S2_CKSUM[k], &mut || v12::source(k)) {
+            error!("PF s12: scan2 variant v{=u8} failed its check", k as u8);
+            report_precheck(e);
+        }
+    }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
     consume_arm();
 
@@ -2739,7 +2862,7 @@ pub fn fpga_off() {
     // `ps-sweep9`: every candidate line back to its boot state first (a
     // no-op before the capture; only lines the measurement may touch).
     // `ps-sweep11`: the bus and test lines first (PA21 back from PCK0).
-    #[cfg(feature = "ps-sweep11")]
+    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
     s11::release_all();
     #[cfg(feature = "ps-sweep9")]
     m9::release_all();
@@ -2973,9 +3096,100 @@ mod v11 {
     }
 }
 
-#[cfg(feature = "ps-sweep11")]
+/// `ps-sweep12`: the bus, line handling and PCK0 of sweep 11 (the same
+/// module), the scan2 tests in `pinfind_s12.rs`.
+#[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
 #[path = "pinfind_s11.rs"]
 mod s11;
+
+// ---- ps-sweep12: the scan2 variants ----------------------------------------
+
+/// `ps-sweep12`: v0 (LZMA in flash) and the v1 / v2 prefixes (raw, in
+/// flash), checked against `psload::sweep12::VARIANTS`; each variant's
+/// source is `Patched` over v0's decoder (build.rs `scan2_streams`, never
+/// in the repository).
+#[cfg(feature = "ps-sweep12")]
+mod v12 {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_sweep12.rs"));
+    use defmt::info;
+    use psload::sweep12 as t;
+
+    // The embedded files are the table's (build.rs has checked SHA-256,
+    // header, delta and the rebuild against the same numbers).
+    const _: () = {
+        let mut k = 0;
+        while k < t::NVAR {
+            assert!(S2_LEN[k] == t::VARIANTS[k].len, "ps-sweep12: a variant's length differs from psload::sweep12");
+            assert!(S2_CKSUM[k] == t::VARIANTS[k].cksum, "ps-sweep12: a variant's cksum differs from psload::sweep12");
+            assert!(S2_FF_TAIL[k] == t::VARIANTS[k].ff_tail);
+            assert!(S2_PRE_NIBS[k] == t::VARIANTS[k].pre_nibs && S2_BASE_NIB[k] == t::VARIANTS[k].base_nib);
+            k += 1;
+        }
+    };
+
+    #[link_section = ".flash1"]
+    static V0: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_scan2_v0.lzma")).len()] =
+        *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_scan2_v0.lzma"));
+    #[link_section = ".flash1"]
+    static PRE1: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/scan2_pre1.bin")).len()] =
+        *include_bytes!(concat!(env!("OUT_DIR"), "/scan2_pre1.bin"));
+    #[link_section = ".flash1"]
+    static PRE2: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/scan2_pre2.bin")).len()] =
+        *include_bytes!(concat!(env!("OUT_DIR"), "/scan2_pre2.bin"));
+    const _: () = assert!(PRE1.len() * 2 >= S2_PRE_NIBS[1] as usize && PRE2.len() * 2 >= S2_PRE_NIBS[2] as usize);
+
+    pub type Src = psload::sweep12::Patched<crate::cyclone::LzSource<'static>>;
+
+    /// Variant `k`'s stream (re-borrows the one LZMA scratch buffer: the
+    /// source before must be dropped). v0 decodes to its own length.
+    pub fn source(k: usize) -> Src {
+        let scratch = lzma::Scratch::from_buf(crate::ide::loader_scratch())
+            .expect("CD_READ_BUF too small for the LZMA scratch");
+        let base = crate::cyclone::LzSource(lzma::Decoder::new(&V0, S2_LEN[0], scratch));
+        let pre: &'static [u8] = match k {
+            1 => &PRE1,
+            2 => &PRE2,
+            _ => &[],
+        };
+        psload::sweep12::Patched::new(base, pre, &t::VARIANTS[k])
+    }
+
+    /// `PF s12 cfg` (one line per variant) and the bus (sweep 11's line).
+    pub fn log_cfg() {
+        for k in 0..t::NVAR {
+            let v = &t::VARIANTS[k];
+            info!(
+                "PF s12 cfg v={=u8} len={=u32} ck={=u32} pred={=u32} tol={=u32} pre={=u32} base={=u32}",
+                k as u8,
+                S2_LEN[k] as u32,
+                S2_CKSUM[k],
+                v.done_clk,
+                t::DONE_TOL,
+                v.pre_nibs,
+                v.base_nib
+            );
+        }
+        info!(
+            "PF s12 cfg lz={=u32} pre1={=u32} pre2={=u32} hold_ms={=u32} tests_ms={=u32} var_ms={=u32} budget_ms={=u32} limit_ms={=u32} win_log2={=u16} t0n={=u8} nitems={=u16}",
+            V0.len() as u32,
+            PRE1.len() as u32,
+            PRE2.len() as u32,
+            t::HOLD_HARD_MS,
+            t::TESTS_MS as u32,
+            t::VAR_BUDGET_MS as u32,
+            t::BUDGET_MS as u32,
+            t::LOAD_LIMIT_MS,
+            t::G_WIN_LOG2,
+            t::NT0 as u8,
+            t::NITEMS as u16
+        );
+        super::s11::log_cfg();
+    }
+}
+
+#[cfg(feature = "ps-sweep12")]
+#[path = "pinfind_s12.rs"]
+mod s12;
 
 // ---- ps-sweep9: the candidate-line measurement ------------------------
 

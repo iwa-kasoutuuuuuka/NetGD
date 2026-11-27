@@ -22,6 +22,10 @@
 //! Results stay in RAM and are logged after nCONFIG is low
 //! ([`log_results`]).
 
+// `ps-sweep12` uses the bus, the line handling and PCK0 from here, not
+// sweep 11's tests.
+#![cfg_attr(feature = "ps-sweep12", allow(dead_code))]
+
 use super::{pio, tb, RegPins, TICKS, TRIPPED};
 use cortex_m::peripheral::DWT;
 use embassy_atsam3::pac;
@@ -33,7 +37,7 @@ use psload::sweep8::{LinePins, L_CONF_DONE, L_NSTATUS};
 
 const MHZ: u32 = bootcore::part::MCK_HZ / 1_000_000;
 const _: () = assert!(MHZ == 96, "the cycle constants below assume a 96 MHz MCK");
-const fn cyc(ns: u32) -> u32 {
+pub(super) const fn cyc(ns: u32) -> u32 {
     (ns as u64 * MHZ as u64 / 1_000) as u32
 }
 const C_ADDR: u32 = cyc(t::T_ADDR_NS);
@@ -46,7 +50,7 @@ const C_T1_LOW: u32 = cyc(t::T1_LOW_NS);
 const C_T1_REL: u32 = cyc(t::T1_REL_NS);
 const C_T2A_LOW: u32 = cyc(t::T2A_LOW_NS);
 const C_T2A_HIGH: u32 = cyc(t::T2A_HIGH_NS);
-const C_T3_OFF: u32 = cyc(t::T3_OFF_NS);
+pub(super) const C_T3_OFF: u32 = cyc(t::T3_OFF_NS);
 const PA21_BIT: u32 = 1 << (t::PA21_PIN % 32);
 const _: () = assert!(t::PA21_PIN / 32 == 0);
 const _: () = assert!(bootcore::part::MCK_HZ / 2 == t::PCK0_HZ, "PCK0 = MCK / 2 must be the core's 48 MHz");
@@ -108,7 +112,7 @@ pub fn capture_boot() {
     BOOT_ABSR21.store(pio(0).absr.read().bits() & PA21_BIT, Relaxed);
 }
 
-fn all_touchable() -> bool {
+pub(super) fn all_touchable() -> bool {
     (0..3).all(|p| TOUCH[p].load(Relaxed) == t::DRIVE_MASK[p])
 }
 
@@ -164,7 +168,7 @@ pub fn all_restored() -> bool {
 
 /// Every drive line: latch 0, open drain, pull-up on, output off (still an
 /// input, high by the pull-ups). Nothing moves.
-fn setup_lines() {
+pub(super) fn setup_lines() {
     for port in 0..3 {
         let m = TOUCH[port].load(Relaxed);
         let p = pio(port);
@@ -190,14 +194,14 @@ fn release(port: usize, m: u32) {
 }
 
 /// Neither tripped nor unconfigured.
-fn state_ok() -> bool {
+pub(super) fn state_ok() -> bool {
     !TRIPPED.load(Relaxed) && RegPins.lines() == L_NSTATUS | L_CONF_DONE
 }
 
 /// One bus read of `addr`: (data word, the two samples agreed). `None`
 /// if something had tripped (nothing driven).
 #[inline(never)]
-fn read(addr: u8) -> Option<(u16, bool)> {
+pub(super) fn read(addr: u8) -> Option<(u16, bool)> {
     cortex_m::interrupt::free(|_| {
         if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) {
             return None;
@@ -225,7 +229,7 @@ fn read(addr: u8) -> Option<(u16, bool)> {
 }
 
 /// The raw words (0x60..0x68). `None` on a trip.
-fn read_raw(unstable: &mut u8) -> Option<[u16; t::NRAW]> {
+pub(super) fn read_raw(unstable: &mut u8) -> Option<[u16; t::NRAW]> {
     let mut w = [0u16; t::NRAW];
     for (n, v) in w.iter_mut().enumerate() {
         let (d, st) = read(t::RAW0 + n as u8)?;
@@ -464,7 +468,7 @@ fn t3(r: &mut Res) -> Result<(), u8> {
 /// The core cycle clock of the tests: DWT CYCCNT if it counts, else the
 /// millisecond ticks in core cycles.
 #[inline(always)]
-fn now(dwt: bool) -> u32 {
+pub(super) fn now(dwt: bool) -> u32 {
     if dwt {
         DWT::cycle_count()
     } else {
@@ -472,7 +476,7 @@ fn now(dwt: bool) -> u32 {
     }
 }
 
-fn abort() -> u8 {
+pub(super) fn abort() -> u8 {
     if TRIPPED.load(Relaxed) {
         t::AB_TRIP
     } else {
@@ -481,7 +485,7 @@ fn abort() -> u8 {
 }
 
 /// Wait `ms`, checking the state every ~100 us.
-fn wait_ms(dwt: bool, ms: u32) -> Result<(), u8> {
+pub(super) fn wait_ms(dwt: bool, ms: u32) -> Result<(), u8> {
     let c0 = now(dwt);
     let n = ms * (bootcore::part::MCK_HZ / 1000);
     while now(dwt).wrapping_sub(c0) < n {
@@ -493,12 +497,12 @@ fn wait_ms(dwt: bool, ms: u32) -> Result<(), u8> {
     Ok(())
 }
 
-fn rd(addr: u8) -> Result<u16, u8> {
+pub(super) fn rd(addr: u8) -> Result<u16, u8> {
     read(addr).map(|(w, _)| w).ok_or(t::AB_TRIP)
 }
 
 /// Clear (0xF0), then any other read to end `clr`.
-fn clear() -> Result<(), u8> {
+pub(super) fn clear() -> Result<(), u8> {
     rd(t::A_CLR)?;
     rd(t::A_ID)?;
     Ok(())
@@ -527,7 +531,7 @@ fn wc(ci: usize) -> Result<u32, u8> {
 
 /// PCK0 = MCK / 2 on PA21 (peripheral B). Only from the open-drain idle
 /// state (PA21 released). False if PCK0 did not report ready (then off).
-fn pck0_on() -> bool {
+pub(super) fn pck0_on() -> bool {
     if TOUCH[0].load(Relaxed) & PA21_BIT == 0 {
         return false;
     }
@@ -563,7 +567,7 @@ fn pck0_on() -> bool {
 }
 
 /// PA21 back to the open-drain idle state (PIO, output off), PCK0 off.
-fn pck0_off() {
+pub(super) fn pck0_off() {
     cortex_m::interrupt::free(|_| unsafe {
         let pa = pio(0);
         pa.odr.write_with_zero(|w| w.bits(PA21_BIT));

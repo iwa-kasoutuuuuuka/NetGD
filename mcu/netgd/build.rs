@@ -136,6 +136,30 @@ const SCAN_RBF: &str = "../../../OpenGDEmu-ep2c5/out-ci/scan-run1/scan-ep2c5-rbf
 const SCAN: (usize, &str, u32, u32, usize) =
     (68796, "600fced48f13100c986d32ab96be151d10ac6b26f4575ff6885d35c8cdb216c1", 2365140708, 550368, 68749);
 
+/// `ps-sweep12`: the three EP2C5F256 scan2 variants (`scan2_v<v>.rbf`,
+/// ep2c5 branch baca4a29, CI run 46019207933, gate PASS for each). Read
+/// from `NETGD_SCAN2_DIR` (the folder holding `scan2-ep2c5-v<v>-rbf/`),
+/// else [`SCAN2_DIR`]. Only these exact files: length, SHA-256 and POSIX
+/// cksum per variant, as `psload::sweep12::VARIANTS` (the firmware checks
+/// that the two tables agree), header option byte DE, header bit count, ff
+/// tail. v0 is embedded whole (LZMA, `bitstream_scan2_v0.lzma`); v1 and v2
+/// as their compressed prefix up to the first zero-nibble group after the
+/// last group that differs from v0 (`scan2_pre<v>.bin`, raw), the rest being
+/// v0's nibbles from `base_nib` on (`psload::sweep12::Patched`). Nothing of
+/// it is ever written into the repository.
+const SCAN2_DIR: &str = "../../../OpenGDEmu-ep2c5/out-ci/scan2-run1";
+/// (v, length, sha256, cksum, header bit count, ff tail, prefix nibbles,
+/// base nibble).
+type Scan2Row = (usize, usize, &'static str, u32, u32, usize, usize, usize);
+#[rustfmt::skip]
+const SCAN2: [Scan2Row; 3] = [
+    (0, 84146, "d36c10dd661a7568f0463086312d20817fc277eee60c7e228ef3b7a4a1208c4d", 2164389627, 673168, 84099, 0, 0),
+    (1, 84135, "d85c9e386ed678b3b915c415112c2a7a990686c8abea48a034d29b50cc48e450", 1949716470, 673076, 84088, 3077, 3100),
+    (2, 84178, "96b534e572daf35bb15722b9ad99ec63be02c733605cd04aa7c1cb10fbdebae4", 424708, 673424, 84131, 3164, 3100),
+];
+/// Bytes before the first zero-nibble group (16 x ff, three header copies).
+const SCAN2_HEAD: usize = 43;
+
 /// The one target both this firmware and the updater are built for.
 const TARGET: &str = "thumbv7m-none-eabi";
 
@@ -238,6 +262,9 @@ fn main() {
     }
     if std::env::var_os("CARGO_FEATURE_PS_SWEEP11").is_some() {
         scan_stream(&out_dir);
+    }
+    if std::env::var_os("CARGO_FEATURE_PS_SWEEP12").is_some() {
+        scan2_streams(&out_dir);
     }
 
     std::fs::write(out_dir.join("bitstream.lzma"), &packed).expect("write bitstream.lzma");
@@ -398,13 +425,22 @@ fn sweep3_sources(out_dir: &Path) {
     assert_eq!(design(&pr), design(&pc), "ps-sweep3: the compressed stream is not the same design");
     assert!(real.len() >= SWEEP3_HEAD && comp.len() >= SWEEP3_HEAD);
 
-    let out = Command::new("xz")
-        .args(["--format=raw", &format!("--lzma1={XZ_FILTER}"), "-c", RBF_PINFIND_COMP])
-        .output()
-        .expect("`xz` must be on PATH to build the firmware");
-    assert!(out.status.success(), "xz failed: {}", String::from_utf8_lossy(&out.stderr));
-    println!("cargo:warning=ps-sweep3: compressed stream {} -> {} bytes LZMA", comp.len(), out.stdout.len());
-    std::fs::write(out_dir.join("bitstream_comp.lzma"), &out.stdout).expect("write bitstream_comp.lzma");
+    // `ps-sweep12`: the compressed stream is never sent nor checked (the
+    // sweep-9 gate uses the real stream and stage0.rbf only): it is not
+    // embedded, which leaves room for the three scan2 variants. Its heads
+    // and constants below stay (the attempt builder's tables).
+    if std::env::var_os("CARGO_FEATURE_PS_SWEEP12").is_some() {
+        println!("cargo:warning=ps-sweep12: compressed stage-0 stream not embedded (never used by this run)");
+        std::fs::write(out_dir.join("bitstream_comp.lzma"), []).expect("write bitstream_comp.lzma");
+    } else {
+        let out = Command::new("xz")
+            .args(["--format=raw", &format!("--lzma1={XZ_FILTER}"), "-c", RBF_PINFIND_COMP])
+            .output()
+            .expect("`xz` must be on PATH to build the firmware");
+        assert!(out.status.success(), "xz failed: {}", String::from_utf8_lossy(&out.stderr));
+        println!("cargo:warning=ps-sweep3: compressed stream {} -> {} bytes LZMA", comp.len(), out.stdout.len());
+        std::fs::write(out_dir.join("bitstream_comp.lzma"), &out.stdout).expect("write bitstream_comp.lzma");
+    }
     std::fs::write(
         out_dir.join("pinfind_sweep3.rs"),
         format!(
@@ -762,6 +798,102 @@ pub const SCAN_FF_TAIL: usize = {ff_tail};
 "
     );
     std::fs::write(out_dir.join("pinfind_sweep11.rs"), rs).expect("write pinfind_sweep11.rs");
+}
+
+/// The Quartus zero-nibble groups of a Cyclone II .rbf from byte
+/// [`SCAN2_HEAD`] on: (all nibbles, nibble index of each group's mask, the
+/// group's 4 output nibbles). Nibbles in wire order (low half first).
+fn nib_groups(data: &[u8]) -> (Vec<u8>, Vec<usize>, Vec<[u8; 4]>) {
+    let n: Vec<u8> = data.iter().flat_map(|&b| [b & 15, b >> 4]).collect();
+    let (mut pos, mut out) = (Vec::new(), Vec::new());
+    let mut i = 2 * SCAN2_HEAD;
+    while i < n.len() {
+        let m = n[i];
+        if i + 1 + m.count_ones() as usize > n.len() {
+            break;
+        }
+        pos.push(i);
+        let mut j = i + 1;
+        let mut g = [0u8; 4];
+        for (t, v) in g.iter_mut().enumerate() {
+            if m >> t & 1 != 0 {
+                *v = n[j];
+                j += 1;
+            }
+        }
+        out.push(g);
+        i = j;
+    }
+    (n, pos, out)
+}
+
+/// `ps-sweep12`: the scan2 variants (v0 LZMA, v1 / v2 as prefixes over v0)
+/// and their constants (`pinfind_sweep12.rs`). Hard checks first; then the
+/// delta is worked out, must equal the table's, and the rebuilt v1 / v2
+/// must be the files byte for byte (SHA-256).
+fn scan2_streams(out_dir: &Path) {
+    const FEAT: &str = "ps-sweep12";
+    println!("cargo:rerun-if-env-changed=NETGD_SCAN2_DIR");
+    let dir = std::env::var("NETGD_SCAN2_DIR").unwrap_or_else(|_| SCAN2_DIR.to_string());
+    let mut files = Vec::new();
+    for &(v, len, want_sha, want_ck, hdr_bits, ff_tail, _, _) in SCAN2.iter() {
+        let path = format!("{dir}/scan2-ep2c5-v{v}-rbf/scan2_v{v}.rbf");
+        println!("cargo:rerun-if-changed={path}");
+        let data = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("{FEAT}: cannot read scan2 v{v} at {path} ({e}); set NETGD_SCAN2_DIR to out-ci/scan2-run1"));
+        assert_eq!(data.len(), len, "{FEAT}: {path} is not scan2 v{v} of the sweep-12 table (length)");
+        let sha = sha256_hex(&data);
+        assert_eq!(sha, want_sha, "{FEAT}: {path} is not scan2 v{v} of the sweep-12 table (sha256)");
+        assert_eq!(posix_cksum(&data), want_ck, "{FEAT}: {path} is not scan2 v{v} of the sweep-12 table (cksum)");
+        assert!(data[..16].iter().all(|&b| b == 0xff), "{FEAT}: v{v}: no 16 x ff head");
+        for at in [0x10, 0x19, 0x22] {
+            assert!(data[at] == 0x6a && data[at..at + 9] == data[0x10..0x19], "{FEAT}: v{v}: no header copy at {at:#x}");
+            assert_eq!(data[at + 1], 0xde, "{FEAT}: v{v}: header option byte at {:#x} is not DE", at + 1);
+        }
+        assert_eq!(u32::from_le_bytes([data[0x15], data[0x16], data[0x17], data[0x18]]), hdr_bits, "{FEAT}: v{v}: the header's bit count");
+        assert!(
+            data[ff_tail..].iter().all(|&b| b == 0xff) && data[ff_tail - 1] != 0xff,
+            "{FEAT}: v{v}: the trailing ff run does not start at {ff_tail}"
+        );
+        files.push(data);
+    }
+    let (n0, p0, g0) = nib_groups(&files[0]);
+    let mut rs = format!("// From {dir}, generated by build.rs (not in the repository).\n");
+    let mut pre_total = 0;
+    for &(v, len, want_sha, _, _, _, want_pre, want_base) in SCAN2.iter().skip(1) {
+        let (nk, pk, gk) = nib_groups(&files[v]);
+        let last = (0..g0.len().min(gk.len())).rev().find(|&i| g0[i] != gk[i]).expect("v differs from v0");
+        let g = last + 1;
+        let (pre, base) = (pk[g], p0[g]);
+        assert_eq!((pre, base), (want_pre, want_base), "{FEAT}: v{v}: the delta is not psload::sweep12's");
+        // Rebuild: prefix nibbles, v0 from `base`, F pad, to the length.
+        let mut r: Vec<u8> = nk[..pre].to_vec();
+        r.extend_from_slice(&n0[base..]);
+        r.resize(2 * len, 0xF);
+        let bytes: Vec<u8> = r.chunks(2).map(|c| c[0] | c[1] << 4).collect();
+        assert_eq!(sha256_hex(&bytes), want_sha, "{FEAT}: v{v}: v0 + prefix does not rebuild the file");
+        let pb = &files[v][..pre.div_ceil(2)];
+        pre_total += pb.len();
+        std::fs::write(out_dir.join(format!("scan2_pre{v}.bin")), pb).expect("write scan2_pre.bin");
+        println!(
+            "cargo:warning={FEAT}: v{v} = {} prefix bytes ({pre} nibbles, last differing group {last}) + v0 from nibble {base}",
+            pb.len()
+        );
+    }
+    let packed = xz_stdin(&files[0]);
+    println!(
+        "cargo:warning={FEAT}: v0 {} bytes -> {} bytes LZMA; v1 + v2 prefixes {pre_total} bytes",
+        files[0].len(),
+        packed.len()
+    );
+    std::fs::write(out_dir.join("bitstream_scan2_v0.lzma"), &packed).expect("write bitstream_scan2_v0.lzma");
+    let col = |f: &dyn Fn(&Scan2Row) -> String| SCAN2.iter().map(f).collect::<Vec<_>>().join(", ");
+    rs += &format!("pub const S2_LEN: [usize; 3] = [{}];\n", col(&|e| e.1.to_string()));
+    rs += &format!("pub const S2_CKSUM: [u32; 3] = [{}];\n", col(&|e| e.3.to_string()));
+    rs += &format!("pub const S2_FF_TAIL: [usize; 3] = [{}];\n", col(&|e| e.5.to_string()));
+    rs += &format!("pub const S2_PRE_NIBS: [u32; 3] = [{}];\n", col(&|e| e.6.to_string()));
+    rs += &format!("pub const S2_BASE_NIB: [u32; 3] = [{}];\n", col(&|e| e.7.to_string()));
+    std::fs::write(out_dir.join("pinfind_sweep12.rs"), rs).expect("write pinfind_sweep12.rs");
 }
 
 /// SHA-256 (FIPS 180-4) as lower-case hex, for the one-file check above

@@ -40,6 +40,9 @@ pub use crate::sweep11::*;
 use crate::sweep8 as s8;
 use crate::sweep10 as s10;
 use crate::PsSource;
+/// `stop=` of the run (sweep 10's codes): every variant went / one was not
+/// started for lack of time / something had tripped.
+pub use crate::sweep10::{STOP_NONE, STOP_TIME, STOP_TRIP};
 
 // ---- the variants -------------------------------------------------------------------
 
