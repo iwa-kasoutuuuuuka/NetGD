@@ -3245,6 +3245,399 @@ def main_sweep12(attempts, tab, tab11, log, strict=False, win_log2=G_WIN_LOG2_12
     return 1 if strict and nfail else 0
 
 
+# ---- Run B (ps-run4): the v55g load and the gated G1 walk --------------------------
+
+TABLE_R4 = os.path.join(REPO, "common", "psload", "src", "run4.rs")
+IMG_R4_RE = re.compile(r"pub const V55G: Image = Image \{\s*len: (\d+),\s*cksum: (\d+),\s*sha256: \"([0-9a-f]+)\","
+                       r"\s*hdr_bits: (\d+),\s*ff_tail: (\d+),\s*done_clk: (\d+),")
+WALK_R4_RE = re.compile(r"Ball \{ b: (\d+), name: \"(\w+)\", f256: \"(\w+)\", group: (\d+), rest: (true|false), "
+                        r"w: (\w+), n_lvl: (\d+), n_probe: (\d+), n_opp: (\d+), long: (true|false), "
+                        r"source: (true|false) \}")
+PRE_R4_RE = re.compile(r"pub const PRE_ADDRS: \[u8; (\d+)\] = \[(.*?)\];", re.S)
+WCODE_R4 = {"W_0US25": 0, "W_0US5": 1, "W_1US": 2}
+# psload::run4 constants (checked against the file in parse_table_r4).
+ST_R4 = {"armed": 1 << 0, "driving": 1 << 1, "done": 1 << 2, "expired": 1 << 3, "fault": 1 << 4,
+         "master": 1 << 5, "wrap": 1 << 6, "rstn": 1 << 7, "alive": 1 << 8, "core_run": 1 << 9,
+         "rst_fell": 1 << 10, "mdrop": 1 << 11}
+ST_IDLE_R4 = ST_R4["wrap"] | ST_R4["rstn"] | ST_R4["alive"]
+ST_HELD_R4 = ST_IDLE_R4 | ST_R4["master"]
+ST_HEALTH_MASK_R4 = 0x0FF0
+STAGE_RESET_R4 = 0x001F
+LV2_IDLE_R4, LV2_MASK_R4 = 0x8000, 0xFFFE
+ID_R4, VER_R4 = 0x5C55, 0x0001
+W_PROBE_R4 = 0
+NSNAP_W_R4, NSNAP_R4, NSTEP_R4, NSTEP_W_R4 = 10, 6, 3, 5
+SN_R4 = {"alt": 0, "rdo": 1, "wr": 2, "dmack": 3, "rst": 4, "intrq": 5, "mis": 6, "valid": 7, "lv0": 8, "lv1": 9}
+FIN_R4 = ["st", "f_lo", "f_hi", "f0", "flv0", "flv1", "flv2", "seq", "alt", "rdo", "wr", "dmack", "rst", "intrq",
+          "mis", "valid_lo", "valid_hi", "lv2", "id"]
+STEP_NAMES_R4 = ["level", "probe 0.25 us", "full"]
+AB_R4 = {0: "none", 1: "deadline / hold cap tripped", 2: "nSTATUS / CONF_DONE not high", 3: "dead bus (all 0xFFFF)",
+         4: "time base", 5: "a drive line was not a plain input at boot", 10: "pre-H16 word wrong",
+         11: "PCK0 did not come up", 12: "status / configuration word not as expected", 13: "unstable read",
+         14: "ID / version changed", 15: "DC_RSTn low or fell", 16: "a ball not at its rest level",
+         17: "G0: no AltStatus polling, or other bus traffic", 18: "staging / active words wrong",
+         19: "ARM refused", 20: "FAULT latched", 21: "engine expired before N", 22: "pulse count != N",
+         23: "pad did not follow every pulse", 24: "mismatching sample", 25: "engine hang (STOP sent)",
+         26: "command not whitelisted"}
+REF_R4 = {0: "ok", 1: "no master", 2: "DC_RSTn low", 3: "bad ball / empty mask", 4: "ball faulted",
+          5: "level mismatch", 6: "already armed", 7: "H16 not alive"}
+
+
+def parse_table_r4(path=TABLE_R4):
+    """run4.rs: V55G, WALK, PRE_ADDRS."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    m = IMG_R4_RE.search(text)
+    if not m:
+        raise ValueError(f"{path}: could not read V55G")
+    img = dict(zip(("len", "cksum", "sha256", "hdr_bits", "ff_tail", "done_clk"),
+                   [int(x) if i != 2 else x for i, x in enumerate(m.groups())]))
+    walk = []
+    for g in WALK_R4_RE.findall(text):
+        walk.append({"b": int(g[0]), "name": g[1], "f256": g[2], "group": int(g[3]), "rest": g[4] == "true",
+                     "w": WCODE_R4[g[5]], "n_lvl": int(g[6]), "n_probe": int(g[7]), "n_opp": int(g[8]),
+                     "long": g[9] == "true", "source": g[10] == "true"})
+    if len(walk) != 24 or sorted(e["b"] for e in walk) != list(range(24)):
+        raise ValueError(f"{path}: could not read WALK (24 balls)")
+    m = PRE_R4_RE.search(text)
+    if not m:
+        raise ValueError(f"{path}: no PRE_ADDRS")
+    pre = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]+)", m.group(2))]
+    for name, want in (("ST_HEALTH_MASK", "0x0FF0"), ("STAGE_RESET", "0x001F"), ("ID_WORD", "0x5C55")):
+        if not re.search(rf"pub const {name}: u16 = {want};", text):
+            raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
+    return {"img": img, "walk": walk, "pre": pre}
+
+
+def pre_model_r4(a):
+    if a == 0x00:
+        return ID_R4
+    if a == 0x01:
+        return VER_R4
+    if a == 0x02 or a >= 0x40:
+        return 0
+    if 0x1D <= a <= 0x1F or 0x28 <= a <= 0x2F:
+        return 0xA500 | a
+    if 0x30 <= a <= 0x3F:
+        return 1 << (a & 15)
+    return None
+
+
+def lvl_bit_r4(b):
+    return 16 + b if b <= 2 else (b - 3 if b <= 18 else b)
+
+
+def is_data_r4(b):
+    return 3 <= b <= 18
+
+
+def steps_r4(e):
+    """(mode, W, N-1) of the level, probe and full steps."""
+    return [(1, e["w"], e["n_lvl"]), (2, W_PROBE_R4, e["n_probe"]), (2, e["w"], e["n_opp"])]
+
+
+def rest_words_r4(walk):
+    v = 0
+    for e in walk:
+        if e["rest"]:
+            v |= 1 << lvl_bit_r4(e["b"])
+    return v & 0xFFFF, v >> 16
+
+
+def health_r4(st):
+    if st & ST_R4["fault"]:
+        return 20
+    if not st & ST_R4["rstn"] or st & ST_R4["rst_fell"]:
+        return 15
+    if st & ST_HEALTH_MASK_R4 != ST_HELD_R4 & ST_HEALTH_MASK_R4:
+        return 12
+    return None
+
+
+def judge_r4(st_arm, st, pulses, follow, mis, n):
+    """psload::run4::judge (faults come from the final words)."""
+    if st & ST_R4["fault"] or st_arm & ST_R4["fault"]:
+        return 20
+    if (st_arm >> 12) != 0 or not st_arm & (ST_R4["armed"] | ST_R4["done"]):
+        return 19
+    h = health_r4(st)
+    if h is not None:
+        return h
+    if st & ST_R4["expired"] or not st & ST_R4["done"] or st & ST_R4["armed"]:
+        return 21
+    if pulses != n + 1:
+        return 22
+    if follow != pulses:
+        return 23
+    if mis != 0:
+        return 24
+    return 0
+
+
+def r4re(name, *fields):
+    return re.compile(rf"PF r4 {name} " + " ".join(fields))
+
+
+SR4 = {
+    "cfg": r4re("cfg", f"len={_N}", f"ck={_N}", f"pred={_N}", f"tol={_N}", f"lz={_N}", f"hold_ms={_N}",
+                f"tests_ms={_N}", f"walk_ms={_N}", f"budget_ms={_N}", f"limit_ms={_N}", f"nball={_N}",
+                f"src={_B}", f"npre={_N}"),
+    "load": r4re("load", f"r={_N}", f"clk={_N}", f"pred={_N}", f"dok={_B}", f"bytes={_N}", f"pad={_N}",
+                 f"stop={_N}", f"rest={_N}", f"rc={_N}", f"extra={_N}", f"xc={_N}", f"hold_us={_N}",
+                 f"tripped={_B}", f"htrip={_B}", f"ms={_N}", f"meas={_B}", f"line={_N}", f"post={_L}"),
+    "pre": r4re("pre", f"n={_N}", f"bad={_N}", f"unst={_N}", f"w={_L}"),
+    "init": r4re("init", f"st_on={_X}", f"st_clr={_X}", f"stage={_X}", f"seq={_X}", f"lv2={_X}", f"flt={_X}",
+                 f"held={_X}"),
+    "g0": r4re("g0", f"a={_L}", f"b={_L}"),
+    "b": r4re("b", f"i={_N}", f"ball={_N}", f"ab={_N}", f"ns={_N}", f"st={_L}", f"s={_L}"),
+    "fin": r4re("fin", f"n={_N}", f"w={_L}"),
+    "tests": r4re("tests", f"ab={_N}", f"done={_N}", f"nball={_N}", f"stop={_N}", f"src={_B}", f"unst={_N}",
+                  f"tb={_B}", f"us={_N}", f"restored={_B}"),
+    "end": re.compile(r"PF r4 end restored=(\w+)"),
+}
+
+
+def parse_log_r4(text):
+    """parse_log9 (gate, header, s9 end) and the run-4 lines."""
+    out = parse_log9(text)
+    s = {"b": {}}
+    tf = lambda x: x == "true"  # noqa: E731
+    for line in text.splitlines():
+        for key, rx in SR4.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            if key == "cfg":
+                c = dict(zip(("len", "ck", "pred", "tol", "lz", "hold_ms", "tests_ms", "walk_ms", "budget_ms",
+                              "limit_ms", "nball"), map(int, g[:11])))
+                c["src"] = tf(g[11])
+                c["npre"] = int(g[12])
+                s["cfg"] = c
+            elif key == "load":
+                s["load"] = {"r": int(g[0]), "clk": int(g[1]), "pred": int(g[2]), "dok": tf(g[3]), "rc": int(g[8]),
+                             "xc": int(g[10]), "hold_us": int(g[11]), "tripped": tf(g[12]), "htrip": tf(g[13]),
+                             "ms": int(g[14]), "meas": tf(g[15]), "line": int(g[16]), "post": ints(g[17])}
+            elif key == "pre":
+                s["pre"] = {"n": int(g[0]), "bad": int(g[1]), "unst": int(g[2]), "w": ints(g[3])}
+            elif key == "init":
+                s["init"] = dict(zip(("st_on", "st_clr", "stage", "seq", "lv2", "flt", "held"),
+                                     (int(x, 16) for x in g)))
+            elif key == "g0":
+                s["g0"] = (ints(g[0]), ints(g[1]))
+            elif key == "b":
+                i = int(g[0])
+                if i in s["b"]:
+                    raise ValueError(f"two PF r4 b lines for walk entry {i}")
+                s["b"][i] = {"ball": int(g[1]), "ab": int(g[2]), "ns": int(g[3]), "st": ints(g[4]),
+                             "s": ints(g[5])}
+            elif key == "fin":
+                w = ints(g[1])
+                s["fin"] = dict(zip(FIN_R4, w)) if int(g[0]) == len(w) else {}
+                s["fin_n"] = int(g[0])
+            elif key == "tests":
+                s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "nball": int(g[2]), "stop": int(g[3]),
+                              "src": tf(g[4]), "unst": int(g[5]), "tb": tf(g[6]), "us": int(g[7]),
+                              "restored": tf(g[8])}
+            elif key == "end":
+                s["end"] = {"restored": tf(g[0])}
+            break
+    out["r4"] = s
+    return out
+
+
+def ab_name_r4(ab):
+    return f"ab={ab} ({AB_R4.get(ab, '?')})"
+
+
+def check_r4(attempts, tab, log):
+    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    s = log["r4"]
+    img, walk = tab["img"], tab["walk"]
+    fail = gate9(attempts, log["attempts"])
+    g9 = log.get("gate")
+    add("gate", fail == 0 and g9 is not None and g9.get("fail") == 0,
+        f"recomputed fail={fail}, line fail={None if g9 is None else g9.get('fail')}")
+    c = s.get("cfg")
+    add("cfg", c is not None and c["len"] == img["len"] and c["ck"] == img["cksum"] and c["pred"] == img["done_clk"]
+        and c["nball"] == len(walk) and c["npre"] == len(tab["pre"]),
+        f"len={c['len']} ck={c['ck']} pred={c['pred']} lz={c['lz']} hold_ms={c['hold_ms']} walk_ms={c['walk_ms']} "
+        f"limit_ms={c['limit_ms']}" if c else "no r4 cfg line")
+    src = bool(c and c["src"])
+    if c:
+        info("sourcing groups (G1 INTRQ, G2 DMARQ)", "ON (ps-run4-source)" if src else
+             "OFF: not walked in this build (ps-run4-source off)")
+    ld = s.get("load")
+    if ld is None:
+        add("load", False, "no r4 load line" + (f" (gate: {log['skip9']})" if log.get("skip9") else ""))
+    else:
+        add("load: CONF_DONE", ld["r"] == 1 and ld["dok"] and abs(ld["clk"] - img["done_clk"]) <= 8,
+            f"r={ld['r']} clk={ld['clk']} pred={img['done_clk']} ({ld['clk'] - img['done_clk']:+d})")
+        add("load: rest + extra clocks", ld["rc"] == 1 and ld["xc"] == 1, f"rc={ld['rc']} xc={ld['xc']}")
+        add("load: walk ran", ld["meas"] and ld["line"] == 3, f"meas={ld['meas']} line={ld['line']}")
+        add("load: no trip", not ld["tripped"] and not ld["htrip"],
+            f"tripped={ld['tripped']} htrip={ld['htrip']} hold_us={ld['hold_us']} ms={ld['ms']}")
+    p = s.get("pre")
+    if p is None:
+        add("pre-H16 words", False, "no r4 pre line")
+    else:
+        bad = [f"{a:#04x}={w:#06x} (want {pre_model_r4(a):#06x})" for a, w in zip(tab["pre"], p["w"])
+               if w != pre_model_r4(a)]
+        add("pre-H16 words (ID, version, status 0, walking 1, echo, commands -> status)",
+            p["n"] == len(tab["pre"]) and not bad and p["bad"] == 0, f"n={p['n']} " + (", ".join(bad) or "all as modelled"))
+        add("pre-H16 reads stable", p["unst"] == 0, f"unst={p['unst']}")
+    ini = s.get("init")
+    if ini is None:
+        add("init words", False, "no r4 init line")
+    else:
+        add("status after PCK0 = 0x01c0 (wrapper, DC_RSTn, alive)", ini["st_on"] == ST_IDLE_R4, f"{ini['st_on']:#06x}")
+        add("status after clear = 0x01c0", ini["st_clr"] == ST_IDLE_R4, f"{ini['st_clr']:#06x}")
+        add("configuration words (staging 0x001f, seq 0, 0x1A = 0x8000, no fault)",
+            ini["stage"] == STAGE_RESET_R4 and ini["seq"] == 0 and ini["lv2"] & LV2_MASK_R4 == LV2_IDLE_R4
+            and ini["flt"] == 0,
+            f"stage={ini['stage']:#06x} seq={ini['seq']:#06x} lv2={ini['lv2']:#06x} flt={ini['flt']:#06x}")
+        add("status with R14 held = 0x01e0", ini["held"] == ST_HELD_R4, f"{ini['held']:#06x}")
+    rest0, rest1 = rest_words_r4(walk)
+
+    def at_rest(sn):
+        return sn[SN_R4["lv0"]] == rest0 and sn[SN_R4["lv1"]] & 0xFF == rest1
+
+    def not_rest(sn):
+        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
+        want = rest1 << 16 | rest0
+        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+
+    g0 = s.get("g0")
+    if g0 is None:
+        add("G0 baseline", False, "no r4 g0 line")
+    else:
+        a, b = g0
+        add("G0: every ball at rest", at_rest(a) and at_rest(b), ", ".join(not_rest(a) + not_rest(b)) or "all at rest")
+        add("G0: AltStatus polling, no other CS read / write / DMACK",
+            b[SN_R4["alt"]] > a[SN_R4["alt"]] and b[SN_R4["rdo"]] == b[SN_R4["wr"]] == b[SN_R4["dmack"]] == 0,
+            f"alt {a[0]}->{b[0]} rdo={b[1]} wr={b[2]} dmack={b[3]}")
+        add("G0: no DC_RSTn fall, no mismatch, nothing compared",
+            b[SN_R4["rst"]] == 0 and b[SN_R4["mis"]] == 0 and b[SN_R4["valid"]] == 0,
+            f"rst={b[4]} mis={b[6]} valid={b[7]}")
+    # The walk.
+    walked = [i for i, e in enumerate(walk) if not e["source"] or src]
+    ts = s.get("tests")
+    stopped_at = None
+    for i in walked:
+        e = walk[i]
+        tag = f"ball {i} {e['name']} ({e['f256']}, G{e['group']})"
+        bl = s["b"].get(i)
+        if bl is None:
+            if stopped_at is None:
+                add(tag, False, "not walked (no r4 b line)")
+            else:
+                info(tag, f"not walked: the walk stopped at {stopped_at}")
+            continue
+        add(f"{tag}: g1gate ball index", bl["ball"] == e["b"], f"ball={bl['ball']} (table {e['b']})")
+        st, sn = bl["st"], bl["s"]
+        snaps = [sn[k:k + NSNAP_W_R4] for k in range(0, len(sn), NSNAP_W_R4)]
+        stp = [st[k:k + NSTEP_W_R4] for k in range(0, len(st), NSTEP_W_R4)]
+        for k, ((mode, w, n), name) in enumerate(zip(steps_r4(e), STEP_NAMES_R4)):
+            if k >= len(stp):
+                break
+            st_arm, st_end, pulses, follow, mis = stp[k]
+            j = judge_r4(st_arm, st_end, pulses, follow, mis, n)
+            what = (f"{n + 1} {'reads' if is_data_r4(e['b']) else 'ms' if mode == 1 else 'pulses'}"
+                    + ("" if mode == 1 or is_data_r4(e["b"]) else f" of {[0.25, 0.5, 1][w]} us"))
+            ref = st_arm >> 12
+            add(f"{tag}: {name} step ({what})", j == 0 and len(stp[k]) == NSTEP_W_R4,
+                f"arm={st_arm:#06x} ({REF_R4.get(ref, '?')}) end={st_end:#06x} pulses={pulses} follow={follow} "
+                f"mis={mis}" + ("" if j == 0 else f": {ab_name_r4(j)}"))
+            if k + 2 < len(snaps):
+                d0, d1 = snaps[k + 1], snaps[k + 2]
+                info(f"{tag}: {name} step bus",
+                     f"AltStatus reads +{d1[0] - d0[0]}, other CS reads +{d1[1] - d0[1]}, writes +{d1[2] - d0[2]}, "
+                     f"DMACK +{d1[3] - d0[3]}, INTRQ rises +{d1[5] - d0[5]}, compared samples +"
+                     f"{(d1[7] - d0[7]) & 0xFFFF}")
+                if d1[1] != d0[1] or d1[2] != d0[2] or d1[3] != d0[3]:
+                    res.append((f"{tag}: {name} step", "WARN",
+                                "the Dreamcast reacted (new CS reads / writes / DMACK): look at the TV"))
+        for k, x in enumerate(snaps):
+            ok = len(x) == NSNAP_W_R4 and at_rest(x) and x[SN_R4["rst"]] == 0 and x[SN_R4["mis"]] == snaps[0][SN_R4["mis"]]
+            if not ok:
+                add(f"{tag}: snapshot {k} (rest levels, no DC_RSTn fall, no mismatch)", False,
+                    f"not at rest: {', '.join(not_rest(x)) or '-'} rst={x[SN_R4['rst']]} mis={x[SN_R4['mis']]}")
+        complete = bl["ab"] == 0 and bl["ns"] == NSTEP_R4 and len(snaps) == NSNAP_R4
+        add(f"{tag}: passed", complete, "all steps, both passive windows" if complete else
+            f"{ab_name_r4(bl['ab'])} after {bl['ns']} step(s), {len(snaps)} snapshot(s)")
+        if not complete and stopped_at is None:
+            stopped_at = f"{e['name']} ({ab_name_r4(bl['ab'])})"
+    for i, e in enumerate(walk):
+        if i not in walked and i in s["b"]:
+            add(f"ball {i} {e['name']}: not walked in this build", False, "a sourcing ball ran with src=false")
+    if stopped_at:
+        res.append(("WALK STOPPED", "FAIL", stopped_at))
+    fin = s.get("fin")
+    if not fin:
+        add("final words", False, "no / short r4 fin line")
+    else:
+        faults = fin["f_hi"] << 16 | fin["f_lo"]
+        names = [e["name"] for e in sorted(walk, key=lambda e: e["b"]) if faults >> e["b"] & 1]
+        add("final: no fault latched", faults == 0 and not fin["f0"] & 0x8000,
+            ", ".join(names) or "fault words 0")
+        if fin["f0"] & 0x8000:
+            fb = fin["f0"] >> 8 & 31
+            nm = next((e["name"] for e in walk if e["b"] == fb), "?")
+            info("first fault", f"ball {fb} {nm} mode {fin['f0'] >> 13 & 3} ARM seq {fin['f0'] & 255}; "
+                 f"levels {fin['flv1']:#06x}{fin['flv0']:04x} RSTn {fin['flv2'] >> 8 & 1}, pulse {fin['flv2'] & 255}")
+        add("final: ID word", fin["id"] == ID_R4, f"{fin['id']:#06x}")
+        add("final: no DC_RSTn fall", fin["rst"] == 0, f"rst={fin['rst']}")
+        mis_ok = fin["mis"] == 0
+        add("final: no mismatching sample", mis_ok, f"mis={fin['mis']}")
+        info("final counters", f"AltStatus {fin['alt']}, other CS reads {fin['rdo']}, writes {fin['wr']}, "
+             f"DMACK {fin['dmack']}, INTRQ rises {fin['intrq']}, compared samples "
+             f"{fin['valid_hi'] << 16 | fin['valid_lo']}, ARM seq {fin['seq'] >> 8}, status {fin['st']:#06x}")
+    if ts is None:
+        add("tests", False, "no r4 tests line")
+    else:
+        add("tests: no abort", ts["ab"] == 0, ab_name_r4(ts["ab"]))
+        add("tests: every stage ran (done = 31)", ts["done"] == 31, f"done={ts['done']}")
+        add("tests: every walked ball passed", ts["nball"] == len(walked) and ts["stop"] == 0,
+            f"nball={ts['nball']} of {len(walked)}, stop={ts['stop']}")
+        add("tests: src flag = cfg", ts["src"] == src, f"src={ts['src']}")
+        add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
+        info("tests", f"unstable re-reads {ts['unst']}, {ts['us'] / 1e6:.2f} s, tb={ts['tb']}")
+    e9 = log.get("end")
+    add("s9 end: nCONFIG low, not tripped, restored",
+        e9 is not None and e9.get("ncfg_low") and not e9.get("tripped") and e9.get("restored"),
+        "no PF s9 end line" if e9 is None else
+        f"ncfg_low={e9.get('ncfg_low')} tripped={e9.get('tripped')} restored={e9.get('restored')}")
+    add("end: drive lines restored", s.get("end", {}).get("restored") is True,
+        "no r4 end line" if "end" not in s else f"restored={s['end']['restored']}")
+    return res
+
+
+def main_run4(attempts, tab, log, strict=False):
+    img = tab["img"]
+    print(f"Run B (ps-run4): v55g len {img['len']} sha256 {img['sha256'][:8]} CONF_DONE {img['done_clk']}; "
+          f"walk {' '.join(e['name'] for e in tab['walk'])}")
+    if log is None:
+        return 0
+    res = check_r4(attempts, tab, log)
+    for name, v, detail in res:
+        print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    ts = log["r4"].get("tests") or {}
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; walked {ts.get('nball', 0)} ball(s), "
+          f"{'complete' if nfail == 0 else 'NOT complete / failed'}")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -3276,7 +3669,10 @@ def main(argv=None):
     ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
     ap.add_argument("--model", action="store_true",
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
-    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12: exit 1 on any failed expectation")
+    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12 / run4: exit 1 on any failed expectation")
+    ap.add_argument("--run4", action="store_true",
+                    help="Run B (ps-run4): the v55g load and the gated G1 walk of run4.rs WALK, pass / fail per "
+                         "check and step (exit 1 with --strict on any fail; the --sweep value is ignored)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
                     help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
@@ -3290,6 +3686,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.run4:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log_r4(select_run(f.read()))
+        return main_run4(parse_table8(args.table or TABLE9), parse_table_r4(), log, args.strict)
     if args.sweep == 12:
         log = None
         if args.log:

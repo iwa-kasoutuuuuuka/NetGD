@@ -1,4 +1,10 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 / 11 / 12 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 / 11 / 12 host model, ps-run4).
+
+Run B (ps-run4): the tables of common/psload/src/run4.rs (V55G, WALK,
+PRE_ADDRS), the step verdict in the firmware's order, and synthetic Run-B
+logs: a perfect walk with the sourcing groups off / on, a fault, a
+non-follow, a mismatch, a refusal, a ball off its rest level, init / pre /
+G0 / final faults and the --strict exit code.
 
 Sweep 12: the tables of common/psload/src/sweep12.rs, the verdict rule on the
 g1x items of the four tb_scan2.v scenarios (sweep12_tb_items.txt: quiet, H1,
@@ -1580,6 +1586,207 @@ class Sweep12(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL cfg: win_log2=14 (want 28)", out)
         self.assertIn("FAIL v0 items: ticks = 2^28", out)
+
+
+def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=None, g0_alt=30, fin=None,
+           tests=None, pre_word=None):
+    """A synthetic Run-B log of a perfect walk. stop=(walk index, ab, nsteps
+    done): the walk stops in that ball (its step nsteps has the failure
+    of step_over). step_over(i, k, [st_arm, st, pulses, follow, mis]) ->
+    the same list; snap_over(i, k, snap) -> snap; init / fin / tests:
+    field overrides; drop: line keys."""
+    tab = psmodel.parse_table_r4()
+    img, walk = tab["img"], tab["walk"]
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    L = {}
+    L["hdr"] = "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false"
+    L["cfg"] = (f"PF r4 cfg len={img['len']} ck={img['cksum']} pred={img['done_clk']} tol=8 lz=67348 hold_ms=23314 "
+                f"tests_ms=20314 walk_ms=12876 budget_ms=24600 limit_ms=45000 nball=24 "
+                f"src={'true' if src else 'false'} npre={len(tab['pre'])}")
+    L["bus"] = ("PF s11 bus addr=[40, 64, 65, 66, 67, 68, 69, 70] ncs=81 nrd=51 data=[41] test=[39] "
+                "drive=[1, 2, 3] touch=[1, 2, 3] cyc=[384, 96, 288, 48, 384, 192] t1=[1920, 9600]")
+    L["a0"] = "PF s9 a=0 r=0 clk=582 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["a1"] = "PF s9 a=1 r=0 clk=12707 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["gate"] = "PF s9 gate ctl=true pick=2 full=1 left_ms=44800 fail=0 need_ms=26600"
+    L["load"] = (f"PF r4 load r=1 clk={img['done_clk']} pred={img['done_clk']} dok=true bytes={img['len'] - 3} "
+                 "pad=0 stop=3 rest=17 rc=1 extra=512 xc=1 hold_us=12500000 tripped=false htrip=false ms=15400 "
+                 "meas=true line=3 post=[3, 0, 0, 0]")
+    pre = [psmodel.pre_model_r4(a) for a in tab["pre"]]
+    if pre_word:
+        pre = [pre_word(a, w) for a, w in zip(tab["pre"], pre)]
+    L["pre"] = f"PF r4 pre n={len(pre)} bad=0 unst=0 w=[{j(pre)}]"
+    iv = {"st_on": "0x01c0", "st_clr": "0x01c0", "stage": "0x001f", "seq": "0x0000", "lv2": "0x8000",
+          "flt": "0x0000", "held": "0x01e0"}
+    iv.update(init or {})
+    L["init"] = "PF r4 init " + " ".join(f"{a}={b}" for a, b in iv.items())
+    lv0, lv1 = 0xFFFF, 0xFEFC
+    cnt = {"alt": 0, "valid": 0, "intrq": 0}
+
+    def snap():
+        return [cnt["alt"], 0, 0, 0, 0, cnt["intrq"], 0, cnt["valid"] & 0xFFFF, lv0, lv1]
+
+    a = snap()
+    cnt["alt"] += g0_alt
+    L["g0"] = f"PF r4 g0 a=[{j(a)}] b=[{j(snap())}]"
+    nball, stop_ix = 0, 0
+    for i, e in enumerate(walk):
+        if e["source"] and not src:
+            continue
+        snaps, steps = [snap()], []
+        cnt["alt"] += 6
+        snaps.append(snap())
+        ab, ns = 0, 3
+        for k, (mode, w, n) in enumerate(psmodel.steps_r4(e)):
+            st = [0x01E1, 0x01E4, n + 1, n + 1, 0]
+            if step_over:
+                st = step_over(i, k, st)
+            steps.append(st)
+            cnt["alt"] += n + 2 if psmodel.is_data_r4(e["b"]) else 1
+            cnt["valid"] += 4 * (n + 1)
+            if e["b"] == 0 and k > 0:
+                cnt["intrq"] += n + 1
+            if stop and stop[0] == i and stop[2] == k + 1:
+                ab, ns = stop[1], k + 1
+                break
+            snaps.append(snap())
+        if ab == 0:
+            cnt["alt"] += 6
+            snaps.append(snap())
+        if snap_over:
+            snaps = [snap_over(i, k, list(x)) for k, x in enumerate(snaps)]
+        L[f"b{i}"] = (f"PF r4 b i={i} ball={e['b']} ab={ab} ns={ns} st=[{j(sum(steps, []))}] "
+                      f"s=[{j(sum(snaps, []))}]")
+        if ab:
+            stop_ix = i + 1
+            break
+        nball += 1
+    fv = dict(zip(psmodel.FIN_R4, [0x01E0, 0, 0, 0, 0, 0, 0, 0, cnt["alt"], 0, 0, 0, 0, cnt["intrq"], 0,
+                                   cnt["valid"] & 0xFFFF, cnt["valid"] >> 16, 0x8000, 0x5C55]))
+    fv.update(fin or {})
+    L["fin"] = f"PF r4 fin n={len(fv)} w=[{j(fv.values())}]"
+    tv = {"ab": stop[1] if stop else 0, "done": 15 if stop else 31, "nball": nball, "stop": stop_ix,
+          "src": "true" if src else "false", "unst": 0, "tb": "true", "us": 12500000, "restored": "true"}
+    tv.update(tests or {})
+    L["tests"] = "PF r4 tests " + " ".join(f"{a}={b}" for a, b in tv.items())
+    L["end9"] = "PF s9 end Done ms=26500 tripped=false ncfg_low=true cdtrip=false full=1 restored=true"
+    L["end"] = "PF r4 end restored=true"
+    return "\n".join("[INFO ] " + v for k, v in L.items() if k not in drop)
+
+
+class Run4(unittest.TestCase):
+    def run_r4(self, text, strict=True):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--run4", "--log", path] + (["--strict"] if strict else []))
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    def test_tables(self):
+        tab = psmodel.parse_table_r4()
+        self.assertEqual(tab["img"]["len"], 86999)
+        self.assertEqual(tab["img"]["done_clk"], 695971)
+        walk = tab["walk"]
+        self.assertEqual([e["name"] for e in walk][:2], ["IORDY", "DATA0"])
+        self.assertEqual([e["name"] for e in walk][-2:], ["INTRQ", "DMARQ"])
+        self.assertEqual([e["f256"] for e in walk if e["name"] in ("INTRQ", "DMARQ", "IORDY")], ["A6", "B4", "D11"])
+        self.assertEqual(sum(e["source"] for e in walk), 2)
+        self.assertEqual(psmodel.rest_words_r4(walk), (0xFFFF, 0x00FC))
+        self.assertEqual(len(tab["pre"]), 30)
+        for a in tab["pre"]:
+            self.assertIsNotNone(psmodel.pre_model_r4(a))
+
+    def test_judge_matches_the_rust_order(self):
+        j = psmodel.judge_r4
+        self.assertEqual(j(0x01E1, 0x01E4, 16, 16, 0, 15), 0)
+        self.assertEqual(j(0x01E1, 0x01F4, 16, 16, 0, 15), 20)
+        self.assertEqual(j(0x51E0, 0x01E0, 0, 0, 0, 15), 19)
+        self.assertEqual(j(0x01E1, 0x0164 | 0x400, 16, 16, 0, 15), 15)
+        self.assertEqual(j(0x01E1, 0x01C4, 16, 16, 0, 15), 12)
+        self.assertEqual(j(0x01E1, 0x01E8, 5, 5, 0, 15), 21)
+        self.assertEqual(j(0x01E1, 0x01E4, 15, 15, 0, 15), 22)
+        self.assertEqual(j(0x01E1, 0x01E4, 16, 14, 0, 15), 23)
+        self.assertEqual(j(0x01E1, 0x01E4, 16, 16, 1, 15), 24)
+
+    def test_perfect_walk_source_off(self):
+        rc, out = self.run_r4(log_r4())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("INFO sourcing groups (G1 INTRQ, G2 DMARQ): OFF", out)
+        self.assertIn("PASS ball 0 IORDY (A6, G3): probe 0.25 us step (4 pulses of 0.25 us)", out)
+        self.assertIn("PASS ball 0 IORDY (A6, G3): full step (16 pulses of 0.5 us)", out)
+        self.assertIn("PASS ball 8 DATA7 (D16, G4): full step (16 reads)", out)
+        self.assertIn("PASS tests: every walked ball passed: nball=22 of 22", out)
+        self.assertNotIn("ball 22 INTRQ", out)
+
+    def test_perfect_walk_source_on(self):
+        rc, out = self.run_r4(log_r4(src=True))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS ball 22 INTRQ (B4, G1): full step (16 pulses of 1 us)", out)
+        self.assertIn("PASS ball 23 DMARQ (D11, G2): passed", out)
+        self.assertIn("nball=24 of 24", out)
+
+    def test_source_ball_in_an_off_build_fails(self):
+        text = log_r4(src=True).replace("src=true", "src=false")
+        rc, out = self.run_r4(text)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL ball 22 INTRQ: not walked in this build", out)
+
+    def test_fault_stops_the_walk(self):
+        def so(i, k, st):
+            return [st[0], st[1] | 0x10, st[2], st[3], st[4]] if (i, k) == (3, 1) else st
+        text = log_r4(stop=(3, 20, 2), step_over=so, fin={"f_lo": 1 << 5, "f0": 0x8000 | 2 << 13 | 5 << 8 | 7})
+        rc, out = self.run_r4(text)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL ball 3 DATA2 (A14, G4): probe 0.25 us step (2 reads)", out)
+        self.assertIn("ab=20 (FAULT latched)", out)
+        self.assertIn("FAIL WALK STOPPED: DATA2 (ab=20 (FAULT latched))", out)
+        self.assertIn("INFO ball 4 DATA3 (C12, G4): not walked: the walk stopped at DATA2", out)
+        self.assertIn("FAIL final: no fault latched: DATA2", out)
+        self.assertIn("INFO first fault: ball 5 DATA2 mode 2 ARM seq 7", out)
+        rc, _ = self.run_r4(text, strict=False)
+        self.assertEqual(rc, 0)
+
+    def test_non_follow_and_mismatch_and_refusal(self):
+        for so, ab, want in (
+            (lambda i, k, st: st[:3] + [st[3] - 1, 0] if (i, k) == (0, 2) else st, 23, "pad did not follow"),
+            (lambda i, k, st: st[:4] + [2] if (i, k) == (0, 2) else st, 24, "mismatching sample"),
+            (lambda i, k, st: [0x51E0, 0x51E0, 0, 0, 0] if (i, k) == (0, 2) else st, 19, "ARM refused"),
+        ):
+            rc, out = self.run_r4(log_r4(stop=(0, ab, 3), step_over=so))
+            self.assertEqual(rc, 1, out[-500:])
+            self.assertIn(f"FAIL ball 0 IORDY (A6, G3): full step (16 pulses of 0.5 us)", out)
+            self.assertIn(want, out)
+
+    def test_not_at_rest_and_reaction(self):
+        rc, out = self.run_r4(log_r4(snap_over=lambda i, k, x: x[:8] + [x[8] & ~(1 << 7), x[9]]
+                                      if (i, k) == (5, 5) else x))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL ball 5 DATA4 (F15, G4): snapshot 5 (rest levels, no DC_RSTn fall, no mismatch): "
+                      "not at rest: DATA7", out)
+
+    def test_init_pre_g0_faults(self):
+        cases = [
+            (dict(init={"held": "0x01c0"}), "FAIL status with R14 held = 0x01e0: 0x01c0"),
+            (dict(init={"stage": "0x0000"}), "FAIL configuration words"),
+            (dict(pre_word=lambda a, w: w ^ 1 if a == 0x33 else w), "FAIL pre-H16 words"),
+            (dict(g0_alt=0), "FAIL G0: AltStatus polling"),
+            (dict(drop=("load",)), "FAIL load: no r4 load line"),
+            (dict(drop=("end",)), "FAIL end: drive lines restored: no r4 end line"),
+            (dict(fin={"rst": 1}), "FAIL final: no DC_RSTn fall"),
+            (dict(tests={"restored": "false"}), "FAIL tests: drive lines restored"),
+        ]
+        for kw, want in cases:
+            rc, out = self.run_r4(log_r4(**kw))
+            self.assertEqual(rc, 1, (kw, out[-800:]))
+            self.assertIn(want, out, kw)
 
 
 if __name__ == "__main__":
