@@ -225,6 +225,23 @@ ps-sweep11 = ["ps-sweep9"]
 # per variant (SysTick), deadline 45 s after the 10 s wait. 4 KB RTT:
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-sweep12
 ps-sweep12 = ["ps-sweep9"]
+# Run B of docs/research/ag16k-ps-plan-run4.md (docs/research/ag16k-ps-plan-run4-fw.md):
+# the ps-sweep9 gate, then one full load of the EP2C5F256 v55g image (the
+# v5.5 core behind g1gate.v; psload::run4::V55G; build.rs `v55g_stream`:
+# out-ci/v55g-run1, length / sha256 / cksum pinned, never committed) and, in
+# wrapper mode (PA26 low) with the core in reset (PA30 low, core_run never
+# set) and R14 held low by PA28, the gated G1 walk of psload::run4::WALK:
+# G0 baseline, then per ball passive / level-match / 0.25 us probe / 16
+# opposite pulses / passive, sinking groups first; any fault, non-follow,
+# mismatch, refusal, DC_RSTn event, unstable read or wrong word stops the
+# walk (R14 released first). Phase C (mode 3) is never issued. INTRQ / DMARQ
+# (sourcing) only with ps-run4-source. Scan2 streams and the compressed
+# AG16K stream are not embedded. 4 KB RTT:
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run4
+ps-run4 = ["ps-sweep9"]
+# ps-run4 plus the sourcing groups G1 INTRQ and G2 DMARQ (drive high into a
+# low-resting line, near the -25 mA abs-max). OFF for the first Run B.
+ps-run4-source = ["ps-run4"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

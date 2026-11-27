@@ -135,11 +135,14 @@ const NSTATUS_BIT: u32 = 1 << 2; // PB2
 const PRE_LOAD_WAIT_S: u64 = 10;
 /// The configuration of the FPGA may take this long (estimated 1-3 s,
 /// ag16k-config.md 4-3); past it the tick hook drives nCONFIG low.
-#[cfg(not(feature = "ps-sweep12"))]
+#[cfg(not(any(feature = "ps-sweep12", feature = "ps-run4")))]
 const LOAD_LIMIT_MS: u32 = 30_000;
 /// `ps-sweep12`: three loads and three 5.6 s windows (psload::sweep12).
 #[cfg(feature = "ps-sweep12")]
 const LOAD_LIMIT_MS: u32 = psload::sweep12::LOAD_LIMIT_MS;
+/// `ps-run4`: one load and the gated G1 walk (psload::run4).
+#[cfg(feature = "ps-run4")]
+const LOAD_LIMIT_MS: u32 = psload::run4::LOAD_LIMIT_MS;
 /// Stop scanning after this long whatever happens.
 const RUN_LIMIT_S: u64 = 120;
 /// Stop this long after the last frame on any pin.
@@ -1613,9 +1616,10 @@ compile_error!("ps-sweep4, ps-sweep5, ps-sweep6, ps-sweep7 and ps-sweep8 are sep
 #[cfg(any(
     all(feature = "ps-sweep10", feature = "ps-sweep11"),
     all(feature = "ps-sweep10", feature = "ps-sweep12"),
-    all(feature = "ps-sweep11", feature = "ps-sweep12")
+    all(feature = "ps-sweep11", feature = "ps-sweep12"),
+    all(feature = "ps-run4", any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))
 ))]
-compile_error!("ps-sweep10, ps-sweep11 and ps-sweep12 are separate builds: pick one");
+compile_error!("ps-sweep10, ps-sweep11, ps-sweep12 and ps-run4 are separate builds: pick one");
 
 /// `ps-sweep3`: one power-up, the 23 cut attempts of `psload::sweep3::ATTEMPTS`
 /// and the gated full load (attempt 23), on the same five lines as before.
@@ -1668,7 +1672,7 @@ mod sweep3 {
     /// `ps-sweep9`: the two gate attempts of `psload::sweep9` (sweep 8's #0
     /// and #2) and its phased full load with the candidate-line
     /// measurements (`full9`, `super::m9`).
-    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
+    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))))]
     use psload::sweep9 as t;
     /// `ps-sweep10`: the same gate (`psload::sweep10` re-exports sweep 9),
     /// this run's budget, and the ten pull-up code variants instead of the
@@ -1685,6 +1689,11 @@ mod sweep3 {
     /// with their tests (`full12`, `super::v12`, `super::s12`).
     #[cfg(feature = "ps-sweep12")]
     use psload::sweep12 as t;
+    /// `ps-run4`: the same gate (`psload::run4` re-exports sweep 11 and so
+    /// sweep 9), this run's budget, and the v55g load with the gated G1
+    /// walk (`full_r4`, `super::v4`, `super::r4`).
+    #[cfg(feature = "ps-run4")]
+    use psload::run4 as t;
     use psload::sweep3::{Pick, Rec, CUT};
     use psload::{BitOrder, PsProfile, PsSource};
 
@@ -2004,7 +2013,7 @@ mod sweep3 {
     /// (900 ms) and by the SysTick hook (`m9::HOLD_DEADLINE`, 1 s, armed
     /// at the start of `M_C0`). Everything is logged afterwards, with
     /// nCONFIG low. Returns the load's code (`FR_*`).
-    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
+    #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))))]
     fn full9<S: PsSource>(clk: &mut cyclone::McuClock, make_stg: &mut impl FnMut() -> S) -> u8 {
         let t0 = Instant::now();
         let r = psload::sweep9::full_load(
@@ -2279,6 +2288,61 @@ mod sweep3 {
             (Instant::now() - t0).as_millis() as u32
         );
         nmeas
+    }
+
+    /// `ps-run4`: the v55g image, once (`psload::sweep10::load_measure`
+    /// with `psload::run4::V55G`): the stream to the DCLK sample that sees
+    /// CONF_DONE (the hold's SysTick cap armed there), the rest of the
+    /// file, 512 DATA = 1 clocks, the walk (`super::r4::tests`: R14
+    /// released first on every exit), nCONFIG low, the post samples; then
+    /// the log lines (nCONFIG low). Returns 1 if the walk ran, else 0.
+    #[cfg(feature = "ps-run4")]
+    fn full_r4(clk: &mut cyclone::McuClock) -> u8 {
+        use psload::run4 as t4;
+        let t0 = Instant::now();
+        let r = psload::sweep10::load_measure(
+            &PROFILE,
+            &mut RegPins,
+            clk,
+            t4::TAG,
+            t4::V55G.len,
+            t4::V55G.done_clk,
+            t4::SLOT,
+            || Src3 { inner: super::v4::source(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false },
+            || super::m9::hold_start_ms(t4::HOLD_HARD_MS),
+            &mut |_slot, l| super::r4::tests(l),
+        );
+        super::m9::hold_over();
+        let ms = (Instant::now() - t0).as_millis() as u32;
+        super::fpga_off();
+        info!(
+            "PF r4 load r={=u8} clk={=u32} pred={=u32} dok={=bool} bytes={=u32} pad={=u32} stop={=u8} rest={=u32} rc={=u8} extra={=u32} xc={=u8} hold_us={=u32} tripped={=bool} htrip={=bool} ms={=u32} meas={=bool} line={=u8} post={=[u8]}",
+            r.a.code,
+            r.a.clk,
+            t4::V55G.done_clk,
+            r.done_ok,
+            r.a.bytes,
+            r.a.pad,
+            r.a.stop,
+            r.rest,
+            r.rest_code,
+            r.extra,
+            r.extra_code,
+            r.hold_us,
+            r.a.tripped,
+            super::m9::hold_tripped(),
+            ms,
+            r.measured,
+            r.line,
+            &r.a.post[..]
+        );
+        if let Some(g) = r.a.guard {
+            defmt::warn!("PF r4 load guard {}", g);
+        }
+        if r.measured {
+            super::r4::log_results();
+        }
+        r.measured as u8
     }
 
     /// The sweep, then nCONFIG low for good. Never returns.
@@ -2565,7 +2629,7 @@ mod sweep3 {
             if go8.get() == Some(true) && done && !tripped {
                 #[cfg(not(feature = "ps-sweep9"))]
                 let c = full8(&mut clk, &mut make_cyc);
-                #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12"))))]
+                #[cfg(all(feature = "ps-sweep9", not(any(feature = "ps-sweep10", feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))))]
                 let c = full9(&mut clk, &mut make_cyc);
                 #[cfg(feature = "ps-sweep10")]
                 let c = full10(&mut clk);
@@ -2573,6 +2637,8 @@ mod sweep3 {
                 let c = full11(&mut clk);
                 #[cfg(feature = "ps-sweep12")]
                 let c = full12(&mut clk);
+                #[cfg(feature = "ps-run4")]
+                let c = full_r4(&mut clk);
                 c
             } else {
                 #[cfg(not(feature = "ps-sweep9"))]
@@ -2617,6 +2683,8 @@ mod sweep3 {
         info!("PF s11 end restored={=bool}", super::s11::all_restored());
         #[cfg(feature = "ps-sweep12")]
         info!("PF s12 end restored={=bool}", super::s11::all_restored());
+        #[cfg(feature = "ps-run4")]
+        info!("PF r4 end restored={=bool}", super::s11::all_restored());
         // `ps-sweep7`: `cdtrip` = the CONF_DONE guard ended the run (then
         // `tripped` is true too, and the end is `Tripped`).
         #[cfg(feature = "ps-sweep7")]
@@ -2666,7 +2734,7 @@ pub fn main_sweep3<S: PsSource>(
     // before anything else; the restore paths put them back to it.
     #[cfg(feature = "ps-sweep9")]
     m9::capture_boot();
-    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
+    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))]
     s11::capture_boot();
     let (cyc, tb_boot) = diag::calibrate_tb();
     #[cfg(not(feature = "ps-sweep9"))]
@@ -2765,6 +2833,8 @@ pub fn main_sweep3<S: PsSource>(
     v11::log_cfg();
     #[cfg(feature = "ps-sweep12")]
     v12::log_cfg();
+    #[cfg(feature = "ps-run4")]
+    v4::log_cfg();
     #[cfg(feature = "ps-sweep9")]
     tb::log(0, &tb_boot);
     // Armed by the host (GPBR3 = PFGO), and a bitstream that decodes to what
@@ -2775,18 +2845,18 @@ pub fn main_sweep3<S: PsSource>(
     }
     // `ps-sweep12`: the compressed stream is not embedded (never sent by
     // this run): neither checked nor read.
-    #[cfg(not(feature = "ps-sweep12"))]
+    #[cfg(not(any(feature = "ps-sweep12", feature = "ps-run4")))]
     if let Err(e) = guarded::precheck(false, true, COMP_RAW_LEN, s3params::COMP_CKSUM, &mut make_comp) {
         error!("PF s3: the compressed stream failed its check");
         report_precheck(e);
     }
-    #[cfg(feature = "ps-sweep12")]
+    #[cfg(any(feature = "ps-sweep12", feature = "ps-run4"))]
     let _ = &mut make_comp;
     if let Some(at) = sweep3::check_head(make_real(), &s3params::REAL_HEAD) {
         error!("PF s3: real stream head differs at {=u16}", at);
         halt("precheck: head table");
     }
-    #[cfg(not(feature = "ps-sweep12"))]
+    #[cfg(not(any(feature = "ps-sweep12", feature = "ps-run4")))]
     if let Some(at) = sweep3::check_head(make_comp(), &s3params::COMP_HEAD) {
         error!("PF s3: compressed stream head differs at {=u16}", at);
         halt("precheck: head table");
@@ -2831,6 +2901,13 @@ pub fn main_sweep3<S: PsSource>(
             report_precheck(e);
         }
     }
+    // `ps-run4`: the v55g image decodes whole, to its length and cksum,
+    // before anything is driven.
+    #[cfg(feature = "ps-run4")]
+    if let Err(e) = guarded::precheck(false, true, v4::V55G_LEN, v4::V55G_CKSUM, &mut || v4::source()) {
+        error!("PF r4: the v55g stream failed its check");
+        report_precheck(e);
+    }
     info!("PF precheck passed ({} bytes, cksum {=u32})", raw_len, params::RBF_CKSUM);
     consume_arm();
 
@@ -2862,7 +2939,7 @@ pub fn fpga_off() {
     // `ps-sweep9`: every candidate line back to its boot state first (a
     // no-op before the capture; only lines the measurement may touch).
     // `ps-sweep11`: the bus and test lines first (PA21 back from PCK0).
-    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
+    #[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))]
     s11::release_all();
     #[cfg(feature = "ps-sweep9")]
     m9::release_all();
@@ -3098,7 +3175,7 @@ mod v11 {
 
 /// `ps-sweep12`: the bus, line handling and PCK0 of sweep 11 (the same
 /// module), the scan2 tests in `pinfind_s12.rs`.
-#[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12"))]
+#[cfg(any(feature = "ps-sweep11", feature = "ps-sweep12", feature = "ps-run4"))]
 #[path = "pinfind_s11.rs"]
 mod s11;
 
@@ -3190,6 +3267,61 @@ mod v12 {
 #[cfg(feature = "ps-sweep12")]
 #[path = "pinfind_s12.rs"]
 mod s12;
+
+// ---- ps-run4: the v55g image and the gated G1 walk -----------------------------
+
+/// `ps-run4`: the v55g bitstream (build.rs `v55g_stream`: LZMA in flash,
+/// never in the repository), checked against `psload::run4::V55G`, and its
+/// source.
+#[cfg(feature = "ps-run4")]
+mod v4 {
+    include!(concat!(env!("OUT_DIR"), "/pinfind_run4.rs"));
+    use defmt::info;
+    use psload::run4 as t;
+
+    const _: () = {
+        assert!(V55G_LEN == t::V55G.len, "ps-run4: the v55g length differs from psload::run4");
+        assert!(V55G_CKSUM == t::V55G.cksum, "ps-run4: the v55g cksum differs from psload::run4");
+        assert!(V55G_FF_TAIL == t::V55G.ff_tail);
+    };
+
+    #[link_section = ".flash1"]
+    static V55G: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_v55g.lzma")).len()] =
+        *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_v55g.lzma"));
+
+    /// The v55g stream (re-borrows the one LZMA scratch buffer: the source
+    /// before must be dropped).
+    pub fn source() -> crate::cyclone::LzSource<'static> {
+        let scratch = lzma::Scratch::from_buf(crate::ide::loader_scratch())
+            .expect("CD_READ_BUF too small for the LZMA scratch");
+        crate::cyclone::LzSource(lzma::Decoder::new(&V55G, V55G_LEN, scratch))
+    }
+
+    /// `PF r4 cfg` and the bus (sweep 11's line).
+    pub fn log_cfg() {
+        info!(
+            "PF r4 cfg len={=u32} ck={=u32} pred={=u32} tol={=u32} lz={=u32} hold_ms={=u32} tests_ms={=u32} walk_ms={=u32} budget_ms={=u32} limit_ms={=u32} nball={=u8} src={=bool} npre={=u8}",
+            V55G_LEN as u32,
+            V55G_CKSUM,
+            t::V55G.done_clk,
+            t::DONE_TOL,
+            V55G.len() as u32,
+            t::HOLD_HARD_MS,
+            t::TESTS_MS as u32,
+            t::WALK_MS,
+            t::BUDGET_MS as u32,
+            t::LOAD_LIMIT_MS,
+            t::NBALL as u8,
+            super::r4::SOURCE_ON,
+            t::NPRE as u8
+        );
+        super::s11::log_cfg();
+    }
+}
+
+#[cfg(feature = "ps-run4")]
+#[path = "pinfind_run4.rs"]
+mod r4;
 
 // ---- ps-sweep9: the candidate-line measurement ------------------------
 

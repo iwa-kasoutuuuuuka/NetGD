@@ -24,7 +24,10 @@
 
 // `ps-sweep12` uses the bus, the line handling and PCK0 from here, not
 // sweep 11's tests.
-#![cfg_attr(feature = "ps-sweep12", allow(dead_code))]
+// `ps-run4` the same, plus the wrapper lines (PA26 / PA28 / PA30) through
+// [`line_low`] / [`line_release`] and R14 (PA28) released first in
+// [`release_all`].
+#![cfg_attr(any(feature = "ps-sweep12", feature = "ps-run4"), allow(dead_code))]
 
 use super::{pio, tb, RegPins, TICKS, TRIPPED};
 use cortex_m::peripheral::DWT;
@@ -120,6 +123,11 @@ pub(super) fn all_touchable() -> bool {
 /// latch, multi-drive and pull-up as captured. Any context, idempotent.
 #[inline(always)]
 pub fn release_all() {
+    // `ps-run4`: R14 (PA28, g1gate's master enable) released before
+    // anything else, so every G1 output is off (combinationally in the
+    // FPGA) before any other line moves or nCONFIG falls.
+    #[cfg(feature = "ps-run4")]
+    master_release();
     for port in 0..3 {
         let m = TOUCH[port].load(Relaxed);
         if m == 0 {
@@ -150,6 +158,38 @@ pub fn release_all() {
         }
     }
     LIVE.store(false, Relaxed);
+}
+
+/// `ps-run4`: PA28 (R14, master enable) released (output off; high by the
+/// MCU and FPGA pull-ups). Any context, idempotent; first in
+/// [`release_all`].
+#[cfg(feature = "ps-run4")]
+#[inline(always)]
+pub fn master_release() {
+    const M: u32 = 1 << (psload::run4::MASTER_PIN % 32);
+    const _: () = assert!(psload::run4::MASTER_PIN / 32 == 0);
+    unsafe { pio(0).odr.write_with_zero(|w| w.bits(M)) }
+}
+
+/// One `DRIVE_MASK` test line low (open drain, latch 0; [`setup_lines`]
+/// has run). False (nothing moved) if something had tripped or the line
+/// is not one of [`TOUCH`].
+#[cfg(feature = "ps-run4")]
+pub(super) fn line_low(pin: u8) -> bool {
+    let (port, bit) = ((pin / 32) as usize, 1u32 << (pin % 32));
+    cortex_m::interrupt::free(|_| {
+        if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) || TOUCH[port].load(Relaxed) & bit == 0 || t::TEST_MASK[port] & bit == 0 {
+            return false;
+        }
+        low(port, bit);
+        true
+    })
+}
+
+/// That line released (high by the pull-ups).
+#[cfg(feature = "ps-run4")]
+pub(super) fn line_release(pin: u8) {
+    release((pin / 32) as usize, 1u32 << (pin % 32));
 }
 
 /// Every drive line as at boot (the end line).
