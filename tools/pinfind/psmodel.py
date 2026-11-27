@@ -15,6 +15,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 9 [--log s9.txt]   # sweep 9 (user mode: candidate-line measurement)
     python tools/pinfind/psmodel.py --sweep 10 [--model] [--log s10.txt]   # sweep 10 (pull-up code: ball per line)
     python tools/pinfind/psmodel.py --sweep 11 [--strict] [--log s11.txt]  # sweep 11 (scan core tests T0..T3)
+    python tools/pinfind/psmodel.py --sweep 12 [--strict] [--log s12.txt]  # sweep 12 (Run A: scan2 v0..v2, B4 verdict)
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -2812,12 +2813,444 @@ def main_sweep11(attempts, tab, log, strict=False, scan_csv=SCAN_CSV):
     return 1 if strict and nfail else 0
 
 
+# ---- sweep 12: Run A, the scan2 variants (input only) ------------------------------
+
+
+TABLE12 = os.path.join(REPO, "common", "psload", "src", "sweep12.rs")
+VAR12_RE = re.compile(r"Variant \{ v: (\d+), len: (\d+), cksum: (\d+), sha256: \"([0-9a-f]+)\", hdr_bits: (\d+), "
+                      r"ff_tail: (\d+), done_clk: (\d+), pre_nibs: (\d+), base_nib: (\d+) \}")
+PLAN12_RE = re.compile(r"pub const READ_PLAN: \[\(u8, u8\); \d+\] = \[(.*?)\];")
+G_ID12 = 0x5C21
+G_WIN_LOG2_12 = 28
+GST12 = {"clr": 0xA009, "rdy": 0xA000, "run": 0xA092, "frz": 0xA0E2}
+SIG12 = ("B4", "RDn", "CSn1", "CSn0", "WRn", "DMACKn", "RSTn", "C4")
+AGE_BINS12 = ("0", "1", "2", "3", "4-7", "8-15", "16-63", ">=64")
+WIDTH_BINS12 = ("1", "2", "3-4", "5-8", "9-16", "17-64", "65-1024", ">1024")
+BIN_ALTSTATUS12 = 22
+# Item pointers (region * 32 + entry), as tb_scan2.v.
+R_H12, R_E12, R_DB12, R_DR12, R_GR12, R_GW12, R_X12 = 0, (32, 64, 96, 128), 160, 192, 224, 256, 288
+H1_SHORT_PCT12, H1_COIN_PCT12 = 90, 90
+HALF_TICK_NS12 = 1e9 / 96e6
+TICK_NS12 = 1e9 / 48e6
+MCK12 = 96_000_000
+V12 = {0: "none", 1: "H1", 2: "H2", 3: "H3"}
+AB12 = {**AB11, 6: "T0 did not match (variant not tested further)", 7: "g1x ID / status not as modelled",
+        8: "PCK0 did not come up", 9: "the g1x window did not freeze in time"}
+# Run 4 plan 2.2: the levels expected in v1 (no FPGA pull) from the host side.
+EXPECT_V1_12 = {"INTRQ": "0", "DMARQ": "0", "IORDY": "1"}
+DRIVEN12 = ("ADDR0", "ADDR1", "ADDR2", "CSn0", "CSn1", "RDn", "WRn", "DMACKn", "RSTn")
+
+
+def parse_table12(path=TABLE12):
+    """sweep12.rs: VARIANTS, READ_PLAN."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    var = []
+    for g in VAR12_RE.findall(text):
+        v = [int(x) if i != 3 else x for i, x in enumerate(g)]
+        var.append(dict(zip(("v", "len", "cksum", "sha256", "hdr_bits", "ff_tail", "done_clk", "pre_nibs",
+                             "base_nib"), v)))
+    if len(var) != 3 or [v["v"] for v in var] != [0, 1, 2]:
+        raise ValueError(f"{path}: could not read VARIANTS")
+    m = PLAN12_RE.search(text)
+    if not m:
+        raise ValueError(f"{path}: no READ_PLAN")
+    plan = [(int(a), int(b)) for a, b in re.findall(r"\((\d+), (\d+)\)", m.group(1))]
+    return {"var": var, "plan": plan}
+
+
+def r12(name, *fields):
+    return re.compile(rf"PF s12 {name} " + " ".join(fields))
+
+
+_N, _B, _X, _L = r"(\d+)", r"(\w+)", r"0x([0-9a-fA-F]+)", r"\[(.*?)\]"
+S12 = {
+    "cfgv": r12("cfg", f"v={_N}", f"len={_N}", f"ck={_N}", f"pred={_N}", f"tol={_N}", f"pre={_N}", f"base={_N}"),
+    "cfg": r12("cfg", f"lz={_N}", f"pre1={_N}", f"pre2={_N}", f"hold_ms={_N}", f"tests_ms={_N}", f"var_ms={_N}",
+               f"budget_ms={_N}", f"limit_ms={_N}", f"win_log2={_N}", f"t0n={_N}", f"nitems={_N}"),
+    "load": r12("load", f"v={_N}", f"r={_N}", f"clk={_N}", f"pred={_N}", f"dok={_B}", f"bytes={_N}", f"pad={_N}",
+                f"stop={_N}", f"rest={_N}", f"rc={_N}", f"extra={_N}", f"xc={_N}", f"hold_us={_N}",
+                f"tripped={_B}", f"htrip={_B}", f"ms={_N}", f"meas={_B}", f"line={_N}", f"post={_L}"),
+    "nostart": re.compile(r"PF s12 v v=(\d+) not started: left_ms=(\d+) need_ms=(\d+)"),
+    "t0": r12("t0", f"v={_N}", f"n={_N}", f"nbad={_N}", f"dbits={_X}", f"unst={_N}", f"id={_B}", f"w={_L}"),
+    "g1x": r12("g1x", f"v={_N}", f"id={_X}", f"win={_N}", f"st0={_X}", f"clr={_X}", f"rdy={_X}", f"arm={_X}",
+               f"run={_X}", f"frz={_X}", f"polls={_N}", f"cyc={_N}", f"stopped={_B}", f"ptr={_N}", f"unst={_N}"),
+    "g": r12("g", f"v={_N}", f"reg={_N}", f"w={_L}"),
+    "t3": r12("t3", f"v={_N}", f"st={_X}", f"ot={_N}", f"cyc={_N}", f"wcnt={_N}", f"tog={_L}"),
+    "t3s": r12("t3", f"v={_N}", f"s0={_L}", f"s1={_L}"),
+    "t3c": r12("t3", f"v={_N}", f"cap={_L}", f"raw={_L}"),
+    "sum": re.compile(r"PF s12 sum v=(\d+) (.*)"),
+    "tests": r12("tests", f"v={_N}", f"ab={_N}", f"done={_N}", f"id={_B}", f"tb={_B}", f"us={_N}",
+                 f"restored={_B}"),
+    "run": r12("run", f"nvar={_N}", f"nmeas={_N}", f"stop={_N}", f"tripped={_B}", f"htrip={_B}", f"ms={_N}"),
+    "end": re.compile(r"PF s12 end restored=(\w+)"),
+}
+
+
+def parse_log12(text):
+    """parse_log9 (gate, header, end), sweep 11's bus line, the sweep-12
+    lines per variant (g1x items keyed by pointer)."""
+    out = parse_log9(text)
+    s = {"cfgv": {}, "v": {}}
+    for line in text.splitlines():
+        m = S11["bus"].search(line)
+        if m:
+            g = m.groups()
+            s["bus"] = {"drive": ints(g[5]), "touch": ints(g[6])}
+            continue
+        for key, rx in S12.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            tf = lambda x: x == "true"  # noqa: E731
+            if key == "cfgv":
+                s["cfgv"][int(g[0])] = dict(zip(("len", "ck", "pred", "tol", "pre", "base"), map(int, g[1:])))
+            elif key == "cfg":
+                s["cfg"] = dict(zip(("lz", "pre1", "pre2", "hold_ms", "tests_ms", "var_ms", "budget_ms", "limit_ms",
+                                     "win_log2", "t0n", "nitems"), map(int, g)))
+            elif key in ("run", "end"):
+                if key == "run":
+                    s["run"] = {"nvar": int(g[0]), "nmeas": int(g[1]), "stop": int(g[2]), "tripped": tf(g[3]),
+                                "htrip": tf(g[4]), "ms": int(g[5])}
+                else:
+                    s["end"] = {"restored": tf(g[0])}
+            else:
+                v = s["v"].setdefault(int(g[0]), {"g": {}})
+                g = g[1:]
+                if key == "load":
+                    v["load"] = {"r": int(g[0]), "clk": int(g[1]), "pred": int(g[2]), "dok": tf(g[3]),
+                                 "rc": int(g[8]), "xc": int(g[10]), "hold_us": int(g[11]), "tripped": tf(g[12]),
+                                 "htrip": tf(g[13]), "ms": int(g[14]), "meas": tf(g[15]), "line": int(g[16]),
+                                 "post": ints(g[17])}
+                elif key == "nostart":
+                    v["nostart"] = {"left_ms": int(g[0]), "need_ms": int(g[1])}
+                elif key == "t0":
+                    v["t0"] = {"n": int(g[0]), "nbad": int(g[1]), "dbits": int(g[2], 16), "unst": int(g[3]),
+                               "id": tf(g[4]), "w": ints(g[5])}
+                elif key == "g1x":
+                    v["g1x"] = {"id": int(g[0], 16), "win": int(g[1]), "st0": int(g[2], 16), "clr": int(g[3], 16),
+                                "rdy": int(g[4], 16), "arm": int(g[5], 16), "run": int(g[6], 16),
+                                "frz": int(g[7], 16), "polls": int(g[8]), "cyc": int(g[9]), "stopped": tf(g[10]),
+                                "ptr": int(g[11]), "unst": int(g[12])}
+                elif key == "g":
+                    v["g"][int(g[0])] = ints(g[1])
+                elif key == "t3":
+                    v["t3"] = {"st": int(g[0], 16), "ot": int(g[1]), "cyc": int(g[2]), "wcnt": int(g[3]),
+                               "tog": ints(g[4])}
+                elif key == "t3s":
+                    v["t3s"] = {"s0": ints(g[0]), "s1": ints(g[1])}
+                elif key == "t3c":
+                    v["t3c"] = {"cap": ints(g[0]), "raw": ints(g[1])}
+                elif key == "sum":
+                    v["sum"] = g[0]
+                elif key == "tests":
+                    v["tests"] = {"ab": int(g[0]), "done": int(g[1]), "id": tf(g[2]), "tb": tf(g[3]),
+                                  "us": int(g[4]), "restored": tf(g[5])}
+            break
+    out["s12"] = s
+    return out
+
+
+def items12(regions, plan):
+    """{ptr: value} from the per-region lines (None if a region is missing
+    or short)."""
+    g = {}
+    for region, n in plan:
+        w = regions.get(region)
+        if w is None or len(w) != n:
+            return None
+        for e, x in enumerate(w):
+            g[region * 32 + e] = x
+    return g
+
+
+def summary12(g):
+    """psload::sweep12::summarize on {ptr: value}."""
+    def h(base):
+        return [g.get(base + i, 0) for i in range(8)]
+    w = h(R_DB12)
+    nb = g[R_H12 + 0]
+    s = {"b4_rises": nb, "b4_async": g[R_X12 + 1], "short": w[0] + w[1], "long": w[6] + w[7],
+         "coin_rd": sum(h(R_E12[0])[:4]) + sum(h(R_E12[1])[:4]),
+         "coin_cs": sum(h(R_E12[2])[:4]) + sum(h(R_E12[3])[:4]),
+         "rd_falls": g[R_H12 + 9],
+         "rd_alt": g[R_GR12 + BIN_ALTSTATUS12],
+         "rd_other": sum(g[R_GR12 + e] for e in range(32) if e != BIN_ALTSTATUS12),
+         "wr_all": sum(g[R_GW12 + e] for e in range(32))}
+    if nb == 0:
+        v = 0
+    elif g[R_H12 + 16] == 0 and g[R_H12 + 19] == 0:
+        v = 2
+    elif s["short"] * 100 >= nb * H1_SHORT_PCT12 and s["coin_rd"] * 100 >= nb * H1_COIN_PCT12:
+        v = 1
+    else:
+        v = 3
+    s["verdict"] = v
+    return s
+
+
+def bin_name12(e):
+    """{CSn0, CSn1, A2, A1, A0} of a protocol bin."""
+    return f"CSn0={e >> 4 & 1} CSn1={e >> 3 & 1} A={e & 7}"
+
+
+def dc_levels12(tab11, v):
+    """{DC name: '0' / '1' / 'T' (both) / '-'} from the scan T3 seen words."""
+    ss = v.get("t3s")
+    if not ss:
+        return None
+    lv = {}
+    for n, ri in tab11["dc"]:
+        s0 = ss["s0"][ri // 16] >> (ri % 16) & 1
+        s1 = ss["s1"][ri // 16] >> (ri % 16) & 1
+        lv[n] = "T" if s0 and s1 else ("0" if s0 else ("1" if s1 else "-"))
+    return lv
+
+
+def check12(attempts, tab, tab11, log, win_log2=G_WIN_LOG2_12):
+    """[(name, verdict, detail)] and the B4 verdict; verdict PASS / FAIL /
+    INFO / SKIP."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    s = log["s12"]
+    fail = gate9(attempts, log["attempts"])
+    g9 = log.get("gate")
+    add("gate", fail == 0 and g9 is not None and g9.get("fail") == 0,
+        f"recomputed fail={fail}, line fail={None if g9 is None else g9.get('fail')}")
+    for var in tab["var"]:
+        c = s["cfgv"].get(var["v"])
+        add(f"cfg v{var['v']}", c is not None and c["len"] == var["len"] and c["ck"] == var["cksum"]
+            and c["pred"] == var["done_clk"] and c["pre"] == var["pre_nibs"] and c["base"] == var["base_nib"],
+            "firmware VARIANTS = sweep12.rs" if c else "no s12 cfg line")
+    c = s.get("cfg")
+    add("cfg", c is not None and c["win_log2"] == win_log2 and c["t0n"] == len(tab11["t0"])
+        and c["nitems"] == sum(n for _, n in tab["plan"]),
+        f"win_log2={c['win_log2']} (want {win_log2}) budget_ms={c['budget_ms']} limit_ms={c['limit_ms']}" if c
+        else "no s12 cfg line")
+    b = s.get("bus")
+    if b:
+        add("bus touch", b["touch"] == b["drive"], f"drive={b['drive']} touch={b['touch']}")
+    win = 1 << win_log2
+    win_s = win / 48e6
+    names = [n for n, _ in tab11["dc"]]
+    per = {}
+    for var in tab["var"]:
+        k = var["v"]
+        tag = f"v{k}"
+        v = s["v"].get(k)
+        if v is None or "load" not in v:
+            why = f"not started (left_ms={v['nostart']['left_ms']})" if v and "nostart" in v else "no s12 load line"
+            add(f"{tag} load", False, why + (f" (gate: {log['skip9']})" if log.get("skip9") else ""))
+            continue
+        ld = v["load"]
+        add(f"{tag} load: CONF_DONE", ld["r"] == 1 and ld["dok"] and abs(ld["clk"] - var["done_clk"]) <= 8,
+            f"r={ld['r']} clk={ld['clk']} pred={var['done_clk']} ({ld['clk'] - var['done_clk']:+d})")
+        add(f"{tag} load: rest + extra clocks", ld["rc"] == 1 and ld["xc"] == 1, f"rc={ld['rc']} xc={ld['xc']}")
+        add(f"{tag} load: tests ran", ld["meas"] and ld["line"] == 3, f"meas={ld['meas']} line={ld['line']}")
+        add(f"{tag} load: no trip", not ld["tripped"] and not ld["htrip"],
+            f"tripped={ld['tripped']} htrip={ld['htrip']} hold_us={ld['hold_us']} ms={ld['ms']}")
+        ts = v.get("tests")
+        if ts is None:
+            add(f"{tag} tests line", False, "no s12 tests line")
+        else:
+            add(f"{tag} tests: no abort", ts["ab"] == 0, f"ab={ts['ab']} ({AB12.get(ts['ab'], '?')}) "
+                f"done={ts['done']:#x}")
+            add(f"{tag} tests: lines restored", ts["restored"], "")
+        t0 = v.get("t0")
+        if t0 is None:
+            add(f"{tag} T0", False, "no t0 line")
+            continue
+        addrs = tab11["t0"][:t0["n"]]
+        bad, data, swaps, addr = t0_diagnose11(addrs, t0["w"])
+        add(f"{tag} T0: all {len(tab11['t0'])} words as modelled (ID, walking 1 / 0, one-hot, echo)",
+            not bad and t0["n"] == len(tab11["t0"]) and t0["id"],
+            f"n={t0['n']}; " + "; ".join(f"{a:#04x} got {w:#06x} want {x:#06x}" for a, w, x in bad[:8])
+            + (f" (+{len(bad) - 8})" if len(bad) > 8 else ""))
+        if data:
+            info(f"{tag} T0: data bits", ", ".join(f"D{i} {d}" for i, d in sorted(data.items())))
+        if swaps or (bad and addr):
+            info(f"{tag} T0: faults that explain it", ", ".join(swaps + addr))
+        add(f"{tag} T0: samples stable", t0["unst"] == 0, f"unstable reads {t0['unst']}")
+        gx = v.get("g1x")
+        if gx is None:
+            info(f"{tag} g1x", "not reached (variant aborted before)")
+            continue
+        add(f"{tag} g1x: ID 0x5C21, WIN_LOG2", gx["id"] == G_ID12 and gx["win"] == win_log2,
+            f"id {gx['id']:#06x} win {gx['win']}")
+        for key in ("clr", "rdy", "run", "frz"):
+            add(f"{tag} g1x: status {key} = {GST12[key]:#06x}", gx[key] == GST12[key], f"read {gx[key]:#06x}")
+        add(f"{tag} g1x: window ran to its end", not gx["stopped"], f"polls {gx['polls']}")
+        sec = gx["cyc"] / MCK12
+        add(f"{tag} g1x: arm to frozen ~ the window", win_s * 0.99 <= sec <= win_s + 0.35,
+            f"{sec:.3f} s (window {win_s:.3f} s, polled every 100 ms)")
+        add(f"{tag} g1x: ptr after the readout", gx["ptr"] == tab["plan"][-1][0] * 32 + tab["plan"][-1][1],
+            f"ptr {gx['ptr']}")
+        add(f"{tag} g1x: item reads stable", gx["unst"] == 0, f"unstable {gx['unst']}")
+        g = items12(v["g"], tab["plan"])
+        if g is None:
+            add(f"{tag} g1x items", False, f"regions logged: {sorted(v['g'])}")
+            continue
+        # consistency (the testbench's invariants)
+        ticks = g[R_X12 + 0]
+        add(f"{tag} items: ticks = 2^{win_log2}", ticks == win, f"{ticks}")
+        add(f"{tag} items: WIN_LOG2 item", g[R_X12 + 7] == win_log2, f"{g[R_X12 + 7]}")
+        lvl = [g[R_H12 + 16 + c] for c in range(4)]
+        add(f"{tag} items: level table sums to ticks", sum(lvl) == ticks, f"{lvl}")
+        lv_w = g[R_X12 + 6]
+        start = [lv_w >> i & 1 for i in range(8)]
+        end = [lv_w >> (8 + i) & 1 for i in range(8)]
+        rises = [g[R_H12 + i] for i in range(8)]
+        falls = [g[R_H12 + 8 + i] for i in range(8)]
+        add(f"{tag} items: rises - falls = end - start", all(r - f == e - st for r, f, e, st in
+                                                          zip(rises, falls, end, start)),
+            ", ".join(f"{n} {r}/{f} {st}->{e}" for n, r, f, st, e in zip(SIG12, rises, falls, start, end)))
+        nb = rises[0]
+        ages = [[g[base + i] for i in range(8)] for base in R_E12]
+        add(f"{tag} items: each coincidence histogram sums to the B4 rises",
+            all(sum(a) == nb for a in ages), f"sums {[sum(a) for a in ages]}, rises {nb}")
+        wb = [g[R_DB12 + i] for i in range(8)]
+        wr = [g[R_DR12 + i] for i in range(8)]
+        add(f"{tag} items: B4 / RDn width histograms ~ edges", abs(sum(wb) - nb) <= 1 and abs(sum(wr) - falls[1]) <= 1,
+            f"B4 {sum(wb)} vs {nb} rises, RDn {sum(wr)} vs {falls[1]} falls")
+        rbins = [g[R_GR12 + e] for e in range(32)]
+        wbins = [g[R_GW12 + e] for e in range(32)]
+        add(f"{tag} items: read bins = RDn falls, write bins = WRn falls",
+            abs(sum(rbins) - falls[1]) <= 1 and abs(sum(wbins) - falls[4]) <= 1,
+            f"read bins {sum(rbins)} / {falls[1]}, write bins {sum(wbins)} / {falls[4]}")
+        add(f"{tag} items: async RDn falls = sampled +-2", abs(g[R_X12 + 2] - falls[1]) <= 2,
+            f"async {g[R_X12 + 2]} sampled {falls[1]}")
+        # the measurements (plan 2.1 a..h)
+        sm = summary12(g)
+        info(f"{tag} (a) edge rates (rises / falls, Hz)",
+             ", ".join(f"{n} {r}/{f} ({r / win_s:.0f} Hz)" for n, r, f in zip(SIG12, rises, falls)))
+        info(f"{tag} (b) async vs sampled", f"B4 rises async {g[R_X12 + 1]} vs sampled {nb}"
+             f" ({'async > sampled: sub-tick glitches' if g[R_X12 + 1] > nb + 2 else 'about equal'}); "
+             f"RDn falls async {g[R_X12 + 2]} vs sampled {falls[1]}")
+        b4hi, rdlo = lvl[2] + lvl[3], lvl[0] + lvl[2]
+        info(f"{tag} (c) duty", f"B4 high {b4hi} ticks ({100 * b4hi / ticks:.4f} %, "
+             f"{b4hi / nb if nb else 0:.2f} per rise); RDn low {rdlo} ticks ({100 * rdlo / ticks:.3f} %)")
+        info(f"{tag} (d) B4 high width (ticks)", ", ".join(f"{b}:{x}" for b, x in zip(WIDTH_BINS12, wb)))
+        info(f"{tag} (d) RDn low width (ticks)", ", ".join(f"{b}:{x}" for b, x in zip(WIDTH_BINS12, wr)))
+        for nm, a in zip(("RDn fall", "RDn rise", "CSn1 fall", "CSn1 rise"), ages):
+            info(f"{tag} (e) B4 rise age since {nm} (ticks)", ", ".join(f"{b}:{x}" for b, x in zip(AGE_BINS12, a)))
+        info(f"{tag} (e) RDn falls with a B4 rise within 4 ticks", f"{g[R_H12 + 20]} of {falls[1]}")
+        info(f"{tag} (f) level table {{B4, RDn}} 00 / 01 / 10 / 11", " / ".join(str(x) for x in lvl))
+        info(f"{tag} (g) reads (RDn fall + 2 ticks)", f"AltStatus bin ({bin_name12(BIN_ALTSTATUS12)}) "
+             f"{sm['rd_alt']}, other bins {sm['rd_other']}; still low at +2: {g[R_H12 + 21]}")
+        for e in range(32):
+            if e != BIN_ALTSTATUS12 and rbins[e]:
+                info(f"{tag} (g) NEW read bin {e} ({bin_name12(e)})", f"{rbins[e]} reads")
+            if wbins[e]:
+                info(f"{tag} (g) NEW write bin {e} ({bin_name12(e)})", f"{wbins[e]} writes")
+        d = g[R_X12 + 5]
+        info(f"{tag} (g) DATA during reads AND / OR", f"{d & 0xFFFF:#06x} / {d >> 16:#06x}"
+             + (" (no read)" if d == 0x0000FFFF else ""))
+        lo, per_ = g[R_X12 + 3], g[R_X12 + 4]
+        if lo & 0xFFFF != 0xFFFF:
+            info(f"{tag} (h) RDn timing", f"low {lo & 0xFFFF}..{lo >> 16} half-ticks "
+                 f"({(lo & 0xFFFF) * HALF_TICK_NS12:.0f}..{(lo >> 16) * HALF_TICK_NS12:.0f} ns), period "
+                 f"{per_ & 0xFFFF}..{per_ >> 16} half-ticks ({(per_ & 0xFFFF) * HALF_TICK_NS12:.0f}.."
+                 f"{(per_ >> 16) * HALF_TICK_NS12:.0f} ns)")
+        else:
+            info(f"{tag} (h) RDn timing", "no RDn pulse in the window")
+        info(f"{tag} verdict (B4 alone)", f"{V12[sm['verdict']]}: rises {nb}, short {sm['short']}, long "
+             f"{sm['long']}, coincident with RDn {sm['coin_rd']}, with CSn1 {sm['coin_cs']}")
+        info(f"{tag} signal levels start / end", " ".join(f"{n}={st}/{e}" for n, st, e in zip(SIG12, start, end)))
+        # scan T3 over the same window
+        t3 = v.get("t3")
+        lv = dc_levels12(tab11, v)
+        if t3:
+            want = t3["cyc"] // 2
+            add(f"{tag} T3: oticks = the observation at 48 MHz", abs(t3["ot"] - want) <= max(want // 100, 100),
+                f"oticks {t3['ot']} (MCU cycles / 2 = {want})")
+            add(f"{tag} T3: observation off at the reads", t3["st"] & 0x24 == 0, f"status {t3['st']:#06x}")
+            tog = dict(zip(names, t3["tog"]))
+            info(f"{tag} T3: toggles", ", ".join(f"{n} {x}" for n, x in tog.items() if x) or "none")
+        if lv:
+            info(f"{tag} T3: DC levels (0 / 1 / T both)", " ".join(f"{n}={x}" for n, x in lv.items()))
+        per[k] = {"g": g, "sum": sm, "start": start, "end": end, "lv": lv,
+                  "tog": dict(zip(names, t3["tog"])) if t3 else {}}
+    run = s.get("run")
+    add("run: every variant measured", run is not None and run["nmeas"] == len(tab["var"]) and run["stop"] == 0,
+        f"nvar={run['nvar']} nmeas={run['nmeas']} stop={run['stop']} ms={run['ms']}" if run else "no s12 run line")
+    e = s.get("end")
+    add("end: drive lines restored", e is not None and e["restored"], "" if e else "no s12 end line")
+    end = log.get("end")
+    add("end: nCONFIG low, restored", end is not None and end.get("ncfg_low") and end.get("restored"),
+        "" if end else "no end line")
+
+    # The decision table (Run 4 plan 2.3).
+    verdict, why = "incomplete", "not all three variants measured"
+    if all(k in per for k in (0, 1, 2)):
+        vs = [per[k]["sum"]["verdict"] for k in (0, 1, 2)]
+        s1 = per[1]
+        v1_solid0 = s1["sum"]["b4_rises"] == 0 and s1["start"][0] == 0 and s1["end"][0] == 0
+        v1_quiet = s1["sum"]["b4_rises"] == 0
+        if 2 in vs:
+            verdict, why = "H2", f"B4 = ~RDn in v{vs.index(2)}: B4 is not INTRQ"
+        elif vs[0] == 1 and v1_solid0:
+            verdict, why = "H1", "v0 short pulses at RDn edges, v1 (no pull-up) solid 0: INTRQ net, threshold artefact"
+        elif vs[0] == 0 and v1_solid0:
+            verdict, why = "quiet", "B4 never toggled (not even with the pull-up); rests 0 in v1"
+        elif not v1_quiet and vs[1] == 3:
+            verdict, why = "H3", f"long / uncorrelated B4 pulses survive v1 ({s1['sum']['b4_rises']} rises): real or foreign"
+        elif not v1_quiet:
+            verdict, why = "undecided", (f"B4 still pulses in v1 ({V12[vs[1]]}-shaped, {s1['sum']['b4_rises']} rises) "
+                                         "without the FPGA pull-up")
+        else:
+            verdict, why = "undecided", f"v0 {V12[vs[0]]}, v1 B4 rests at {s1['end'][0]}"
+        info("verdict per variant", ", ".join(f"v{k} {V12[x]}" for k, x in enumerate(vs)))
+        # The v1 load signature of every G1 ball.
+        if all(per[k]["lv"] for k in (0, 1, 2)):
+            for n in names:
+                l0, l1, l2 = (per[k]["lv"][n] for k in (0, 1, 2))
+                if l0 == l1 == l2 and l1 in "01":
+                    cls = f"solid {l1} in all (driven or pulled by the board)"
+                elif l1 == "T":
+                    cls = "moves in v1 (driven, or floating)"
+                elif l1 in "01" and l0 != l1:
+                    cls = f"follows the FPGA pull (v0 {l0}, v1 {l1}): no driver seen"
+                else:
+                    cls = f"v0 {l0} v1 {l1} v2 {l2}"
+                note = ""
+                if n in EXPECT_V1_12:
+                    note = " [as expected]" if l1 == EXPECT_V1_12[n] else f" [expected {EXPECT_V1_12[n]} in v1]"
+                elif n in DRIVEN12 and l1 in "01" and l0 != l1:
+                    note = " [NOT PROVEN: a driven net is expected]"
+                info(f"v1 signature {n}", f"v0/v1/v2 {l0}/{l1}/{l2}: {cls}{note}")
+    ok = verdict in ("H1", "quiet")
+    res.append(("B4 verdict", "PASS" if ok else "FAIL", f"{verdict}: {why}"))
+    return res, verdict
+
+
+def main_sweep12(attempts, tab, tab11, log, strict=False, win_log2=G_WIN_LOG2_12):
+    print("sweep 12 (Run A): scan2 v0 / v1 / v2, input only; "
+          + "; ".join(f"v{v['v']} len {v['len']} sha256 {v['sha256'][:8]} CONF_DONE {v['done_clk']}"
+                      for v in tab["var"]))
+    if log is None:
+        return 0
+    res, verdict = check12(attempts, tab, tab11, log, win_log2)
+    for name, v, detail in res:
+        print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    print(f"summary: {npass} pass, {nfail} fail, {sum(v == 'SKIP' for _, v, _ in res)} skipped; B4 verdict {verdict}")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
     ap.add_argument("--comp", default=COMP)
     ap.add_argument("--table", help="attempt table (default: sweep3.rs, sweep4.rs / sweep5.rs with --sweep 4 / 5)")
-    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10, 11), default=3,
+    ap.add_argument("--sweep", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12), default=3,
                     help="3: the five sweep-3 models; 4: the sync model on the sweep-4 table; "
                          "5: the decompressor model on the sweep-5 table; "
                          "6: the frame / CRC model and the 26-group rules on the sweep-6 table; "
@@ -2828,7 +3261,9 @@ def main(argv=None):
                          "10: the sweep-10 gate, the ten pull-up code variants and the decode of each line's ball "
                          "(exit 1 on an incomplete run); "
                          "11: the sweep-11 scan core tests T0..T3, pass / fail per expectation "
-                         "(exit 1 with --strict on any fail)")
+                         "(exit 1 with --strict on any fail); "
+                         "12: Run A, the three scan2 variants: T0, g1x measurements, the v1 load signature "
+                         "and the B4 verdict (exit 1 with --strict on any fail, H2 / H3 / undecided included)")
     ap.add_argument("--dec", action="store_true", help="the decompressor model on sweep 4's table (with --sweep 4)")
     ap.add_argument("--sync", action="store_true", help="sweep 3's table under the sync model (e.g. with its --log)")
     ap.add_argument("--cyc", default=CYC, help="OpenGDEMU.rbf (the Cyclone II head sweep 4 copies)")
@@ -2841,8 +3276,10 @@ def main(argv=None):
     ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
     ap.add_argument("--model", action="store_true",
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
-    ap.add_argument("--strict", action="store_true", help="sweep 11: exit 1 on any failed expectation")
+    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12: exit 1 on any failed expectation")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
+    ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
+                    help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
     args = ap.parse_args(argv)
 
     try:
@@ -2853,6 +3290,13 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.sweep == 12:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log12(select_run(f.read()))
+        return main_sweep12(parse_table8(args.table or TABLE9), parse_table12(), parse_table11(), log, args.strict,
+                            args.win_log2)
     if args.sweep == 11:
         log = None
         if args.log:

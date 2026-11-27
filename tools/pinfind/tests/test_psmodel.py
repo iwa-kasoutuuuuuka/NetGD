@@ -1,4 +1,9 @@
-"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 / 11 host model).
+"""Tests for tools/pinfind/psmodel.py (ps-sweep3 / 4 / 5 / 6 / 7 / 8 / 9 / 10 / 11 / 12 host model).
+
+Sweep 12: the tables of common/psload/src/sweep12.rs, the verdict rule on the
+g1x items of the four tb_scan2.v scenarios (sweep12_tb_items.txt: quiet, H1,
+H2, H3) and synthetic sweep-12 logs built from them: the decision table, the
+v1 load signature, run faults and the --strict exit code.
 
 Sweep 11: the tables of common/psload/src/sweep11.rs, the decode model of
 scan_core.v, and synthetic sweep-11 logs: pass / fail per expectation and
@@ -1390,6 +1395,191 @@ class Sweep11(unittest.TestCase):
         rc, out = self.run11(log11(drop=("t2a", "t2c", "t3", "t3s", "t3c")))
         self.assertEqual(rc, 0, out)
         self.assertIn("SKIP T3", out)
+
+
+# ---- sweep 12 -------------------------------------------------------------------------
+
+TB12 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sweep12_tb_items.txt")
+
+
+def tb_items12():
+    """{scenario: [320 g1x items]} from the tb_scan2.v dump."""
+    out = {}
+    with open(TB12, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            name, vals = line.split(":", 1)
+            out[name] = [int(x) for x in vals.split()]
+    return out
+
+
+def log12(scen=("H1", "quiet", "quiet"), levels=None, t0=None, drop=(), g1x=None, nvar=3, tests_ab=0):
+    """A synthetic sweep-12 log: variant k's g1x items are the tb_scan2.v
+    scenario scen[k] (window 2^14). levels(k) -> {DC name: '0' / '1' / 'T'}
+    overrides of the scan T3 levels; t0(k, addr, want) -> the T0 word;
+    g1x: {field: value} overrides of every g1x line; drop: line keys."""
+    tab = psmodel.parse_table12()
+    tab11 = psmodel.parse_table11()
+    items = tb_items12()
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    L = {}
+    L["hdr"] = "PF s9 hdr rc=2379527099 cc=1464191408 n=3 cut=2304 ns=2302 sc=1021383474 sl=48342 d6=false"
+    for v in tab["var"]:
+        L[f"cfg{v['v']}"] = (f"PF s12 cfg v={v['v']} len={v['len']} ck={v['cksum']} pred={v['done_clk']} tol=8 "
+                             f"pre={v['pre_nibs']} base={v['base_nib']}")
+    L["cfg"] = ("PF s12 cfg lz=63353 pre1=1539 pre2=1582 hold_ms=9000 tests_ms=7592 var_ms=10400 budget_ms=31300 "
+                "limit_ms=45000 win_log2=14 t0n=63 nitems=142")
+    L["bus"] = ("PF s11 bus addr=[40, 64, 65, 66, 67, 68, 69, 70] ncs=81 nrd=51 data=[41] test=[39] "
+                "drive=[1, 2, 3] touch=[1, 2, 3] cyc=[384, 96, 288, 48, 384, 192] t1=[1920, 9600]")
+    L["tb"] = "PF tb at=1 demcr=0x00000000 ctrl=0x40000001 lsr=0x0 d=388 ok=true syst=true"
+    L["a0"] = "PF s9 a=0 r=0 clk=582 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["a1"] = "PF s9 a=1 r=0 clk=12707 us=1 w=1 pw=10 pb2=false pb1=false pa23=true f=24"
+    L["gate"] = "PF s9 gate ctl=true pick=2 full=1 left_ms=44800 fail=0 need_ms=33300"
+    names = [n for n, _ in tab11["dc"]]
+    for k in range(nvar):
+        v = tab["var"][k]
+        L[f"load{k}"] = (f"PF s12 load v={k} r=1 clk={v['done_clk']} pred={v['done_clk']} dok=true "
+                         f"bytes={v['len'] - 3} pad=0 stop=3 rest=17 rc=1 extra=512 xc=1 hold_us=5700000 "
+                         "tripped=false htrip=false ms=8500 meas=true line=3 post=[3, 0, 0, 0]")
+        words = [(t0(k, a, psmodel.model11(a)) if t0 else psmodel.model11(a)) for a in tab11["t0"]]
+        nbad = sum(w != psmodel.model11(a) for a, w in zip(tab11["t0"], words))
+        L[f"t0{k}"] = (f"PF s12 t0 v={k} n={len(words)} nbad={nbad} dbits=0x0000 unst=0 "
+                       f"id={'true' if nbad == 0 else 'false'} w=[{j(words)}]")
+        if nbad:
+            L[f"tests{k}"] = f"PF s12 tests v={k} ab=6 done=1 id=false tb=true us=1000 restored=true"
+            continue
+        g = items[scen[k]]
+        win = 1 << 14
+        gx = {"id": "0x5c21", "win": 14, "st0": "0xa000", "clr": "0xa009", "rdy": "0xa000", "arm": "0xa000",
+              "run": "0xa092", "frz": "0xa0e2", "polls": 1, "cyc": win * 2 + 9_600, "stopped": "false",
+              "ptr": 296, "unst": 0}
+        gx.update(g1x or {})
+        L[f"g1x{k}"] = f"PF s12 g1x v={k} " + " ".join(f"{a}={b}" for a, b in gx.items())
+        for region, n in tab["plan"]:
+            L[f"g{k}_{region}"] = f"PF s12 g v={k} reg={region} w=[{j(g[region * 32:region * 32 + n])}]"
+        lv = {n: "1" for n in names}
+        lv.update({"INTRQ": "0", "DMARQ": "0", "ADDR0": "0", "RDn": "T", "CSn1": "T"})
+        lv.update(levels(k) if levels else {})
+        s0, s1 = [0] * 9, [0] * 9
+        for n, ri in tab11["dc"]:
+            if lv[n] in "0T":
+                s0[ri // 16] |= 1 << (ri % 16)
+            if lv[n] in "1T":
+                s1[ri // 16] |= 1 << (ri % 16)
+        tog = [255 if lv[n] == "T" else 0 for n in names]
+        L[f"t3{k}"] = f"PF s12 t3 v={k} st=0x5000 ot=268500000 cyc=537000000 wcnt=0 tog=[{j(tog)}]"
+        L[f"t3s{k}"] = f"PF s12 t3 v={k} s0=[{j(s0)}] s1=[{j(s1)}]"
+        L[f"t3c{k}"] = f"PF s12 t3 v={k} cap=[{j([0] * 16)}] raw=[{j([0xFFFF] * 9)}]"
+        L[f"sum{k}"] = f"PF s12 sum v={k} verdict=0 b4r=0"
+        L[f"tests{k}"] = f"PF s12 tests v={k} ab={tests_ab} done=31 id=true tb=true us=5700000 restored=true"
+    L["run"] = f"PF s12 run nvar={nvar} nmeas={nvar} stop={0 if nvar == 3 else 1} tripped=false htrip=false ms=26000"
+    L["end9"] = "PF s9 end Done ms=26500 tripped=false ncfg_low=true cdtrip=false full=3 restored=true"
+    L["end"] = "PF s12 end restored=true"
+    return "\n".join("[INFO ] " + v for k, v in L.items() if k not in drop)
+
+
+class Sweep12(unittest.TestCase):
+    def run12(self, text, strict=True, win=14):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--sweep", "12", "--log", path, "--win-log2", str(win)]
+                                  + (["--strict"] if strict else []))
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    def test_tables(self):
+        tab = psmodel.parse_table12()
+        self.assertEqual([v["len"] for v in tab["var"]], [84146, 84135, 84178])
+        self.assertEqual([v["done_clk"] for v in tab["var"]], [673151, 673059, 673407])
+        self.assertEqual([(v["pre_nibs"], v["base_nib"]) for v in tab["var"]], [(0, 0), (3077, 3100), (3164, 3100)])
+        self.assertEqual(sum(n for _, n in tab["plan"]), 142)
+        self.assertEqual(tab["plan"][-1], (9, 8))
+
+    def test_summary_matches_the_testbench(self):
+        # tb_scan2.v's printed numbers and verdicts
+        items = tb_items12()
+        want = {"quiet": (0, 0, 0, 0, 569, 0), "H1": (678, 1138, 678, 678, 569, 1),
+                "H2": (569, 569, 0, 569, 569, 2), "H3": (14, 12, 0, 6, 565, 3)}
+        for name, (nb, na, short, coin, rdf, verdict) in want.items():
+            g = dict(enumerate(items[name]))
+            s = psmodel.summary12(g)
+            self.assertEqual((s["b4_rises"], s["b4_async"], s["short"], s["coin_rd"], s["rd_falls"], s["verdict"]),
+                             (nb, na, short, coin, rdf, verdict), name)
+            self.assertEqual(s["rd_alt"], g[psmodel.R_GR12 + 22])
+
+    def test_h1(self):
+        rc, out = self.run12(log12())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("PASS B4 verdict: H1", out)
+        self.assertIn("INFO verdict per variant: v0 H1, v1 none, v2 none", out)
+        self.assertIn("INFO v0 (b) async vs sampled: B4 rises async 1138 vs sampled 678 (async > sampled", out)
+        self.assertIn("INFO v1 signature INTRQ: v0/v1/v2 0/0/0: solid 0 in all", out)
+        self.assertIn("[as expected]", out)
+        self.assertIn("INFO v0 (h) RDn timing: low 12..12 half-ticks (125..125 ns), period 57..58", out)
+        self.assertIn("AltStatus bin (CSn0=1 CSn1=0 A=6) 569, other bins 0", out)
+
+    def test_quiet(self):
+        rc, out = self.run12(log12(scen=("quiet",) * 3))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS B4 verdict: quiet", out)
+
+    def test_h2_h3_undecided_fail_strict(self):
+        for scen, want in ((("H2", "H2", "H2"), "FAIL B4 verdict: H2"),
+                           (("H3", "H3", "H3"), "FAIL B4 verdict: H3"),
+                           (("H1", "H1", "quiet"), "FAIL B4 verdict: undecided")):
+            rc, out = self.run12(log12(scen=scen))
+            self.assertEqual(rc, 1, (scen, out[-600:]))
+            self.assertIn(want, out)
+            rc, _ = self.run12(log12(scen=scen), strict=False)
+            self.assertEqual(rc, 0)
+
+    def test_h3_new_bins_are_logged(self):
+        rc, out = self.run12(log12(scen=("H3", "H3", "H3")))
+        self.assertIn("INFO v0 (g) NEW write bin 15 (CSn0=0 CSn1=1 A=7): 3 writes", out)
+        self.assertIn("C4 5/5", out)
+
+    def test_v1_signature_not_proven(self):
+        rc, out = self.run12(log12(levels=lambda k: {"CSn0": "0"} if k == 1 else {}))
+        self.assertIn("INFO v1 signature CSn0: v0/v1/v2 1/0/1: follows the FPGA pull (v0 1, v1 0): no driver seen "
+                      "[NOT PROVEN: a driven net is expected]", out)
+        self.assertEqual(rc, 0, out)       # information, not a failed run
+
+    def test_t0_fault_aborts_the_variant(self):
+        rc, out = self.run12(log12(t0=lambda k, a, w: w ^ 0x0008 if k == 1 else w))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL v1 T0: all 63 words as modelled", out)
+        self.assertIn("FAIL v1 tests: no abort: ab=6 (T0 did not match", out)
+        self.assertIn("FAIL B4 verdict: incomplete", out)
+
+    def test_run_faults(self):
+        cases = [
+            (dict(g1x={"frz": "0xa0e0"}), "FAIL v0 g1x: status frz = 0xa0e2"),
+            (dict(g1x={"stopped": "true"}), "FAIL v0 g1x: window ran to its end"),
+            (dict(drop=("g0_7",)), "FAIL v0 g1x items: regions logged"),
+            (dict(drop=("load2",)), "FAIL v2 load: no s12 load line"),
+            (dict(drop=("end",)), "FAIL end: drive lines restored"),
+            (dict(tests_ab=8), "FAIL v0 tests: no abort: ab=8 (PCK0"),
+        ]
+        for kw, want in cases:
+            rc, out = self.run12(log12(**kw))
+            self.assertEqual(rc, 1, (kw, out[-800:]))
+            self.assertIn(want, out, kw)
+
+    def test_the_window_must_be_the_tables(self):
+        rc, out = self.run12(log12(), win=28)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL cfg: win_log2=14 (want 28)", out)
+        self.assertIn("FAIL v0 items: ticks = 2^28", out)
 
 
 if __name__ == "__main__":

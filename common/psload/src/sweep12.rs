@@ -185,6 +185,12 @@ impl<I: Iterator<Item = u8>> Patched<I> {
         let p = self.pos;
         self.pos += 1;
         if p < self.pre_nibs {
+            // Skip v0's head here, one nibble per prefix nibble, so the
+            // decoder's work stays spread over the stream (no long DCLK
+            // gap where the prefix ends).
+            if self.base_used < self.skip && !self.base_done {
+                self.base_nib();
+            }
             let b = self.prefix[(p / 2) as usize];
             return if p % 2 == 0 { b & 15 } else { b >> 4 };
         }
