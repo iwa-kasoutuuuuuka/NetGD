@@ -1239,7 +1239,7 @@ class Sweep10(unittest.TestCase):
         self.assertEqual(rc3, 2)
 
 
-def log11(word=None, t1=None, j2_hz=11_289_600, tog=None, t2a_fc=4096, ab=0, drop=()):
+def log11(word=None, t1=None, j2_hz=11_289_600, tog=None, t2a_fc=4096, ab=0, drop=(), unst=23, clock=True):
     """A synthetic sweep-11 log of a perfect run. word(addr, want) -> the
     T0 word read; t1(k, raw) -> the raw index line k moved (None: none);
     tog: {DC name: toggles}; drop: line keys left out."""
@@ -1272,12 +1272,17 @@ def log11(word=None, t1=None, j2_hz=11_289_600, tog=None, t2a_fc=4096, ab=0, dro
         lvl = ((0x60 + n) >> what & 1) if what < 8 else 0
         if not lvl:
             base[n] &= ~(1 << (i % 16))
-    L["t1base"] = f"PF s11 t1 base=[{j(base)}] unst=0"
+    L["t1base"] = f"PF s11 t1 base=[{j(base)}] unst={unst}"
     for k, t in enumerate(tab["tl"]):
         raw = t1(k, t["raw"]) if t1 else t["raw"]
         d = [0] * 9
         if raw is not None:
             d[raw // 16] |= 1 << (raw % 16)
+        if t1 is None and t["name"] == "PA21":
+            d[79 // 16] |= 1 << (79 % 16)       # PA21 reaches H15 and H16
+        if clock and t["name"] == "PB23":
+            d[0] |= 0x8000                      # J2 / J1: the free-running clock
+            d[1] |= 1
         L[f"t1_{k}"] = f"PF s11 t1 l={k} pin={t['pin']} d=[{j(d)}] b=[{j([0] * 9)}]"
     L["t2a"] = f"PF s11 t2a n=4096 fc={t2a_fc} wc=4091 st=0x500a want_fc=4096 want_wc=4091"
     d = [0, 0, 0, j2_hz // 10, 0, 0, 0, 0]
@@ -1346,6 +1351,17 @@ class Sweep11(unittest.TestCase):
         self.assertIn("PASS T1: PA26 -> N8", out)
         self.assertIn("PASS T1: PB18 -> no ball", out)
         self.assertIn("PASS T2b: 11.2896 MHz on J2 or J1: on J2", out)
+        self.assertIn("PASS T1: PA21 -> H16: changed: 79 (", out)
+        self.assertIn("INFO T1: clock bits J2 (15) / J1 (16) excluded", out)
+        self.assertNotIn("T1: samples stable", out)
+
+    def test_pa21_needs_both_and_no_clock_means_stable_check(self):
+        rc, out = self.run11(log11(t1=lambda k, raw: raw))      # PA21 on H16 only
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL T1: PA21 -> H16", out)
+        # no clock bit anywhere: unstable reads are a FAIL again
+        rc, out = self.run11(log11(unst=3, clock=False))
+        self.assertIn("unstable reads 3", out)
 
     def test_faults(self):
         def a3_stuck_1(a, w):

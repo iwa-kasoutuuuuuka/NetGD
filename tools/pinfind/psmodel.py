@@ -2406,6 +2406,11 @@ T3_OBS_MS11 = 3000
 DC_OUT_ONLY11 = ("INTRQ", "DMARQ", "IORDY", "SCK", "SDAT", "LRCK", "EMPH")
 BUS_RAW11 = {47: 0, 35: 1, 34: 2, 33: 3, 32: 4, 31: 5, 30: 6, 29: 7, 41: 8, 61: 9}
 RAW0_11, NRAW11 = 0x60, 9
+# Raw bits 15 / 16 (J2 / J1) carry the free-running 11.2896 MHz clock: not a T1
+# change, not an unstable read (INFO). PA21 reaches both H15 and H16 (board fact:
+# both counted exactly 48 MHz in T2c, H15 wc = H16 wc = 2^22).
+CLOCK_RAW11 = (15, 16)
+RAW_EXTRA11 = {"PA21": [79, 80]}
 CLOCKS11 = ("H1", "H2", "J1", "J2", "H15", "H16", "J15", "J16")
 
 
@@ -2682,6 +2687,7 @@ def check11(attempts, tab, log, balls=None):
         skip("T1", "no t1 base line")
     else:
         base = tb["base"]
+        clk_seen = set()
         for n in range(NRAW11):
             addr = RAW0_11 + n
             for i, what in BUS_RAW11.items():
@@ -2697,13 +2703,21 @@ def check11(attempts, tab, log, balls=None):
             if r is None:
                 add(f"T1: {t['name']}", False, "not measured")
                 continue
-            bits = bits_of([d & ~b & 0xFFFF for d, b in zip(r["d"], r["b"])])
-            noise = bits_of(r["b"])
-            want = [] if t["raw"] is None else [t["raw"]]
+            bits = [i for i in bits_of([d & ~b & 0xFFFF for d, b in zip(r["d"], r["b"])]) if i not in CLOCK_RAW11]
+            noise = [i for i in bits_of(r["b"]) if i not in CLOCK_RAW11]
+            clk = [i for i in bits_of([d | b for d, b in zip(r["d"], r["b"])]) if i in CLOCK_RAW11]
+            if clk:
+                clk_seen.update(clk)
+            want = RAW_EXTRA11.get(t["name"], [] if t["raw"] is None else [t["raw"]])
             where = ", ".join(f"{i} ({balls.get(i, '?')})" for i in bits) or "no ball"
             add(f"T1: {t['name']} -> {t['ball'] if t['raw'] is not None else 'no ball'}", bits == want,
-                f"changed: {where}" + (f"; noise (changed back too): {bits_of(r['b'])}" if noise else ""))
-        add("T1: samples stable", tb["unst"] == 0, f"unstable reads {tb['unst']}")
+                f"changed: {where}" + (f"; noise (changed back too): {noise}" if noise else "")
+                + ("; PA21 reaches both H15 and H16 (board fact, T2c)" if t["name"] in RAW_EXTRA11 else ""))
+        if clk_seen:
+            info("T1: clock bits J2 (15) / J1 (16) excluded", f"free-running 11.2896 MHz seen on raw {sorted(clk_seen)}; "
+                 f"unstable reads {tb['unst']} counted as clock noise")
+        else:
+            add("T1: samples stable", tb["unst"] == 0, f"unstable reads {tb['unst']}")
 
     # T2
     a = s.get("t2a")
