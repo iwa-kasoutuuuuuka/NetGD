@@ -100,3 +100,22 @@ fn bus_balls_in_the_raw_words() {
     assert_eq!(bus_raw_expect(3).collect::<Vec<_>>(), [(13, false)]);
     assert_eq!(bus_raw_expect(0).count() + bus_raw_expect(4).count(), 0);
 }
+
+#[test]
+fn the_clock_counters() {
+    assert_eq!(CLOCKS[REF_CI], "H16");
+    assert_eq!(CLOCKS[J2_CI], "J2");
+    assert_eq!((fc_addr(0, false), fc_addr(5, false), fc_addr(5, true), fc_addr(7, true)), (0xC0, 0xCA, 0xCB, 0xCF));
+    assert_eq!((wc_addr(3, false), wc_addr(3, true)), (0xD6, 0xD7));
+    for ci in 0..8 {
+        assert_eq!(model(fc_addr(ci, false)), None);
+        assert_eq!(model(wc_addr(ci, true)), None);
+    }
+    // Window: H16's own count -> 48 MHz; J2 at 11.2896 MHz -> 2^22 x 0.2352.
+    assert_eq!(win_hz(1 << 22), PCK0_HZ);
+    let wc_j2 = ((J2_HZ as u64) << 22) / PCK0_HZ as u64;
+    assert!((win_hz(wc_j2 as u32) as i64 - J2_HZ as i64).abs() < 20);
+    assert_eq!(hz(1_128_960, 9_600_000, 96_000_000), J2_HZ);
+    assert_eq!(hz(5, 0, 96_000_000), 0);
+    assert_eq!(st_cap_n(0x5A3F), 10);
+}

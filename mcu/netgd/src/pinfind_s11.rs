@@ -22,7 +22,9 @@
 //! Results stay in RAM and are logged after nCONFIG is low
 //! ([`log_results`]).
 
-use super::{pio, tb, RegPins, TRIPPED};
+use super::{pio, tb, RegPins, TICKS, TRIPPED};
+use cortex_m::peripheral::DWT;
+use embassy_atsam3::pac;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use defmt::info;
 use embassy_time::Instant;
@@ -42,6 +44,11 @@ const C_RDH: u32 = cyc(t::T_RDH_NS);
 const C_IDLE: u32 = cyc(t::T_IDLE_NS);
 const C_T1_LOW: u32 = cyc(t::T1_LOW_NS);
 const C_T1_REL: u32 = cyc(t::T1_REL_NS);
+const C_T2A_LOW: u32 = cyc(t::T2A_LOW_NS);
+const C_T2A_HIGH: u32 = cyc(t::T2A_HIGH_NS);
+const PA21_BIT: u32 = 1 << (t::PA21_PIN % 32);
+const _: () = assert!(t::PA21_PIN / 32 == 0);
+const _: () = assert!(bootcore::part::MCK_HZ / 2 == t::PCK0_HZ, "PCK0 = MCK / 2 must be the core's 48 MHz");
 
 const NCS_BIT: u32 = 1 << (t::NCS_PIN % 32);
 const NRD_BIT: u32 = 1 << (t::NRD_PIN % 32);
@@ -73,6 +80,13 @@ static BOOT_ODSR: [AtomicU32; 3] = [Z; 3];
 static TOUCH: [AtomicU32; 3] = [Z; 3];
 /// Some bus / test line may be away from its boot state.
 static LIVE: AtomicBool = AtomicBool::new(false);
+/// PIOA ABSR bit 21 at boot; PCK0 may be on (PA21 on peripheral B).
+static BOOT_ABSR21: AtomicU32 = AtomicU32::new(0);
+static PCK_ON: AtomicBool = AtomicBool::new(false);
+
+fn pmc() -> &'static pac::pmc::RegisterBlock {
+    unsafe { &*pac::PMC::PTR }
+}
 
 /// The drive lines' boot state (prepare_pins has run). At the start of the
 /// run, before anything is read or driven.
@@ -90,6 +104,7 @@ pub fn capture_boot() {
         BOOT_ODSR[port].store(p.odsr.read().bits() & m, Relaxed);
         TOUCH[port].store(psr & !osr & !mdsr & m, Relaxed);
     }
+    BOOT_ABSR21.store(pio(0).absr.read().bits() & PA21_BIT, Relaxed);
 }
 
 fn all_touchable() -> bool {
@@ -121,6 +136,14 @@ pub fn release_all() {
             p.puer.write_with_zero(|w| w.bits(!pusr & m));
         }
     }
+    // PA21 is a PIO line again (PER above): PCK0 off, ABSR as at boot.
+    if PCK_ON.swap(false, Relaxed) {
+        unsafe {
+            pmc().pmc_scdr.write_with_zero(|w| w.pck0().set_bit());
+            let a = pio(0).absr.read().bits();
+            pio(0).absr.write_with_zero(|w| w.bits(a & !PA21_BIT | BOOT_ABSR21.load(Relaxed)));
+        }
+    }
     LIVE.store(false, Relaxed);
 }
 
@@ -134,7 +157,8 @@ pub fn all_restored() -> bool {
             && p.mdsr.read().bits() & m == BOOT_MDSR[port].load(Relaxed)
             && p.pusr.read().bits() & m == BOOT_PUSR[port].load(Relaxed)
             && p.odsr.read().bits() & m == BOOT_ODSR[port].load(Relaxed)
-    })
+    }) && pio(0).absr.read().bits() & PA21_BIT == BOOT_ABSR21.load(Relaxed)
+        && !PCK_ON.load(Relaxed)
 }
 
 /// Every drive line: latch 0, open drain, pull-up on, output off (still an
@@ -228,6 +252,24 @@ struct Res {
     t1_b: [[u16; t::NRAW]; t::NTEST],
     t1_n: u8,
     t1_unst: u8,
+    /// T2a: ran (push-pull pulses sent), H16 fc / wc, the status after.
+    t2a: bool,
+    t2a_n: u32,
+    t2a_fc: u32,
+    t2a_wc: u32,
+    t2a_st: u16,
+    /// T2b: per repetition and clock: count delta, core cycles.
+    t2b_n: u8,
+    t2b_d: [[u32; 8]; t::T2B_REPS],
+    t2b_cyc: [[u32; 8]; t::T2B_REPS],
+    /// T2c: ran (PCK0 on), the window ended, the frozen counts, core
+    /// cycles from the arm to the done read, the status, H16's fc.
+    t2c: bool,
+    t2c_done: bool,
+    t2c_wc: [u32; 8],
+    t2c_cyc: u32,
+    t2c_st: u16,
+    t2c_fc: u32,
     us: u32,
 }
 static mut RES: Res = Res {
@@ -243,6 +285,20 @@ static mut RES: Res = Res {
     t1_b: [[0; t::NRAW]; t::NTEST],
     t1_n: 0,
     t1_unst: 0,
+    t2a: false,
+    t2a_n: 0,
+    t2a_fc: 0,
+    t2a_wc: 0,
+    t2a_st: 0,
+    t2b_n: 0,
+    t2b_d: [[0; 8]; t::T2B_REPS],
+    t2b_cyc: [[0; 8]; t::T2B_REPS],
+    t2c: false,
+    t2c_done: false,
+    t2c_wc: [0; 8],
+    t2c_cyc: 0,
+    t2c_st: 0,
+    t2c_fc: 0,
     us: 0,
 };
 
@@ -325,7 +381,246 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
         r.t1_n = i as u8 + 1;
     }
     r.done |= 2;
+
+    // T2: the clock counters.
+    if let Err(ab) = t2(r) {
+        return ab;
+    }
+    r.done |= 4;
     t::AB_NONE
+}
+
+/// The core cycle clock of the tests: DWT CYCCNT if it counts, else the
+/// millisecond ticks in core cycles.
+#[inline(always)]
+fn now(dwt: bool) -> u32 {
+    if dwt {
+        DWT::cycle_count()
+    } else {
+        TICKS.load(Relaxed).wrapping_mul(bootcore::part::MCK_HZ / 1000)
+    }
+}
+
+fn abort() -> u8 {
+    if TRIPPED.load(Relaxed) {
+        t::AB_TRIP
+    } else {
+        t::AB_LINES
+    }
+}
+
+/// Wait `ms`, checking the state every ~100 us.
+fn wait_ms(dwt: bool, ms: u32) -> Result<(), u8> {
+    let c0 = now(dwt);
+    let n = ms * (bootcore::part::MCK_HZ / 1000);
+    while now(dwt).wrapping_sub(c0) < n {
+        if !state_ok() {
+            return Err(abort());
+        }
+        cortex_m::asm::delay(cyc(100_000));
+    }
+    Ok(())
+}
+
+fn rd(addr: u8) -> Result<u16, u8> {
+    read(addr).map(|(w, _)| w).ok_or(t::AB_TRIP)
+}
+
+/// Clear (0xF0), then any other read to end `clr`.
+fn clear() -> Result<(), u8> {
+    rd(t::A_CLR)?;
+    rd(t::A_ID)?;
+    Ok(())
+}
+
+/// A 32-bit free-running count (high, low, high; the low again if the high
+/// moved), and the core cycle stamp right before its low read.
+fn fc(dwt: bool, ci: usize) -> Result<(u32, u32), u8> {
+    let h1 = rd(t::fc_addr(ci, true))?;
+    let mut c = now(dwt);
+    let mut lo = rd(t::fc_addr(ci, false))?;
+    let h2 = rd(t::fc_addr(ci, true))?;
+    if h1 != h2 {
+        c = now(dwt);
+        lo = rd(t::fc_addr(ci, false))?;
+    }
+    Ok(((h2 as u32) << 16 | lo as u32, c))
+}
+
+/// A 24-bit windowed count.
+fn wc(ci: usize) -> Result<u32, u8> {
+    let lo = rd(t::wc_addr(ci, false))?;
+    let hi = rd(t::wc_addr(ci, true))?;
+    Ok(((hi as u32 & 0xff) << 16) | lo as u32)
+}
+
+/// PCK0 = MCK / 2 on PA21 (peripheral B). Only from the open-drain idle
+/// state (PA21 released). False if PCK0 did not report ready (then off).
+fn pck0_on() -> bool {
+    if TOUCH[0].load(Relaxed) & PA21_BIT == 0 {
+        return false;
+    }
+    let p = pmc();
+    unsafe {
+        p.pmc_scdr.write_with_zero(|w| w.pck0().set_bit());
+        p.pmc_pck[0].write_with_zero(|w| w.css().mck().pres().clk_2());
+    }
+    let mut ok = false;
+    for _ in 0..100_000 {
+        if p.pmc_sr.read().pckrdy0().bit_is_set() {
+            ok = true;
+            break;
+        }
+    }
+    cortex_m::interrupt::free(|_| {
+        if !ok || TRIPPED.load(Relaxed) {
+            return;
+        }
+        unsafe {
+            p.pmc_scer.write_with_zero(|w| w.pck0().set_bit());
+            let pa = pio(0);
+            pa.odr.write_with_zero(|w| w.bits(PA21_BIT));
+            let a = pa.absr.read().bits();
+            pa.absr.write_with_zero(|w| w.bits(a | PA21_BIT));
+            PCK_ON.store(true, Relaxed);
+            pa.pdr.write_with_zero(|w| w.bits(PA21_BIT));
+        }
+    });
+    PCK_ON.load(Relaxed)
+}
+
+/// PA21 back to the open-drain idle state (PIO, output off), PCK0 off.
+fn pck0_off() {
+    cortex_m::interrupt::free(|_| unsafe {
+        let pa = pio(0);
+        pa.odr.write_with_zero(|w| w.bits(PA21_BIT));
+        pa.per.write_with_zero(|w| w.bits(PA21_BIT));
+        if PCK_ON.swap(false, Relaxed) {
+            pmc().pmc_scdr.write_with_zero(|w| w.pck0().set_bit());
+            let a = pa.absr.read().bits();
+            pa.absr.write_with_zero(|w| w.bits(a & !PA21_BIT | BOOT_ABSR21.load(Relaxed)));
+        }
+    });
+}
+
+/// T2c's window: arm, poll the status for `win_done`, then the frozen
+/// counts.
+fn t2c_window(r: &mut Res, dwt: bool) -> Result<(), u8> {
+    clear()?;
+    rd(t::A_ARM_W)?;
+    let c0 = now(dwt);
+    let lim = t::T2C_TIMEOUT_MS * (bootcore::part::MCK_HZ / 1000);
+    loop {
+        let st = rd(t::A_STATUS)?;
+        r.t2c_st = st;
+        if st & t::ST_WIN_DONE != 0 {
+            r.t2c_done = true;
+            r.t2c_cyc = now(dwt).wrapping_sub(c0);
+            break;
+        }
+        if now(dwt).wrapping_sub(c0) > lim {
+            break;
+        }
+        if !state_ok() {
+            return Err(abort());
+        }
+        cortex_m::asm::delay(cyc(200_000));
+    }
+    for ci in 0..8 {
+        r.t2c_wc[ci] = wc(ci)?;
+    }
+    r.t2c_fc = fc(dwt, t::REF_CI)?.0;
+    Ok(())
+}
+
+/// T2a (with the ID only), T2b, T2c (with the ID only).
+fn t2(r: &mut Res) -> Result<(), u8> {
+    let dwt = r.tb;
+    // T2a: PA21 push-pull pulses inside an armed window.
+    if r.id && TOUCH[0].load(Relaxed) & PA21_BIT != 0 {
+        clear()?;
+        rd(t::A_ARM_W)?;
+        let pa = pio(0);
+        // Latch high first (output still off: no edge), push-pull, on.
+        let on = cortex_m::interrupt::free(|_| {
+            if TRIPPED.load(Relaxed) {
+                return false;
+            }
+            unsafe {
+                pa.sodr.write_with_zero(|w| w.bits(PA21_BIT));
+                pa.mddr.write_with_zero(|w| w.bits(PA21_BIT));
+                pa.oer.write_with_zero(|w| w.bits(PA21_BIT));
+            }
+            true
+        });
+        r.t2a = on;
+        let mut n = 0;
+        while on && n < t::T2A_PULSES {
+            let sent = cortex_m::interrupt::free(|_| {
+                if TRIPPED.load(Relaxed) {
+                    return 0;
+                }
+                let k = t::T2A_CHUNK.min(t::T2A_PULSES - n);
+                for _ in 0..k {
+                    unsafe { pa.codr.write_with_zero(|w| w.bits(PA21_BIT)) };
+                    cortex_m::asm::delay(C_T2A_LOW);
+                    unsafe { pa.sodr.write_with_zero(|w| w.bits(PA21_BIT)) };
+                    cortex_m::asm::delay(C_T2A_HIGH);
+                }
+                k
+            });
+            if sent == 0 {
+                break;
+            }
+            n += sent;
+        }
+        r.t2a_n = n;
+        // Back to the open-drain idle: off (high by the pull-up), latch 0,
+        // open drain.
+        unsafe {
+            pa.odr.write_with_zero(|w| w.bits(PA21_BIT));
+            pa.codr.write_with_zero(|w| w.bits(PA21_BIT));
+            pa.mder.write_with_zero(|w| w.bits(PA21_BIT));
+        }
+        if !state_ok() {
+            return Err(abort());
+        }
+        r.t2a_fc = fc(dwt, t::REF_CI)?.0;
+        r.t2a_wc = wc(t::REF_CI)?;
+        r.t2a_st = rd(t::A_STATUS)?;
+    }
+
+    // T2b: free-running counts over T2B_GAP_MS (PA21 idle).
+    clear()?;
+    for rep in 0..t::T2B_REPS {
+        let mut a = [(0u32, 0u32); 8];
+        for (ci, v) in a.iter_mut().enumerate() {
+            *v = fc(dwt, ci)?;
+        }
+        wait_ms(dwt, t::T2B_GAP_MS)?;
+        for ci in 0..8 {
+            let (b, cb) = fc(dwt, ci)?;
+            r.t2b_d[rep][ci] = b.wrapping_sub(a[ci].0);
+            r.t2b_cyc[rep][ci] = cb.wrapping_sub(a[ci].1);
+        }
+        r.t2b_n = rep as u8 + 1;
+    }
+
+    // T2c: one full window on PCK0.
+    if r.id {
+        if pck0_on() {
+            r.t2c = true;
+            let res = t2c_window(r, dwt);
+            pck0_off();
+            res?;
+        } else {
+            pck0_off();
+        }
+    }
+    if !state_ok() {
+        return Err(abort());
+    }
+    Ok(())
 }
 
 /// `PF s11 t0`, `t1`, `tests` (after nCONFIG low).
@@ -362,6 +657,46 @@ pub fn log_results() {
             t::TEST_LINES[i].pin,
             &r.t1_d[i][..],
             &r.t1_b[i][..]
+        );
+    }
+    if r.t2a {
+        info!(
+            "PF s11 t2a n={=u32} fc={=u32} wc={=u32} st=0x{=u16:04x} want_fc={=u32} want_wc={=u32}",
+            r.t2a_n,
+            r.t2a_fc,
+            r.t2a_wc,
+            r.t2a_st,
+            t::T2A_PULSES,
+            t::T2A_PULSES - t::T2A_WC_LAG
+        );
+    }
+    for rep in 0..r.t2b_n as usize {
+        let mut hz = [0u32; 8];
+        for ci in 0..8 {
+            hz[ci] = t::hz(r.t2b_d[rep][ci], r.t2b_cyc[rep][ci], bootcore::part::MCK_HZ);
+        }
+        info!(
+            "PF s11 t2b r={=u8} d={=[?]} cyc={=[?]} hz={=[?]}",
+            rep as u8,
+            &r.t2b_d[rep][..],
+            &r.t2b_cyc[rep][..],
+            &hz[..]
+        );
+    }
+    if r.t2c {
+        let mut hz = [0u32; 8];
+        for ci in 0..8 {
+            hz[ci] = t::win_hz(r.t2c_wc[ci]);
+        }
+        info!(
+            "PF s11 t2c done={=bool} wc={=[?]} hz={=[?]} cyc={=u32} ref_hz={=u32} st=0x{=u16:04x} fc={=u32}",
+            r.t2c_done,
+            &r.t2c_wc[..],
+            &hz[..],
+            r.t2c_cyc,
+            t::hz(1 << t::WIN_LOG2, r.t2c_cyc, bootcore::part::MCK_HZ),
+            r.t2c_st,
+            r.t2c_fc
         );
     }
     info!(

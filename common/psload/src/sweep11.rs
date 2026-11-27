@@ -343,6 +343,73 @@ pub fn bus_raw_expect(n: usize) -> impl Iterator<Item = (u8, bool)> {
     })
 }
 
+// ---- clock counters (T2) ------------------------------------------------------------
+
+/// The 8 dedicated clock balls, clk index 0..7 (mk_scan.CLOCKS).
+pub const CLOCKS: [&str; 8] = ["H1", "H2", "J1", "J2", "H15", "H16", "J15", "J16"];
+/// H16 (v5.5 CLK_48_MHz, MCU PA21 / PCK0): the window and G1 reference.
+pub const REF_CI: usize = 5;
+/// J2: v5.5 CLK_11_2896_MHz (from the Dreamcast).
+pub const J2_CI: usize = 3;
+pub const PA21_PIN: u8 = pin(A, 21);
+const _: () = assert!(TEST_LINES[5].pin == PA21_PIN && TEST_LINES[5].raw == 80);
+/// Free-running edge count of clock `ci` (32 bit): low / high half.
+pub const fn fc_addr(ci: usize, hi: bool) -> u8 {
+    0xC0 | (ci as u8) << 1 | hi as u8
+}
+/// Windowed edge count of clock `ci` (24 bit): bits 15..0 / bits 23..16.
+pub const fn wc_addr(ci: usize, hi: bool) -> u8 {
+    0xD0 | (ci as u8) << 1 | hi as u8
+}
+/// Status word bits.
+pub const ST_CLR: u16 = 1 << 0;
+pub const ST_ARM_W: u16 = 1 << 1;
+pub const ST_ARM_G: u16 = 1 << 2;
+pub const ST_WIN_RUN: u16 = 1 << 3;
+pub const ST_WIN_DONE: u16 = 1 << 4;
+pub const ST_G_EN: u16 = 1 << 5;
+pub const ST_TAG: u16 = 0xF000;
+pub const ST_TAG_VAL: u16 = 0x5000;
+pub const fn st_cap_n(st: u16) -> u8 {
+    (st >> 8 & 15) as u8
+}
+
+/// T2a: PA21 pulses (push-pull, only with the ID read as modelled) after a
+/// clear and the window arm. H16's free-running count must be exactly
+/// this; its windowed count this minus the arm synchroniser and window
+/// start ([`T2A_WC_LAG`] edges: 2 to sync the arm, 1 to start the window, 2
+/// to sync the window into H16's own counter).
+pub const T2A_PULSES: u32 = 4096;
+pub const T2A_WC_LAG: u32 = 5;
+pub const T2A_LOW_NS: u32 = 1_000;
+pub const T2A_HIGH_NS: u32 = 1_000;
+/// Pulses per interrupt-masked chunk.
+pub const T2A_CHUNK: u32 = 64;
+/// T2b: free-running counts of all 8 clocks, [`T2B_REPS`] times, each over
+/// [`T2B_GAP_MS`] timed by the DWT cycle counter (PA21 idle: H16 reads 0).
+pub const T2B_REPS: usize = 3;
+pub const T2B_GAP_MS: u32 = 100;
+/// T2c: PCK0 (MCK / 2 = 48 MHz) on PA21, one full window (2^22 H16
+/// cycles, 87.4 ms); then the frozen windowed counts: Hz = wc x
+/// [`PCK0_HZ`] / 2^22. H16's own windowed count is exactly 2^22.
+pub const PCK0_HZ: u32 = 48_000_000;
+pub const T2C_TIMEOUT_MS: u32 = 500;
+/// The J2 clock and the tolerances psmodel uses.
+pub const J2_HZ: u32 = 11_289_600;
+
+/// Hz from a count over `cyc` core cycles at `mck_hz` (0 if no time).
+pub const fn hz(count: u32, cyc: u32, mck_hz: u32) -> u32 {
+    if cyc == 0 {
+        0
+    } else {
+        (count as u64 * mck_hz as u64 / cyc as u64) as u32
+    }
+}
+/// Hz from a windowed count (window = 2^[`WIN_LOG2`] cycles of [`PCK0_HZ`]).
+pub const fn win_hz(wc: u32) -> u32 {
+    ((wc as u64 * PCK0_HZ as u64) >> WIN_LOG2) as u32
+}
+
 // ---- bus timing (firmware) -----------------------------------------------------------
 
 /// Address lines set (released or low) to NCS3 low; NCS3 low to NRD low;
@@ -380,7 +447,7 @@ pub const AB_BOOT: u8 = 5;
 /// CONF_DONE to nCONFIG low, the firmware's SysTick cap for this run.
 pub const HOLD_HARD_MS: u32 = 8_000;
 /// The tests' own time, generously (budget).
-pub const TESTS_MS: u64 = 1_000;
+pub const TESTS_MS: u64 = 1_500;
 
 /// The scan core's load and the tests.
 pub const BUDGET_FULL_MS: u64 = (SCAN.len as u64 * 8 + s8::FULL_PAD_CAP as u64 + EXTRA_CLOCKS as u64) * s8::BUDGET_NS_PER_BIT
