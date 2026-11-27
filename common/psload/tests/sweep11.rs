@@ -119,3 +119,21 @@ fn the_clock_counters() {
     assert_eq!(hz(5, 0, 96_000_000), 0);
     assert_eq!(st_cap_n(0x5A3F), 10);
 }
+
+#[test]
+fn the_g1_tables() {
+    assert_eq!(NDC, 33);
+    assert_eq!(DC[22], ("WRn", 126));
+    assert_eq!(DC[19], ("CSn0", 135));
+    for &j in DC_OUT_ONLY.iter() {
+        assert!(["INTRQ", "DMARQ", "IORDY", "SCK", "SDAT", "LRCK", "EMPH"].contains(&DC[j].0));
+    }
+    // Packing: counter 2n low byte, 2n+1 high byte of 0xA0 + n; 32 in 0xB0.
+    let mut w = [0u16; NTOG_WORDS];
+    w[0] = 0x0201;
+    w[12] = 0x1A19;
+    w[16] = 0x0021;
+    assert_eq!((tog_of(&w, 0), tog_of(&w, 1), tog_of(&w, 24), tog_of(&w, 25), tog_of(&w, 32)), (1, 2, 0x19, 0x1A, 0x21));
+    assert_eq!((tog_addr(0), tog_addr(15), tog_addr(16)), (0xA0, 0xAF, 0xB0));
+    assert!(TESTS_MS < HOLD_HARD_MS as u64 / 2 * 2);
+}

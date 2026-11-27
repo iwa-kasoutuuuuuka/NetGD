@@ -46,6 +46,7 @@ const C_T1_LOW: u32 = cyc(t::T1_LOW_NS);
 const C_T1_REL: u32 = cyc(t::T1_REL_NS);
 const C_T2A_LOW: u32 = cyc(t::T2A_LOW_NS);
 const C_T2A_HIGH: u32 = cyc(t::T2A_HIGH_NS);
+const C_T3_OFF: u32 = cyc(t::T3_OFF_NS);
 const PA21_BIT: u32 = 1 << (t::PA21_PIN % 32);
 const _: () = assert!(t::PA21_PIN / 32 == 0);
 const _: () = assert!(bootcore::part::MCK_HZ / 2 == t::PCK0_HZ, "PCK0 = MCK / 2 must be the core's 48 MHz");
@@ -270,6 +271,18 @@ struct Res {
     t2c_cyc: u32,
     t2c_st: u16,
     t2c_fc: u32,
+    /// T3: ran (PCK0 on), the status after the off read, oticks, wcnt,
+    /// seen0 / seen1, toggle counters, captures, raw words at the end.
+    t3: bool,
+    t3_st: u16,
+    t3_ot: u32,
+    t3_wcnt: u16,
+    t3_s0: [u16; t::NRAW],
+    t3_s1: [u16; t::NRAW],
+    t3_tog: [u16; t::NTOG_WORDS],
+    t3_cap: [u16; t::NCAP_WORDS],
+    t3_raw: [u16; t::NRAW],
+    t3_cyc: u32,
     us: u32,
 }
 static mut RES: Res = Res {
@@ -299,6 +312,16 @@ static mut RES: Res = Res {
     t2c_cyc: 0,
     t2c_st: 0,
     t2c_fc: 0,
+    t3: false,
+    t3_st: 0,
+    t3_ot: 0,
+    t3_wcnt: 0,
+    t3_s0: [0; t::NRAW],
+    t3_s1: [0; t::NRAW],
+    t3_tog: [0; t::NTOG_WORDS],
+    t3_cap: [0; t::NCAP_WORDS],
+    t3_raw: [0; t::NRAW],
+    t3_cyc: 0,
     us: 0,
 };
 
@@ -387,7 +410,55 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
         return ab;
     }
     r.done |= 4;
+
+    // T3: G1 observation (PCK0 on H16), with the ID only.
+    if r.id {
+        if pck0_on() {
+            r.t3 = true;
+            let res = t3(r);
+            pck0_off();
+            if let Err(ab) = res {
+                return ab;
+            }
+            r.done |= 8;
+        } else {
+            pck0_off();
+        }
+    }
     t::AB_NONE
+}
+
+/// T3: clear, G1 on, [`t::T3_OBS_MS`], G1 off, then every observation word.
+fn t3(r: &mut Res) -> Result<(), u8> {
+    let dwt = r.tb;
+    clear()?;
+    rd(t::A_ARM_G)?;
+    let c0 = now(dwt);
+    wait_ms(dwt, t::T3_OBS_MS)?;
+    rd(t::A_OFF_G)?;
+    r.t3_cyc = now(dwt).wrapping_sub(c0);
+    cortex_m::asm::delay(C_T3_OFF);
+    r.t3_st = rd(t::A_STATUS)?;
+    let lo = rd(t::A_OT_LO)?;
+    let hi = rd(t::A_OT_HI)?;
+    r.t3_ot = (hi as u32) << 16 | lo as u32;
+    r.t3_wcnt = rd(t::A_WCNT)?;
+    for n in 0..t::NRAW {
+        r.t3_s0[n] = rd(t::A_SEEN0 + n as u8)?;
+        r.t3_s1[n] = rd(t::A_SEEN1 + n as u8)?;
+    }
+    for n in 0..t::NTOG_WORDS {
+        r.t3_tog[n] = rd(t::tog_addr(n))?;
+    }
+    for n in 0..t::NCAP_WORDS {
+        r.t3_cap[n] = rd(t::A_CAP + n as u8)?;
+    }
+    let mut unst = 0u8;
+    r.t3_raw = read_raw(&mut unst).ok_or(t::AB_TRIP)?;
+    if !state_ok() {
+        return Err(abort());
+    }
+    Ok(())
 }
 
 /// The core cycle clock of the tests: DWT CYCCNT if it counts, else the
@@ -699,6 +770,61 @@ pub fn log_results() {
             r.t2c_fc
         );
     }
+    if r.t3 {
+        let mut tog = [0u8; t::NDC];
+        for (j, v) in tog.iter_mut().enumerate() {
+            *v = t::tog_of(&r.t3_tog, j);
+        }
+        info!(
+            "PF s11 t3 st=0x{=u16:04x} ot={=u32} cyc={=u32} wcnt={=u16} tog={=[u8]}",
+            r.t3_st,
+            r.t3_ot,
+            r.t3_cyc,
+            r.t3_wcnt,
+            &tog[..]
+        );
+        info!("PF s11 t3 s0={=[?]} s1={=[?]}", &r.t3_s0[..], &r.t3_s1[..]);
+        info!("PF s11 t3 cap={=[?]} raw={=[?]}", &r.t3_cap[..], &r.t3_raw[..]);
+    }
+    // The summary: which tests ran, and the firmware's own quick checks
+    // (psmodel --sweep 11 is the judge).
+    let mut t1_match = 0u8;
+    for i in 0..r.t1_n as usize {
+        let mut bits = [0u16; t::NRAW];
+        for n in 0..t::NRAW {
+            bits[n] = r.t1_d[i][n] & !r.t1_b[i][n];
+        }
+        let want = t::TEST_LINES[i].raw;
+        let ok = (0..t::NRAW).all(|n| {
+            let w = if want != t::NO_RAW && want as usize / 16 == n { 1u16 << (want % 16) } else { 0 };
+            bits[n] == w
+        });
+        t1_match += ok as u8;
+    }
+    let j2 = if r.t2b_n > 0 {
+        t::hz(r.t2b_d[0][t::J2_CI], r.t2b_cyc[0][t::J2_CI], bootcore::part::MCK_HZ)
+    } else {
+        0
+    };
+    let mut quiet_bad = 0u8;
+    if r.t3 {
+        for &j in t::DC_OUT_ONLY.iter() {
+            quiet_bad += (t::tog_of(&r.t3_tog, j) != 0) as u8;
+        }
+    }
+    info!(
+        "PF s11 sum ab={=u8} done={=u8} id={=bool} t0bad={=u8} t1match={=u8}/{=u8} t2a_fc={=u32} j2_hz={=u32} t3_ot={=u32} quiet_bad={=u8}",
+        r.ab,
+        r.done,
+        r.id,
+        nbad,
+        t1_match,
+        r.t1_n,
+        r.t2a_fc,
+        j2,
+        r.t3_ot,
+        quiet_bad
+    );
     info!(
         "PF s11 tests ab={=u8} done={=u8} id={=bool} tb={=bool} us={=u32} restored={=bool}",
         r.ab,

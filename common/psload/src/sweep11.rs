@@ -410,6 +410,73 @@ pub const fn win_hz(wc: u32) -> u32 {
     ((wc as u64 * PCK0_HZ as u64) >> WIN_LOG2) as u32
 }
 
+// ---- G1 observation (T3) ------------------------------------------------------------
+
+/// The 33 DC_* balls in G1 index order (mk_scan.DC_ORDER): name, raw index.
+#[rustfmt::skip]
+pub const DC: [(&str, u8); 33] = [
+    ("DATA0", 110), ("DATA1", 107), ("DATA2", 100), ("DATA3", 102), ("DATA4", 85), ("DATA5", 98),
+    ("DATA6", 83), ("DATA7", 93), ("DATA8", 97), ("DATA9", 84), ("DATA10", 99), ("DATA11", 91),
+    ("DATA12", 106), ("DATA13", 101), ("DATA14", 109), ("DATA15", 111),
+    ("ADDR0", 134), ("ADDR1", 137), ("ADDR2", 140), ("CSn0", 135), ("CSn1", 141),
+    ("RDn", 117), ("WRn", 126), ("DMACKn", 120), ("RSTn", 92),
+    ("INTRQ", 136), ("DMARQ", 116), ("IORDY", 127),
+    ("CDCLK", 11), ("SCK", 138), ("SDAT", 139), ("LRCK", 10), ("EMPH", 125),
+];
+pub const NDC: usize = DC.len();
+/// The drive's outputs to the Dreamcast (the core drives nothing): no
+/// toggle expected while the Dreamcast idles at the BIOS menu.
+pub const DC_OUT_ONLY: [usize; 7] = [25, 26, 27, 29, 30, 31, 32];
+
+pub const A_SEEN0: u8 = 0x70;
+pub const A_SEEN1: u8 = 0x90;
+/// Toggle counters: word n at 0xA0 + n (n = 0..15), counter 2n in the low
+/// byte and 2n+1 in the high byte; counter 32 in the low byte of 0xB0.
+pub const A_TOG: u8 = 0xA0;
+pub const A_TOG_TAIL: u8 = 0xB0;
+pub const NTOG_WORDS: usize = 17;
+pub const fn tog_addr(n: usize) -> u8 {
+    if n < 16 {
+        A_TOG + n as u8
+    } else {
+        A_TOG_TAIL
+    }
+}
+/// Toggle counter `j` (DC index) from the 17 words.
+pub const fn tog_of(words: &[u16; NTOG_WORDS], j: usize) -> u8 {
+    let w = words[j / 2];
+    if j % 2 == 0 {
+        w as u8
+    } else {
+        (w >> 8) as u8
+    }
+}
+/// Captures: word k (DC_DATA) at 0xE0 + 2k, {valid, CSn1, ADDR2..0} at
+/// 0xE1 + 2k, k = 0..7.
+pub const A_CAP: u8 = 0xE0;
+pub const NCAP_WORDS: usize = 16;
+pub const A_WCNT: u8 = 0xF5;
+pub const A_OT_LO: u8 = 0xF6;
+pub const A_OT_HI: u8 = 0xF7;
+/// G1 observation time (H16 = PCK0, 48 MHz): oticks = this x 48,000.
+pub const T3_OBS_MS: u32 = 3_000;
+/// After the off read, before the reads (g_en drops 2 H16 cycles later).
+pub const T3_OFF_NS: u32 = 10_000;
+
+const _: () = {
+    let mut j = 0;
+    while j < NDC {
+        assert!((DC[j].1 as usize) < NRAW_BITS);
+        let mut k = j + 1;
+        while k < NDC {
+            assert!(DC[j].1 != DC[k].1);
+            k += 1;
+        }
+        j += 1;
+    }
+    assert!(model(A_SEEN0).is_none() && model(A_SEEN1 + 8).is_none() && model(A_TOG_TAIL).is_none());
+};
+
 // ---- bus timing (firmware) -----------------------------------------------------------
 
 /// Address lines set (released or low) to NCS3 low; NCS3 low to NRD low;
@@ -447,7 +514,7 @@ pub const AB_BOOT: u8 = 5;
 /// CONF_DONE to nCONFIG low, the firmware's SysTick cap for this run.
 pub const HOLD_HARD_MS: u32 = 8_000;
 /// The tests' own time, generously (budget).
-pub const TESTS_MS: u64 = 1_500;
+pub const TESTS_MS: u64 = 1_500 + T3_OBS_MS as u64;
 
 /// The scan core's load and the tests.
 pub const BUDGET_FULL_MS: u64 = (SCAN.len as u64 * 8 + s8::FULL_PAD_CAP as u64 + EXTRA_CLOCKS as u64) * s8::BUDGET_NS_PER_BIT
