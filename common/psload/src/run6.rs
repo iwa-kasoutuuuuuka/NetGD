@@ -549,3 +549,31 @@ pub const DK_PRE_UNST: u16 = 0x20;
 /// After the passes: wait this long for the core's 0x50 (a core reset
 /// during the passes restarts its 175 ms counter).
 pub const DREADY_WAIT_MS: u32 = 1_000;
+
+// ---- E-pre: its writes and the evidence words (ps-run6) -------------------------------------------
+
+/// Every core write E-pre makes (slot, value), in order: the slot-4 test,
+/// the IRQn test on slot 0, SECNR, ERROR. All go through
+/// [`ACC_CWR_EPRE`] (host test: each passes `access_ok` and
+/// `write_value_ok`).
+pub const EPRE_WRITES: [(u8, u16); NWT + 4] = {
+    let mut w = [(0u8, 0u16); NWT + 4];
+    let mut k = 0;
+    while k < NWT {
+        w[k] = (SL_CMD, WTEST[k]);
+        k += 1;
+    }
+    w[NWT] = (SL_HW, IRQ_TEST_ON);
+    w[NWT + 1] = (SL_HW, IRQ_TEST_OFF);
+    w[NWT + 2] = (SL_SECNR, SECNR_WORD);
+    w[NWT + 3] = (SL_ERROR, 0);
+    w
+};
+/// Host Data-register reads since the last command.
+pub const SL_HOSTDATA: u8 = 25;
+/// The evidence (`PF r6 ev w= / e=`): the free counter (slot 14) before,
+/// slot 0 (bit 4 IN_RESET = the host's reset / SRST), slots 24 / 25 / 26
+/// (host Status|AltStatus reads, Data reads, Device Control byte|writes),
+/// the free counter after.
+pub const EV_SLOTS: [u8; 4] = [SL_HW, SL_HOSTRD, SL_HOSTDATA, SL_DEVCTL];
+pub const EV_W: usize = EV_SLOTS.len() + 2;

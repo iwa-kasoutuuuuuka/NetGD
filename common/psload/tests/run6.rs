@@ -224,3 +224,19 @@ fn run6d_tables() {
     }
     assert!(!access_ok(MODE_CORE, ACC_CWR, SL_ERROR, STAGE));
 }
+
+#[test]
+fn every_epre_write_passes_the_guard() {
+    for &(a, v) in EPRE_WRITES.iter() {
+        assert!(access_ok(MODE_CORE, ACC_CWR_EPRE, a, STAGE), "slot {a}");
+        assert!(write_value_ok(a, v, STAGE), "slot {a} {v:#06x}");
+        // Never in wrapper mode.
+        assert!(!access_ok(MODE_WRAP, ACC_CWR_EPRE, a, STAGE));
+    }
+    assert_eq!(EPRE_WRITES[NWT + 3], (SL_ERROR, 0));
+    for &a in EV_SLOTS.iter() {
+        assert!(access_ok(MODE_CORE, ACC_CRD, a, STAGE));
+    }
+    assert!(access_ok(MODE_CORE, ACC_CRD, SL_FREE, STAGE));
+    assert_eq!(EV_W, 6);
+}

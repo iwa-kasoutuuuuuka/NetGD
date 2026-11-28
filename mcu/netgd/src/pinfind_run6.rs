@@ -570,14 +570,14 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         return fail(t::AB_CORE);
     }
 
-    // The write path: slot 4, every word read back.
+    ev::ready(r, t_rel)?; // the core's post-reset BSY over first; then the write path: slot 4, every word read back
     for (k, &v) in t::WTEST.iter().enumerate() {
-        cwr(r, t::SL_CMD, v, true)?;
+        let fr0 = crd(t::SL_FREE)?; cwr(r, t::SL_CMD, v, true)?;
         let b = crd(t::SL_CMD)?;
         r.ep.wt[k] = b;
         r.ep.nwt = k as u8 + 1;
         if b != v {
-            return fail(t::AB_WTEST);
+            ev::mismatch(fr0)?; return fail(t::AB_WTEST);
         }
     }
     r.ep.hw_wt = crd(t::SL_HW)?;
@@ -588,7 +588,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     // MCU_IRQn follows COMMAND_PEND (plain form; the host sees nothing).
     let irq0 = s11::irq_high();
     r.ep.irq = [irq0 as u16, 0xFFFF, 0xFFFF];
-    cwr(r, t::SL_HW, t::IRQ_TEST_ON, false)?;
+    cwr(r, t::SL_HW, t::IRQ_TEST_ON, true)?;
     for us in 0..=t::IRQ_WAIT_US {
         if !s11::irq_high() {
             r.ep.irq[1] = us as u16;
@@ -596,7 +596,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         }
         cortex_m::asm::delay(C_US);
     }
-    cwr(r, t::SL_HW, t::IRQ_TEST_OFF, false)?;
+    cwr(r, t::SL_HW, t::IRQ_TEST_OFF, true)?;
     for us in 0..=t::IRQ_WAIT_US {
         if s11::irq_high() {
             r.ep.irq[2] = us as u16;
@@ -610,9 +610,9 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     }
 
     // SECNR (NO DISC) and ERROR 0.
-    cwr(r, t::SL_SECNR, t::SECNR_WORD, false)?;
+    cwr(r, t::SL_SECNR, t::SECNR_WORD, true)?;
     r.ep.secnr = crd(t::SL_SECNR)?;
-    cwr(r, t::SL_ERROR, 0, false)?;
+    cwr(r, t::SL_ERROR, 0, true)?; // ACC_CWR_EPRE: slot 3 is no E0a write (ACC_CWR stopped here with ab 54)
     r.ep.err = crd(t::SL_ERROR)?;
     if r.ep.secnr != t::SECNR_WORD || r.ep.err != 0 {
         return fail(t::AB_WTEST);
@@ -635,7 +635,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     while ms(r).wrapping_sub(t_c0) < t::ALT_WIN_MS {
         wait(r, t::WATCH_MS)?;
     }
-    r.ep.c[1] = crd(t::SL_HOSTRD)?;
+    r.ep.c[1] = crd(t::SL_HOSTRD)?; ev::end()?;
     r.ep.ctr[7] = crd(t::DEV1)?;
     if r.ep.ctr[7] & t::HW_CMD_PEND != 0 {
         return fail(t::AB_DEV1);
@@ -1001,7 +1001,7 @@ pub fn log_results() {
             e.err,
             &e.ctr[..]
         );
-        info!("PF r6 wt w={=[?]}", &e.wt[..e.nwt as usize]);
+        info!("PF r6 wt w={=[?]}", &e.wt[..e.nwt as usize]); #[cfg(not(feature = "ps-run6d"))] ev::log();
         gap();
     }
     for k in 0..r.nref as usize {
@@ -1303,5 +1303,85 @@ mod diag {
             &d.ctr[..]
         );
         gap();
+    }
+}
+
+// ---- E-pre: the ready wait and the evidence (ps-run6; ps-run6d never runs `epre`) ------------------
+
+/// Before the slot-4 test the core's post-reset BSY must be over (0x50
+/// within `READY_WAIT_MS` of its reset release; run6e0's one mismatch came
+/// while it was still 0x80). The evidence read on a write-test mismatch
+/// (`w`) and at the end of E-pre (`e`): `t::EV_W` words (free counter
+/// before, slot 0, slots 24 / 25 / 26, free counter after). `PF r6 ev`.
+mod ev {
+    use super::*;
+
+    struct Ev {
+        rdy0_ms: u32,
+        s1: u16,
+        /// Bit 0 `w` read, bit 1 `e` read.
+        st: u8,
+        w: [u16; t::EV_W],
+        e: [u16; t::EV_W],
+    }
+    static mut EV: Ev = Ev { rdy0_ms: 0, s1: 0, st: 0, w: [0; t::EV_W], e: [0; t::EV_W] };
+    fn get() -> &'static mut Ev {
+        unsafe { &mut *core::ptr::addr_of_mut!(EV) }
+    }
+
+    pub(super) fn ready(r: &Res, t_rel: u32) -> Result<(), u8> {
+        let v = get();
+        loop {
+            let s1 = crd(t::SL_STATUS)?;
+            let el = ms(r).wrapping_sub(t_rel);
+            v.s1 = s1;
+            v.rdy0_ms = el;
+            if s1 == t::ST_CORE_READY {
+                return Ok(());
+            }
+            if el > t::READY_WAIT_MS {
+                return fail(t::AB_CORE);
+            }
+            wait(r, 1)?;
+        }
+    }
+
+    /// Slot 0, 24, 25, 26, then the free counter again (core mode).
+    fn evidence(fr0: u16) -> Result<[u16; t::EV_W], u8> {
+        let mut w = [0u16; t::EV_W];
+        w[0] = fr0;
+        for (k, &a) in t::EV_SLOTS.iter().enumerate() {
+            w[1 + k] = crd(a)?;
+        }
+        w[t::EV_W - 1] = crd(t::SL_FREE)?;
+        Ok(w)
+    }
+
+    pub(super) fn mismatch(fr0: u16) -> Result<(), u8> {
+        let v = get();
+        v.w = evidence(fr0)?;
+        v.st |= 1;
+        Ok(())
+    }
+
+    pub(super) fn end() -> Result<(), u8> {
+        let fr0 = crd(t::SL_FREE)?;
+        let v = get();
+        v.e = evidence(fr0)?;
+        v.st |= 2;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "ps-run6d"))]
+    pub(super) fn log() {
+        let v = get();
+        info!(
+            "PF r6 ev rdy0_ms={=u32} s1=0x{=u16:04x} st={=u8} w={=[?]} e={=[?]}",
+            v.rdy0_ms,
+            v.s1,
+            v.st,
+            &v.w[..],
+            &v.e[..]
+        );
     }
 }
