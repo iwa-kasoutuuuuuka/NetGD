@@ -158,3 +158,103 @@ fn walk0_write_blocks_the_multi_low_steps() {
     assert_eq!(ALT_SLACK, 1);
     assert!(STEPS[..8].iter().all(|p| lows(p) == 1) && STEPS[8..].iter().all(|p| lows(p) >= 6));
 }
+
+/// g1gate.v's staging registers and the ARM's copy into the active words
+/// (0x09, 0x0A, 0x0B, 0x1B, 0x1C), command for command (`cmd_fire` casez).
+#[derive(Default, Clone, Copy)]
+struct Gate {
+    mode: u16,
+    sel: u16,
+    rest: u16,
+    long: u16,
+    w: u16,
+    n: u16,
+    pat: u16,
+    msk: u16,
+    act: (u16, u16),
+}
+
+impl Gate {
+    fn new() -> Self {
+        Gate { sel: 31, ..Default::default() }
+    }
+    fn cmd(&mut self, a: u8) {
+        let v = (a & 15) as u16;
+        match a {
+            0x40..=0x4F => self.pat = self.pat & 0xF0 | v,
+            0x50..=0x5F => self.pat = self.pat & 0x0F | v << 4,
+            0x60..=0x6F => self.msk = self.msk & 0xF0 | v,
+            0x70..=0x7F => self.msk = self.msk & 0x0F | v << 4,
+            0x80..=0x9F => self.sel = (a & 31) as u16,
+            0xA0..=0xA3 => self.mode = (a & 3) as u16,
+            0xA4..=0xA7 => self.w = (a & 3) as u16,
+            0xA8 | 0xA9 => self.rest = (a & 1) as u16,
+            0xAA | 0xAB => self.long = (a & 1) as u16,
+            0xC0..=0xFF => self.n = (a & 63) as u16,
+            0xB0 => {
+                // e_arm: a_* <= s_*; 0x1B = {a_msk, a_mode, a_w, 2'b0, a_rest, 0}; 0x1C = {a_sel, 5'b0, a_n}
+                self.act = (self.msk << 8 | self.mode << 6 | self.w << 4 | self.rest << 1, self.sel << 11 | self.n);
+            }
+            _ => {}
+        }
+    }
+    fn stage(&self) -> u16 {
+        self.long << 12 | self.rest << 11 | self.w << 9 | self.mode << 7 | self.sel
+    }
+    fn patmsk(&self) -> u16 {
+        self.msk << 8 | self.pat
+    }
+}
+
+fn pat_cmds(p: &Pat) -> [u8; 10] {
+    // pinfind_run5.rs `pstep`, in its order
+    [
+        c_ball(PAT_SEL), c_mode(MODE_PAT), c_w(PAT_W), c_rest(PAT_REST), c_exp(true),
+        c_n(p.n), c_pat_lo(p.pat), c_pat_hi(p.pat >> 4), c_msk_lo(p.mask), c_msk_hi(p.mask >> 4),
+    ]
+}
+
+#[test]
+fn staging_and_active_words_through_the_whole_sequence() {
+    // Run C 2026-11-28: walk0 DATA0 passed, then its restore stopped with
+    // ab 18 because 0x1B read 0x0180 (the walk0 mask 0x01 still staged).
+    let mut g = Gate::new();
+    for p in STEPS[..1].iter() {
+        for a in pat_cmds(p) {
+            g.cmd(a);
+        }
+        g.cmd(C_ARM);
+        assert_eq!(g.act, pat_act(p));
+    }
+    let old: Vec<u8> = restore_cmds(0)[..6].to_vec();
+    let mut g_old = g;
+    for &a in old.iter() {
+        g_old.cmd(a);
+    }
+    g_old.cmd(C_ARM);
+    assert_eq!(g_old.act.0, 0x0180, "the bug as seen on hardware");
+    assert_ne!(g_old.act.0, restore_words(0).2);
+
+    // Every step followed by every restore it can need, then the next step.
+    let mut g = Gate::new();
+    for p in STEPS.iter() {
+        for a in pat_cmds(p) {
+            assert!(cmd_allowed5(a));
+            g.cmd(a);
+        }
+        let (s9, sa) = pat_stage(p);
+        assert_eq!((g.stage(), g.patmsk(), g.n), (s9, sa, p.n as u16));
+        g.cmd(C_ARM);
+        assert_eq!(g.act, pat_act(p));
+        for &d in RESTORE_ORDER.iter() {
+            for a in restore_cmds(d) {
+                assert!(cmd_allowed5(a));
+                g.cmd(a);
+            }
+            let (s9, msk, a0, a1) = restore_words(d);
+            assert_eq!((g.stage(), g.patmsk() >> 8), (s9, msk), "DATA{d} staging");
+            g.cmd(C_ARM);
+            assert_eq!(g.act, (a0, a1), "DATA{d} active words after {:?}", p);
+        }
+    }
+}

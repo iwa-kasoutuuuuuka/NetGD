@@ -261,6 +261,42 @@ const _: () = {
 };
 /// g1gate's refusal "level mismatch".
 pub const REF_LEVEL: u8 = 5;
+/// Staging mask[15:8] / pattern[7:0] (0x0A).
+pub const W_PATMSK: u8 = 0x0A;
+
+/// The commands of one restore of DATA `d`: Run B's restore staging (ball,
+/// mode 2, W 0.25 us, rest flag inverted, short expiry, N 1) plus mask = 0.
+/// g1gate copies the staged mask into the active word 0x1B at every ARM,
+/// whatever the mode; a mode-3 step leaves its mask staged, so without the
+/// mask commands the restore's 0x1B reads `mask << 8 | ...` (Run C
+/// 2026-11-28: 0x0180 after walk0 DATA0, expected 0x0080, ab 18). Mode 2
+/// ignores the mask (it drives the one staged ball), so it is cleared only
+/// to make the active words exact.
+pub const fn restore_cmds(d: u8) -> [u8; 8] {
+    let e = restore_of(data_entry(d));
+    let (m, w, n) = step_of(&e, STEP_RESTORE);
+    [c_ball(e.b), c_mode(m), c_w(w), c_rest(e.rest), c_exp(false), c_n(n), c_msk_lo(0), c_msk_hi(0)]
+}
+/// What a restore of DATA `d` must read back: staging 0x09, the staged mask
+/// (0x0A bits 15..8), and the active words 0x1B / 0x1C after the ARM.
+pub const fn restore_words(d: u8) -> (u16, u16, u16, u16) {
+    let e = restore_of(data_entry(d));
+    let (m, w, n) = step_of(&e, STEP_RESTORE);
+    let (a0, a1) = act_words(e.b, m, w, e.rest, n);
+    (stage_word(e.b, m, w, e.rest, false), 0, a0, a1)
+}
+const _: () = {
+    let mut d = 0;
+    while d < 16 {
+        let c = restore_cmds(d);
+        let mut k = 0;
+        while k < 8 {
+            assert!(cmd_allowed5(c[k]));
+            k += 1;
+        }
+        d += 1;
+    }
+};
 
 // ---- the BIOS reaction and the D7 decision ----------------------------------------------------------
 

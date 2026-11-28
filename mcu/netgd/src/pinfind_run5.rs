@@ -501,12 +501,16 @@ const AB_SOFT: u8 = 0xFE;
 /// the short expiry (2.6 poll periods).
 fn rstep(dwt: bool, d: u8, out: &mut [u16; NRL]) -> Result<(), u8> {
     let e = t::restore_of(t::data_entry(d));
-    let (mode, w, n) = t::step_of(&e, t::STEP_RESTORE);
+    let n = t::step_of(&e, t::STEP_RESTORE).2;
     *out = [e.b as u16, 0, 0, 0, 0, 0];
-    for a in [t::c_ball(e.b), t::c_mode(mode), t::c_w(w), t::c_rest(e.rest), t::c_exp(false), t::c_n(n)] {
+    // Every staging register the active words show, the mask included: a
+    // mode-3 step leaves its mask staged and the ARM copies it into 0x1B
+    // (Run C 2026-11-28, ab 18 at the first restore).
+    for a in t::restore_cmds(d) {
         cmd(a)?;
     }
-    if rdw(t::W_STAGE)? != t::stage_word(e.b, mode, w, e.rest, false) || rdw(t::W_SEQ)? & 0x3F != n as u16 {
+    let (s9, msk, a0, a1) = t::restore_words(d);
+    if rdw(t::W_STAGE)? != s9 || rdw(t::W_PATMSK)? >> 8 != msk || rdw(t::W_SEQ)? & 0x3F != n as u16 {
         return fail(t::AB_STAGE);
     }
     if t::ball_level(rdw(t::W_LV0)?, rdw(t::W_LV1)?, e.b) != e.rest {
@@ -535,7 +539,6 @@ fn rstep(dwt: bool, d: u8, out: &mut [u16; NRL]) -> Result<(), u8> {
         return fail(t::AB_REFUSED);
     }
     if st_arm & t::ST_ARMED != 0 {
-        let (a0, a1) = t::act_words(e.b, mode, w, e.rest, n);
         if rdw(t::W_ACT0)? != a0 || rdw(t::W_ACT1)? != a1 {
             return stop(t::AB_STAGE);
         }
@@ -596,7 +599,7 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
         cmd(a)?;
     }
     let (s9, sa) = t::pat_stage(p);
-    if rdw(t::W_STAGE)? != s9 || rdw(0x0A)? != sa || rdw(t::W_SEQ)? & 0x3F != p.n as u16 {
+    if rdw(t::W_STAGE)? != s9 || rdw(t::W_PATMSK)? != sa || rdw(t::W_SEQ)? & 0x3F != p.n as u16 {
         return fail(t::AB_STAGE);
     }
     if rdw(t::W_LV0)? != 0xFFFF {
