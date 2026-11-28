@@ -295,3 +295,25 @@ fn run6b2_long_write_timing() {
     // The STATUS retry without INTRQ keeps the number.
     assert_eq!(status_word(ST_CHECK, false, 0x8300), check_word(0x8300) & !0x0100);
 }
+
+#[test]
+fn e1_tables_and_guard() {
+    assert_eq!(SENSE_NODISC, [0xF0, 0, 0x02, 0, 0, 0, 0, 0, 0x3A, 0]);
+    assert_eq!(sense_word(&SENSE_NODISC, 10, 0), 0x00F0);
+    assert_eq!(sense_word(&SENSE_NODISC, 10, 1), 0x0002);
+    assert_eq!(sense_word(&SENSE_NODISC, 10, 4), 0x003A);
+    assert_eq!(sense_word(&SENSE_NODISC, 9, 4), 0x003A);
+    assert_eq!(sense_word(&SENSE_NODISC, 3, 1), 0x0002);
+    for (a, v) in [(SL_FIFO, 0x00F0), (SL_SECNR, 0x0A07), (SL_LBAH, 0x0000), (SL_IRR, IRR_DATA_IN),
+                   (SL_STATUS, status_word(ST_DATA_IN, true, 0x8200)), (SL_ERROR, 0), (SL_INTRQ, 0)] {
+        assert!(access_ok_e1(MODE_CORE, ACC_CWR, a) && write_value_ok(a, v, STAGE_C), "slot {a}");
+        assert!(!access_ok_e1(MODE_WRAP, ACC_CWR, a));
+    }
+    // Slot 7 and 9 are not E0b writes.
+    assert!(!access_ok(MODE_CORE, ACC_CWR, SL_LBAH, STAGE_B) && !access_ok(MODE_CORE, ACC_CWR, SL_FIFO, STAGE_B));
+    for &c in GRP_CMDS_C.iter() {
+        assert!(access_ok_e1(MODE_WRAP, ACC_CMD, c));
+    }
+    assert!(access_ok_e1(MODE_CORE, ACC_CRD, SL_RLVL) && access_ok_e1(MODE_CORE, ACC_CRD, SL_HOSTRD_PREV));
+    assert_eq!(AB_E1, 57);
+}

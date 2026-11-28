@@ -142,7 +142,7 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
                 Some(t::BSTOP_MAX)
             } else if cmd0 != t::PACKET as u16 {
                 Some(t::BSTOP_NONPKT)
-            } else if !t::pkt_no_data(op) {
+            } else if !t::pkt_no_data(op) && !e1_serves(op) {
                 Some(t::BSTOP_DATA)
             } else {
                 None
@@ -151,7 +151,7 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
                 get().stop = st;
                 break;
             }
-            answer(r, k)?;
+            serve(r, k, op)?;
         }
         let now = ms(r);
         if t::refresh_due(now, r.t_ref) {
@@ -375,5 +375,284 @@ pub(super) fn log() {
         b.t_last,
         t::NPKT_B as u8
     );
-    gap();
+    gap(); #[cfg(feature = "ps-run6c")] e1_log();
+}
+
+// ---- E1 (ps-run6c): REQUEST SENSE served by PIO data-in --------------------------------------------
+//
+// E0b's loop and answers unchanged; a REQUEST SENSE (0x13) packet is served
+// as `ide.rs` `send_data_in` + `complete(0, STATUS_IDLE)` do, with the
+// reply of `req_error_reply` (NOT READY / MEDIUM NOT PRESENT,
+// `psload::run6::SENSE_NODISC`), cut to the CDB's allocation length
+// (byte 4): the numbered ack first (as `answer`), the read FIFO empty, the
+// words pushed (slot 9) and counted (slot 10), the byte count (slots 6 / 7,
+// SECNR and LBA_LOW_PREV written back as read), IRR 0x02, ERROR 0, STATUS
+// 0x58 | INTRQ | number, INTRQ down within 20 ms, the FIFO drained within
+// `E1_DRAIN_MS` (ab 57), IRR 0x03, STATUS 0x50 | INTRQ | number, INTRQ
+// down within 20 ms. A newer command or a reset on the way ends the
+// exchange (the next pass takes it). Every write read back and retried
+// once (`PF r6b pkt rt=`), NBS high (s11). `PF r6c sns`.
+
+#[cfg(not(feature = "ps-run6c"))]
+#[inline(always)]
+fn e1_serves(_op: u8) -> bool {
+    false
+}
+#[cfg(not(feature = "ps-run6c"))]
+#[inline(always)]
+fn serve(r: &mut Res, k: usize, _op: u8) -> Result<(), u8> {
+    answer(r, k)
+}
+
+#[cfg(feature = "ps-run6c")]
+fn e1_serves(op: u8) -> bool {
+    op == t::REQ_SENSE_OP
+}
+#[cfg(feature = "ps-run6c")]
+fn serve(r: &mut Res, k: usize, op: u8) -> Result<(), u8> {
+    if op == t::REQ_SENSE_OP {
+        sense(r, k)
+    } else {
+        answer(r, k)
+    }
+}
+
+/// One REQUEST SENSE exchange: `st` bits 1 acked, 2 staged, 4 data-in
+/// STATUS taken, 8 its INTRQ down, 16 drained, 32 completion taken, 64 its
+/// INTRQ down, 128 a newer command / reset ended it.
+#[cfg(feature = "ps-run6c")]
+#[derive(Clone, Copy)]
+struct Sns {
+    k: u8,
+    n: u8,
+    st: u8,
+    rt: u8,
+    /// Read FIFO level before the pushes, after, at the end of the drain.
+    lv: [u16; 3],
+    irq: [u16; 2],
+    drain_us: u32,
+    /// Host Data reads (slot 25) after the drain; slot 27 (the previous
+    /// command's Status | AltStatus reads) at the end.
+    rds: u16,
+    prev: u16,
+    s1: [u16; 2],
+}
+#[cfg(feature = "ps-run6c")]
+const SNS0: Sns = Sns { k: 0, n: 0, st: 0, rt: 0, lv: [0; 3], irq: [0; 2], drain_us: 0, rds: 0, prev: 0, s1: [0; 2] };
+#[cfg(feature = "ps-run6c")]
+static mut SN: (u8, [Sns; t::NPKT_B]) = (0, [SNS0; t::NPKT_B]);
+#[cfg(feature = "ps-run6c")]
+fn sn() -> &'static mut (u8, [Sns; t::NPKT_B]) {
+    unsafe { &mut *core::ptr::addr_of_mut!(SN) }
+}
+
+#[cfg(feature = "ps-run6c")]
+fn us_since(r: &Res, c0: u32) -> u32 {
+    s11::now(r.tb).wrapping_sub(c0) / (MCK_MS / 1000).max(1)
+}
+
+/// A core write read back (`mask`) and written once more if it differs.
+#[cfg(feature = "ps-run6c")]
+fn wr_rb(r: &mut Res, a: u8, v: u16, mask: u16, bit: u8, rt: &mut u8) -> Result<(), u8> {
+    cwr(r, a, v, false)?;
+    if crd(a)? & mask != v & mask {
+        *rt |= bit;
+        cwr(r, a, v, false)?;
+    }
+    Ok(())
+}
+
+/// INTRQ (slot 13) down within 20 ms of `c0`, else R14 first, slot 13 = 0,
+/// ab 49. The time in us.
+#[cfg(feature = "ps-run6c")]
+fn irq_wait(r: &mut Res, c0: u32) -> Result<u16, u8> {
+    loop {
+        let i = crd(t::SL_INTRQ)? & 1;
+        let us = us_since(r, c0);
+        if i == 0 {
+            return Ok(us.min(0xFFFE) as u16);
+        }
+        if us > t::INTRQ_MAX_MS * 1_000 {
+            s11::master_release();
+            let _ = cwr(r, t::SL_INTRQ, 0, false);
+            return fail(t::AB_INTRQ_LONG);
+        }
+        check()?;
+    }
+}
+
+/// STATUS `stv` | INTRQ | the number of `tok`, with `answer`'s read-back
+/// rules (a retry carries INTRQ only if it has not risen and the host has
+/// not read Status since `st0`; a STATUS without bit 8 gets slot 13 = 1
+/// under the same rule). (slot 1 after, a newer command came).
+#[cfg(feature = "ps-run6c")]
+fn post(r: &mut Res, tok: u16, stv: u8, st0: u16, rt: &mut u8) -> Result<(u16, bool), u8> {
+    let seq = t::cmd_seq(tok);
+    get().nstat = get().nstat.saturating_add(1);
+    cwr(r, t::SL_STATUS, t::status_word(stv, true, tok), false)?;
+    let mut s1 = crd(t::SL_STATUS)?;
+    let mut i0 = crd(t::SL_INTRQ)? & 1;
+    if t::cmd_seq(crd(t::SL_HW)?) != seq {
+        return Ok((s1, true));
+    }
+    if s1 & 0xFF != stv as u16 {
+        let raised = i0 != 0 || crd(t::SL_HOSTRD)? & 0xFF != st0;
+        if raised {
+            *rt |= t::BRT_ST_NOIRQ;
+        } else {
+            *rt |= t::BRT_ST;
+            get().nstat = get().nstat.saturating_add(1);
+        }
+        cwr(r, t::SL_STATUS, t::status_word(stv, !raised, tok), false)?;
+        s1 = crd(t::SL_STATUS)?;
+        i0 = crd(t::SL_INTRQ)? & 1;
+    }
+    if s1 & 0xFF == stv as u16 && i0 == 0 && crd(t::SL_HOSTRD)? & 0xFF == st0 {
+        *rt |= t::BRT_IRQ;
+        get().nstat = get().nstat.saturating_add(1);
+        cwr(r, t::SL_INTRQ, 1, false)?;
+    }
+    Ok((s1, false))
+}
+
+#[cfg(feature = "ps-run6c")]
+fn sense(r: &mut Res, k: usize) -> Result<(), u8> {
+    let mut q = SNS0;
+    let mut rt = 0u8;
+    q.k = k as u8;
+    let res = sense_steps(r, k, &mut q, &mut rt);
+    q.rt = rt;
+    get().p[k].rt = rt;
+    let s = sn();
+    if (s.0 as usize) < t::NPKT_B {
+        s.1[s.0 as usize] = q;
+        s.0 += 1;
+    }
+    res
+}
+
+#[cfg(feature = "ps-run6c")]
+fn sense_steps(r: &mut Res, k: usize, q: &mut Sns, rt: &mut u8) -> Result<(), u8> {
+    let (tok, alloc) = {
+        let p = &get().p[k];
+        (p.tok, p.pk[2] & 0xFF)
+    };
+    let seq = t::cmd_seq(tok);
+    let n = (alloc as usize).min(t::SENSE_LEN);
+    let nw = (n + 1) / 2;
+    q.n = n as u8;
+    // The numbered ack first (as `answer`).
+    cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+    let mut hw = crd(t::SL_HW)?;
+    if t::cmd_seq(hw) == seq && hw & t::HW_CMD_PEND != 0 {
+        *rt |= t::BRT_ACK;
+        cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+        hw = crd(t::SL_HW)?;
+    }
+    {
+        let b = get();
+        b.p[k].hwa = hw;
+        if t::cmd_seq(hw) != seq {
+            b.p[k].ans = t::ANS_DROPPED;
+            q.st |= 128;
+            b.ndrop = b.ndrop.saturating_add(1);
+            return Ok(());
+        }
+        b.p[k].ans = t::ANS_DATA;
+    }
+    q.st |= 1;
+    // Stage the reply, then the byte count, IRR, ERROR.
+    q.lv[0] = crd(t::SL_RLVL)?;
+    if q.lv[0] != 0 {
+        return fail(t::AB_E1);
+    }
+    for i in 0..nw {
+        cwr(r, t::SL_FIFO, t::sense_word(&t::SENSE_NODISC, n, i), false)?;
+    }
+    q.lv[1] = crd(t::SL_RLVL)?;
+    if q.lv[1] as usize != nw {
+        return fail(t::AB_E1);
+    }
+    q.st |= 2;
+    let s6 = crd(t::SL_SECNR)?;
+    wr_rb(r, t::SL_SECNR, (s6 & 0x00FF) | (n as u16) << 8, 0xFFFF, t::BRT_BC, rt)?;
+    let s7 = crd(t::SL_LBAH)?;
+    wr_rb(r, t::SL_LBAH, s7 & 0xFF00, 0xFFFF, t::BRT_BC, rt)?;
+    wr_rb(r, t::SL_IRR, t::IRR_DATA_IN, 0x00FF, t::BRT_IRR, rt)?;
+    wr_rb(r, t::SL_ERROR, 0, 0x00FF, t::BRT_ERR, rt)?;
+    // DRQ with INTRQ; the host reads Status, then the data.
+    let st0 = crd(t::SL_HOSTRD)? & 0xFF;
+    let c0 = s11::now(r.tb);
+    let (s1, newer) = post(r, tok, t::ST_DATA_IN, st0, rt)?;
+    q.s1[0] = s1;
+    if newer {
+        q.st |= 128;
+        get().p[k].ans = t::ANS_DROPPED;
+        return Ok(());
+    }
+    q.st |= 4;
+    q.irq[0] = irq_wait(r, c0)?;
+    q.st |= 8;
+    let c1 = s11::now(r.tb);
+    loop {
+        let lv = crd(t::SL_RLVL)?;
+        q.lv[2] = lv;
+        if lv == 0 {
+            break;
+        }
+        let hw = crd(t::SL_HW)?;
+        if t::cmd_seq(hw) != seq || hw & t::HW_RESET_SEEN != 0 {
+            q.st |= 128;
+            get().p[k].ans = t::ANS_DROPPED;
+            return Ok(());
+        }
+        if us_since(r, c1) > t::E1_DRAIN_MS * 1_000 {
+            return fail(t::AB_E1);
+        }
+        check()?;
+    }
+    q.drain_us = us_since(r, c1);
+    q.rds = crd(t::SL_HOSTDATA)?;
+    q.st |= 16;
+    // The status phase: IRR 0x03, STATUS 0x50 with INTRQ.
+    wr_rb(r, t::SL_IRR, t::IRR_CHECK, 0x00FF, t::BRT_IRR, rt)?;
+    let st0 = crd(t::SL_HOSTRD)? & 0xFF;
+    let c2 = s11::now(r.tb);
+    let (s1, newer) = post(r, tok, t::ST_ATA_IDLE, st0, rt)?;
+    q.s1[1] = s1;
+    if newer {
+        q.st |= 128;
+        get().p[k].ans = t::ANS_DROPPED;
+        return Ok(());
+    }
+    q.st |= 32;
+    q.irq[1] = irq_wait(r, c2)?;
+    q.st |= 64;
+    let c24 = crd(t::SL_HOSTRD)?;
+    q.prev = crd(t::SL_HOSTRD_PREV)?;
+    let p = &mut get().p[k];
+    p.s1a = s1;
+    p.c24 = c24;
+    Ok(())
+}
+
+#[cfg(feature = "ps-run6c")]
+fn e1_log() {
+    let s = sn();
+    for j in 0..s.0 as usize {
+        let q = &s.1[j];
+        info!(
+            "PF r6c sns k={=u8} n={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} lv={=[?]} irq={=[?]} drain_us={=u32} rds={=u16} prev=0x{=u16:04x} s1={=[?]}",
+            q.k,
+            q.n,
+            q.st,
+            q.rt,
+            &q.lv[..],
+            &q.irq[..],
+            q.drain_us,
+            q.rds,
+            q.prev,
+            &q.s1[..]
+        );
+    }
 }

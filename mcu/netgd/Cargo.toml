@@ -286,6 +286,14 @@ ps-run6d = ["ps-run6"]
 # command is recorded and ends E0b. Never with ps-run6d.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6b
 ps-run6b = ["ps-run6"]
+# Run E stage E1 (pinfind_run6b.rs, its ps-run6c part): E0b plus group 5
+# (DATA[15:8]); REQUEST SENSE (0x13) served by PIO data-in through the
+# core (read FIFO slot 9, byte count slots 6 / 7, IRR 0x02, STATUS 0x58 |
+# INTRQ, drain, IRR 0x03, STATUS 0x50 | INTRQ) with NOT READY / MEDIUM NOT
+# PRESENT; TEST UNIT READY still CHECK; any other data-phase packet ends
+# it. DMARQ never.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6c
+ps-run6c = ["ps-run6b"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

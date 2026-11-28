@@ -680,3 +680,64 @@ const _: () = assert!(WR_SETTLE2_US == 100 && NWE2_US == 10);
 /// E0b: the STATUS retry without INTRQ (bit 8 already raised, or the host
 /// already read Status): `PF r6b pkt rt=` bit.
 pub const BRT_ST_NOIRQ: u8 = 32;
+
+// ---- E1 (ps-run6c): REQUEST SENSE served by PIO data-in -------------------------------------------
+
+/// The stage of a `ps-run6c` build.
+pub const STAGE_C: u8 = E1;
+/// A refresh of E1: groups 4 (DATA[7:0]), 1 (INTRQ), 5 (DATA[15:8]).
+pub const GRP_CMDS_C: [u8; 3] = [c_grp_on(GRP_DATA_LO), c_grp_on(GRP_INTRQ), c_grp_on(GRP_DATA_HI)];
+const _: () = {
+    assert!(GRP_CMDS_C[2] == 0xBD && cmd_allowed6(0xBD, STAGE_C) && !cmd_allowed6(0xBD, STAGE_B));
+    assert!(grp_want(STAGE_C) == (1 << 4 | 1 << 1 | 1 << 5));
+};
+/// The read FIFO level (the data the MCU staged for the host).
+pub const SL_RLVL: u8 = 10;
+/// Slot 24 as it stood at the last Command write (the previous command's
+/// host Status | AltStatus reads).
+pub const SL_HOSTRD_PREV: u8 = 27;
+/// The access guard of E1: [`access_ok`] for stage E1, plus the byte count
+/// high byte (slot 7, LBA_HIGH; its high byte LBA_LOW_PREV written back as
+/// read) on a core write.
+pub const fn access_ok_e1(mode: u8, acc: u8, a: u8) -> bool {
+    access_ok(mode, acc, a, STAGE_C) || (mode == MODE_CORE && acc == ACC_CWR && a == SL_LBAH)
+}
+/// GD-ROM REQ_ERROR / REQUEST SENSE (0x13) reply, as `discimg::atapi::
+/// req_error_reply` (stock GDEMU 6.0): 0xF0, 0, the sense key, five 0,
+/// ASC, ASCQ. E1 answers NOT READY / MEDIUM NOT PRESENT (2 / 0x3A / 0).
+pub const REQ_SENSE_OP: u8 = 0x13;
+pub const ASC_NO_MEDIUM: u8 = 0x3A;
+pub const SENSE_LEN: usize = 10;
+pub const fn sense_reply(key: u8, asc: u8, ascq: u8) -> [u8; SENSE_LEN] {
+    let mut r = [0u8; SENSE_LEN];
+    r[0] = 0xF0;
+    r[2] = key & 0x0F;
+    r[8] = asc;
+    r[9] = ascq;
+    r
+}
+pub const SENSE_NODISC: [u8; SENSE_LEN] = sense_reply(SENSE_NOT_READY, ASC_NO_MEDIUM, 0);
+/// The data word `i` of `n` bytes (low byte first, an odd tail padded 0).
+pub const fn sense_word(d: &[u8; SENSE_LEN], n: usize, i: usize) -> u16 {
+    let lo = if 2 * i < n { d[2 * i] as u16 } else { 0 };
+    let hi = if 2 * i + 1 < n { d[2 * i + 1] as u16 } else { 0 };
+    lo | hi << 8
+}
+/// The data phase: IRR I/O = 1, C/D = 0; STATUS DRDY | DSC | DRQ with
+/// INTRQ; the completion IRR 0x03, STATUS DRDY | DSC with INTRQ
+/// (`ide.rs` `send_data_in`, `complete(0, STATUS_IDLE)`).
+pub const IRR_DATA_IN: u16 = 0x02;
+pub const ST_DATA_IN: u8 = ATA_DRDY | ATA_DSC | ATA_DRQ;
+pub const ST_ATA_IDLE: u8 = ATA_DRDY | ATA_DSC;
+const _: () = assert!(ST_DATA_IN == 0x58 && ST_ATA_IDLE == 0x50);
+/// The host must drain the staged words within this (the main firmware
+/// waits 10 s; Holly's BIOS read the CDB within microseconds).
+pub const E1_DRAIN_MS: u32 = 100;
+const _: () = assert!(2 * INTRQ_MAX_MS + E1_DRAIN_MS + REFRESH_MS < REFRESH_MAX_MS);
+/// E1: the staging (read FIFO not empty before, or not the words pushed
+/// after), or the host did not drain it within [`E1_DRAIN_MS`].
+pub const AB_E1: u8 = 57;
+/// An E1 packet record answered with data (`PF r6b pkt ans=`).
+pub const ANS_DATA: u8 = 3;
+/// E1: the byte count (slots 6 / 7) retried (`PF r6b pkt rt=` bit).
+pub const BRT_BC: u8 = 64;

@@ -333,7 +333,7 @@ fn check() -> Result<(), u8> {
 
 /// Every access: allowed for the mode held, else R14 released and ab 54.
 fn guard(acc: u8, a: u8) -> Result<(), u8> {
-    if t::access_ok(MODE.load(Relaxed), acc, a, STG) {
+    if access_ok6(MODE.load(Relaxed), acc, a) {
         Ok(())
     } else {
         fail(t::AB_GUARD)
@@ -1496,12 +1496,16 @@ fn cfree() -> Result<u16, u8> {
 
 #[cfg(not(feature = "ps-run6b"))]
 const STG: u8 = t::STAGE;
-#[cfg(feature = "ps-run6b")]
+#[cfg(all(feature = "ps-run6b", not(feature = "ps-run6c")))]
 const STG: u8 = t::STAGE_B;
+#[cfg(feature = "ps-run6c")]
+const STG: u8 = t::STAGE_C;
 #[cfg(not(feature = "ps-run6b"))]
 const GRP_CMDS6: [u8; 1] = t::GRP_CMDS;
-#[cfg(feature = "ps-run6b")]
+#[cfg(all(feature = "ps-run6b", not(feature = "ps-run6c")))]
 const GRP_CMDS6: [u8; 2] = t::GRP_CMDS_B;
+#[cfg(feature = "ps-run6c")]
+const GRP_CMDS6: [u8; 3] = t::GRP_CMDS_C;
 /// The INTRQ rises (0x17) a refresh tolerates: none in E0a; in E0b one
 /// per STATUS write with INTRQ made.
 #[cfg(not(feature = "ps-run6b"))]
@@ -1531,4 +1535,17 @@ fn intrq_pad_high(_lv1: u16) -> bool {
 #[inline(always)]
 fn intrq_pad_high(lv1: u16) -> bool {
     lv1 & 1 != 0
+}
+
+/// The access guard of this build's stage (E1 adds slot 7, the byte count
+/// high byte: `psload::run6::access_ok_e1`).
+#[cfg(not(feature = "ps-run6c"))]
+#[inline(always)]
+fn access_ok6(mode: u8, acc: u8, a: u8) -> bool {
+    t::access_ok(mode, acc, a, STG)
+}
+#[cfg(feature = "ps-run6c")]
+#[inline(always)]
+fn access_ok6(mode: u8, acc: u8, a: u8) -> bool {
+    t::access_ok_e1(mode, acc, a)
 }
