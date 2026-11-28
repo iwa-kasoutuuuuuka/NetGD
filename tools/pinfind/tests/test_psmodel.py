@@ -1815,7 +1815,7 @@ class Run4(unittest.TestCase):
 
 
 def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=None, drop=(), tests=None,
-           d7_over=None, fin=None, snap_over=None, rk_over=None):
+           d7_over=None, fin=None, snap_over=None, rk_over=None, fr_over=None):
     """A synthetic Run-C log. react(i) -> (rdo, wr) added in step i's passive
     window (default none); stop=(i, ab): the run stops in step i (no
     restore / passive snapshots); st_over(i, st) / lv_over(i, lv0) change
@@ -1883,7 +1883,8 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
         reacts[i] = re_
         L.append(f"[INFO ] PF r5 s i={i} kind={p['kind']} j={p['j']} mask=0x{p['mask']:02x} pat=0x{p['pat']:02x} "
                  f"ab={ab} st=[{j(st)}] s=[{j(sum(sn, []))}] rn=0x{rn:04x} rk=0x{rk_over(i, rn) if rk_over else rn:04x} rc={rc} "
-                 f"rl=[0, 0, 0, 0, 0, 0] re={'true' if re_ else 'false'}")
+                 f"rl=[0, 0, 0, 0, 0, 0] re={'true' if re_ else 'false'} "
+                 f"fr=0x{0xFF00 if psmodel.lows_r5(p) >= 2 and not (fr_over and fr_over(i)) else 0:04x}")
         if ab:
             stopped = i
             break
@@ -1998,7 +1999,7 @@ class Run5(unittest.TestCase):
     def test_pattern_and_window_failures(self):
         rc, out = self.run_r5(log_r5(stop=(4, 29), lv_over=lambda i, lv: lv | 0x10 if i == 4 else lv))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 4 walk0 DATA4 (bus reads 0xef (BSY|DRDY|DF|DRQ|CORR|IDX|ERR), 1 low): DATA held", out)
+        self.assertIn("FAIL step 4 walk0 DATA4 (bus reads 0xef (BSY|DRDY|DF|DRQ|CORR|IDX|ERR), 1 low): DATA[7:0] held", out)
         rc, out = self.run_r5(log_r5(stop=(12, 27), st_over=lambda i, st: st[:5] + [st[2] + 3] if i == 12 else st))
         self.assertEqual(rc, 1)
         self.assertIn("ab=27 (AltStatus reads != windows", out)
@@ -2080,6 +2081,29 @@ class Run5(unittest.TestCase):
         self.assertIn("WARN step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): the run ended after a BIOS reaction: "
                       "ab=16", out)
         self.assertNotIn("RUN STOPPED", out)
+
+    def test_upper_byte_drift(self):
+        # Second Run C run: bsy (7 low) left DATA = 0xCC80; now judged on
+        # DATA[7:0] only, DATA8 9 12 13 restored like any low ball.
+        rk = lambda i, rn: rn | 0x3300 if i == 9 else rn  # noqa: E731
+        text = log_r5(lv_over=lambda i, lv: 0xCC80 if i == 9 else lv, rk_over=rk)
+        lines = [ln.replace("rn=0x007f", "rn=0x337f") if "PF r5 s i=9 " in ln else ln for ln in text.splitlines()]
+        rc, out = self.run_r5("\n".join(lines))
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertIn("PASS step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[7:0] held the pattern", out)
+        self.assertIn("INFO step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[15:8] (not driven) drifted: 0xcc: DATA8 "
+                      "DATA9 DATA12 DATA13 low; restored", out)
+        self.assertIn("PASS step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA8..15 driven to 1 before the step: fr=0xff00", out)
+        # The same in a 1-low walk0 step is a stop (bridge?).
+        rc, out = self.run_r5(log_r5(stop=(2, 34), lv_over=lambda i, lv: 0xFEFB if i == 2 else lv))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL step 2 walk0 DATA2 (bus reads 0xfb (BSY|DRDY|DF|DSC|DRQ|IDX|ERR), 1 low): DATA[15:8] "
+                      "unchanged in a 1-low step (no bridge): DATA[15:8]=0xfe: DATA8 low", out)
+        self.assertIn("ab=34 (DATA[15:8] changed in a 1-low walk0 step", out)
+        # A missing refresh fails.
+        rc, out = self.run_r5(log_r5(fr_over=lambda i: i == 12))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL step 12 walk1 DATA2 (bus reads 0x04 (CORR), 7 low): DATA8..15 driven to 1", out)
 
     def test_missing_lines(self):
         for drop, want in ((("r5 cfg",), "FAIL r5 cfg"), (("r5 d7",), "FAIL D7 decision: no r5 d7 line"),

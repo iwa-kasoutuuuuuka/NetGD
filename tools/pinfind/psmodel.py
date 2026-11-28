@@ -3714,7 +3714,8 @@ AB_R5 = dict(AB_R4)
 AB_R5.update({27: "AltStatus reads != windows (merged windows / poll changed)", 28: "step too slow (STOP sent)",
               29: "DATA did not hold the pattern", 30: "DATA not back at 1 after the restores",
               31: "INTRQ rose (never driven)", 32: "no AltStatus read for a restore (the BIOS left its poll)",
-              33: "a walk0 step saw a Dreamcast write: ball not proven, no multi-low step"})
+              33: "a walk0 step saw a Dreamcast write: ball not proven, no multi-low step",
+              34: "DATA[15:8] changed in a 1-low walk0 step (possible bridge)"})
 NST_R5, NSN_R5 = 6, 4
 # ATA status bits (what the BIOS reads in AltStatus).
 ATA_BITS = ["ERR", "IDX", "CORR", "DRQ", "DSC", "DF", "DRDY", "BSY"]
@@ -3776,8 +3777,10 @@ def judge5_r5(st, p, lv0, wrote):
         return j
     if alt_d < pulses or alt_d > pulses + ALT_SLACK_R5:
         return 27
-    if not wrote and lv0 != pat_lv0_r5(p):
+    if not wrote and lv0 & 0xFF != pat_lv0_r5(p) & 0xFF:
         return 29
+    if not wrote and p["kind"] == 0 and lv0 >> 8 != 0xFF:
+        return 34
     return 0
 
 
@@ -3803,7 +3806,7 @@ SR5 = {
     "cfg": r5re("cfg", f"nsteps={_N}", f"run_ms={_N}", f"max_lows={_N}", f"slack={_N}", f"ready_ix={_N}",
                 f"bsy_ix={_N}", f"hyp={_N}"),
     "s": r5re("s", f"i={_N}", f"kind={_N}", f"j={_N}", f"mask={_X}", f"pat={_X}", f"ab={_N}", f"st={_L}",
-              f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}"),
+              f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}", r"?(?:fr=0x([0-9a-fA-F]+))?"),
     "d7": r5re("d7", f"code={_N}", f"j={_N}", f"r0={_X}", f"rb={_B}", f"r1={_X}", f"ready={_B}", f"st_clr={_X}"),
     "cap": r5re("cap", f"a={_L}", f"b={_L}"),
     "tests": r5re("tests", f"ab={_N}", f"done={_N}", f"nstep={_N}", f"stop={_N}", f"d7={_N}", f"ready={_B}",
@@ -3831,7 +3834,8 @@ def parse_log_r5(text):
                     raise ValueError(f"two PF r5 s lines for step {i}")
                 s["s"][i] = {"kind": int(g[1]), "j": int(g[2]), "mask": int(g[3], 16), "pat": int(g[4], 16),
                              "ab": int(g[5]), "st": ints(g[6]), "s": ints(g[7]), "rn": int(g[8], 16),
-                             "rk": int(g[9], 16), "rc": int(g[10]), "rl": ints(g[11]), "re": tf(g[12])}
+                             "rk": int(g[9], 16), "rc": int(g[10]), "rl": ints(g[11]), "re": tf(g[12]),
+                             "fr": None if g[13] is None else int(g[13], 16)}
             elif key == "d7":
                 s["d7"] = {"code": int(g[0]), "j": int(g[1]), "r0": int(g[2], 16), "rb": tf(g[3]),
                            "r1": int(g[4], 16), "ready": tf(g[5]), "st_clr": int(g[6], 16)}
@@ -3912,12 +3916,23 @@ def check_r5(attempts, tab, tab5, log):
             add(f"{tag}: engine ({p['n'] + 1} window(s))", jj == 0,
                 f"arm={st[0]:#06x} ({REF_R4.get(st[0] >> 12, '?')}) end={st[1]:#06x} windows={st[2]} follow={st[3]} "
                 f"mis={st[4]} AltStatus reads={st[5]}" + ("" if jj == 0 else f": {ab_name_r5(jj)}"))
-            add(f"{tag}: DATA held the pattern right after the step",
-                wrote or snaps[1][SN_R4["lv0"]] == pat_lv0_r5(p),
-                f"DATA={snaps[1][SN_R4['lv0']]:#06x} want {pat_lv0_r5(p):#06x}"
+            lv = snaps[1][SN_R4["lv0"]]
+            add(f"{tag}: DATA[7:0] held the pattern right after the step",
+                wrote or lv & 0xFF == pat_lv0_r5(p) & 0xFF,
+                f"DATA={lv:#06x} want {pat_lv0_r5(p) & 0xFF:#04x} in [7:0]"
                 + (" (Holly wrote: not checked)" if wrote else ""))
+            if lv >> 8 != 0xFF:
+                lowu = " ".join(f"DATA{d}" for d in range(8, 16) if not lv >> d & 1)
+                if p["kind"] == 0 and not wrote:
+                    add(f"{tag}: DATA[15:8] unchanged in a 1-low step (no bridge)", False,
+                        f"DATA[15:8]={lv >> 8:#04x}: {lowu} low")
+                else:
+                    info(f"{tag}: DATA[15:8] (not driven) drifted", f"{lv >> 8:#04x}: {lowu} low; restored")
         elif sl["ab"] == 0:
             add(f"{tag}: engine", False, f"short st / snapshots ({len(st)} / {len(snaps)})")
+        if sl.get("fr") is not None and lows_r5(p) >= 2:
+            add(f"{tag}: DATA8..15 driven to 1 before the step", sl["fr"] == 0xFF00 or sl["ab"] != 0,
+                f"fr={sl['fr']:#06x}")
         if sl["rn"]:
             order = [d for d in RESTORE_ORDER_R5 if sl["rn"] >> d & 1]
             # A ball found low can go high by itself after a Holly write (the

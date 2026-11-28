@@ -144,7 +144,7 @@ fn reaction() {
 
 #[test]
 fn budget() {
-    assert!(RUN5_MS < 10_000, "{RUN5_MS}");
+    assert!(RUN5_MS < 13_000, "{RUN5_MS}");
     assert!(RUN5_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS);
     assert_eq!(step_limit_ms(7), 2 * 11 * 17);
 }
@@ -235,9 +235,26 @@ fn staging_and_active_words_through_the_whole_sequence() {
     assert_eq!(g_old.act.0, 0x0180, "the bug as seen on hardware");
     assert_ne!(g_old.act.0, restore_words(0).2);
 
-    // Every step followed by every restore it can need, then the next step.
+    // Every step (after its upper-byte refresh) followed by every restore it
+    // can need, then the next step.
     let mut g = Gate::new();
     for p in STEPS.iter() {
+        if refresh_upper(p) {
+            for &d in UPPER.iter() {
+                for level in [true, false] {
+                    for a in anchor_cmds(d, level) {
+                        assert!(cmd_allowed5(a));
+                        g.cmd(a);
+                    }
+                    let (s9, msk, a0, a1) = anchor_words(d, level);
+                    assert_eq!((g.stage(), g.patmsk() >> 8), (s9, msk), "DATA{d} level={level}");
+                    g.cmd(C_ARM);
+                    assert_eq!(g.act, (a0, a1));
+                    assert_eq!(g.mode, if level { 1 } else { 2 });
+                    assert_eq!(g.rest, level as u16, "mode 1 drives rest = 1, mode 2 drives ~rest = 1");
+                }
+            }
+        }
         for a in pat_cmds(p) {
             assert!(cmd_allowed5(a));
             g.cmd(a);
@@ -257,4 +274,23 @@ fn staging_and_active_words_through_the_whole_sequence() {
             assert_eq!(g.act, (a0, a1), "DATA{d} active words after {:?}", p);
         }
     }
+}
+
+#[test]
+fn upper_byte_drift() {
+    // Second Run C run: bsy (0x80, 7 low) left DATA = 0xCC80.
+    let p = STEPS[BSY_IX];
+    let ok = Step { st_arm: ST_HELD | ST_ARMED, st: ST_HELD | ST_DONE, pulses: 4, follow: 4, faults: 0, mis: 0 };
+    assert_eq!(judge5(&ok, &p, 4, 0xCC80, false), AB_NONE, "the upper byte is not judged on a multi-low step");
+    assert_eq!(judge5(&ok, &p, 4, 0xCC81, false), AB_PATTERN);
+    // The same drift in a 1-low walk0 step hints at a bridge.
+    let w = STEPS[0];
+    assert_eq!(judge5(&ok, &w, 4, 0xCCFE, false), AB_BRIDGE);
+    assert_eq!(judge5(&ok, &w, 4, 0xCCFE, true), AB_NONE, "Holly wrote");
+    assert_eq!(judge5(&ok, &w, 4, 0xFFFE, false), AB_NONE);
+    // The refresh runs before exactly the multi-low steps.
+    for (i, p) in STEPS.iter().enumerate() {
+        assert_eq!(refresh_upper(p), i >= 8, "step {i}");
+    }
+    assert!(RUN5_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS);
 }

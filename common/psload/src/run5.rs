@@ -273,18 +273,78 @@ pub const W_PATMSK: u8 = 0x0A;
 /// ignores the mask (it drives the one staged ball), so it is cleared only
 /// to make the active words exact.
 pub const fn restore_cmds(d: u8) -> [u8; 8] {
-    let e = restore_of(data_entry(d));
-    let (m, w, n) = step_of(&e, STEP_RESTORE);
-    [c_ball(e.b), c_mode(m), c_w(w), c_rest(e.rest), c_exp(false), c_n(n), c_msk_lo(0), c_msk_hi(0)]
+    anchor_cmds(d, false)
 }
 /// What a restore of DATA `d` must read back: staging 0x09, the staged mask
 /// (0x0A bits 15..8), and the active words 0x1B / 0x1C after the ARM.
 pub const fn restore_words(d: u8) -> (u16, u16, u16, u16) {
-    let e = restore_of(data_entry(d));
-    let (m, w, n) = step_of(&e, STEP_RESTORE);
+    anchor_words(d, false)
+}
+
+// ---- the upper byte refresh (Run C 2026-11-28 second run) -------------------------------------
+
+/// Run C's second hardware run (`ag16k-ps-plan-run5-fw.md` 9): DATA[15:8] is
+/// never driven by the pattern steps and floats (no pull-up); it read 0xFF
+/// before the 4-window bsy step and 0xCC right after it (DATA8, 9, 12, 13
+/// below the threshold) with DATA[7:0] exactly 0x80, no write, no fault.
+/// The walk0 steps (one low each) never moved it, so no DATA[7:0] ball is
+/// bridged to it at a low impedance; seven simultaneous falling edges
+/// coupled into lines that were at an undefined, never-driven level. So:
+/// before every multi-low step, DATA8..15 are driven to a solid 1 for one
+/// AltStatus read each (Run B's level step: mode 1, rest 1, N 1), and a
+/// ball found low is restored instead (mode 2). The pattern verdict looks
+/// at DATA[7:0] only; DATA[15:8] after a multi-low step is logged and
+/// restored like any low DATA ball.
+pub const fn refresh_upper(p: &Pat) -> bool {
+    lows(p) >= 2
+}
+/// DATA balls refreshed before a multi-low step.
+pub const UPPER: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+/// One single-read drive of DATA `d` to 1: `level` = the ball is at 1 (mode
+/// 1, level-match, rest 1), else at 0 (mode 2 with the rest flag inverted:
+/// Run B's restore). W 0.25 us, short expiry, N 1, mask 0.
+pub const fn anchor_entry(d: u8, level: bool) -> Ball {
+    if level {
+        *data_entry(d)
+    } else {
+        restore_of(data_entry(d))
+    }
+}
+pub const fn anchor_step(level: bool) -> (u8, u8, u8) {
+    if level {
+        (MODE_LEVEL, W_PROBE, 0)
+    } else {
+        (MODE_OPP, W_PROBE, 0)
+    }
+}
+pub const fn anchor_cmds(d: u8, level: bool) -> [u8; 8] {
+    let e = anchor_entry(d, level);
+    let (m, w, n) = anchor_step(level);
+    [c_ball(e.b), c_mode(m), c_w(w), c_rest(e.rest), c_exp(false), c_n(n), c_msk_lo(0), c_msk_hi(0)]
+}
+pub const fn anchor_words(d: u8, level: bool) -> (u16, u16, u16, u16) {
+    let e = anchor_entry(d, level);
+    let (m, w, n) = anchor_step(level);
     let (a0, a1) = act_words(e.b, m, w, e.rest, n);
     (stage_word(e.b, m, w, e.rest, false), 0, a0, a1)
 }
+const _: () = {
+    let mut d = 0;
+    while d < 16 {
+        let (a, b) = (anchor_cmds(d, true), anchor_cmds(d, false));
+        let mut k = 0;
+        while k < 8 {
+            assert!(cmd_allowed5(a[k]) && cmd_allowed5(b[k]));
+            k += 1;
+        }
+        // the restore is still Run B's restore step
+        let (m, w, n) = step_of(&restore_of(data_entry(d)), STEP_RESTORE);
+        let (m2, w2, n2) = anchor_step(false);
+        assert!(m == m2 && w == w2 && n == n2);
+        d += 1;
+    }
+};
 const _: () = {
     let mut d = 0;
     while d < 16 {
@@ -408,8 +468,12 @@ pub const fn judge5(s: &Step, p: &Pat, alt_d: u16, lv0: u16, wrote: bool) -> u8 
     if let Some(ab) = window_verdict(alt_d, s.pulses) {
         return ab;
     }
-    if !wrote && lv0 != pat_lv0(p) {
+    if !wrote && lv0 & 0xFF != pat_lv0(p) & 0xFF {
         return AB_PATTERN;
+    }
+    // One low ball moved the never-driven upper byte: a bridge?
+    if !wrote && p.kind == K_WALK0 && lv0 >> 8 != 0xFF {
+        return AB_BRIDGE;
     }
     AB_NONE
 }
@@ -426,7 +490,10 @@ pub const READY_WATCH_MS: u32 = 500;
 /// One step: the step, up to 7 restores (one read each, up to two periods),
 /// the passive window, reads.
 pub const fn pstep_ms(p: &Pat) -> u32 {
-    (p.n as u32 + 2) * ALT_PERIOD_MS + lows(p) * 2 * ALT_PERIOD_MS + PASSIVE_MS + 15
+    // multi-low: the refresh of DATA8..15 and, if they drifted, their
+    // restores (one AltStatus read each, consecutive reads)
+    let upper = if refresh_upper(p) { 2 * UPPER.len() as u32 * ALT_PERIOD_MS } else { 0 };
+    (p.n as u32 + 2) * ALT_PERIOD_MS + lows(p) * 2 * ALT_PERIOD_MS + upper + PASSIVE_MS + 15
 }
 /// The whole run: set-up and G0, every step (ready included) and its watch.
 pub const RUN5_MS: u32 = {
@@ -463,6 +530,9 @@ pub const AB_INTRQ: u8 = 31;
 /// pattern check (29) was skipped: that ball is not proven to be its own net
 /// and the multi-low steps must not run.
 pub const AB_UNPROVEN: u8 = 33;
+/// DATA[15:8] (never driven by a pattern) changed during a 1-low walk0 step
+/// without a Dreamcast write: a possible bridge to the walked ball.
+pub const AB_BRIDGE: u8 = 34;
 /// Stop after this step? (walk0 with a write during the step.)
 pub const fn walk0_unproven(p: &Pat, wrote: bool) -> bool {
     p.kind == K_WALK0 && wrote

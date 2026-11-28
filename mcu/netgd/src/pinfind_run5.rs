@@ -60,11 +60,13 @@ struct PRec {
     /// The Dreamcast wrote during the step itself (the per-ball pattern
     /// check was skipped).
     wrote: bool,
+    /// DATA8..15 driven to 1 before the step ([`t::refresh_upper`]).
+    fr: u16,
 }
 
 impl PRec {
     const fn new() -> Self {
-        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false, wrote: false }
+        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false, wrote: false, fr: 0 }
     }
 }
 
@@ -476,7 +478,7 @@ fn restore_data(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
             }
             rec.rneed |= 1 << d;
             rec.rcnt = rec.rcnt.saturating_add(1);
-            match rstep(dwt, d, &mut rec.rlast) {
+            match anchor(dwt, d, false, &mut rec.rlast) {
                 Ok(()) => rec.rok |= 1 << d,
                 Err(AB_SOFT) => {}
                 // No AltStatus read in 43.7 ms: the BIOS left its poll
@@ -496,20 +498,46 @@ fn restore_data(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
 /// ARM, g1gate refusal 5): nothing driven, retry in the next round.
 const AB_SOFT: u8 = 0xFE;
 
-/// One restore of DATA `d`: Run B's restore (mode 2, the rest flag
-/// inverted, W 0.25 us, N 1: one AltStatus read strobe driven high), with
-/// the short expiry (2.6 poll periods).
-fn rstep(dwt: bool, d: u8, out: &mut [u16; NRL]) -> Result<(), u8> {
-    let e = t::restore_of(t::data_entry(d));
-    let n = t::step_of(&e, t::STEP_RESTORE).2;
+/// DATA8..15 to a solid 1 before a multi-low step: one AltStatus read each,
+/// the level step if the ball reads 1, the restore if it reads 0 (a ball
+/// that changes under the ARM is tried once more).
+fn refresh(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
+    for &d in t::UPPER.iter() {
+        let mut ok = false;
+        for _ in 0..2 {
+            let level = rdw(t::W_LV0)? >> d & 1 != 0;
+            match anchor(dwt, d, level, &mut rec.rlast) {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(AB_SOFT) => {}
+                Err(t::AB_EXPIRED) => return Err(t::AB_NOPOLL),
+                Err(ab) => return Err(ab),
+            }
+        }
+        if !ok {
+            return fail(t::AB_LEVEL);
+        }
+        rec.fr |= 1 << d;
+    }
+    Ok(())
+}
+
+/// One drive of DATA `d` to 1 for one AltStatus read strobe, short expiry
+/// (2.6 poll periods): `level` = the ball is at 1 (Run B's level step,
+/// mode 1), else Run B's restore (mode 2, the rest flag inverted).
+fn anchor(dwt: bool, d: u8, level: bool, out: &mut [u16; NRL]) -> Result<(), u8> {
+    let e = t::anchor_entry(d, level);
+    let n = t::anchor_step(level).2;
     *out = [e.b as u16, 0, 0, 0, 0, 0];
     // Every staging register the active words show, the mask included: a
     // mode-3 step leaves its mask staged and the ARM copies it into 0x1B
     // (Run C 2026-11-28, ab 18 at the first restore).
-    for a in t::restore_cmds(d) {
+    for a in t::anchor_cmds(d, level) {
         cmd(a)?;
     }
-    let (s9, msk, a0, a1) = t::restore_words(d);
+    let (s9, msk, a0, a1) = t::anchor_words(d, level);
     if rdw(t::W_STAGE)? != s9 || rdw(t::W_PATMSK)? >> 8 != msk || rdw(t::W_SEQ)? & 0x3F != n as u16 {
         return fail(t::AB_STAGE);
     }
@@ -583,6 +611,14 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     check()?;
     if rdw(t::W_ID)? != t::ID_WORD || rdw(t::W_VER)? != t::VERSION {
         return fail(t::AB_ID);
+    }
+    // The never-driven upper byte to a solid 1 before several balls fall
+    // together (second Run C run: it drifted to 0xCC in the bsy step).
+    if t::refresh_upper(p) {
+        if rdw(t::W_LV0)? != 0xFFFF {
+            return fail(t::AB_LEVEL);
+        }
+        refresh(dwt, rec)?;
     }
     snap(&mut rec.snap[0])?;
     rec.nsnap = 1;
@@ -765,7 +801,7 @@ pub fn log_results() {
         let p = &t::STEPS[i];
         let sn: [u16; t::NSNAP_W * NSN] = flat(&s.snap, s.nsnap as usize);
         info!(
-            "PF r5 s i={=u8} kind={=u8} j={=u8} mask=0x{=u8:02x} pat=0x{=u8:02x} ab={=u8} st={=[?]} s={=[?]} rn=0x{=u16:04x} rk=0x{=u16:04x} rc={=u8} rl={=[?]} re={=bool}",
+            "PF r5 s i={=u8} kind={=u8} j={=u8} mask=0x{=u8:02x} pat=0x{=u8:02x} ab={=u8} st={=[?]} s={=[?]} rn=0x{=u16:04x} rk=0x{=u16:04x} rc={=u8} rl={=[?]} re={=bool} fr=0x{=u16:04x}",
             i as u8,
             p.kind,
             p.j,
@@ -778,7 +814,8 @@ pub fn log_results() {
             s.rok,
             s.rcnt,
             &s.rlast[..],
-            s.react
+            s.react,
+            s.fr
         );
         gap();
     }
