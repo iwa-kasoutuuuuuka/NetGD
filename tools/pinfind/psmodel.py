@@ -3809,6 +3809,7 @@ SR5 = {
               f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}", r"?(?:fr=0x([0-9a-fA-F]+))?"),
     "d7": r5re("d7", f"code={_N}", f"j={_N}", f"r0={_X}", f"rb={_B}", f"r1={_X}", f"ready={_B}", f"st_clr={_X}"),
     "cap": r5re("cap", f"a={_L}", f"b={_L}"),
+    "end": r5re("end", f"fr={_X}", f"rn={_X}", f"rl={_L}", f"dn={_N}", f"dw={_L}"),
     "tests": r5re("tests", f"ab={_N}", f"done={_N}", f"nstep={_N}", f"stop={_N}", f"d7={_N}", f"ready={_B}",
                   f"unst={_N}", f"tb={_B}", f"us={_N}", f"restored={_B}"),
 }
@@ -3841,6 +3842,9 @@ def parse_log_r5(text):
                            "r1": int(g[4], 16), "ready": tf(g[5]), "st_clr": int(g[6], 16)}
             elif key == "cap":
                 s["cap"] = (ints(g[0]), ints(g[1]))
+            elif key == "end":
+                s["end"] = {"fr": int(g[0], 16), "rn": int(g[1], 16), "rl": ints(g[2]), "dn": int(g[3]),
+                            "dw": ints(g[4])}
             elif key == "tests":
                 s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "nstep": int(g[2]), "stop": int(g[3]),
                               "d7": int(g[4]), "ready": tf(g[5]), "unst": int(g[6]), "tb": tf(g[7]),
@@ -3880,9 +3884,14 @@ def check_r5(attempts, tab, tab5, log):
     rest0, rest1 = rest_words_r4(walk)
 
     def not_rest(sn):
+        """psload::run5::at_rest5: DATA[15:8] (they drift by themselves) not judged."""
         lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
         want = rest1 << 16 | rest0
-        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+        return [e["name"] for e in walk if not 11 <= e["b"] <= 18
+                and (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+
+    def upper_text(lv):
+        return f"{lv >> 8:#04x}: " + " ".join(f"DATA{d}" for d in range(8, 16) if not lv >> d & 1) + " low"
 
     ts = s5.get("tests") or {}
     d7 = s5.get("d7")
@@ -3939,17 +3948,25 @@ def check_r5(attempts, tab, tab5, log):
             # firmware's restore is then skipped, AB_SOFT); fine if the step
             # passed (DATA checked 0xFFFF) and the Dreamcast wrote in it.
             wr_any = len(snaps) >= 2 and snaps[-1][SN_R4["wr"]] != snaps[0][SN_R4["wr"]]
+            # DATA[15:8] drifts both ways by itself: only DATA[7:0] must be restored.
             self_high = sl["rn"] & ~sl["rk"]
             add(f"{tag}: restores (DATA driven back to 1, DATA{RESTORE_ORDER_R5[0]} first)",
-                not sl["rk"] & ~sl["rn"] and (not self_high or sl["ab"] != 0 or wr_any),
+                not sl["rk"] & ~sl["rn"] and (not self_high & 0xFF or sl["ab"] != 0 or wr_any),
                 f"needed {' '.join(f'DATA{d}' for d in order)}; restored {sl['rk']:#06x}, {sl['rc']} step(s)")
-            if self_high and sl["ab"] == 0 and wr_any:
+            if self_high and sl["ab"] == 0 and (wr_any or not self_high & 0xFF):
                 info(f"{tag}: back at 1 without a restore",
-                     " ".join(f"DATA{d}" for d in RESTORE_ORDER_R5 if self_high >> d & 1) + " (after a Holly write)")
+                     " ".join(f"DATA{d}" for d in RESTORE_ORDER_R5 if self_high >> d & 1)
+                     + (" (after a Holly write)" if wr_any else " (upper byte, drifts by itself)"))
             if sl["rk"] != sl["rn"]:
                 rl = sl["rl"]
                 info(f"{tag}: last restore", f"ball {rl[0]} arm={rl[1]:#06x} end={rl[2]:#06x} pulses={rl[3]} "
                      f"follow={rl[4]} mis={rl[5]}")
+        drift = [(k, (x[SN_R4["alt"]] - snaps[0][SN_R4["alt"]]) & 0xFFFF, x[SN_R4["lv0"]])
+                 for k, x in enumerate(snaps) if k != 1 and x[SN_R4["lv0"]] >> 8 != 0xFF]
+        if drift:
+            info(f"{tag}: DATA[15:8] drifted (not judged)", "; ".join(
+                f"snapshot {k} (+{n} AltStatus reads ~ {n * 1000 // 60} ms after the step start) {upper_text(lv)}"
+                for k, n, lv in drift))
         for k, x in enumerate(snaps):
             if k == 1 or (k >= 2 and sl["ab"]):
                 continue  # right after the step DATA holds the pattern; after a stop nothing was restored
@@ -4029,6 +4046,26 @@ def check_r5(attempts, tab, tab5, log):
                 warn(f"captured bus cycles {tagc} ({n})", "; ".join(items))
             else:
                 info(f"captured bus cycles {tagc}", "none")
+    en = s5.get("end")
+    if en is None:
+        add("end refresh + dwell", False, "no r5 end line")
+    else:
+        if not ts or ts.get("ab") == 0:
+            add("end: DATA8..15 driven back to 1", en["fr"] == 0xFF00,
+                f"fr={en['fr']:#06x}" + (f", found low: {upper_text(~en['rn'] & 0xFFFF)}" if en["rn"] else ""))
+        dw = en["dw"]
+        if len(dw) == 2 * en["dn"] and en["dn"]:
+            a0 = dw[0]
+            text = ", ".join(f"{k * 100} ms (+{(dw[2 * k] - a0) & 0xFFFF} reads) {dw[2 * k + 1]:#06x}"
+                             for k in range(en["dn"]))
+            add("end dwell: DATA[7:0] at 1 (R14 released, nothing driven)",
+                all(dw[2 * k + 1] & 0xFF == 0xFF for k in range(en["dn"])) or (ts and ts.get("ab")), text)
+            first = next((k for k in range(en["dn"]) if dw[2 * k + 1] >> 8 != 0xFF), None)
+            info("end dwell: DATA[15:8] drift with DATA[7:0] at rest",
+                 "stayed 0xff" if first is None else f"first low at {first * 100} ms: {upper_text(dw[2 * first + 1])}; "
+                 f"last {upper_text(dw[2 * en['dn'] - 1])}")
+        else:
+            add("end dwell samples", False, f"dn={en['dn']} words={len(dw)}")
     fin = log["r4"].get("fin")
     if not fin:
         add("final words", False, "no / short r4 fin line")

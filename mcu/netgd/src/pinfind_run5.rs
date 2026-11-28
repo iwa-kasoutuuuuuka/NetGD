@@ -104,6 +104,11 @@ struct Res {
     /// 0x1A and the 8 capture words: before the clear (a) and at the end (b).
     cap_a: [u16; NCAP],
     cap_b: [u16; NCAP],
+    /// The end refresh of DATA8..15 (success only) and the end dwell:
+    /// samples {AltStatus count, DATA} every [`t::DWELL_MS`].
+    endrec: PRec,
+    dwell: [[u16; 2]; t::NDWELL],
+    dwell_n: u8,
     fin: [u16; t::NFIN],
     fin_n: u8,
     us: u32,
@@ -139,6 +144,9 @@ impl Res {
             steps: [PRec::new(); t::NSTEPS],
             cap_a: [0; NCAP],
             cap_b: [0; NCAP],
+            endrec: PRec::new(),
+            dwell: [[0; 2]; t::NDWELL],
+            dwell_n: 0,
             fin: [0; t::NFIN],
             fin_n: 0,
             us: 0,
@@ -227,9 +235,12 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
     r.done |= 2;
     let out = run_c(r);
 
-    // Every exit: R14 first, then H16, then the final words (reads below
-    // 0x40 only, combinational), then `release_all` in `tests`.
+    // Every exit: R14 first, then the end dwell (reads only, nothing can
+    // drive; H16 still runs so the live levels are sampled), then H16, then
+    // the final words (reads below 0x40 only, combinational), then
+    // `release_all` in `tests`.
     s11::master_release();
+    dwell(r);
     s11::pck0_off();
     for (k, &a) in t::FIN.iter().enumerate() {
         let Some((w, _)) = read(a) else { break };
@@ -303,7 +314,7 @@ fn quiet(w: &[u16; t::NSNAP_W], mis: u16) -> Result<(), u8> {
     if w[t::SN_MIS] != mis {
         return fail(t::AB_MISMATCH);
     }
-    if !t::all_at_rest(w[t::SN_LV0], w[t::SN_LV1]) {
+    if !t::at_rest5(w[t::SN_LV0], w[t::SN_LV1]) {
         return fail(t::AB_LEVEL);
     }
     Ok(())
@@ -460,15 +471,31 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
     }
     r.stop = 0;
     caps(&mut r.cap_b)?;
+    // DATA8..15 back to 1 at the end (they drift by themselves).
+    check()?;
+    refresh(dwt, &mut r.endrec)?;
     Ok(())
+}
+
+/// The end dwell: [`t::NDWELL`] samples of {AltStatus count, DATA}, one
+/// every [`t::DWELL_MS`]. R14 is released (nothing driven); stops at a trip.
+fn dwell(r: &mut Res) {
+    for k in 0..t::NDWELL {
+        if k > 0 && s11::wait_ms(r.tb, t::DWELL_MS).is_err() {
+            return;
+        }
+        let (Ok(a), Ok(d)) = (rdw(t::W_ALT), rdw(t::W_LV0)) else { return };
+        r.dwell[k] = [a, d];
+        r.dwell_n = k as u8 + 1;
+    }
 }
 
 /// Every DATA ball left low driven back to 1: one restore step per ball
 /// (v5.5 DATA7 first), up to [`t::RESTORE_ROUNDS`] rounds (a ball whose
 /// level changed under the ARM is retried in the next round).
-fn restore_data(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
+fn restore_data(dwt: bool, rec: &mut PRec, mask: u16) -> Result<(), u8> {
     for _ in 0..t::RESTORE_ROUNDS {
-        let lv0 = rdw(t::W_LV0)?;
+        let lv0 = rdw(t::W_LV0)? | !mask;
         if lv0 == 0xFFFF {
             return Ok(());
         }
@@ -488,7 +515,8 @@ fn restore_data(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
             }
         }
     }
-    if rdw(t::W_LV0)? != 0xFFFF {
+    // DATA[15:8] drifts by itself (third Run C run): judged on DATA[7:0].
+    if rdw(t::W_LV0)? & t::LOWER != t::LOWER {
         return fail(t::AB_RESTORE);
     }
     Ok(())
@@ -506,8 +534,15 @@ fn refresh(dwt: bool, rec: &mut PRec) -> Result<(), u8> {
         let mut ok = false;
         for _ in 0..2 {
             let level = rdw(t::W_LV0)? >> d & 1 != 0;
+            if !level {
+                // found low (drifted): logged as `rn` with the restores
+                rec.rneed |= 1 << d;
+            }
             match anchor(dwt, d, level, &mut rec.rlast) {
                 Ok(()) => {
+                    if !level {
+                        rec.rok |= 1 << d;
+                    }
                     ok = true;
                     break;
                 }
@@ -614,10 +649,13 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     }
     // The never-driven upper byte to a solid 1 before several balls fall
     // together (second Run C run: it drifted to 0xCC in the bsy step).
-    if t::refresh_upper(p) {
-        if rdw(t::W_LV0)? != 0xFFFF {
-            return fail(t::AB_LEVEL);
-        }
+    // Also before a walk0 step if the upper byte is not all 1: ab 34 needs
+    // it at 1 when the step starts.
+    let lv0 = rdw(t::W_LV0)?;
+    if lv0 & t::LOWER != t::LOWER {
+        return fail(t::AB_LEVEL);
+    }
+    if t::refresh_upper(p) || lv0 != 0xFFFF {
         refresh(dwt, rec)?;
     }
     snap(&mut rec.snap[0])?;
@@ -638,7 +676,10 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     if rdw(t::W_STAGE)? != s9 || rdw(t::W_PATMSK)? != sa || rdw(t::W_SEQ)? & 0x3F != p.n as u16 {
         return fail(t::AB_STAGE);
     }
-    if rdw(t::W_LV0)? != 0xFFFF {
+    // DATA[7:0] at 1 (g1gate checks the masked ones again at the ARM); a
+    // walk0 step also needs DATA[15:8] at 1 (its bridge check).
+    let lv = rdw(t::W_LV0)?;
+    if lv & t::LOWER != t::LOWER || (p.kind == t::K_WALK0 && lv != 0xFFFF) {
         return fail(t::AB_LEVEL);
     }
     let st0 = rdw(t::W_ST)?;
@@ -707,7 +748,7 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
         return fail(j);
     }
 
-    if let Err(ab) = restore_data(dwt, rec) {
+    if let Err(ab) = restore_data(dwt, rec, if wrote { 0xFFFF } else { t::LOWER }) {
         // R14 is released; one more snapshot (reads only) shows what the
         // Dreamcast did meanwhile (e.g. it left its AltStatus poll).
         if snap(&mut rec.snap[2]).is_ok() {
@@ -735,12 +776,13 @@ fn tail(dwt: bool, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     quiet(&rec.snap[2], 0)?;
     watch(dwt, if ready { t::READY_WATCH_MS } else { t::PASSIVE_MS })?;
     // A Dreamcast write in the passive window leaves DATA at Holly's levels.
+    // DATA[15:8] alone may drift (logged in the snapshot, not judged).
     let lv0 = rdw(t::W_LV0)?;
-    if lv0 != 0xFFFF {
+    if lv0 & t::LOWER != t::LOWER {
         if rdw(t::W_WR)? == rec.snap[2][t::SN_WR] {
             return fail(t::AB_LEVEL);
         }
-        restore_data(dwt, rec)?;
+        restore_data(dwt, rec, 0xFFFF)?;
     }
     snap(&mut rec.snap[3])?;
     rec.nsnap = 4;
@@ -841,6 +883,18 @@ pub fn log_results() {
         r.st_clr2
     );
     info!("PF r5 cap a={=[?]} b={=[?]}", &r.cap_a[..], &r.cap_b[..]);
+    let mut dw = [0u16; 2 * t::NDWELL];
+    for (k, w) in r.dwell.iter().enumerate() {
+        dw[2 * k..2 * k + 2].copy_from_slice(w);
+    }
+    info!(
+        "PF r5 end fr=0x{=u16:04x} rn=0x{=u16:04x} rl={=[?]} dn={=u8} dw={=[?]}",
+        r.endrec.fr,
+        r.endrec.rneed,
+        &r.endrec.rlast[..],
+        r.dwell_n,
+        &dw[..2 * r.dwell_n as usize]
+    );
     info!("PF r4 fin n={=u8} w={=[?]}", r.fin_n, &r.fin[..r.fin_n as usize]);
     info!(
         "PF r5 tests ab={=u8} done={=u8} nstep={=u8} stop={=u8} d7={=u8} ready={=bool} unst={=u32} tb={=bool} us={=u32} restored={=bool}",

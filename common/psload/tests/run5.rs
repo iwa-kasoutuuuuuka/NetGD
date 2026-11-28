@@ -294,3 +294,15 @@ fn upper_byte_drift() {
     }
     assert!(RUN5_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS);
 }
+
+#[test]
+fn rest_check_ignores_the_upper_byte() {
+    // Third Run C run: 0xEEFF after the bsy step's passive window.
+    assert!(at_rest5(0xEEFF, 0xFEFC));
+    assert!(at_rest5(0x00FF, 0x00FC));
+    assert!(!at_rest5(0xFFFE, 0xFEFC), "a lower DATA ball low");
+    assert!(!at_rest5(0xFFFF, 0xFEFD), "INTRQ high");
+    assert!(!at_rest5(0xFFFF, 0xFEF8), "IORDY low");
+    assert!(!all_at_rest(0xEEFF, 0xFEFC), "Run B's check still sees it");
+    assert_eq!(NDWELL, 6);
+}

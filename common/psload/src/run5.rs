@@ -301,6 +301,28 @@ pub const fn refresh_upper(p: &Pat) -> bool {
 /// DATA balls refreshed before a multi-low step.
 pub const UPPER: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 
+/// Run C's third hardware run (`ag16k-ps-plan-run5-fw.md` 10): even after
+/// the refresh, DATA8 and DATA12 read 0 in the passive window after the
+/// bsy step while every DATA[7:0] ball had been back at 1 for the whole
+/// window (nothing driven, no write). The floating upper byte drifts by
+/// itself, so the rest checks judge DATA[7:0] and the non-DATA balls only;
+/// DATA[15:8] is logged (snapshots, the end dwell), refreshed before every
+/// multi-low step (and before a walk0 step if it is not all 1), driven back
+/// to 1 at the end, and a change inside a 1-low walk0 step still stops the
+/// run (ab 34).
+pub const LOWER: u16 = 0x00FF;
+/// The rest check of Run C: DATA[7:0] at 1 and the 8 non-DATA balls at
+/// their rest levels (DATA[15:8] not judged).
+pub const fn at_rest5(lv0: u16, lv1: u16) -> bool {
+    lv0 & LOWER == LOWER && lv1 & BALL_MASK_LV.1 == REST_LV.1
+}
+/// The end dwell (after every exit, R14 released, nothing driven, PCK0
+/// still on so the live levels are sampled): one DATA / AltStatus sample at
+/// the start and every [`DWELL_MS`], [`NDWELL`] samples: the upper byte's
+/// drift with DATA[7:0] at rest.
+pub const DWELL_MS: u32 = 100;
+pub const NDWELL: usize = 6;
+
 /// One single-read drive of DATA `d` to 1: `level` = the ball is at 1 (mode
 /// 1, level-match, rest 1), else at 0 (mode 2 with the rest flag inverted:
 /// Run B's restore). W 0.25 us, short expiry, N 1, mask 0.
@@ -497,7 +519,8 @@ pub const fn pstep_ms(p: &Pat) -> u32 {
 }
 /// The whole run: set-up and G0, every step (ready included) and its watch.
 pub const RUN5_MS: u32 = {
-    let mut ms = 200 + G0_MS + READY_WATCH_MS;
+    // + the end refresh of DATA8..15 and the end dwell
+    let mut ms = 200 + G0_MS + READY_WATCH_MS + 2 * UPPER.len() as u32 * ALT_PERIOD_MS + DWELL_MS * (NDWELL as u32 - 1);
     let mut i = 0;
     while i < NSTEPS {
         ms += pstep_ms(&STEPS[i]);

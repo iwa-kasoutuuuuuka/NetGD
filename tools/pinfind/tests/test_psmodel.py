@@ -1815,7 +1815,8 @@ class Run4(unittest.TestCase):
 
 
 def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=None, drop=(), tests=None,
-           d7_over=None, fin=None, snap_over=None, rk_over=None, fr_over=None):
+           d7_over=None, fin=None, snap_over=None, rk_over=None, fr_over=None, dwell=None, end_fr=0xFF00,
+           end_rn=0):
     """A synthetic Run-C log. react(i) -> (rdo, wr) added in step i's passive
     window (default none); stop=(i, ab): the run stops in step i (no
     restore / passive snapshots); st_over(i, st) / lv_over(i, lv0) change
@@ -1896,6 +1897,10 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
     ca = [0x8000] + [0] * 8
     cb = caps if caps is not None else [0x8000] + [0] * 8
     L.append(f"[INFO ] PF r5 cap a=[{j(ca)}] b=[{j(cb)}]")
+    dw = dwell if dwell is not None else [cnt["alt"] + 6 * k if h else 0 for k in range(6) for h in (1, 0)]
+    dw = [w if k % 2 == 0 or dwell is not None else 0xFFFF for k, w in enumerate(dw)]
+    L.append(f"[INFO ] PF r5 end fr=0x{end_fr:04x} rn=0x{end_rn:04x} rl=[0, 0, 0, 0, 0, 0] dn={len(dw) // 2} "
+             f"dw=[{j(dw)}]")
     fv = dict(zip(psmodel.FIN_R4, [0x01E0, 0, 0, 0, 0, 0, 0, 0, cnt["alt"], cnt["rdo"], cnt["wr"], 0, 0, 0, 0,
                                    cnt["valid"] & 0xFFFF, cnt["valid"] >> 16, 0x8000, 0x5C55]))
     fv.update(fin or {})
@@ -2105,9 +2110,44 @@ class Run5(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL step 12 walk1 DATA2 (bus reads 0x04 (CORR), 7 low): DATA8..15 driven to 1", out)
 
+    def test_upper_byte_drifts_by_itself(self):
+        # Third Run C run: after the bsy step's restores DATA was 0xFFFF,
+        # 100 ms later 0xEEFF (DATA8, 12) with nothing driven: not judged.
+        def so(i, sn):
+            if i == 9:
+                sn[3] = list(sn[3])
+                sn[3][8] = 0xEEFF
+            return sn
+        dw = [300, 0xFFFF, 306, 0xFFFF, 312, 0xEFFF, 318, 0xEEFF, 324, 0xEEFF, 330, 0xCCFF]
+        rc, out = self.run_r5(log_r5(snap_over=so, dwell=dw, end_rn=0x1100))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("INFO step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[15:8] drifted (not judged): snapshot 3 "
+                      "(+17 AltStatus reads ~ 283 ms after the step start) 0xee: DATA8 DATA12 low", out)
+        self.assertIn("PASS end: DATA8..15 driven back to 1: fr=0xff00, found low: 0xee: DATA8 DATA12 low", out)
+        self.assertIn("INFO end dwell: DATA[15:8] drift with DATA[7:0] at rest: first low at 200 ms: 0xef: DATA12 "
+                      "low; last 0xcc: DATA8 DATA9 DATA12 DATA13 low", out)
+        # A lower ball low is still a failure.
+        def so2(i, sn):
+            if i == 9:
+                sn[3] = list(sn[3])
+                sn[3][8] = 0xFFFE
+            return sn
+        rc, out = self.run_r5(log_r5(snap_over=so2))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL step 9 bsy (bus reads 0x80 (BSY), 7 low): snapshot 3 (rest levels, no DC_RSTn fall, no "
+                      "mismatch): not at rest: DATA0", out)
+        # The end refresh must have covered all eight.
+        rc, out = self.run_r5(log_r5(end_fr=0x7F00))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL end: DATA8..15 driven back to 1: fr=0x7f00", out)
+        rc, out = self.run_r5(log_r5(dwell=[300, 0xFFFE, 306, 0xFFFF]))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL end dwell: DATA[7:0] at 1", out)
+
     def test_missing_lines(self):
         for drop, want in ((("r5 cfg",), "FAIL r5 cfg"), (("r5 d7",), "FAIL D7 decision: no r5 d7 line"),
-                           (("r5 tests",), "FAIL tests: no r5 tests line"), (("r4 end",), "FAIL end:")):
+                           (("r5 tests",), "FAIL tests: no r5 tests line"), (("r4 end",), "FAIL end:"),
+                           (("r5 end",), "FAIL end refresh + dwell: no r5 end line")):
             rc, out = self.run_r5(log_r5(drop=drop))
             self.assertEqual(rc, 1, drop)
             self.assertIn(want, out, drop)
