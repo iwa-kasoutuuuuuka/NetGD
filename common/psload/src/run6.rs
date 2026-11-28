@@ -1,0 +1,457 @@
+//! `ps-run6`: Run E of `docs/research/ag16k-ps-plan-runE.md`, stages E-pre
+//! and E0a only: the same v55g image and the same set-up as Run B / C
+//! (`psload::run4`: load, pre-H16 words, PCK0, R14, G0), then the v5.5 core
+//! itself (behind g1gate's group enables) answers the Dreamcast.
+//!
+//! - **E-pre** (every group off): `core_run`, the core out of reset, its
+//!   MCU registers (ID 0xC0DE twice, DEV_ID, CMD_SEQ), the first MCU -> FPGA
+//!   write cycles (NWE, D0..D15 open-drain, NBS0/1; walking test on slot 4
+//!   with a read-back of the D lines before NWE), MCU_IRQn, SECNR 0x1407
+//!   (NO DISC), and the core's own count of the Dreamcast's AltStatus reads
+//!   against g1gate's (the core decodes Holly's reads, nothing driven yet).
+//! - **E0a** (group 4 = DATA[7:0] only): the core shows its status, takes
+//!   the PACKET command (0xA0: DRQ) and its 6 words; the MCU reads and logs
+//!   the 12 packet bytes and answers nothing (BSY stays, no INTRQ). Group 4
+//!   is refreshed every [`REFRESH_MS`] (expiry ~2.8 s); more than
+//!   [`REFRESH_MAX_MS`] since the last refresh stops the run.
+//!
+//! Register facts (checked against the sources, not the plan):
+//! `H:\OpenGDEmu-ep2c5\fpga\v55g-ep2c5\v55g.v` (MCU_DATA driven in core mode
+//! only with `~MCU_NBS`; MCU_IRQn only with `core_run` outside wrapper
+//! mode), `g1gate.v` (commands only in wrapper mode, `c_grp_on` needs the
+//! raw R14 low, `g_kill` on R14 / DC_RSTn / 0xB2 / 0xB8), `fpga/amaranth/hw/
+//! ide_device.py` (slots, CMD_SEQ, the PACKET shortcut, the post-reset
+//! counter 2^23 ticks) and `docs/AddressMapMCU.md`.
+//!
+//! Pure: host tests (`tests/run6.rs`) and `tools/pinfind/psmodel.py --run6`
+//! read this file.
+
+pub use crate::run4::*;
+
+// ---- stages ----------------------------------------------------------------------------------------
+
+/// E0a: DATA[7:0] (group 4) only, the packet read and logged, no answer.
+pub const E0A: u8 = 0;
+/// E0b: + INTRQ (group 1), CHECK CONDITION answers. Not built.
+pub const E0B: u8 = 1;
+/// E1: + DATA[15:8] (group 5), short PIO data-in. Not built.
+pub const E1: u8 = 2;
+/// The one stage this build runs after E-pre.
+pub const STAGE: u8 = E0A;
+
+// ---- the extra MCU lines (sweep 11's test lines, T1-proven) -------------------------------------
+
+/// PB7 -> N11 = MCU_NBS[0], PB23 -> K2 = MCU_NWE, PC15 -> T9 = MCU_NBS[1]
+/// (v55g.qsf), PA22 -> T11 = MCU_IRQn (an input here: the FPGA drives it).
+pub const NBS0_PIN: u8 = TEST_LINES[0].pin;
+pub const NWE_PIN: u8 = TEST_LINES[1].pin;
+pub const NBS1_PIN: u8 = TEST_LINES[2].pin;
+pub const IRQ_PIN: u8 = TEST_LINES[3].pin;
+const _: () = {
+    assert!(NBS0_PIN == pin(1, 7) && TEST_LINES[0].raw == 55); // N11
+    assert!(NWE_PIN == pin(1, 23) && TEST_LINES[1].raw == 17); // K2
+    assert!(NBS1_PIN == pin(2, 15) && TEST_LINES[2].raw == 42); // T9
+    assert!(IRQ_PIN == pin(0, 22) && TEST_LINES[3].raw == 46); // T11
+    // D0..D15 are all on PIOB (the write path drives them open-drain).
+    assert!(DATA_MASK[0] == 0 && DATA_MASK[2] == 0);
+};
+/// The PIOB bits to pull low so the D lines read `v` (a 0 bit = low, a 1
+/// bit = released, high by the MCU pull-ups; never driven high).
+pub const fn data_low_mask(v: u16) -> u32 {
+    let mut m = 0u32;
+    let mut i = 0;
+    while i < 16 {
+        if v >> i & 1 == 0 {
+            m |= 1 << (DATA_PINS[i] % 32);
+        }
+        i += 1;
+    }
+    m
+}
+
+// ---- wrapper commands (only what Run E adds) ------------------------------------------------------
+
+pub const C_RELEASE: u8 = 0xB2;
+pub const C_CORE_ON: u8 = 0xB4;
+pub const C_CORE_OFF: u8 = 0xB5;
+pub const C_GRP_OFF: u8 = 0xB8;
+/// Group `g` (1..6) on; reading it again reloads its ~2.8 s timer.
+pub const fn c_grp_on(g: u8) -> u8 {
+    0xB8 + g
+}
+pub const GRP_INTRQ: u8 = 1;
+pub const GRP_DATA_LO: u8 = 4;
+pub const GRP_DATA_HI: u8 = 5;
+/// grp_en[6:1] in 0x1A bits 6..1.
+pub const LV2_GRP: u16 = 0x007E;
+pub const fn grp_bit(g: u8) -> u16 {
+    1 << g
+}
+/// The groups of `stage`, as 0x1A shows them.
+pub const fn grp_want(stage: u8) -> u16 {
+    match stage {
+        E0A => grp_bit(GRP_DATA_LO),
+        E0B => grp_bit(GRP_DATA_LO) | grp_bit(GRP_INTRQ),
+        _ => grp_bit(GRP_DATA_LO) | grp_bit(GRP_DATA_HI) | grp_bit(GRP_INTRQ),
+    }
+}
+/// The group commands of a refresh of this build's stage (E0a: 0xBC only).
+pub const GRP_CMDS: [u8; 1] = [c_grp_on(GRP_DATA_LO)];
+const _: () = assert!(STAGE == E0A && grp_want(STAGE) == 1 << 4 && GRP_CMDS[0] == 0xBC);
+
+/// The only wrapper command addresses ps-run6 may read: 0xB2 release,
+/// 0xB3 clear, 0xB4 / 0xB5 core_run, 0xB8 all groups off, 0xBC group 4;
+/// from E0b 0xB9 (INTRQ), from E1 0xBD (DATA[15:8]). Never 0xB0 (ARM),
+/// 0xB1, the staging commands 0x40..0xAF and 0xC0..0xFF, 0xBA (DMARQ),
+/// 0xBB (IORDY), 0xBE (audio).
+pub const fn cmd_allowed6(a: u8, stage: u8) -> bool {
+    match a {
+        0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB8 | 0xBC => true,
+        0xB9 => stage >= E0B,
+        0xBD => stage >= E1,
+        _ => false,
+    }
+}
+const _: () = {
+    let mut a = 0u16;
+    while a < 256 {
+        let x = a as u8;
+        if cmd_allowed6(x, E1) {
+            assert!(x >= 0xB2 && x <= 0xBD && x != 0xBA && x != 0xBB && x != 0xB0 && x != 0xB1);
+        }
+        a += 1;
+    }
+};
+
+// ---- the bus modes and the access guard ---------------------------------------------------------------
+
+/// PA26 low: g1gate's read-only map and its commands; the core never sees
+/// CS. PA26 high: the core's MCU registers; g1gate executes no command.
+pub const MODE_WRAP: u8 = 0;
+pub const MODE_CORE: u8 = 1;
+/// After every PA26 change (two synchroniser flops at 48 MHz, plus margin).
+pub const MODE_SETTLE_US: u32 = 2;
+
+/// Access kinds of the firmware's bus functions.
+/// A wrapper table read (< 0x40).
+pub const ACC_WRD: u8 = 0;
+/// A wrapper command read.
+pub const ACC_CMD: u8 = 1;
+/// A core register read (never slot 9: a read pops the FIFO).
+pub const ACC_CRD: u8 = 2;
+/// The one popping read, of slot 9.
+pub const ACC_POP: u8 = 3;
+/// A core register write.
+pub const ACC_CWR: u8 = 4;
+/// A core register write of the E-pre write test (slot 4 allowed).
+pub const ACC_CWR_EPRE: u8 = 5;
+
+/// Core slots (dev0 = 0x00..0x7F, dev1 = 0x80..0xFF; `docs/AddressMapMCU.md`).
+pub const SL_HW: u8 = 0;
+pub const SL_STATUS: u8 = 1;
+pub const SL_DEVICE: u8 = 2;
+pub const SL_ERROR: u8 = 3;
+pub const SL_CMD: u8 = 4;
+pub const SL_IRR: u8 = 5;
+pub const SL_SECNR: u8 = 6;
+pub const SL_LBAH: u8 = 7;
+pub const SL_FIFO: u8 = 9;
+pub const SL_WLVL: u8 = 11;
+pub const SL_ID: u8 = 12;
+pub const SL_INTRQ: u8 = 13;
+pub const SL_BUS: u8 = 17;
+pub const SL_HOSTRD: u8 = 24;
+pub const SL_DEVCTL: u8 = 26;
+pub const DEV1: u8 = 0x80;
+pub const DEV1_ID: u8 = 0x8C;
+
+/// Core reads: dev0 slots 0..31 (slot 9 only as [`ACC_POP`]), dev1 only
+/// HW_INFO, STATUS, DEVICE and ID.
+pub const fn core_read_ok(a: u8) -> bool {
+    (a <= 31 && a != SL_FIFO) || a == 0x80 || a == 0x81 || a == 0x82 || a == DEV1_ID
+}
+/// Core writes: dev0 slots 0 (ack), 1 (STATUS), 3 (ERROR), 5 (IRR), 6
+/// (SECNR), 13 (INTRQ clear); slot 4 only in the E-pre test; from E1 slots
+/// 9 (push) and 19 (flow control). Never dev1, never 31 (CDDA push).
+pub const fn core_write_ok(a: u8, stage: u8, epre: bool) -> bool {
+    match a {
+        0 | 1 | 3 | 5 | 6 | 13 => true,
+        4 => epre,
+        9 | 19 => stage >= E1,
+        _ => false,
+    }
+}
+/// The access guard: is access `acc` of address `a` allowed in bus mode
+/// `mode` (the mode the firmware holds) for `stage`? A wrong mode is the
+/// dangerous mistake (a core slot 0x89 read in wrapper mode is a g1gate
+/// command; a wrapper 0xB0 read in core mode is dev1 slot 0x30), so every
+/// kind belongs to exactly one mode.
+pub const fn access_ok(mode: u8, acc: u8, a: u8, stage: u8) -> bool {
+    match acc {
+        ACC_WRD => mode == MODE_WRAP && a < 0x40,
+        ACC_CMD => mode == MODE_WRAP && cmd_allowed6(a, stage),
+        ACC_CRD => mode == MODE_CORE && core_read_ok(a),
+        ACC_POP => mode == MODE_CORE && a == SL_FIFO,
+        ACC_CWR => mode == MODE_CORE && core_write_ok(a, stage, false),
+        ACC_CWR_EPRE => mode == MODE_CORE && core_write_ok(a, stage, true),
+        _ => false,
+    }
+}
+
+// ---- core register bits -----------------------------------------------------------------------------
+
+pub const CORE_ID: u16 = 0xC0DE;
+pub const HW_DEV_ID: u16 = 0x0001;
+pub const HW_CMD_PEND: u16 = 0x0002;
+pub const HW_RESET_SEEN: u16 = 0x0004;
+pub const HW_NIEN: u16 = 0x0008;
+pub const HW_IN_RESET: u16 = 0x0010;
+pub const HW_ACK_BY_SEQ: u16 = 0x8000;
+/// The upper byte `take_command` keeps (bit 15 + CMD_SEQ).
+pub const HW_TOKEN: u16 = 0xFF00;
+pub const fn cmd_seq(hw: u16) -> u8 {
+    (hw >> 8 & 0x7F) as u8
+}
+/// ATA status bits.
+pub const ATA_BSY: u8 = 0x80;
+pub const ATA_DRDY: u8 = 0x40;
+pub const ATA_DSC: u8 = 0x10;
+pub const ATA_DRQ: u8 = 0x08;
+pub const ATA_ERR: u8 = 0x01;
+/// The core's status right after reset (BSY) and once its post-reset
+/// counter (2^23 ticks of 48 MHz, 0.175 s) has run out (DRDY | DSC).
+pub const ST_CORE_RESET: u16 = ATA_BSY as u16;
+pub const ST_CORE_READY: u16 = (ATA_DRDY | ATA_DSC) as u16;
+/// SECNR = LBA_LOW (`discimg::atapi::DRIVE_NODISC`, the main firmware's
+/// `rest_secnr`) and LBA_MID 0x14 (the ATAPI signature byte the core
+/// resets it to): slot 6 is written as one word.
+pub const DRIVE_NODISC: u8 = 0x07;
+pub const LBA_MID_SIG: u8 = 0x14;
+pub const SECNR_WORD: u16 = (LBA_MID_SIG as u16) << 8 | DRIVE_NODISC as u16;
+const _: () = assert!(SECNR_WORD == 0x1407);
+/// ATAPI PACKET, and its 6 command words (12 bytes).
+pub const PACKET: u8 = 0xA0;
+pub const PKT_WORDS: u16 = 6;
+
+/// The STATUS (slot 1) word of a command being served: `status`, bit 8 =
+/// raise INTRQ with it, bits 15..9 = the command's number from the token
+/// `take_command` kept (bit 15 as read, CMD_SEQ bits 13..8 moved up one),
+/// as `ide.rs` `post_status`. E0b and later; E0a writes only the plain
+/// [`END_BSY`].
+pub const fn status_word(status: u8, intrq: bool, tok: u16) -> u16 {
+    status as u16 | (intrq as u16) << 8 | (tok & 0x8000) | ((tok << 1) & 0x7E00)
+}
+/// The acknowledge by number (`ack_command`): the token, bit 1 = 0.
+pub const fn ack_word(tok: u16) -> u16 {
+    tok & HW_TOKEN
+}
+/// Clear RESET_SEEN without touching COMMAND_PEND (`clear_reset_seen`).
+pub const fn clear_reset_seen_word(hw: u16) -> u16 {
+    hw & (HW_TOKEN | HW_CMD_PEND) | HW_RESET_SEEN
+}
+/// The IRQn test (plain form, bit 15 = 0): COMMAND_PEND set, then cleared.
+pub const IRQ_TEST_ON: u16 = HW_CMD_PEND;
+pub const IRQ_TEST_OFF: u16 = 0;
+/// The end of a run that did not stop: BSY, no INTRQ, plain form.
+pub const END_BSY: u16 = ATA_BSY as u16;
+
+/// The E-pre write test on slot 4 (COMMAND / FEATURES; an MCU write changes
+/// only the read-back, COMMAND_PEND does not rise): 0, 0xFFFF, walking 1,
+/// walking 0, 0 again.
+pub const NWT: usize = 35;
+pub const WTEST: [u16; NWT] = {
+    let mut w = [0u16; NWT];
+    w[1] = 0xFFFF;
+    let mut k = 0;
+    while k < 16 {
+        w[2 + k] = 1 << k;
+        w[18 + k] = !(1u16 << k);
+        k += 1;
+    }
+    w
+};
+
+/// The bus state the core shows (slot 17: RSTn, CSn0, CSn1, RD, WR) from
+/// g1gate's live words (0x19: CSn0 bit 11, CSn1 12, RDn 13, WRn 14; 0x1A
+/// bit 15 RSTn).
+pub const fn bus_from_g1(lv1: u16, lv2: u16) -> u16 {
+    (lv2 >> 15 & 1) | (lv1 >> 11 & 1) << 1 | (lv1 >> 12 & 1) << 2 | (!lv1 >> 13 & 1) << 3 | (!lv1 >> 14 & 1) << 4
+}
+/// The bus with nothing on it: RSTn high, both CS high, no strobe.
+pub const BUS_IDLE: u16 = 0x07;
+
+// ---- wrapper status ---------------------------------------------------------------------------------
+
+/// With `core_run` set (R14 held, wrapper mode, DC_RSTn high, alive).
+pub const ST_RUN: u16 = ST_HELD | ST_CORE_RUN;
+const _: () = assert!(ST_RUN == 0x03E0);
+/// The status word against `want`: fault first (41), DC_RSTn (42), then any
+/// other difference (40). The engine is never armed: the whole word must
+/// equal `want`.
+pub const fn health6(st: u16, want: u16) -> Option<u8> {
+    if st & ST_FAULT != 0 {
+        Some(AB_FAULT6)
+    } else if st & ST_RSTN == 0 || st & ST_RST_FELL != 0 {
+        Some(AB_RSTFALL)
+    } else if st != want {
+        Some(AB_WSTATE)
+    } else {
+        None
+    }
+}
+
+/// The AltStatus counts agree: the core's slot 24 high byte and g1gate's
+/// 0x12 over the same window, within [`ALT_TOL`].
+pub const ALT_TOL: u16 = 2;
+pub const fn alt_agree(d_g1: u16, d_core: u16) -> bool {
+    let d = if d_g1 > d_core { d_g1 - d_core } else { d_core - d_g1 };
+    d <= ALT_TOL
+}
+/// A FIFO pop is allowed only if the lower of two level reads covers the
+/// words still to read and the higher is not above a packet.
+pub const fn pop_ok(l1: u16, l2: u16, remaining: u16) -> bool {
+    let (lo, hi) = if l1 < l2 { (l1, l2) } else { (l2, l1) };
+    remaining >= 1 && lo >= remaining && hi <= PKT_WORDS
+}
+
+// ---- timing ----------------------------------------------------------------------------------------
+
+/// After PA30's release, before the first core read.
+pub const CORE_RST_WAIT_MS: u32 = 1;
+/// The D lines released / set, before they are read back (open drain, MCU
+/// pull-up, line capacitance: ~1 us time constant).
+pub const WR_SETTLE_US: u32 = 10;
+/// NWE low.
+pub const NWE_LOW_US: u32 = 2;
+/// MCU_IRQn must follow COMMAND_PEND within this.
+pub const IRQ_WAIT_US: u32 = 100;
+/// The core's status must be 0x50 this long after its reset release.
+pub const READY_WAIT_MS: u32 = 500;
+/// The AltStatus count window (core vs g1gate) is at least this long.
+pub const ALT_WIN_MS: u32 = 300;
+/// The group refresh: every [`REFRESH_MS`]; more than [`REFRESH_MAX_MS`]
+/// since the last one stops the run (ab 44). The group expires by itself
+/// [`E_LONG_MS`] after its command (g1gate G_LOAD x 2^19 ticks).
+pub const REFRESH_MS: u32 = 500;
+pub const REFRESH_MAX_MS: u32 = 1_500;
+/// The service poll.
+pub const SERVICE_US: u32 = 500;
+/// E0a: at most this long in all, and this long after the first command.
+pub const E0A_MS: u32 = 8_000;
+pub const OBS_MS: u32 = 2_000;
+/// The 6 packet words must be in the FIFO this long after COMMAND_PEND.
+pub const PKT_WAIT_MS: u32 = 50;
+/// E0b: INTRQ high at most this long (not used by E0a).
+pub const INTRQ_MAX_MS: u32 = 20;
+/// After a RESET_SEEN: IN_RESET must end within this.
+pub const SRST_WAIT_MS: u32 = 200;
+/// The end: two AltStatus reads after the BSY write, within this.
+pub const END_ALT_MS: u32 = 100;
+pub const END_NALT: u16 = 2;
+/// The longest step of the service loop between two refresh checks: a
+/// RESET_SEEN (IN_RESET wait) and a packet (its 50 ms wait) in one pass,
+/// plus the reads.
+pub const MAX_STEP_MS: u32 = SRST_WAIT_MS + PKT_WAIT_MS + 20;
+const _: () = {
+    assert!(REFRESH_MS * 5 <= E_LONG_MS, "refresh at 1/5 of the group expiry or faster");
+    assert!(REFRESH_MAX_MS < E_LONG_MS);
+    assert!(REFRESH_MS + MAX_STEP_MS < REFRESH_MAX_MS, "no service step can make a refresh late");
+    assert!(OBS_MS < E0A_MS);
+};
+/// Is a refresh due / late at `now` (ms) after the last one at `last`?
+pub const fn refresh_due(now: u32, last: u32) -> bool {
+    now.wrapping_sub(last) >= REFRESH_MS
+}
+pub const fn refresh_late(now: u32, last: u32) -> bool {
+    now.wrapping_sub(last) > REFRESH_MAX_MS
+}
+
+/// Records kept: refreshes (time-stamped counters), commands taken.
+pub const NREF: usize = 32;
+pub const NCMD: usize = 2;
+const _: () = assert!(NREF as u32 * REFRESH_MS > E0A_MS + OBS_MS + 2 * REFRESH_MS);
+
+/// The whole run: set-up and G0, E-pre (reset wait, ready, count window,
+/// the bus cycles), E0a (8 s at most, or the observation after a command
+/// that came late) and the end.
+pub const EPRE_MS: u32 = CORE_RST_WAIT_MS + READY_WAIT_MS + ALT_WIN_MS + 100;
+pub const RUN6_MS: u32 = 200 + G0_MS + EPRE_MS + E0A_MS + OBS_MS + END_ALT_MS + 200;
+const _: () = assert!(RUN6_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS, "ps-run6 must fit ps-run4's TESTS_MS");
+
+// ---- the words logged -------------------------------------------------------------------------------
+
+/// One refresh record: time (ms since the tests began), status, the six
+/// counters 0x12..0x17, compared samples 0x10 / 0x11, 0x1A, and the core's
+/// last slot 0, slot 1, slot 24, slot 26 before it.
+pub const NREF_W: usize = 15;
+/// The final words (R14 released, H16 stopped; combinational): 0x02..0x1A,
+/// the captures 0x20..0x27, the ID.
+pub const FIN6: [u8; 34] = {
+    let mut f = [0u8; 34];
+    let mut k = 0;
+    while k < 25 {
+        f[k] = 0x02 + k as u8;
+        k += 1;
+    }
+    while k < 33 {
+        f[k] = 0x20 + (k - 25) as u8;
+        k += 1;
+    }
+    f[33] = W_ID;
+    f
+};
+pub const NFIN6: usize = FIN6.len();
+
+// ---- abort codes (Run B's 1..26 and Run C's 31, plus) ---------------------------------------------
+
+/// An INTRQ rise (group 1 is never on in E0a).
+pub const AB_INTRQ: u8 = 31;
+/// The wrapper status is not as expected (master, DC_RSTn, alive, core_run,
+/// master dropped).
+pub const AB_WSTATE: u8 = 40;
+/// A fault (status bit 4, 0x03 / 0x04) or a mismatching sample (0x0F).
+pub const AB_FAULT6: u8 = 41;
+/// DC_RSTn fell (0x16, status bit 10) or is low.
+pub const AB_RSTFALL: u8 = 42;
+/// A DMACKn fall (0x15): DMARQ is never driven in E0.
+pub const AB_DMACK: u8 = 43;
+/// A refresh late (> [`REFRESH_MAX_MS`]) or `grp_en` not as expected.
+pub const AB_REFRESH: u8 = 44;
+/// The write path: a released D line low (the FPGA drives MCU_DATA?), the
+/// D lines did not take the value before NWE, or NRD / NCS not high.
+pub const AB_WPATH: u8 = 45;
+/// The E-pre write test (slot 4), or the SECNR / ERROR read-back.
+pub const AB_WTEST: u8 = 46;
+/// MCU_IRQn did not follow COMMAND_PEND.
+pub const AB_IRQ: u8 = 47;
+/// The core: ID, DEV_ID, CMD_SEQ bit, or not 0x50 within [`READY_WAIT_MS`].
+pub const AB_CORE: u8 = 48;
+/// E0b: INTRQ high too long (not used by E0a).
+pub const AB_INTRQ_LONG: u8 = 49;
+/// The packet: 6 words not in the FIFO within [`PKT_WAIT_MS`], more than 6,
+/// or not empty after the 6 pops.
+pub const AB_PKT: u8 = 50;
+/// COMMAND_PEND on dev1 (0x80 bit 1).
+pub const AB_DEV1: u8 = 51;
+/// The mode check after a PA26 change (wrapper 0x00 / 0x01, core slot 12).
+pub const AB_MODE: u8 = 52;
+/// After a RESET_SEEN: IN_RESET did not end, or the SECNR rewrite / the
+/// RESET_SEEN clear did not read back.
+pub const AB_SECNR: u8 = 53;
+/// An access outside [`access_ok`] (never: a firmware bug).
+pub const AB_GUARD: u8 = 54;
+/// The core's AltStatus count disagrees with g1gate's (or saturated).
+pub const AB_ALTCNT: u8 = 55;
+
+/// `PF r6 tests done=` bits: 1 pre, 2 PCK0, 4 init, 8 R14 + G0, 16 E-pre,
+/// 32 group 4 on, 64 a command taken, 128 E0a's window to its end.
+pub const DONE_EPRE: u8 = 16;
+pub const DONE_GRP: u8 = 32;
+pub const DONE_CMD: u8 = 64;
+pub const DONE_E0A: u8 = 128;
+
+/// Write-path failure kinds (`PF r6 tests werr=`).
+pub const WERR_NONE: u8 = 0;
+pub const WERR_BUSY: u8 = 1;
+pub const WERR_DRIVEN: u8 = 2;
+pub const WERR_SETTLE: u8 = 3;
