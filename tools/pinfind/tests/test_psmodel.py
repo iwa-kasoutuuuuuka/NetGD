@@ -2452,5 +2452,119 @@ class Run6(unittest.TestCase):
             self.assertIn(want, out, drop)
 
 
+# ---- ps-run6d: the write-path diagnostic -----------------------------------------------------------
+
+
+def log_r6d(rec_over=None, end=None, tests=None, n=None):
+    """A synthetic ps-run6d log: Run E's set-up, the E-pre preamble, the 86
+    records (every word read back, free counter steps 2000 / 11000 / 2000),
+    the end line. rec_over(k, p, v, rec) -> rec."""
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    base = log_r6(epre={"ok": "false", "s1": "[128, 0]", "nwt": 0}, refs=0, cmds="none", drop=("r6 wt",),
+                  fin={0x02: 0x01C0, 0x1A: 0x8000, 0x12: 3},
+                  tests={"done": 31, "us": 600000, **(tests or {})}).splitlines()
+    L = []
+    for ln in base:
+        if "PF r6 end " in ln:
+            L.append("[INFO ] PF r6d cfg n=[35, 35, 16] settle_us=[10, 100, 10] nwe_us=[2, 10, 2] early_us=1 rec=9")
+            fr, prev = 1000, 0
+            for k in range(n if n is not None else 86):
+                p, v = psmodel.dword_r6d(k)
+                step = 11000 if p == 1 else 2000
+                rec = {"pre": prev, "fr0": fr & 0xFFFF, "kind": 0, "d0": 0xFFFF, "de": v, "d1": v, "dn": v, "rb": v,
+                       "fr1": (fr + step) & 0xFFFF}
+                if rec_over:
+                    rec = rec_over(k, p, v, rec)
+                prev = rec["rb"]
+                fr = rec["fr1"] + 700
+                L.append(f"[INFO ] PF r6d w k={k} p={p} v=0x{v:04x} r=[{j(rec[f] for f in psmodel.DREC_R6D)}]")
+            ev = {"st": 31, "n": 86, "hw": "0x8000", "s1": "0x0080", "s1r": "0x0050", "rdy_ms": 176,
+                  "irq": "[1, 0, 0]", "hwirq": "0x8000", "secnr": "0x1407", "err": "0x0000",
+                  "ctr": "[992, 0, 0, 0, 0, 0, 0, 32769, 65276]"}
+            ev.update(end or {})
+            L.append("[INFO ] PF r6d end " + " ".join(f"{a}={b}" for a, b in ev.items()))
+        L.append(ln)
+    return "\n".join(L)
+
+
+class Run6d(unittest.TestCase):
+    run_r6 = Run6.run_r6
+
+    def test_table(self):
+        t = psmodel.parse_table_r6d()
+        self.assertEqual((t["n"], t["settle"], t["nwe"]), ([35, 35, 16], [10, 100, 10], [2, 10, 2]))
+        self.assertEqual([psmodel.dword_r6d(k) for k in (0, 7, 42, 70, 71, 85)],
+                         [(0, 0), (0, 0x20), (1, 0x20), (2, 0x10), (2, 0x20), (2, 0x20)])
+
+    def test_clean(self):
+        rc, out = self.run_r6(log_r6d())
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("PASS r6d pass 1 (long (settle 100 us, NWE 10 us)): every word read back", out)
+        self.assertIn("did not repeat", out)
+        self.assertIn("ps-run6d 86 records, 0 bad", out)
+
+    def test_bit5_lost_everywhere(self):
+        def ro(k, p, v, rec):
+            if v == 0x0020:
+                rec["rb"] = 0
+            return rec
+        rc, out = self.run_r6(log_r6d(ro))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL r6d pass 0", out)
+        self.assertIn("FAIL r6d pass 1", out)
+        self.assertIn("wrote 0x0020 read 0x0000 (lost D5, extra -)", out)
+        self.assertIn("PASS r6d: the free counter (slot 14) never restarted", out)
+        self.assertIn("the FPGA does not latch D5 high", out)
+
+    def test_timing(self):
+        def ro(k, p, v, rec):
+            if v & 0x0020 and v != 0xFFFF and p != 1:
+                rec["rb"] = v & ~0x20
+                rec["de"] = v & ~0x20
+            return rec
+        rc, out = self.run_r6(log_r6d(ro))
+        self.assertEqual(rc, 1)
+        self.assertIn("PASS r6d pass 1", out)
+        self.assertIn("timing: D5 lost at Run E timing", out)
+        self.assertIn("slow rise", out)
+
+    def test_core_reset(self):
+        def ro(k, p, v, rec):
+            if k == 7:
+                rec["rb"] = 0
+                rec["fr1"] = 300
+            return rec
+        rc, out = self.run_r6(log_r6d(ro, end={"rdy_ms": 182}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL r6d: the free counter (slot 14) never restarted inside a record", out)
+        self.assertIn("core reset: every bad read-back coincides", out)
+
+    def test_intermittent(self):
+        # run6e0's own failure once (word 7), nothing else, no counter restart.
+        def ro(k, p, v, rec):
+            if k == 7:
+                rec["rb"] = 0
+            return rec
+        rc, out = self.run_r6(log_r6d(ro))
+        self.assertEqual(rc, 1)
+        self.assertIn("PASS r6d: the free counter (slot 14) never restarted", out)
+        self.assertIn("intermittent: 1 word(s) lost D5", out)
+
+    def test_mcu_side_and_short(self):
+        def ro(k, p, v, rec):
+            if k == 9:
+                rec.update({"kind": 3, "d1": v & ~0x80, "dn": 0, "rb": rec["pre"]})
+            return rec
+        rc, out = self.run_r6(log_r6d(ro))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL r6d: every released D line read high", out)
+        self.assertIn("MCU side", out)
+        rc, out = self.run_r6(log_r6d(n=40, end={"st": 0}, tests={"ab": 1, "done": 15}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL r6d: every record logged (86): 40 record(s)", out)
+        self.assertIn("FAIL r6d end: passes", out)
+
+
 if __name__ == "__main__":
     unittest.main()

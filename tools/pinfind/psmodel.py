@@ -4333,6 +4333,7 @@ def parse_log_r6(text):
                               "wseen": hx(g[8]), "mode": int(g[9]), "unst": int(g[10]), "tb": tf(g[11]),
                               "us": int(g[12]), "restored": tf(g[13])}
             break
+    s["d"] = parse_log_r6d(text)
     out["r6"] = s
     return out
 
@@ -4342,7 +4343,10 @@ def ab_name_r6(ab):
 
 
 def check_r6(attempts, tab, tab6, log):
-    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
+    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN. A
+    ps-run6d log (PF r6d lines) is judged by check_r6d instead."""
+    if log["r6"].get("d"):
+        return check_r6d(attempts, tab, tab6, log)[0]
     res = []
 
     def add(name, ok, detail=""):
@@ -4588,6 +4592,313 @@ def check_r6(attempts, tab, tab6, log):
     return res
 
 
+# ---- ps-run6d: the Run E write-path diagnostic -----------------------------------------------------
+
+# psload::run6 (checked against the file in parse_table_r6d).
+WREP_R6D = [0x0010, 0x0020] * 8
+DPASS_N_R6D = [35, 35, 16]
+DSETTLE_R6D = [10, 100, 10]
+DNWE_R6D = [2, 10, 2]
+DREC_R6D = ["pre", "fr0", "kind", "d0", "de", "d1", "dn", "rb", "fr1"]
+DK_RB_UNST, DK_PRE_UNST = 0x10, 0x20
+DONE_R6D = 31
+DPASS_NAME_R6D = ["Run E timing (settle 10 us, NWE 2 us)", "long (settle 100 us, NWE 10 us)",
+                  "0x0010 -> 0x0020 x8 (Run E timing)"]
+SR6D = {
+    "cfg": re.compile(rf"PF r6d cfg n={_L} settle_us={_L} nwe_us={_L} early_us={_N} rec={_N}"),
+    "w": re.compile(rf"PF r6d w k={_N} p={_N} v={_X} r={_L}"),
+    "end": re.compile(rf"PF r6d end st={_N} n={_N} hw={_X} s1={_X} s1r={_X} rdy_ms={_N} irq={_L} hwirq={_X} "
+                      rf"secnr={_X} err={_X} ctr={_L}"),
+}
+
+
+def parse_table_r6d(path=TABLE_R6):
+    """run6.rs: the ps-run6d constants psmodel mirrors."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    for pat in (r"pub const DPASS_N: \[usize; DPASSES\] = \[NWT, NWT, NWREP\];", r"pub const NWREP: usize = 16;",
+                r"pub const DSETTLE_US: \[u32; DPASSES\] = \[WR_SETTLE_US, 100, WR_SETTLE_US\];",
+                r"pub const DNWE_US: \[u32; DPASSES\] = \[NWE_LOW_US, 10, NWE_LOW_US\];",
+                r"w\[k\] = if k % 2 == 0 \{ 0x0010 \} else \{ 0x0020 \};", r"pub const DREC_W: usize = 9;",
+                r"pub const DK_RB_UNST: u16 = 0x10;", r"pub const DK_PRE_UNST: u16 = 0x20;",
+                r"pub const WR_SETTLE_US: u32 = 10;", r"pub const NWE_LOW_US: u32 = 2;"):
+        if not re.search(pat, text):
+            raise ValueError(f"{path}: '{pat}' not found (update psmodel's ps-run6d tables)")
+    return {"n": DPASS_N_R6D, "settle": DSETTLE_R6D, "nwe": DNWE_R6D}
+
+
+def dword_r6d(k):
+    """psload::run6::dword: (pass, value) of record k."""
+    if k < 35:
+        return 0, WTEST_R6[k]
+    if k < 70:
+        return 1, WTEST_R6[k - 35]
+    return 2, WREP_R6D[k - 70]
+
+
+def parse_log_r6d(text):
+    """The PF r6d lines (None if there are none)."""
+    d = {"w": {}}
+    hx = lambda x: int(x, 16)  # noqa: E731
+    seen = False
+    for line in text.splitlines():
+        for key, rx in SR6D.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            seen = True
+            g = m.groups()
+            if key == "cfg":
+                d["cfg"] = {"n": ints(g[0]), "settle": ints(g[1]), "nwe": ints(g[2]), "early": int(g[3]),
+                            "rec": int(g[4])}
+            elif key == "w":
+                k = int(g[0])
+                if k in d["w"]:
+                    raise ValueError(f"two PF r6d w lines for record {k}")
+                r = ints(g[3])
+                if len(r) != len(DREC_R6D):
+                    raise ValueError(f"PF r6d w {k}: {len(r)} words")
+                rec = dict(zip(DREC_R6D, r))
+                rec.update({"k": k, "p": int(g[1]), "v": hx(g[2])})
+                d["w"][k] = rec
+            else:
+                d["end"] = {"st": int(g[0]), "n": int(g[1]), "hw": hx(g[2]), "s1": hx(g[3]), "s1r": hx(g[4]),
+                            "rdy_ms": int(g[5]), "irq": ints(g[6]), "hwirq": hx(g[7]), "secnr": hx(g[8]),
+                            "err": hx(g[9]), "ctr": ints(g[10])}
+            break
+    return d if seen else None
+
+
+def bits_text(m):
+    return ",".join(f"D{b}" for b in range(16) if m >> b & 1) or "-"
+
+
+def analyse_r6d(d):
+    """Per record: the write error, the D samples, the read-back, the free
+    counter (a step back = a core reset). Returns a dict of findings."""
+    recs = [d["w"][k] for k in sorted(d["w"])]
+    out = {"recs": recs, "bad": [], "reset": [], "slow": [], "pre": [], "werr": [], "unst": [],
+           "lost": [0] * 16, "extra": [0] * 16, "lost_p": [[0] * 16 for _ in range(3)], "strobed": [0, 0, 0],
+           "fail_p": [0, 0, 0]}
+    # Free-counter steps inside a record (fr0 -> fr1) by pass: the median is the normal step.
+    steps = {}
+    for r in recs:
+        r["step"] = (r["fr1"] - r["fr0"]) & 0xFFFF
+        steps.setdefault(r["p"], []).append(r["step"])
+    med = {p: sorted(v)[len(v) // 2] for p, v in steps.items()}
+    prev = None
+    for r in recs:
+        k, p, v = r["k"], r["p"], r["v"]
+        kind = r["kind"] & 0x0F
+        if r["kind"] & DK_RB_UNST:
+            out["unst"].append((k, "read-back"))
+        if r["kind"] & DK_PRE_UNST:
+            out["unst"].append((k, "pre-read"))
+        # Slot 4 before the write = what the last read-back showed (0 at the first: the core's reset value).
+        want_pre = 0 if prev is None else prev["rb"]
+        if r["pre"] != want_pre:
+            out["pre"].append((k, want_pre, r["pre"]))
+        # A core reset between fr0 and fr1 restarts the counter at 0: the step (mod 2^16) is then
+        # unrelated to the normal one (off by more than a quarter, at least 10 us = 480 ticks).
+        if med.get(p) and abs(r["step"] - med[p]) > max(med[p] // 4, 480):
+            out["reset"].append((k, r["fr0"], r["fr1"], r["step"], med[p]))
+        if kind:
+            out["werr"].append((k, v, kind, r["d0"], r["d1"]))
+            prev = r
+            continue
+        out["strobed"][p] += 1
+        slow = v & ~r["de"] & 0xFFFF
+        if slow:
+            out["slow"].append((k, v, slow))
+        if r["d1"] != v or r["dn"] != v:
+            out["werr"].append((k, v, 9, r["d1"], r["dn"]))
+        if r["rb"] != v:
+            out["fail_p"][p] += 1
+            lost, extra = v & ~r["rb"] & 0xFFFF, r["rb"] & ~v & 0xFFFF
+            out["bad"].append((k, p, v, r["rb"], lost, extra))
+            for b in range(16):
+                if lost >> b & 1:
+                    out["lost"][b] += 1
+                    out["lost_p"][p][b] += 1
+                if extra >> b & 1:
+                    out["extra"][b] += 1
+        prev = r
+    # The same between records (fr1 of one -> fr0 of the next, same pass): a reset there restarts it too.
+    gaps = {}
+    for r0, r1 in zip(recs, recs[1:]):
+        if r0["p"] == r1["p"] and r1["k"] == r0["k"] + 1:
+            gaps.setdefault(r1["p"], []).append((r1["k"], (r1["fr0"] - r0["fr1"]) & 0xFFFF))
+    for p, v in gaps.items():
+        gm = sorted(g for _, g in v)[len(v) // 2]
+        for k, g in v:
+            if abs(g - gm) > max(gm // 4, 480):
+                out["reset"].append((k, -1, -1, g, gm))
+    out["med"] = med
+    return out
+
+
+def verdict_r6d(a):
+    """The reading of the diagnostic (one line)."""
+    if not a["recs"]:
+        return "no records: the diagnostic did not reach the write passes"
+    if a["werr"]:
+        return "MCU side: a write cycle did not get the D lines right (released line low / value not on D before NWE)"
+    if not a["bad"]:
+        return ("every word read back: the run6e0 failure did not repeat (intermittent: a glitch, e.g. on the "
+                "unsynchronised MCU_RSTn, or something before E-pre)")
+    resets = {x[0] for x in a["reset"]}
+    zero = [b for b in a["bad"] if b[3] == 0 and b[2] != 0]
+    if resets and all(b[0] in resets for b in a["bad"]):
+        return ("core reset: every bad read-back coincides with the free counter restarting (MCU_RSTn glitch / "
+                "core_run) -> filter or pull up MCU_RSTn, not a D-line problem")
+    if zero and len(zero) == len(a["bad"]) and resets:
+        return "read-back 0 with free-counter restarts: core reset likely (see resets)"
+    lost = [b for b in range(16) if a["lost"][b]]
+    extra = [b for b in range(16) if a["extra"][b]]
+    lp, fp = a["lost_p"], a["fail_p"]
+    if lost and not extra:
+        lt = bits_text(sum(1 << b for b in lost))
+        if fp[1] == 0 and fp[0] and fp[2] and fp[0] + fp[2] >= 2:
+            return (f"timing: {lt} lost at Run E timing (passes 0 and 2) but not with the long settle / NWE -> "
+                    "lengthen the settle / NWE (slow rise of the released line at the FPGA)")
+        if any(lp[0][b] and lp[1][b] for b in lost):
+            return (f"the FPGA does not latch {lt} high at either timing (the MCU saw it high before and under "
+                    "NWE): input path of that MCU_DATA ball (pin map / board / level), not timing")
+        return (f"intermittent: {len(a['bad'])} word(s) lost {lt}, not repeatable by pass, no counter restart "
+                "(a glitch on NWE / NCS / the address?)")
+    return f"mixed: lost {bits_text(sum(1 << b for b in lost))}, extra {bits_text(sum(1 << b for b in extra))}"
+
+
+def check_r6d(attempts, tab, tab6, log):
+    """ps-run6d: [(name, verdict, detail)]."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    def warn(name, detail):
+        res.append((name, "WARN", detail))
+
+    src = check_r4_head(res, attempts, tab, log)
+    add("Run E never walks INTRQ / DMARQ in the engine (src=false)", not src, f"src={src}")
+    s = log["r6"]
+    d = s["d"]
+    t6d = parse_table_r6d()
+    ts = s.get("tests") or {}
+    c = d.get("cfg")
+    add("r6d cfg (passes 35 / 35 / 16 words, settle 10 / 100 / 10 us, NWE 2 / 10 / 2 us)",
+        c is not None and c["n"] == t6d["n"] and c["settle"] == t6d["settle"] and c["nwe"] == t6d["nwe"]
+        and c["rec"] == len(DREC_R6D),
+        "no r6d cfg line" if c is None else f"n={c['n']} settle={c['settle']} nwe={c['nwe']} early={c['early']} us")
+    e = s.get("epre")
+    if e is None:
+        add("E-pre preamble", False, "no r6 epre line")
+    else:
+        add("E-pre preamble: wrapper status with core_run = 0x03e0", e["st"] == ST_RUN_R6, f"{e['st']:#06x}")
+        add("E-pre preamble: core ID 0xc0de on dev1, DEV_ID 0 / 1, CMD_SEQ bit",
+            e["id1"] == CORE_ID_R6 and e["hw"] & 1 == 0 and e["hw"] & 0x8000 != 0 and e["hw1"] & 1 == 1,
+            f"id1={e['id1']:#06x} hw={e['hw']:#06x} hw1={e['hw1']:#06x}")
+        if e["s1"]:
+            info("E-pre preamble: core status right after the reset release", status_name(e["s1"][0] & 0xFF))
+    a = analyse_r6d(d)
+    n = len(a["recs"])
+    add(f"r6d: every record logged ({sum(DPASS_N_R6D)})", n == sum(DPASS_N_R6D) and sorted(d["w"]) == list(range(n)),
+        f"{n} record(s)")
+    for k, r in d["w"].items():
+        if (r["p"], r["v"]) != dword_r6d(k):
+            add(f"r6d record {k}: pass / value as psload::run6::dword", False, f"p={r['p']} v={r['v']:#06x}")
+            break
+    add("r6d: every released D line read high, the value on D before NWE and while NWE low (MCU side)",
+        not a["werr"], "; ".join(f"#{k} {v:#06x} kind {kd} ({WERR_R6.get(kd, 'D changed under NWE')}) "
+                                 f"{x:#06x}/{y:#06x}" for k, v, kd, x, y in a["werr"][:4]) or "all words")
+    for p in range(3):
+        bad = [b for b in a["bad"] if b[1] == p]
+        add(f"r6d pass {p} ({DPASS_NAME_R6D[p]}): every word read back from slot 4", not bad,
+            f"{a['strobed'][p]} strobed; " + ("; ".join(f"#{k} wrote {v:#06x} read {rb:#06x} (lost {bits_text(lo)}"
+                                                         f", extra {bits_text(ex)})"
+                                                         for k, _, v, rb, lo, ex in bad[:4])
+                                               + (f"; +{len(bad) - 4} more" if len(bad) > 4 else "")
+                                               if bad else "all read back"))
+    if a["bad"]:
+        info("r6d: bits lost (written 1, read 0) per bit D0..D15", " ".join(str(x) for x in a["lost"]))
+        info("r6d: bits extra (written 0, read 1) per bit D0..D15", " ".join(str(x) for x in a["extra"]))
+    add("r6d: the free counter (slot 14) never restarted inside a record (no core reset)", not a["reset"],
+        "; ".join((f"#{k} {f0}->{f1} step {st}" if f0 >= 0 else f"before #{k}: gap {st}") + f" (normal {m})"
+                  for k, f0, f1, st, m in a["reset"][:4])
+        or f"normal steps {a['med']}")
+    add("r6d: slot 4 before each write = the last read-back (nothing changed it between)", not a["pre"],
+        "; ".join(f"#{k} want {w:#06x} read {g:#06x}" for k, w, g in a["pre"][:4]) or "all")
+    if a["slow"]:
+        info(f"r6d: released lines still low {c['early'] if c else 1} us after the 0 bits went low (slow rise)",
+             "; ".join(f"#{k} {v:#06x}: {bits_text(m)}" for k, v, m in a["slow"][:6])
+             + (f"; +{len(a['slow']) - 6} more" if len(a["slow"]) > 6 else ""))
+    else:
+        info("r6d: every released line already high at the early sample", "")
+    if a["unst"]:
+        warn("r6d: unstable slot-4 reads (two samples differed 4 times)", "; ".join(f"#{k} {w}" for k, w in a["unst"][:6]))
+    en = d.get("end")
+    if en is None:
+        add("r6d end", False, "no r6d end line" + (f" ({ab_name_r6(ts['ab'])})" if ts else ""))
+    else:
+        add("r6d end: passes, IRQn, SECNR, ready wait and wrapper words all reached (st = 31)", en["st"] == 31,
+            f"st={en['st']}")
+        if en["st"] & 2:
+            irq = en["irq"]
+            add("r6d: MCU_IRQn high, low on COMMAND_PEND, high again (slot 0 bit 1 write)",
+                len(irq) == 3 and irq[0] == 1 and irq[1] != 0xFFFF and irq[2] != 0xFFFF and en["hwirq"] & 2 == 0,
+                f"irq={irq} slot 0 {en['hwirq']:#06x}")
+        if en["st"] & 4:
+            add("r6d: SECNR 0x1407 and ERROR 0 read back (slot 6 / 3 writes)",
+                en["secnr"] == SECNR_R6 and en["err"] == 0, f"slot 6 {en['secnr']:#06x}, slot 3 {en['err']:#06x}")
+        if en["st"] & 8:
+            ok = en["rdy_ms"] <= tab6["ready_ms"] and en["s1r"] == 0x50
+            add(f"r6d: core 0x50 within {tab6['ready_ms']} ms of its reset release (no restart of the 175 ms counter)",
+                ok, f"{status_name(en['s1r'] & 0xFF)} after "
+                + ("> 1000" if en["rdy_ms"] >= 0xFFFFFFFF else str(en["rdy_ms"])) + " ms")
+        if en["st"] & 16:
+            ct = en["ctr"]
+            add("r6d end: wrapper healthy, no fault / mismatch, no CS read / write / DMACK / DC_RSTn / INTRQ",
+                len(ct) == 9 and ct[0] == ST_RUN_R6 and ct[1] == 0 and ct[2:7] == [0] * 5,
+                f"st={ct[0]:#06x} flt|mis={ct[1]} rdo={ct[2]} wr={ct[3]} dmack={ct[4]} rst={ct[5]} intrq={ct[6]}"
+                if len(ct) == 9 else f"ctr={ct}")
+    info("r6d verdict", verdict_r6d(a))
+    fin = s.get("fin") or {}
+    if not fin:
+        add("final words", False, f"no / short r6 fin line (n={s.get('fin_n')})")
+    else:
+        flt = fin[0x04] << 16 | fin[0x03]
+        add("final: no fault latched", flt == 0 and not fin[0x05] & 0x8000, f"fault {flt:#08x} first {fin[0x05]:#06x}")
+        add("final: ID word", fin[0x00] == ID_R4, f"{fin[0x00]:#06x}")
+        add("final: no DC_RSTn fall, no DMACK, no INTRQ rise, no mismatch",
+            fin[0x16] == 0 and fin[0x15] == 0 and fin[0x17] == 0 and fin[0x0F] == 0,
+            f"rst={fin[0x16]} dmack={fin[0x15]} intrq={fin[0x17]} mis={fin[0x0F]}")
+        add("final: core_run off, no group ever (0x1A grp_en 0, master dropped bit 11 = 0)",
+            not fin[0x02] & ST_R4["core_run"] and fin[0x1A] & LV2_GRP_R6 == 0 and not fin[0x02] >> 11 & 1,
+            f"status {fin[0x02]:#06x}, 0x1A {fin[0x1A]:#06x}")
+        add("final: master (status bit 5) = 0: R14 released before PCK0 stopped", not fin[0x02] & ST_R4["master"],
+            f"status {fin[0x02]:#06x}")
+    if not ts:
+        add("tests", False, "no r6 tests line")
+    else:
+        add("tests: no abort", ts["ab"] == 0, ab_name_r6(ts["ab"]))
+        add(f"tests: set-up, G0 and the diagnostic ran (done = {DONE_R6D})", ts["done"] == DONE_R6D,
+            f"done={ts['done']}")
+        add("tests: no group, no command (nref = ncmd = 0)", ts["nref"] == 0 and ts["ncmd"] == 0,
+            f"nref={ts['nref']} ncmd={ts['ncmd']}")
+        add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
+    e9 = log.get("end")
+    add("s9 end: nCONFIG low, not tripped, restored",
+        e9 is not None and e9.get("ncfg_low") and not e9.get("tripped") and e9.get("restored"),
+        "no PF s9 end line" if e9 is None else
+        f"ncfg_low={e9.get('ncfg_low')} tripped={e9.get('tripped')} restored={e9.get('restored')}")
+    add("end: drive lines restored", log["r4"].get("end", {}).get("restored") is True,
+        "no r4 end line" if "end" not in log["r4"] else f"restored={log['r4']['end']['restored']}")
+    return res, a
+
+
 def main_run6(attempts, tab, tab6, log, strict=False):
     print(f"Run E (ps-run6): v55g sha256 {tab['img']['sha256'][:8]}; E-pre + E0a (group 4), refresh "
           f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms")
@@ -4600,6 +4911,11 @@ def main_run6(attempts, tab, tab6, log, strict=False):
     npass = sum(v == "PASS" for _, v, _ in res)
     nwarn = sum(v == "WARN" for _, v, _ in res)
     s = log["r6"]
+    if s.get("d"):
+        a = analyse_r6d(s["d"])
+        print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; ps-run6d {len(a['recs'])} records, "
+              f"{len(a['bad'])} bad read-back(s), {len(a['reset'])} counter restart(s); {verdict_r6d(a)}")
+        return 1 if strict and nfail else 0
     e = s.get("epre") or {}
     pk = next((c["pk"] for k, c in sorted(s["cmd"].items()) if c["w"] and c["w"][0] & 0xFF == PACKET_R6
                and len(c["pk"]) == 6), None)
@@ -4648,7 +4964,7 @@ def main(argv=None):
                          "per check, the BIOS reactions, the D7 decision and the captured cycles (exit 1 with --strict "
                          "on any fail)")
     ap.add_argument("--run6", action="store_true",
-                    help="Run E (ps-run6, stages E-pre and E0a): the v55g load, the core checks and the write path "
+                    help="Run E (ps-run6, stages E-pre and E0a; a ps-run6d log is judged by its PF r6d lines): the v55g load, the core checks and the write path "
                          "of E-pre, the group-4 refreshes, the PACKET command and its 12 bytes, the captures "
                          "(exit 1 with --strict on any fail)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
