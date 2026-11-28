@@ -82,8 +82,8 @@ fn judge5_order() {
     let p = STEPS[BSY_IX];
     let lv = pat_lv0(&p);
     assert_eq!(judge5(&good(3), &p, 4, lv, false), AB_NONE);
-    assert_eq!(judge5(&good(3), &p, 6, lv, false), AB_NONE, "two extra reads at the edges");
-    assert_eq!(judge5(&good(3), &p, 7, lv, false), AB_WINDOW, "merged windows");
+    assert_eq!(judge5(&good(3), &p, 5, lv, false), AB_NONE, "one extra read at an edge");
+    assert_eq!(judge5(&good(3), &p, 6, lv, false), AB_WINDOW, "two extra: merged windows");
     assert_eq!(judge5(&good(3), &p, 3, lv, false), AB_WINDOW, "a window without a read");
     assert_eq!(judge5(&good(3), &p, 4, 0xFF81, false), AB_PATTERN);
     assert_eq!(judge5(&good(3), &p, 4, 0xFF81, true), AB_NONE, "the Dreamcast wrote: levels are Holly's");
@@ -91,8 +91,8 @@ fn judge5_order() {
     assert_eq!(judge5(&Step { pulses: 3, follow: 3, ..good(3) }, &p, 3, lv, false), AB_COUNT);
     assert_eq!(judge5(&Step { faults: 1 << 10, ..good(3) }, &p, 4, lv, false), AB_FAULT);
     assert_eq!(judge5(&Step { st: ST_HELD | ST_EXPIRED, ..good(3) }, &p, 4, lv, false), AB_EXPIRED);
-    assert_eq!(poll_verdict5(3, 3, 0, 4), None);
-    assert_eq!(poll_verdict5(3, 3, 0, 7), Some(AB_WINDOW));
+    assert_eq!(poll_verdict5(3, 3, 0, 5), None, "window open + one edge read");
+    assert_eq!(poll_verdict5(3, 3, 0, 6), Some(AB_WINDOW));
     assert_eq!(poll_verdict5(3, 2, 0, 3), Some(AB_FOLLOW));
 }
 
@@ -147,4 +147,14 @@ fn budget() {
     assert!(RUN5_MS < 10_000, "{RUN5_MS}");
     assert!(RUN5_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS);
     assert_eq!(step_limit_ms(7), 2 * 11 * 17);
+}
+
+#[test]
+fn walk0_write_blocks_the_multi_low_steps() {
+    for (i, p) in STEPS.iter().enumerate() {
+        assert!(!walk0_unproven(p, false));
+        assert_eq!(walk0_unproven(p, true), i < 8, "step {i}");
+    }
+    assert_eq!(ALT_SLACK, 1);
+    assert!(STEPS[..8].iter().all(|p| lows(p) == 1) && STEPS[8..].iter().all(|p| lows(p) >= 6));
 }

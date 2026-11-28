@@ -330,9 +330,13 @@ pub const fn ready_allowed(code: u8, j: u8) -> bool {
 
 // ---- the step verdict ----------------------------------------------------------------------------------
 
-/// AltStatus reads counted while armed beyond the engine's windows: more
-/// means windows merged (back-to-back reads) or the poll changed; stop.
-pub const ALT_SLACK: u16 = 2;
+/// AltStatus reads counted beyond the engine's windows that the read timing
+/// can explain: one. The firmware reads 0x12 right before the ARM and right
+/// after it sees the engine disarmed (one poll, <= 0.5 ms + ~15 reads of
+/// ~15 us); a Dreamcast read (60 Hz) falls into those ~0.6 ms with ~4 %
+/// probability, into both with ~0.1 %. More means merged windows
+/// (back-to-back reads inside one window) or a changed poll: stop.
+pub const ALT_SLACK: u16 = 1;
 /// AltStatus reads inside a step (0x12 after - before, from right before the
 /// ARM to right after the disarm) against its windows (pulses): `None` if
 /// plausible.
@@ -344,6 +348,9 @@ pub const fn window_verdict(alt_d: u16, pulses: u16) -> Option<u8> {
     }
 }
 /// The per-poll verdict: Run B's (follow, mismatch) plus the AltStatus count.
+/// While a window is open its read is already counted (g1gate counts the
+/// RDn fall, the window at its end), so the poll allows windows + 1 + the
+/// edge slack.
 pub const fn poll_verdict5(pulses: u16, follow: u16, mis: u16, alt_d: u16) -> Option<u8> {
     if let Some(ab) = poll_verdict(pulses, follow, mis) {
         return Some(ab);
@@ -416,6 +423,14 @@ pub const AB_PATTERN: u8 = 29;
 pub const AB_RESTORE: u8 = 30;
 /// An INTRQ rise (never driven: unexpected).
 pub const AB_INTRQ: u8 = 31;
+/// A walk0 step saw a Dreamcast write during its windows, so the per-ball
+/// pattern check (29) was skipped: that ball is not proven to be its own net
+/// and the multi-low steps must not run.
+pub const AB_UNPROVEN: u8 = 33;
+/// Stop after this step? (walk0 with a write during the step.)
+pub const fn walk0_unproven(p: &Pat, wrote: bool) -> bool {
+    p.kind == K_WALK0 && wrote
+}
 
 /// `PF r5 tests done=` bits: 1 pre, 2 PCK0, 4 init, 8 R14 + G0, 16 walk0,
 /// 32 bsy, 64 walk1, 128 ready (ran and passed).

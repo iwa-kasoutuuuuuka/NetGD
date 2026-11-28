@@ -57,11 +57,14 @@ struct PRec {
     rcnt: u8,
     rlast: [u16; NRL],
     react: bool,
+    /// The Dreamcast wrote during the step itself (the per-ball pattern
+    /// check was skipped).
+    wrote: bool,
 }
 
 impl PRec {
     const fn new() -> Self {
-        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false }
+        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false, wrote: false }
     }
 }
 
@@ -437,6 +440,12 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
             rec.ab = ab;
             return fail(ab);
         }
+        // A walk0 ball whose pattern check was skipped (Holly wrote) is not
+        // proven to be its own net: no multi-low step after it.
+        if t::walk0_unproven(p, rec.wrote) {
+            rec.ab = t::AB_UNPROVEN;
+            return fail(t::AB_UNPROVEN);
+        }
         // The last step of its kind passed: that stage is done.
         if i + 1 == t::NSTEPS || t::STEPS[i + 1].kind != p.kind {
             r.done |= match p.kind {
@@ -574,8 +583,9 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     }
     snap(&mut rec.snap[0])?;
     rec.nsnap = 1;
-    let mis = rec.snap[0][t::SN_MIS];
-    quiet(&rec.snap[0], mis)?;
+    // Mismatching samples stop the run and the counter is cleared at the
+    // init and before ready: it must still be 0 here.
+    quiet(&rec.snap[0], 0)?;
 
     #[rustfmt::skip]
     let cmds = [
@@ -649,6 +659,7 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     snap(&mut rec.snap[1])?;
     rec.nsnap = 2;
     let wrote = rec.snap[1][t::SN_WR] != rec.snap[0][t::SN_WR];
+    rec.wrote = wrote;
     let s = t::Step { st_arm, st, pulses, follow, faults, mis: m };
     let j = t::judge5(&s, p, alt_d, rec.snap[1][t::SN_LV0], wrote);
     if j != t::AB_NONE {
@@ -665,9 +676,24 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
         }
         return Err(ab);
     }
+    if let Err(ab) = tail(dwt, rec, ready) {
+        // As above: the last snapshot shows what the Dreamcast did.
+        let k = rec.nsnap as usize;
+        if k < NSN && snap(&mut rec.snap[k]).is_ok() {
+            rec.nsnap = k as u8 + 1;
+        }
+        return Err(ab);
+    }
+    rec.react = t::reacted(&rec.snap[0], &rec.snap[3]);
+    Ok(())
+}
+
+/// After the restores: snapshot, passive window, a second restore if the
+/// Dreamcast wrote meanwhile, snapshot.
+fn tail(dwt: bool, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     snap(&mut rec.snap[2])?;
     rec.nsnap = 3;
-    quiet(&rec.snap[2], mis)?;
+    quiet(&rec.snap[2], 0)?;
     watch(dwt, if ready { t::READY_WATCH_MS } else { t::PASSIVE_MS })?;
     // A Dreamcast write in the passive window leaves DATA at Holly's levels.
     let lv0 = rdw(t::W_LV0)?;
@@ -679,9 +705,7 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
     }
     snap(&mut rec.snap[3])?;
     rec.nsnap = 4;
-    quiet(&rec.snap[3], mis)?;
-    rec.react = t::reacted(&rec.snap[0], &rec.snap[3]);
-    Ok(())
+    quiet(&rec.snap[3], 0)
 }
 
 fn flat<const N: usize, const M: usize, const NM: usize>(a: &[[u16; N]; M], k: usize) -> [u16; NM] {

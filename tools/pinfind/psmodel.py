@@ -3703,7 +3703,7 @@ STEP_R5_RE = re.compile(r"Pat \{ kind: (K_\w+), j: (\d+), mask: 0x([0-9A-Fa-f]{2
 KIND_R5 = {"K_WALK0": 0, "K_BSY": 1, "K_WALK1": 2, "K_READY": 3}
 KIND_NAME_R5 = {0: "walk0", 1: "bsy", 2: "walk1", 3: "ready"}
 # psload::run5 constants (checked against the file in parse_table_r5).
-ALT_SLACK_R5 = 2
+ALT_SLACK_R5 = 1
 D7_FOUND, D7_NONE, D7_INCONSISTENT, D7_NOT_RUN = 0, 1, 2, 3
 D7_NAME_R5 = {0: "found", 1: "none (no pattern named a ball)", 2: "inconsistent", 3: "not reached"}
 D7_HYP_R5 = 7
@@ -3713,7 +3713,8 @@ DONE_R5 = {"walk0": 16, "bsy": 32, "walk1": 64, "ready": 128}
 AB_R5 = dict(AB_R4)
 AB_R5.update({27: "AltStatus reads != windows (merged windows / poll changed)", 28: "step too slow (STOP sent)",
               29: "DATA did not hold the pattern", 30: "DATA not back at 1 after the restores",
-              31: "INTRQ rose (never driven)", 32: "no AltStatus read for a restore (the BIOS left its poll)"})
+              31: "INTRQ rose (never driven)", 32: "no AltStatus read for a restore (the BIOS left its poll)",
+              33: "a walk0 step saw a Dreamcast write: ball not proven, no multi-low step"})
 NST_R5, NSN_R5 = 6, 4
 # ATA status bits (what the BIOS reads in AltStatus).
 ATA_BITS = ["ERR", "IDX", "CORR", "DRQ", "DSC", "DF", "DRDY", "BSY"]
@@ -3731,7 +3732,7 @@ def parse_table_r5(path=TABLE_R5):
     m = re.search(r"pub const STEPS: \[Pat; (\d+)\]", text)
     if not m or int(m.group(1)) != len(steps) or not steps:
         raise ValueError(f"{path}: could not read STEPS")
-    for name, want in (("ALT_SLACK", "u16 = 2"), ("D7_HYP", "u8 = 7"), ("AB_NOPOLL", "u8 = 32"),
+    for name, want in (("ALT_SLACK", "u16 = 1"), ("D7_HYP", "u8 = 7"), ("AB_NOPOLL", "u8 = 32"),
                        ("BSY_IX", "usize = 9")):
         if not re.search(rf"pub const {name}: {re.escape(want)};", text):
             raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
@@ -3919,9 +3920,17 @@ def check_r5(attempts, tab, tab5, log):
             add(f"{tag}: engine", False, f"short st / snapshots ({len(st)} / {len(snaps)})")
         if sl["rn"]:
             order = [d for d in RESTORE_ORDER_R5 if sl["rn"] >> d & 1]
+            # A ball found low can go high by itself after a Holly write (the
+            # firmware's restore is then skipped, AB_SOFT); fine if the step
+            # passed (DATA checked 0xFFFF) and the Dreamcast wrote in it.
+            wr_any = len(snaps) >= 2 and snaps[-1][SN_R4["wr"]] != snaps[0][SN_R4["wr"]]
+            self_high = sl["rn"] & ~sl["rk"]
             add(f"{tag}: restores (DATA driven back to 1, DATA{RESTORE_ORDER_R5[0]} first)",
-                sl["rk"] == sl["rn"] or sl["ab"] != 0,
+                not sl["rk"] & ~sl["rn"] and (not self_high or sl["ab"] != 0 or wr_any),
                 f"needed {' '.join(f'DATA{d}' for d in order)}; restored {sl['rk']:#06x}, {sl['rc']} step(s)")
+            if self_high and sl["ab"] == 0 and wr_any:
+                info(f"{tag}: back at 1 without a restore",
+                     " ".join(f"DATA{d}" for d in RESTORE_ORDER_R5 if self_high >> d & 1) + " (after a Holly write)")
             if sl["rk"] != sl["rn"]:
                 rl = sl["rl"]
                 info(f"{tag}: last restore", f"ball {rl[0]} arm={rl[1]:#06x} end={rl[2]:#06x} pulses={rl[3]} "
@@ -3946,8 +3955,12 @@ def check_r5(attempts, tab, tab5, log):
                 info(f"{tag}: bus", text)
             if len(snaps) == NSN_R5 and sl["ab"] == 0 and r != sl["re"]:
                 add(f"{tag}: reaction flag", False, f"re={sl['re']} recomputed {r}")
+        if p["kind"] == 0 and wrote and sl["ab"] == 0 and any(k > i for k in s5["s"]):
+            add(f"{tag}: no multi-low step after a walk0 write (ball not proven)", False,
+                "the run went on after a walk0 step whose pattern check was skipped")
         if sl["ab"]:
-            if sl["ab"] in (28, 32) and reacts.get(i, False):
+            bios_end = (sl["ab"] in (28, 32) or (sl["ab"] == 16 and p["kind"] == 3)) and reacts.get(i, False)
+            if bios_end:
                 ended_by_bios = f"{kind}{jn} ({ab_name_r5(sl['ab'])})"
                 warn(f"{tag}: the run ended after a BIOS reaction", ab_name_r5(sl["ab"])
                      + "; R14 released; DATA may keep the pattern / Holly's levels until the power-off")
@@ -4018,7 +4031,7 @@ def check_r5(attempts, tab, tab5, log):
         add("tests", False, "no r5 tests line")
     else:
         add("tests: no abort (or ended by a BIOS reaction)",
-            ts["ab"] == 0 or (ended_by_bios is not None and ts["ab"] in (28, 32)), ab_name_r5(ts["ab"]))
+            ts["ab"] == 0 or (ended_by_bios is not None and ts["ab"] in (16, 28, 32)), ab_name_r5(ts["ab"]))
         want = 1 | 2 | 4 | 8 | DONE_R5["walk0"] | DONE_R5["bsy"] | DONE_R5["walk1"]
         want |= DONE_R5["ready"] if ts["ready"] else 0
         if ended_by_bios is None:

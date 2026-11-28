@@ -1815,7 +1815,7 @@ class Run4(unittest.TestCase):
 
 
 def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=None, drop=(), tests=None,
-           d7_over=None, fin=None, snap_over=None):
+           d7_over=None, fin=None, snap_over=None, rk_over=None):
     """A synthetic Run-C log. react(i) -> (rdo, wr) added in step i's passive
     window (default none); stop=(i, ab): the run stops in step i (no
     restore / passive snapshots); st_over(i, st) / lv_over(i, lv0) change
@@ -1829,7 +1829,7 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
     head = [ln for ln in log_r4().splitlines() if any(f"PF {k}" in ln for k in keep)]
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
     L = list(head)
-    L.append("[INFO ] PF r5 cfg nsteps=19 run_ms=5491 max_lows=7 slack=2 ready_ix=18 bsy_ix=9 hyp=7")
+    L.append("[INFO ] PF r5 cfg nsteps=19 run_ms=5491 max_lows=7 slack=1 ready_ix=18 bsy_ix=9 hyp=7")
     cnt = {"alt": 30, "rdo": 0, "wr": 0, "valid": 0}
 
     def snap(lv0=0xFFFF):
@@ -1882,7 +1882,7 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
         re_ = bool(sn[-1][1] != sn[0][1] or sn[-1][2] != sn[0][2])
         reacts[i] = re_
         L.append(f"[INFO ] PF r5 s i={i} kind={p['kind']} j={p['j']} mask=0x{p['mask']:02x} pat=0x{p['pat']:02x} "
-                 f"ab={ab} st=[{j(st)}] s=[{j(sum(sn, []))}] rn=0x{rn:04x} rk=0x{rn:04x} rc={rc} "
+                 f"ab={ab} st=[{j(st)}] s=[{j(sum(sn, []))}] rn=0x{rn:04x} rk=0x{rk_over(i, rn) if rk_over else rn:04x} rc={rc} "
                  f"rl=[0, 0, 0, 0, 0, 0] re={'true' if re_ else 'false'}")
         if ab:
             stopped = i
@@ -2022,6 +2022,64 @@ class Run5(unittest.TestCase):
         rc, out = self.run_r5(log_r5(stop=(16, 32)))
         self.assertEqual(rc, 1)
         self.assertIn("FAIL RUN STOPPED: walk1 DATA6 (ab=32", out)
+
+    def test_walk0_write_stops_before_multi_low(self):
+        def so(i, sn):
+            if i == 3:
+                sn[1] = list(sn[1])
+                sn[1][2] += 1  # a write during the walk0 DATA3 windows
+            return sn
+        rc, out = self.run_r5(log_r5(stop=(3, 33), snap_over=so, lv_over=lambda i, lv: 0xFF00 if i == 3 else lv))
+        self.assertEqual(rc, 1)
+        self.assertIn("(Holly wrote: not checked)", out)
+        self.assertIn("FAIL RUN STOPPED: walk0 DATA3 (ab=33 (a walk0 step saw a Dreamcast write", out)
+        self.assertIn("INFO step 8 bsy (bus reads 0x80 (BSY), 7 low): not run: the run stopped at walk0 DATA3", out)
+        # A firmware that went on would be caught.
+        def so2(i, sn):
+            if i == 3:
+                for k in (1, 2, 3):
+                    sn[k] = list(sn[k])
+                    sn[k][2] += 1
+            return sn
+        rc, out = self.run_r5(log_r5(snap_over=so2))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL step 3 walk0 DATA3 (bus reads 0xf7 (BSY|DRDY|DF|DSC|CORR|IDX|ERR), 1 low): no multi-low "
+                      "step after a walk0 write", out)
+
+    def test_window_slack_is_one(self):
+        rc, out = self.run_r5(log_r5(st_over=lambda i, st: st[:5] + [st[2] + 1] if i == 12 else st))
+        self.assertEqual(rc, 0, out[-1500:])
+        rc, out = self.run_r5(log_r5(stop=(12, 27), st_over=lambda i, st: st[:5] + [st[2] + 2] if i == 12 else st))
+        self.assertEqual(rc, 1)
+        self.assertIn("ab=27 (AltStatus reads != windows", out)
+
+    def test_restore_skipped_after_a_holly_write(self):
+        react = lambda i: (2, 0) if 10 <= i <= 16 else ((1, 2) if i == 18 else (0, 0))  # noqa: E731
+        # ready: DATA0 went high by itself (Holly's write), no restore needed.
+        rk = lambda i, rn: rn & ~1 if i == 18 else rn  # noqa: E731
+        rc, out = self.run_r5(log_r5(react=react, rk_over=rk))
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertIn("INFO step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): back at 1 without a restore: DATA0 "
+                      "(after a Holly write)", out)
+        # Without any write that is a failure.
+        rk2 = lambda i, rn: rn & ~2 if i == 10 else rn  # noqa: E731
+        rc, out = self.run_r5(log_r5(rk_over=rk2))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL step 10 walk1 DATA0 (bus reads 0x01 (ERR), 7 low): restores", out)
+
+    def test_level_stop_after_ready_writes_is_a_reaction(self):
+        react = lambda i: (2, 0) if 10 <= i <= 16 else (0, 0)  # noqa: E731
+
+        def so(i, sn):
+            if i == 18:
+                sn = sn + [list(sn[1])]
+                sn[2][2] += 2  # the ready step's writes, DATA left at Holly's level
+            return sn
+        rc, out = self.run_r5(log_r5(react=react, stop=(18, 16), snap_over=so))
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertIn("WARN step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): the run ended after a BIOS reaction: "
+                      "ab=16", out)
+        self.assertNotIn("RUN STOPPED", out)
 
     def test_missing_lines(self):
         for drop, want in ((("r5 cfg",), "FAIL r5 cfg"), (("r5 d7",), "FAIL D7 decision: no r5 d7 line"),
