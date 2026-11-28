@@ -26,16 +26,17 @@ Every exit (pass or fail): R14 released first, PCK0 off, the final words, `relea
 
 ## 2. Stop rules (Run B's, plus)
 
-Run B's codes 1..26 apply (`ag16k-ps-plan-run4-fw.md` 2): fault, refusal, health, ID, DC_RSTn, rest level, staging, expiry, count N, follow < windows, any mismatching sample, hang, whitelist. New:
+Run B's codes 1..26 apply (the mismatch counter must be 0 in every snapshot: it is cleared at the init and before ready, and any mismatch stops the run) (`ag16k-ps-plan-run4-fw.md` 2): fault, refusal, health, ID, DC_RSTn, rest level, staging, expiry, count N, follow < windows, any mismatching sample, hang, whitelist. New:
 
 | ab | cause |
 |---|---|
-| 27 | AltStatus reads during a step not in [windows, windows + 2] (merged windows from back-to-back reads, or the BIOS changed its poll); also checked on every poll (> windows + 3) |
+| 27 | AltStatus reads during a step (0x12 read right before the ARM to right after the disarm) not in [windows, windows + 1]: merged windows (two back-to-back reads inside one window) or a changed poll. Slack 1 is what the read timing explains: the two counter reads bracket ~0.6 ms outside the engine's windows, where a 60 Hz read lands with ~4 % probability (both ends ~0.1 %). On every poll the limit is windows + 2 (an open window's read is already counted at its RDn fall, the window only at its end, plus the one edge read). A single merge is indistinguishable from one edge read, but then at most one extra read saw a level the retained bus shows anyway |
 | 28 | a step longer than 2 x (N + 4) x 17 ms (STOP sent) |
 | 29 | right after a step without a Dreamcast write, DATA did not hold the pattern (follow only says "some masked ball matched"; this is the per-ball check) |
 | 30 | DATA not 0xFFFF after the restore rounds |
 | 31 | an INTRQ rise (never driven) |
 | 32 | a restore found no AltStatus read in 43.7 ms: the BIOS left its poll |
+| 33 | a walk0 step saw a Dreamcast write during its windows: the per-ball pattern check (29) was skipped, so that ball is not proven to be its own net; the run stops before any multi-low step (`psload::run5::walk0_unproven`) |
 
 Bounds: at most 54 pattern windows in the whole run (8 x 4 + 1 + 4 + 8 x 2 + 1) plus one window per restore; every window is one Dreamcast read strobe (~65 ns of drive, Run B); every step bounded by N, by time (28) and by the engine's 2.8 s expiry; the window count is cross-checked against the AltStatus counter (27) because g1gate counts windows, not RDn falls.
 
@@ -77,7 +78,7 @@ PF s9 end ... / PF r4 end restored=
 python H:\OpenGDEmu-stage0\tools\pinfind\psmodel.py --run5 --strict --log run5.log
 ```
 
-psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init, G0), each step's verdict (`judge5`), the retained pattern, the restores, the rest snapshots, the reaction per step (WARN with the counter deltas), the D7 decision from the reactions, the ready gate, the captured cycles decoded as task-file registers (e.g. `WR CS0 A=7 COMMAND = 0x00a0`, `WR CS1 A=6 DEVCTL`), the final words and the end lines. A run ended by ab 28 / 32 in a step that shows a reaction is a WARN ("ended after a BIOS reaction"), not a FAIL. Tests: `tools/pinfind/tests/test_psmodel.py` class `Run5` (synthetic logs); `common/psload/tests/run5.rs`.
+psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init, G0), each step's verdict (`judge5`), the retained pattern, the restores, the rest snapshots, the reaction per step (WARN with the counter deltas), the D7 decision from the reactions, the ready gate, the captured cycles decoded as task-file registers (e.g. `WR CS0 A=7 COMMAND = 0x00a0`, `WR CS1 A=6 DEVCTL`), the final words and the end lines. A run ended by ab 28 / 32 in a step that shows a reaction, or by ab 16 in the ready step after its writes, is a WARN ("ended after a BIOS reaction"), not a FAIL. A ball found low that went back to 1 by itself after a Holly write (restore skipped) is an INFO, not a failed restore; without any write it fails. A walk0 write followed by further steps fails. Tests: `tools/pinfind/tests/test_psmodel.py` class `Run5` (synthetic logs); `common/psload/tests/run5.rs`.
 
 ## 6. Build
 
@@ -85,8 +86,8 @@ psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
 ```
 
-- `tools\pinfind\out\run5.elf` (not committed), sha256 `53963d6eaf30e6a7557edc67e5b0f80a5e982f470c3585c963881b4920a1f333`, commit 0d888771, `run5.txt` beside it.
-- Flash **113,508 B** (vector 184 + text 35,888 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,372 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `5af289a6139783478ea536214e57fdeba49691a968d646b26d23726a27565da1`, commit d6e68601, `run5.txt` beside it.
+- Flash **113,572 B** (vector 184 + text 35,952 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,308 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
 - Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
 - **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
 
