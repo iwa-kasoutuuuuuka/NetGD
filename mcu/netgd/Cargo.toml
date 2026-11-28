@@ -242,6 +242,11 @@ ps-run4 = ["ps-sweep9"]
 # ps-run4 plus the sourcing groups G1 INTRQ and G2 DMARQ (drive high into a
 # low-resting line, near the -25 mA abs-max). OFF for the first Run B.
 ps-run4-source = ["ps-run4"]
+# Run D: ps-run4-source walking only IORDY (control), INTRQ, DMARQ; DATA is
+# never driven; rest checks judge the non-DATA balls and DATA[7:0] only
+# (DATA[15:8] floats and drifts: logged, not a stop).
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run4-srconly
+ps-run4-srconly = ["ps-run4-source"]
 # Run C of docs/research/ag16k-ps-plan-run4.md 3.4 (Phase C,
 # docs/research/ag16k-ps-plan-run5-fw.md): the same v55g load and set-up as
 # ps-run4, then instead of the walk g1gate's mode 3 (status bytes on the

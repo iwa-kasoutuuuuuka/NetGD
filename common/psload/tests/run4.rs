@@ -172,3 +172,24 @@ fn restore_step() {
     assert_eq!(RS_NEEDED << 1 & RS_PASSED, 0);
     assert_eq!((RS_PASSED << 1) >> 4, 2);
 }
+
+#[test]
+fn run_d_srconly() {
+    // Run D walks IORDY, INTRQ, DMARQ only (WALK order), never a DATA ball.
+    let w: Vec<&str> = (0..NBALL).filter(|&i| walked_in(i, true, true)).map(|i| WALK[i].name).collect();
+    assert_eq!(w, ["IORDY", "INTRQ", "DMARQ"]);
+    for i in 0..NBALL {
+        assert_eq!(walked_in(i, true, false), walked(i, true));
+        assert_eq!(walked_in(i, false, false), walked(i, false));
+    }
+    // The first Run D stop: DATA10 drifted low (0xFBFF): not judged with
+    // srconly; DATA[7:0] and the non-DATA balls still are.
+    assert!(!rest_ok(0xFBFF, 0xFEFC, false));
+    assert!(rest_ok(0xFBFF, 0xFEFC, true));
+    assert!(rest_ok(0x00FF, 0xFEFC, true));
+    assert!(!rest_ok(0xFFFE, 0xFEFC, true), "DATA0 judged");
+    assert!(!rest_ok(0xFFFF, 0xFEFD, true), "INTRQ high judged");
+    assert!(!rest_ok(0xFFFF, 0xFEF8, true), "IORDY low judged");
+    assert!(!rest_ok(0xFFFF, 0xFE7C, true), "audio judged");
+    assert!(rest_ok(0xFFFF, 0x00FC, true) && rest_ok(0xFFFF, 0x00FC, false), "bus bits not judged");
+}

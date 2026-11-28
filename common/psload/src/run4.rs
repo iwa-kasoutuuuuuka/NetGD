@@ -445,6 +445,50 @@ pub const fn walked(i: usize, source_on: bool) -> bool {
     !WALK[i].source || source_on
 }
 
+/// Run D (`ps-run4-srconly`, 2026-11-28): only IORDY (the control, a
+/// proven sinking ball) and the sourcing INTRQ / DMARQ are walked, in
+/// [`WALK`] order (IORDY, INTRQ, DMARQ). DATA is never driven in that
+/// build. Why: the first Run D run stopped at DATA11 (ab 16) because the
+/// floating DATA[15:8] drifted low by itself (DATA10, already walked and
+/// restored, read 0 in a passive snapshot); DATA and audio were already
+/// proven by Run B.
+pub const fn in_run_d(i: usize) -> bool {
+    WALK[i].b <= 2
+}
+/// Is ball entry `i` walked in this build (`srconly` = `ps-run4-srconly`,
+/// which implies `source_on`)?
+pub const fn walked_in(i: usize, source_on: bool, srconly: bool) -> bool {
+    walked(i, source_on) && (!srconly || in_run_d(i))
+}
+/// The judged DATA bits of Run D's rest check: DATA[7:0] only (DATA[15:8]
+/// floats and drifts, logged in the snapshots, not judged; as Run C's
+/// `run5::at_rest5`).
+pub const REST_LOWER: u16 = 0x00FF;
+/// The rest check: every ball ([`all_at_rest`]), or with `srconly` the
+/// non-DATA balls and DATA[7:0].
+pub const fn rest_ok(lv0: u16, lv1: u16, srconly: bool) -> bool {
+    if srconly {
+        lv0 & REST_LOWER == REST_LV.0 & REST_LOWER && lv1 & BALL_MASK_LV.1 == REST_LV.1
+    } else {
+        all_at_rest(lv0, lv1)
+    }
+}
+const _: () = {
+    // Run D walks exactly IORDY, INTRQ, DMARQ, in that order, never a DATA ball.
+    let mut ix = [0usize; 3];
+    let mut n = 0;
+    let mut i = 0;
+    while i < NBALL {
+        if walked_in(i, true, true) {
+            assert!(!is_data(WALK[i].b) && n < 3);
+            ix[n] = i;
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == 3 && WALK[ix[0]].b == 2 && WALK[ix[1]].b == 0 && WALK[ix[2]].b == 1);
+};
+
 /// The staging word (0x09) the commands of one step must leave.
 pub const fn stage_word(b: u8, mode: u8, w: u8, rest: bool, long: bool) -> u16 {
     (long as u16) << 12 | (rest as u16) << 11 | (w as u16) << 9 | (mode as u16) << 7 | b as u16

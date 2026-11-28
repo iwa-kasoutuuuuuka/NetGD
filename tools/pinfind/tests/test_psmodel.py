@@ -1589,13 +1589,14 @@ class Sweep12(unittest.TestCase):
 
 
 def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=None, g0_alt=30, fin=None,
-           tests=None, pre_word=None, h16=False, restore=None, old_b=False):
+           tests=None, pre_word=None, h16=False, restore=None, old_b=False, so=False):
     """A synthetic Run-B log of a perfect walk. stop=(walk index, ab, nsteps
     done): the walk stops in that ball (its step nsteps has the failure
     of step_over). step_over(i, k, [st_arm, st, pulses, follow, mis]) ->
     the same list; snap_over(i, k, snap) -> snap; init / fin / tests:
     field overrides; drop: line keys; restore(i) -> (rs flags, 10 words)
-    for the b line (default: none needed); old_b: no rs / r fields."""
+    for the b line (default: none needed); old_b: no rs / r fields; so: Run D
+    (ps-run4-srconly: IORDY, INTRQ, DMARQ only, so=true on the tests line)."""
     tab = psmodel.parse_table_r4()
     img, walk = tab["img"], tab["walk"]
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
@@ -1631,7 +1632,7 @@ def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=N
     L["g0"] = f"PF r4 g0 a=[{j(a)}] b=[{j(snap())}]"
     nball, stop_ix = 0, 0
     for i, e in enumerate(walk):
-        if e["source"] and not src:
+        if e["source"] and not src or so and e["b"] > 2:
             continue
         snaps, steps = [snap()], []
         cnt["alt"] += 6
@@ -1668,6 +1669,8 @@ def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=N
     L["fin"] = f"PF r4 fin n={len(fv)} w=[{j(fv.values())}]"
     tv = {"ab": stop[1] if stop else 0, "done": 15 if stop else 31, "nball": nball, "stop": stop_ix,
           "src": "true" if src else "false", "unst": 0, "tb": "true", "us": 12500000, "restored": "true"}
+    if so:
+        tv["so"] = "true"
     tv.update(tests or {})
     L["tests"] = "PF r4 tests " + " ".join(f"{a}={b}" for a, b in tv.items())
     L["end9"] = "PF s9 end Done ms=26500 tripped=false ncfg_low=true cdtrip=false full=1 restored=true"
@@ -1755,6 +1758,39 @@ class Run4(unittest.TestCase):
         self.assertIn("PASS ball 23 DMARQ (D11, G2): passed", out)
         self.assertIn("nball=24 of 24", out)
         self.assertEqual(rc, 0)
+
+    def test_run_d_srconly(self):
+        # Run D second build: IORDY, INTRQ, DMARQ only; DATA[15:8] drift
+        # (the first Run D stop: DATA10 low) is INFO, DATA[7:0] still judged.
+        drift = lambda i, k, x: x[:8] + [x[8] & ~(1 << 10), x[9]] if (i, k) == (22, 5) else x  # noqa: E731
+        rc, out = self.run_r4(log_r4(src=True, so=True, snap_over=drift))
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertIn("INFO Run D (ps-run4-srconly)", out)
+        self.assertIn("PASS ball 0 IORDY (A6, G3): passed", out)
+        self.assertIn("PASS ball 22 INTRQ (B4, G1): passed", out)
+        self.assertIn("PASS ball 23 DMARQ (D11, G2): passed", out)
+        self.assertNotIn("DATA0 (G10", out)
+        self.assertIn("nball=3 of 3", out)
+        self.assertIn("INFO DATA[15:8] in the snapshots (not judged in Run D): INTRQ s5 0xfb", out)
+        # Without so the same drift is a FAIL (the Run B rule).
+        rc, out = self.run_r4(log_r4(src=True, snap_over=drift))
+        self.assertEqual(rc, 1)
+        self.assertIn("not at rest: DATA10", out)
+        # DATA[7:0] and INTRQ are still judged in Run D.
+        for bit, lv, name in ((0, 8, "DATA0"), (0, 9, "INTRQ")):
+            ov = lambda i, k, x, bit=bit, lv=lv: (  # noqa: E731
+                x[:lv] + [x[lv] ^ 1 << bit] + x[lv + 1:] if (i, k) == (23, 5) else x)
+            rc, out = self.run_r4(log_r4(src=True, so=True, snap_over=ov))
+            self.assertEqual(rc, 1, name)
+            self.assertIn(f"not at rest: {name}", out)
+        # A DATA ball in a so=true log fails; G0 drift of the upper byte passes.
+        rc, out = self.run_r4(log_r4(src=True, tests={"so": "true"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL ball 1 DATA0: not walked in this build: a DATA / audio ball ran in Run D", out)
+        g0 = log_r4(src=True, so=True).replace("b=[30, 0, 0, 0, 0, 0, 0, 0, 65535,", "b=[30, 0, 0, 0, 0, 0, 0, 0, 52479,")
+        self.assertIn("52479", g0)
+        rc, out = self.run_r4(g0)
+        self.assertEqual(rc, 0, out[-800:])
 
     def test_source_ball_in_an_off_build_fails(self):
         text = log_r4(src=True).replace("src=true", "src=false")

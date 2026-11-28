@@ -3395,8 +3395,9 @@ SR4 = {
     "b": re.compile(r4re("b", f"i={_N}", f"ball={_N}", f"ab={_N}", f"ns={_N}", f"st={_L}", f"s={_L}").pattern
                     + rf"(?: rs={_N} r={_L})?"),
     "fin": r4re("fin", f"n={_N}", f"w={_L}"),
-    "tests": r4re("tests", f"ab={_N}", f"done={_N}", f"nball={_N}", f"stop={_N}", f"src={_B}", f"unst={_N}",
-                  f"tb={_B}", f"us={_N}", f"restored={_B}"),
+    # so (Run D, ps-run4-srconly) since 2026-11-28; older logs have none.
+    "tests": re.compile(r4re("tests", f"ab={_N}", f"done={_N}", f"nball={_N}", f"stop={_N}", f"src={_B}", f"unst={_N}",
+                  f"tb={_B}", f"us={_N}", f"restored={_B}").pattern + rf"(?: so={_B})?"),
     "end": re.compile(r"PF r4 end restored=(\w+)"),
 }
 
@@ -3443,7 +3444,7 @@ def parse_log_r4(text):
             elif key == "tests":
                 s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "nball": int(g[2]), "stop": int(g[3]),
                               "src": tf(g[4]), "unst": int(g[5]), "tb": tf(g[6]), "us": int(g[7]),
-                              "restored": tf(g[8])}
+                              "restored": tf(g[8]), "so": g[9] is not None and tf(g[9])}
             elif key == "end":
                 s["end"] = {"restored": tf(g[0])}
             break
@@ -3453,6 +3454,34 @@ def parse_log_r4(text):
 
 def ab_name_r4(ab):
     return f"ab={ab} ({AB_R4.get(ab, '?')})"
+
+
+def srconly_r4(log):
+    """Run D (ps-run4-srconly, `so=true` on the tests line): only IORDY,
+    INTRQ, DMARQ walked; rest checks on the non-DATA balls and DATA[7:0]."""
+    return bool((log["r4"].get("tests") or {}).get("so"))
+
+
+def walked_r4(walk, src, so):
+    """psload::run4::walked_in: the WALK indices this build walks."""
+    return [i for i, e in enumerate(walk) if (not e["source"] or src) and (not so or e["b"] <= 2)]
+
+
+def rest_fns_r4(walk, so):
+    """(at_rest, not_rest) of psload::run4::rest_ok: with `so` DATA[15:8]
+    is not judged."""
+    rest0, rest1 = rest_words_r4(walk)
+    m0 = 0x00FF if so else 0xFFFF
+    judged = [e for e in walk if not (so and 11 <= e["b"] <= 18)]
+
+    def at_rest(sn):
+        return sn[SN_R4["lv0"]] & m0 == rest0 & m0 and sn[SN_R4["lv1"]] & 0xFF == rest1
+
+    def not_rest(sn):
+        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
+        want = rest1 << 16 | rest0
+        return [e["name"] for e in judged if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+    return at_rest, not_rest
 
 
 def check_r4_head(res, attempts, tab, log, nball=None):
@@ -3512,15 +3541,7 @@ def check_r4_head(res, attempts, tab, log, nball=None):
             and ini["flt"] == 0,
             f"stage={ini['stage']:#06x} seq={ini['seq']:#06x} lv2={ini['lv2']:#06x} flt={ini['flt']:#06x}")
         add("status with R14 held = 0x01e0", ini["held"] == ST_HELD_R4, f"{ini['held']:#06x}")
-    rest0, rest1 = rest_words_r4(walk)
-
-    def at_rest(sn):
-        return sn[SN_R4["lv0"]] == rest0 and sn[SN_R4["lv1"]] & 0xFF == rest1
-
-    def not_rest(sn):
-        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
-        want = rest1 << 16 | rest0
-        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+    at_rest, not_rest = rest_fns_r4(walk, srconly_r4(log))
 
     g0 = s.get("g0")
     if g0 is None:
@@ -3550,18 +3571,17 @@ def check_r4(attempts, tab, log):
     s = log["r4"]
     walk = tab["walk"]
     src = check_r4_head(res, attempts, tab, log)
-    rest0, rest1 = rest_words_r4(walk)
-
-    def at_rest(sn):
-        return sn[SN_R4["lv0"]] == rest0 and sn[SN_R4["lv1"]] & 0xFF == rest1
-
-    def not_rest(sn):
-        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
-        want = rest1 << 16 | rest0
-        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+    so = srconly_r4(log)
+    at_rest, not_rest = rest_fns_r4(walk, so)
+    if so:
+        info("Run D (ps-run4-srconly)", "only IORDY, INTRQ, DMARQ walked; DATA never driven; DATA[15:8] "
+             "not judged (floats, drifts)")
+        if not src:
+            add("Run D: sourcing on", False, "so=true needs src=true")
+    upper = []
 
     # The walk.
-    walked = [i for i, e in enumerate(walk) if not e["source"] or src]
+    walked = walked_r4(walk, src, so)
     kept = []
     ts = s.get("tests")
     stopped_at = None
@@ -3620,6 +3640,8 @@ def check_r4(attempts, tab, log):
                     f"follow={follow} mis={mis}" + ("" if jj == 0 else f": {ab_name_r4(jj)}")
                     + ("" if passed else " (not passed)"))
         for k, x in enumerate(snaps):
+            if so and len(x) == NSNAP_W_R4 and x[SN_R4["lv0"]] >> 8 != 0xFF:
+                upper.append(f"{e['name']} s{k} {x[SN_R4['lv0']] >> 8:#04x}")
             ok = len(x) == NSNAP_W_R4 and at_rest(x) and x[SN_R4["rst"]] == 0 and x[SN_R4["mis"]] == snaps[0][SN_R4["mis"]]
             if not ok:
                 add(f"{tag}: snapshot {k} (rest levels, no DC_RSTn fall, no mismatch)", False,
@@ -3631,7 +3653,11 @@ def check_r4(attempts, tab, log):
             stopped_at = f"{e['name']} ({ab_name_r4(bl['ab'])})"
     for i, e in enumerate(walk):
         if i not in walked and i in s["b"]:
-            add(f"ball {i} {e['name']}: not walked in this build", False, "a sourcing ball ran with src=false")
+            add(f"ball {i} {e['name']}: not walked in this build", False,
+                "a DATA / audio ball ran in Run D (so=true)" if so and src else "a sourcing ball ran with src=false")
+    if so:
+        info("DATA[15:8] in the snapshots (not judged in Run D)",
+             ", ".join(upper) or "0xff in every snapshot")
     if kept:
         info("balls that kept the driven level (no pull back to rest: restored)",
              ", ".join(dict.fromkeys(kept)))

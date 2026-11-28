@@ -39,6 +39,12 @@ use psload::sweep8::{L_CONF_DONE, L_NSTATUS};
 
 /// G1 INTRQ / G2 DMARQ (sourcing) walked? Off unless `ps-run4-source`.
 pub const SOURCE_ON: bool = cfg!(feature = "ps-run4-source");
+/// Run D (`ps-run4-srconly`, implies `ps-run4-source`): only IORDY, INTRQ,
+/// DMARQ are walked ([`t::walked_in`]), DATA is never driven, and the rest
+/// checks judge the non-DATA balls and DATA[7:0] only ([`t::rest_ok`]:
+/// DATA[15:8] floats and drifts; it stays in the snapshots).
+pub const SRC_ONLY: bool = cfg!(feature = "ps-run4-srconly");
+const _: () = assert!(!SRC_ONLY || SOURCE_ON);
 
 const MCK_MS: u32 = bootcore::part::MCK_HZ / 1000;
 const C_POLL: u32 = s11::cyc(t::POLL_US * 1_000);
@@ -305,7 +311,7 @@ fn quiet(w: &[u16; t::NSNAP_W], mis: u16) -> Result<(), u8> {
     if w[t::SN_MIS] != mis {
         return fail(t::AB_MISMATCH);
     }
-    if !t::all_at_rest(w[t::SN_LV0], w[t::SN_LV1]) {
+    if !t::rest_ok(w[t::SN_LV0], w[t::SN_LV1], SRC_ONLY) {
         return fail(t::AB_LEVEL);
     }
     Ok(())
@@ -395,7 +401,7 @@ fn walk(r: &mut Res) -> Result<(), u8> {
     r.done |= 8;
 
     for i in 0..t::NBALL {
-        if !t::walked(i, SOURCE_ON) {
+        if !t::walked_in(i, SOURCE_ON, SRC_ONLY) {
             continue;
         }
         r.stop = i as u8 + 1;
@@ -600,7 +606,7 @@ pub fn log_results() {
     }
     info!("PF r4 fin n={=u8} w={=[?]}", r.fin_n, &r.fin[..r.fin_n as usize]);
     info!(
-        "PF r4 tests ab={=u8} done={=u8} nball={=u8} stop={=u8} src={=bool} unst={=u32} tb={=bool} us={=u32} restored={=bool}",
+        "PF r4 tests ab={=u8} done={=u8} nball={=u8} stop={=u8} src={=bool} unst={=u32} tb={=bool} us={=u32} restored={=bool} so={=bool}",
         r.ab,
         r.done,
         r.nball,
@@ -609,6 +615,7 @@ pub fn log_results() {
         UNST.load(Relaxed),
         r.tb,
         r.us,
-        s11::all_restored()
+        s11::all_restored(),
+        SRC_ONLY
     );
 }
