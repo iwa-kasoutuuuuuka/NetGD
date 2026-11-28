@@ -572,7 +572,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
 
     ev::ready(r, t_rel)?; // the core's post-reset BSY over first; then the write path: slot 4, every word read back
     for (k, &v) in t::WTEST.iter().enumerate() {
-        let fr0 = crd(t::SL_FREE)?; cwr(r, t::SL_CMD, v, true)?;
+        let fr0 = cfree()?; cwr(r, t::SL_CMD, v, true)?;
         let b = crd(t::SL_CMD)?;
         r.ep.wt[k] = b;
         r.ep.nwt = k as u8 + 1;
@@ -1357,7 +1357,7 @@ mod ev {
         for (k, &a) in t::EV_SLOTS.iter().enumerate() {
             w[1 + k] = crd(a)?;
         }
-        w[t::EV_W - 1] = crd(t::SL_FREE)?;
+        w[t::EV_W - 1] = super::cfree()?;
         Ok(w)
     }
 
@@ -1386,13 +1386,13 @@ mod ev {
         if hw & t::HW_RESET_SEEN != 0 {
             return Ok(());
         }
-        v.k = [s6, crd(t::SL_LBAH)?, crd(t::SL_FREE)?, hw];
+        v.k = [s6, crd(t::SL_LBAH)?, super::cfree()?, hw];
         v.st |= 4;
         fail(t::AB_CORE_RST)
     }
 
     pub(super) fn end() -> Result<(), u8> {
-        let fr0 = crd(t::SL_FREE)?;
+        let fr0 = super::cfree()?;
         let v = get();
         v.e = evidence(fr0)?;
         v.st |= 2;
@@ -1413,4 +1413,12 @@ mod ev {
             &v.k[..]
         );
     }
+}
+
+/// The free counter (slot 14) runs at 48 MHz, so two reads never agree:
+/// one read, its stability flag ignored (`crd` would stop with ab 13).
+#[allow(dead_code)]
+fn cfree() -> Result<u16, u8> {
+    guard(t::ACC_CRD, t::SL_FREE)?;
+    Ok(s11::read_core(t::SL_FREE).ok_or(t::AB_TRIP)?.0)
 }
