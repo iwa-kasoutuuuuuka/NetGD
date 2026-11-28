@@ -170,16 +170,26 @@ pub const DEV1_ID: u8 = 0x8C;
 pub const fn core_read_ok(a: u8) -> bool {
     (a <= 31 && a != SL_FIFO) || a == 0x80 || a == 0x81 || a == 0x82 || a == DEV1_ID
 }
-/// Core writes: dev0 slots 0 (ack), 1 (STATUS), 3 (ERROR), 5 (IRR), 6
-/// (SECNR), 13 (INTRQ clear); slot 4 only in the E-pre test; from E1 slots
-/// 9 (push) and 19 (flow control). Never dev1, never 31 (CDDA push).
+/// Core writes, only the slots the code writes: E-pre 0 (IRQn test), 3
+/// (ERROR), 4 (the write test), 6 (SECNR); E0a 0 (RESET_SEEN clear), 1
+/// (the end BSY), 6 (SECNR after a reset). E0b adds 3, 5 (IRR), 13 (INTRQ
+/// clear); E1 also 9 (push) and 19 (flow control). Never dev1, never 31
+/// (CDDA push). The value check is [`write_value_ok`].
 pub const fn core_write_ok(a: u8, stage: u8, epre: bool) -> bool {
+    if epre {
+        return matches!(a, 0 | 3 | 4 | 6);
+    }
     match a {
-        0 | 1 | 3 | 5 | 6 | 13 => true,
-        4 => epre,
+        0 | 1 | 6 => true,
+        3 | 5 | 13 => stage >= E0B,
         9 | 19 => stage >= E1,
         _ => false,
     }
+}
+/// The value of a core write: in E0a no STATUS write may carry bit 8
+/// (raise INTRQ), so "no INTRQ" holds by construction.
+pub const fn write_value_ok(a: u8, v: u16, stage: u8) -> bool {
+    !(stage == E0A && a == SL_STATUS && v & 0x0100 != 0)
 }
 /// The access guard: is access `acc` of address `a` allowed in bus mode
 /// `mode` (the mode the firmware holds) for `stage`? A wrong mode is the
@@ -382,8 +392,9 @@ const _: () = assert!(RUN6_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS, "ps-run6 must 
 
 /// One refresh record: time (ms since the tests began), status, the six
 /// counters 0x12..0x17, compared samples 0x10 / 0x11, 0x1A, and the core's
-/// last slot 0, slot 1, slot 24, slot 26 before it.
-pub const NREF_W: usize = 15;
+/// last slot 0, slot 1, slot 24, slot 26 before it, and 0x19 (DMACKn in
+/// bit 15).
+pub const NREF_W: usize = 16;
 /// The final words (R14 released, H16 stopped; combinational): 0x02..0x1A,
 /// the captures 0x20..0x27, the ID.
 pub const FIN6: [u8; 34] = {
@@ -413,8 +424,17 @@ pub const AB_WSTATE: u8 = 40;
 pub const AB_FAULT6: u8 = 41;
 /// DC_RSTn fell (0x16, status bit 10) or is low.
 pub const AB_RSTFALL: u8 = 42;
-/// A DMACKn fall (0x15): DMARQ is never driven in E0.
+/// A DMACKn fall (0x15), or DMACKn low (0x19 bit 15): DMARQ is never
+/// driven in E0. v55g's `data_oe` has `~DC_DMACKn & ~DC_RDn` without CS,
+/// so a DMACKn (A8, unproven) stuck low would let the core drive
+/// DATA[7:0] on reads without CS; the fall counter does not see a line
+/// that was low from the start, so the level is checked in E-pre and at
+/// every refresh ([`dmackn_high`]).
 pub const AB_DMACK: u8 = 43;
+/// DMACKn (0x19 bit 15) high?
+pub const fn dmackn_high(lv1: u16) -> bool {
+    lv1 & 0x8000 != 0
+}
 /// A refresh late (> [`REFRESH_MAX_MS`]) or `grp_en` not as expected.
 pub const AB_REFRESH: u8 = 44;
 /// The write path: a released D line low (the FPGA drives MCU_DATA?), the

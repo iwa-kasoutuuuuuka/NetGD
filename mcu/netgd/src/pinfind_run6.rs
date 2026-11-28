@@ -73,8 +73,8 @@ struct Epre {
     hw_irq: u16,
     secnr: u16,
     err: u16,
-    /// 0x02, faults | 0x0F, 0x13 .. 0x17, slot 0x80 at the end.
-    ctr: [u16; 8],
+    /// 0x02, faults | 0x0F, 0x13 .. 0x17, slot 0x80, 0x19 at the end.
+    ctr: [u16; 9],
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +182,7 @@ impl Res {
                 hw_irq: 0,
                 secnr: 0,
                 err: 0,
-                ctr: [0; 8],
+                ctr: [0; 9],
             },
             nref: 0,
             refs: [[0; t::NREF_W]; t::NREF],
@@ -382,6 +382,9 @@ fn cpop() -> Result<(u16, bool), u8> {
 /// A core register write (`epre`: the slot-4 test).
 fn cwr(r: &mut Res, a: u8, v: u16, epre: bool) -> Result<(), u8> {
     guard(if epre { t::ACC_CWR_EPRE } else { t::ACC_CWR }, a)?;
+    if !t::write_value_ok(a, v, t::STAGE) {
+        return fail(t::AB_GUARD);
+    }
     let (k, seen) = match s11::write(a, v) {
         Ok(()) => return Ok(()),
         Err(s11::WrErr::Trip) => return fail(t::AB_TRIP),
@@ -549,6 +552,11 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     r.ep.a[0] = wrd(t::W_ALT)?;
     r.ep.bus[1] = wrd(t::W_LV1)?;
     r.ep.bus[2] = wrd(t::W_LV2)?;
+    // DMACKn must be high (a stuck-low A8 would let the core drive DATA
+    // on reads without CS once group 4 is on).
+    if !t::dmackn_high(r.ep.bus[1]) {
+        return fail(t::AB_DMACK);
+    }
     to_core()?;
     r.ep.c[0] = crd(t::SL_HOSTRD)?;
     let t_c0 = ms(r);
@@ -650,6 +658,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     for k in 0..5 {
         r.ep.ctr[2 + k] = wrd(t::W_RDO + k as u8)?;
     }
+    r.ep.ctr[8] = wrd(t::W_LV1)?;
     if let Some(ab) = t::health6(st, t::ST_RUN) {
         return fail(ab);
     }
@@ -660,7 +669,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
     if c[5] != 0 {
         return fail(t::AB_RSTFALL);
     }
-    if c[4] != 0 {
+    if c[4] != 0 || !t::dmackn_high(c[8]) {
         return fail(t::AB_DMACK);
     }
     if c[6] != 0 {
@@ -695,18 +704,30 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         return fail(t::AB_FAULT6);
     }
     let mut w = [0u16; t::NREF_W];
+    w[0] = now as u16;
     w[1] = st;
     for k in 0..6 {
         w[2 + k] = wrd(t::W_ALT + k as u8)?;
     }
-    if w[6] != 0 {
-        return fail(t::AB_RSTFALL);
-    }
-    if w[5] != 0 {
-        return fail(t::AB_DMACK);
-    }
-    if w[7] != 0 {
-        return fail(t::AB_INTRQ);
+    w[8] = wrd(t::W_VALID_LO)?;
+    w[9] = wrd(t::W_VALID_HI)?;
+    w[10] = wrd(t::W_LV2)?;
+    w[11..15].copy_from_slice(&r.core);
+    w[15] = wrd(t::W_LV1)?;
+    // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
+    // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
+    let bad = if w[6] != 0 {
+        t::AB_RSTFALL
+    } else if w[5] != 0 || !t::dmackn_high(w[15]) {
+        t::AB_DMACK
+    } else if w[7] != 0 {
+        t::AB_INTRQ
+    } else {
+        t::AB_NONE
+    };
+    if bad != t::AB_NONE {
+        push_ref(r, &w);
+        return fail(bad);
     }
     for &c in t::GRP_CMDS.iter() {
         cmd(c)?;
@@ -715,20 +736,21 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     cortex_m::asm::delay(C_SHORT);
     let lv2 = wrd(t::W_LV2)?;
     w[0] = t_cmd as u16;
-    w[8] = wrd(t::W_VALID_LO)?;
-    w[9] = wrd(t::W_VALID_HI)?;
     w[10] = lv2;
-    w[11..15].copy_from_slice(&r.core);
-    let k = r.nref as usize;
-    if k < t::NREF {
-        r.refs[k] = w;
-        r.nref += 1;
-    }
+    push_ref(r, &w);
     if lv2 & t::LV2_GRP != t::grp_want(t::STAGE) {
         return fail(t::AB_REFRESH);
     }
     r.t_ref = t_cmd;
     Ok(())
+}
+
+fn push_ref(r: &mut Res, w: &[u16; t::NREF_W]) {
+    let k = r.nref as usize;
+    if k < t::NREF {
+        r.refs[k] = *w;
+        r.nref += 1;
+    }
 }
 
 fn e0a(r: &mut Res) -> Result<(), u8> {

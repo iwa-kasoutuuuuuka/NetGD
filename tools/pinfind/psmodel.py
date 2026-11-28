@@ -4193,8 +4193,11 @@ ALT_TOL_R6 = 2
 BUS_IDLE_R6 = 0x07
 WTEST_R6 = [0, 0xFFFF] + [1 << k for k in range(16)] + [0xFFFF ^ (1 << k) for k in range(16)] + [0]
 FIN6_R6 = list(range(0x02, 0x1B)) + list(range(0x20, 0x28)) + [0x00]
-# The refresh record: t, status, 0x12..0x17, 0x10 / 0x11, 0x1A, core slot 0 / 1 / 24 / 26.
-REF_W_R6 = ["t", "st", "alt", "rdo", "wr", "dmack", "rst", "intrq", "vlo", "vhi", "lv2", "hw", "s1", "c24", "c26"]
+# The refresh record: t, status, 0x12..0x17, 0x10 / 0x11, 0x1A, core slot 0 / 1 / 24 / 26, 0x19.
+REF_W_R6 = ["t", "st", "alt", "rdo", "wr", "dmack", "rst", "intrq", "vlo", "vhi", "lv2", "hw", "s1", "c24", "c26",
+            "lv1"]
+# 0x19 bit 15: DMACKn (must stay high: v55g's data_oe has ~DMACKn & ~RDn without CS).
+DMACKN_R6 = 0x8000
 DONE_R6 = {"epre": 16, "grp": 32, "cmd": 64, "e0a": 128}
 WERR_R6 = {0: "none", 1: "NRD / NCS3 not high", 2: "a released D line low (FPGA driving MCU_DATA?)",
            3: "the D lines did not take the value before NWE"}
@@ -4416,9 +4419,13 @@ def check_r6(attempts, tab, tab6, log):
                 warn("E-pre: core slot 17 (bus state) vs g1gate 0x19 / 0x1A",
                      f"core {b17 & 0x1F:#04x}, g1gate {want:#04x} (idle {BUS_IDLE_R6:#04x}; a read in flight?)")
             ct = e["ctr"]
+            dm = [lv1] + ct[8:9]
+            add("E-pre: DMACKn (0x19 bit 15) high at the window start and end (no stuck-low A8)",
+                len(dm) == 2 and all(x & DMACKN_R6 for x in dm), " ".join(f"{x:#06x}" for x in dm)
+                + ("" if len(dm) == 2 else " (no end sample)"))
             add("E-pre end: healthy, no fault / mismatch, no other CS read / write / DMACK / DC_RSTn / INTRQ, "
                 "no dev1 command",
-                ct[0] == ST_RUN_R6 and ct[1] == 0 and ct[2:7] == [0] * 5 and ct[7] & 2 == 0,
+                len(ct) >= 8 and ct[0] == ST_RUN_R6 and ct[1] == 0 and ct[2:7] == [0] * 5 and ct[7] & 2 == 0,
                 f"st={ct[0]:#06x} flt|mis={ct[1]} rdo={ct[2]} wr={ct[3]} dmack={ct[4]} rst={ct[5]} intrq={ct[6]} "
                 f"dev1={ct[7]:#06x}")
         add("E-pre passed", e["ok"], "yes" if e["ok"] else ab_name_r6(ts.get("ab", -1)))
@@ -4431,10 +4438,11 @@ def check_r6(attempts, tab, tab6, log):
     elif refs:
         add("E0a: no refresh without a passed E-pre", False, f"{len(refs)} record(s)")
     if refs:
-        sick = [f"#{k} st={r['st']:#06x} rst={r['rst']} dmack={r['dmack']} intrq={r['intrq']}"
+        sick = [f"#{k} st={r['st']:#06x} rst={r['rst']} dmack={r['dmack']} intrq={r['intrq']} 0x19={r['lv1']:#06x}"
                 for k, r in enumerate(refs)
-                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"]]
-        add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK, no INTRQ rise)", not sick,
+                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"] or not r["lv1"] & DMACKN_R6]
+        add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK fall, DMACKn high, no INTRQ rise)",
+            not sick,
             "; ".join(sick[:3]) or f"{len(refs)} records")
         grp = [f"#{k} 0x1A={r['lv2']:#06x}" for k, r in enumerate(refs) if r["lv2"] & LV2_GRP_R6 != GRP4_R6]
         add("E0a: grp_en = group 4 only after every refresh", not grp, "; ".join(grp[:3]) or "bit 4 only")
@@ -4545,6 +4553,11 @@ def check_r6(attempts, tab, tab6, log):
             f"rst={fin[0x16]} dmack={fin[0x15]} intrq={fin[0x17]} mis={fin[0x0F]}")
         add("final: core_run off, no group (0xB2 after R14)", not fin[0x02] & ST_R4["core_run"]
             and fin[0x1A] & LV2_GRP_R6 == 0, f"status {fin[0x02]:#06x}, 0x1A {fin[0x1A]:#06x}")
+        # R14 was released before PCK0 stopped (the synced master bit is 0);
+        # "master dropped" (bit 11) is expected after the groups were on.
+        add("final: master (status bit 5) = 0: R14 released before PCK0 stopped", not fin[0x02] & ST_R4["master"],
+            f"status {fin[0x02]:#06x}")
+        info("final: master dropped (status bit 11)", f"{fin[0x02] >> 11 & 1} (expected 1 once group 4 was on)")
         info("final counters", f"AltStatus {fin[0x12]}, other CS reads {fin[0x13]}, writes {fin[0x14]}, compared "
              f"samples {fin[0x11] << 16 | fin[0x10]}, DATA {fin[0x18]:#06x}")
     if not ts:

@@ -2215,7 +2215,7 @@ def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", cap
     ev = {"ok": "true", "st": "0x03e0", "hw": "0x8000", "hw1": "0x8001", "id1": "0xc0de", "s1": "[128, 80]",
           "rdy_ms": 176, "a": "[40, 58]", "c": "[0, 4608]", "bus": "[7, 65276, 32768]", "nwt": 35,
           "hwwt": "0x8000", "irq": "[1, 0, 0]", "hwirq": "0x8000", "secnr": "0x1407", "err": "0x0000",
-          "ctr": "[992, 0, 0, 0, 0, 0, 0, 32769]"}
+          "ctr": "[992, 0, 0, 0, 0, 0, 0, 32769, 65276]"}
     if stop_epre:
         ev["ok"] = "false"
     ev.update(epre or {})
@@ -2238,7 +2238,7 @@ def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", cap
             alt = 2 + 30 * k
             rec = {"t": 1200 + 500 * k, "st": 0x03E0, "alt": alt, "rdo": 0, "wr": 7 if cmds else 0, "dmack": 0,
                    "rst": 0, "intrq": 0, "vlo": (valid + 60 * k) & 0xFFFF, "vhi": 0, "lv2": 0x8010 | (4 << 10),
-                   "hw": 0x8102, "s1": 0x00D0, "c24": 0, "c26": 0}
+                   "hw": 0x8102, "s1": 0x00D0, "c24": 0, "c26": 0, "lv1": 0xFEFC}
             if k == 0:
                 rec.update({"wr": 0, "lv2": 0x8010, "hw": 0x8000, "s1": 0x50})
             if ref_over:
@@ -2259,7 +2259,7 @@ def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", cap
     if caps is None:
         caps = [(0x6F, 0x00A0)] + [(0x61, w) for w in PKT_R6[:3]] if ncmd else []
     fv = {a: 0 for a in psmodel.FIN6_R6}
-    fv.update({0x02: 0x09E0 & ~0x0200, 0x00: 0x5C55, 0x12: 2 + 30 * nref, 0x14: 7 if ncmd else 0,
+    fv.update({0x02: 0x09C0, 0x00: 0x5C55, 0x12: 2 + 30 * nref, 0x14: 7 if ncmd else 0,
                0x10: 100 + 60 * nref, 0x18: 0xFF80, 0x19: 0xFEFC, 0x1A: 0x8000 | len(caps) << 10})
     for i, (m, d) in enumerate(caps):
         fv[0x20 + 2 * i], fv[0x21 + 2 * i] = m, d
@@ -2412,6 +2412,36 @@ class Run6(unittest.TestCase):
         self.assertIn("WARN E0a: the BIOS repeated the same packet: 1460 ms later", out)
         self.assertIn("WARN E0a: the BIOS stopped polling AltStatus", out)
         self.assertIn("INFO end: BSY on DATA[7:0]: skipped", out)
+
+    def test_dmackn_low(self):
+        def ro(k, r):
+            if k == 4:
+                r["lv1"] &= 0x7FFF
+            return r
+        rc, out = self.run_r6(log_r6(refs=5, ref_over=ro, tests={"ab": 43}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK fall, DMACKn high, "
+                      "no INTRQ rise): #4", out)
+        self.assertIn("FAIL tests: no abort: ab=43", out)
+        rc, out = self.run_r6(log_r6(epre={"bus": "[7, 32508, 32768]"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E-pre: DMACKn (0x19 bit 15) high at the window start and end", out)
+        rc, out = self.run_r6(log_r6(epre={"ctr": "[992, 0, 0, 0, 0, 0, 0, 32769, 32508]"}))
+        self.assertIn("FAIL E-pre: DMACKn (0x19 bit 15) high at the window start and end", out)
+        rc, out = self.run_r6(log_r6())
+        self.assertIn("PASS E-pre: DMACKn (0x19 bit 15) high at the window start and end (no stuck-low A8): "
+                      "0xfefc 0xfefc", out)
+
+    def test_final_master_released(self):
+        rc, out = self.run_r6(log_r6())
+        self.assertIn("PASS final: master (status bit 5) = 0: R14 released before PCK0 stopped: status 0x09c0", out)
+        self.assertIn("INFO final: master dropped (status bit 11): 1", out)
+        rc, out = self.run_r6(log_r6(fin={0x02: 0x09E0}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL final: master (status bit 5) = 0", out)
+        # bit 11 clear is not a failure (e.g. E-pre stopped before any group).
+        rc, out = self.run_r6(log_r6(fin={0x02: 0x01C0}))
+        self.assertEqual(rc, 0, out[-1500:])
 
     def test_missing_lines(self):
         for drop, want in ((("r6 cfg",), "FAIL r6 cfg"), (("r6 epre",), "FAIL E-pre: no r6 epre line"),

@@ -44,14 +44,21 @@ fn core_whitelist() {
     let mut want: Vec<u8> = (0u8..32).filter(|&a| a != 9).collect();
     want.extend([0x80, 0x81, 0x82, 0x8C]);
     assert_eq!(rd, want);
-    for stage in [E0A, E0B] {
-        let wr: Vec<u8> = (0u8..=255).filter(|&a| core_write_ok(a, stage, false)).collect();
-        assert_eq!(wr, vec![0, 1, 3, 5, 6, 13]);
-        let wr: Vec<u8> = (0u8..=255).filter(|&a| core_write_ok(a, stage, true)).collect();
-        assert_eq!(wr, vec![0, 1, 3, 4, 5, 6, 13], "slot 4 only in the E-pre test");
+    let wr = |stage: u8, epre: bool| -> Vec<u8> { (0u8..=255).filter(|&a| core_write_ok(a, stage, epre)).collect() };
+    for stage in [E0A, E0B, E1] {
+        assert_eq!(wr(stage, true), vec![0, 3, 4, 6], "E-pre: IRQn test, ERROR, write test, SECNR");
     }
-    let wr: Vec<u8> = (0u8..=255).filter(|&a| core_write_ok(a, E1, false)).collect();
-    assert_eq!(wr, vec![0, 1, 3, 5, 6, 9, 13, 19]);
+    assert_eq!(wr(E0A, false), vec![0, 1, 6], "E0a: RESET_SEEN clear, end BSY, SECNR");
+    assert_eq!(wr(E0B, false), vec![0, 1, 3, 5, 6, 13]);
+    assert_eq!(wr(E1, false), vec![0, 1, 3, 5, 6, 9, 13, 19]);
+    // E0a never raises INTRQ: no STATUS value with bit 8.
+    for v in 0u16..=0xFFFF {
+        assert_eq!(write_value_ok(SL_STATUS, v, E0A), v & 0x0100 == 0);
+        assert!(write_value_ok(SL_STATUS, v, E0B));
+    }
+    assert!(write_value_ok(SL_STATUS, END_BSY, E0A));
+    assert!(write_value_ok(SL_HW, 0x0100, E0A), "only slot 1 bit 8 is INTRQ");
+    assert!(!write_value_ok(SL_STATUS, status_word(0x11, true, 0x8100), E0A));
     // Never dev1, never the CDDA push.
     for a in 0x80u8..=0xFF {
         assert!(!core_write_ok(a, E1, true));
@@ -172,6 +179,8 @@ fn helpers() {
     assert_eq!(bus_from_g1(0xF800 | 0x06FC, 0x8000), BUS_IDLE);
     // An AltStatus read in progress: CSn1 low, RDn low.
     assert_eq!(bus_from_g1(0xC800 | 0x0600, 0x8000), 0x01 | 0x02 | 0x08);
+    assert!(dmackn_high(0xFEFC) && !dmackn_high(0x7EFC));
+    assert_eq!(NREF_W, 16);
     assert_eq!(health6(ST_RUN, ST_RUN), None);
     assert_eq!(health6(ST_RUN | ST_FAULT, ST_RUN), Some(AB_FAULT6));
     assert_eq!(health6(ST_RUN & !ST_RSTN, ST_RUN), Some(AB_RSTFALL));
