@@ -1735,6 +1735,27 @@ class Run4(unittest.TestCase):
         self.assertIn("PASS ball 23 DMARQ (D11, G2): passed", out)
         self.assertIn("nball=24 of 24", out)
 
+    def test_run_d_source_walk(self):
+        # Run D (ps-run4-source): all 24 balls, INTRQ / DMARQ last. INTRQ
+        # (rest 0) kept the driven high after the probe and was restored by
+        # one 0.25 us LOW pulse; a DMACK fall after the DMARQ probe is a
+        # visible reaction (WARN), not a stop.
+        ok = [0x01E1, 0x01E4, 1, 1, 0]
+        rs = lambda i: (0x11, ok + [0] * 5) if i == 22 else (0, [0] * 10)  # noqa: E731
+
+        def dm(i, k, x):
+            return x[:3] + [1] + x[4:] if i == 23 and k >= 3 else x
+        rc, out = self.run_r4(log_r4(src=True, restore=rs, snap_over=dm), strict=False)
+        self.assertIn("PASS ball 22 INTRQ (B4, G1): probe 0.25 us step (4 pulses of 0.25 us)", out)
+        self.assertIn("PASS ball 22 INTRQ (B4, G1): restore after the probe 0.25 us step (kept the driven level; "
+                      "one pulse of 0.25 us at the rest level)", out)
+        self.assertIn("INFO balls that kept the driven level (no pull back to rest: restored): INTRQ", out)
+        self.assertIn("WARN ball 23 DMARQ (D11, G2): probe 0.25 us step: the Dreamcast reacted", out)
+        self.assertIn("DMACK +1", out)
+        self.assertIn("PASS ball 23 DMARQ (D11, G2): passed", out)
+        self.assertIn("nball=24 of 24", out)
+        self.assertEqual(rc, 0)
+
     def test_source_ball_in_an_off_build_fails(self):
         text = log_r4(src=True).replace("src=true", "src=false")
         rc, out = self.run_r4(text)
