@@ -2660,7 +2660,7 @@ TUR_B = [0x0000] * 6
 SENSE_B = [0x0013, 0x0000, 0x000A, 0x0000, 0x0000, 0x0000]
 
 
-def log_r6b(pkts, stop, ab=0, irq_us=150):
+def log_r6b(pkts, stop, ab=0, irq_us=150, e1=False, sns_over=None):
     """A synthetic ps-run6b log. pkts: the 6-word packets in order (the ones
     with a no-data opcode before `stop` answered); stop: BSTOP code."""
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
@@ -2669,19 +2669,23 @@ def log_r6b(pkts, stop, ab=0, irq_us=150):
     for k, pk in enumerate(pkts):
         op = pk[0] & 0xFF
         ans = 1 if op in nodata and k < 8 and not (k == len(pkts) - 1 and stop in (1, 3)) else 0
-        if ans:
-            nstat += 1
+        if e1 and op == 0x13 and k < 8 and not (k == len(pkts) - 1 and stop in (1, 3)):
+            ans = 3
+        nstat += {0: 0, 1: 1, 3: 2}[ans]
         seq = k + 1
         recs.append({"t": 822 + 300 * k, "tok": 0x8000 | seq << 8, "pk": pk, "ans": ans,
-                     "s1a": 0x8011 | (seq << 9) if ans else 0, "hwa": 0x8000 | seq << 8,
-                     "irq_us": (irq_us if k == len(pkts) - 1 else 150) if ans else 0, "c24": 0x0301 if ans else 0})
+                     "s1a": (0x8050 if ans == 3 else 0x8011) | (seq << 9) if ans else 0, "hwa": 0x8000 | seq << 8,
+                     "irq_us": (irq_us if k == len(pkts) - 1 else 150) if ans == 1 else 0,
+                     "c24": 0x0301 if ans else 0})
     nref = 5
     text = log_r6(cmds="none", refs=nref,
-                  ref_over=lambda k, rec: {**rec, "intrq": nstat if k else 0, "lv2": 0x8012 | (rec["lv2"] & 0x1C00)},
+                  ref_over=lambda k, rec: {**rec, "intrq": nstat if k else 0,
+                                           "lv2": (0x8032 if e1 else 0x8012) | (rec["lv2"] & 0x1C00)},
                   caps=[(0x6F, 0x00A0)] + [(0x61, w) for w in pkts[0][:3]] if pkts else [],
-                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10}, tests={"stage": 1, "ab": ab, "ncmd": 0,
+                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10}, tests={"stage": 2 if e1 else 1, "ab": ab, "ncmd": 0,
                                                                    "done": 255 if not ab else 127})
-    text = text.replace("PF r6 cfg stage=0", "PF r6 cfg stage=1").replace("grp=0x0010", "grp=0x0012")
+    text = text.replace("PF r6 cfg stage=0", f"PF r6 cfg stage={2 if e1 else 1}").replace(
+        "grp=0x0010", "grp=0x0032" if e1 else "grp=0x0012")
     L = []
     for ln in text.splitlines():
         if "PF r6 end " in ln:
@@ -2689,6 +2693,12 @@ def log_r6b(pkts, stop, ab=0, irq_us=150):
                 L.append(f"[INFO ] PF r6b pkt k={k} t={r['t']} tok=0x{r['tok']:04x} tries=1 w=[160, 1, 5127, 235, 0] "
                          f"lvl=6 pk=[{j(r['pk'])}] pu=0x00 lend=0 s1=0x00d0 ans={r['ans']} s1a=0x{r['s1a']:04x} "
                          f"hwa=0x{r['hwa']:04x} irq_us={r['irq_us']} c24=0x{r['c24']:04x}")
+            for k, r in enumerate(recs):
+                if r["ans"] == 3:
+                    q = {"k": k, "n": 10, "st": "0x7f", "rt": "0x00", "lv": "[0, 5, 0]", "irq": "[40, 35]",
+                         "drain_us": 120, "rds": 5, "prev": "0x0100", "s1": "[33368, 33360]"}
+                    q.update(sns_over or {})
+                    L.append("[INFO ] PF r6c sns " + " ".join(f"{a}={b}" for a, b in q.items()))
             L.append(f"[INFO ] PF r6b end stop={stop} n={len(recs)} nstat={nstat} drop=0 t0=800 "
                      f"t_last={recs[-1]['t'] if recs else 0} max=8")
         L.append(ln)
@@ -2705,7 +2715,7 @@ class Run6b(unittest.TestCase):
         self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): CHECK / NOT READY taken", out)
         self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 20 ms: "
                       "150 us", out)
-        self.assertIn("INFO E0b: after the CHECK for packet 0: REQUEST SENSE 300 ms later", out)
+        self.assertIn("INFO E0b: after the answer to packet 0: REQUEST SENSE 300 ms later", out)
         self.assertIn("INFO E0b: the data-phase packet (not answered): 0x13 REQ_SENSE", out)
         self.assertIn("PASS E0b: INTRQ rises (0x17) between the answers taken and the STATUS / INTRQ writes made: "
                       "0x17 1, taken 1, writes 1", out)
@@ -2749,6 +2759,30 @@ class Run6b(unittest.TestCase):
         rc, out = self.run_r6(log_r6b([TUR_B], stop=0).replace("c24=0x0301", "c24=0x0301 rt=0x30"))
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn("packet 0: ack,STATUS without INTRQ", out)
+
+    def test_e1_sense_served_then_tur(self):
+        rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B, TUR_B], stop=0, e1=True))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("PASS r6 cfg (stage E1", out)
+        self.assertIn("PASS E0a: grp_en = group 4 + 1 (INTRQ) + 5 (DATA[15:8]) after every refresh", out)
+        self.assertIn("PASS E0b packet 1 (0x13 REQ_SENSE): answered: REQUEST SENSE served", out)
+        self.assertIn("PASS E1 REQUEST SENSE (packet 1, 10 bytes): every step", out)
+        self.assertIn("PASS E1 REQUEST SENSE (packet 1, 10 bytes): the host drained the FIFO with 5 Data reads", out)
+        self.assertIn("INFO E1 REQUEST SENSE (packet 1, 10 bytes): bytes sent: f0 00 02 00 00 00 00 00 3a 00", out)
+        self.assertIn("(served by E1)", out)
+        self.assertIn("0x17 4, taken 4, writes 4", out)
+        self.assertIn("PASS tests: stage E1", out)
+
+    def test_e1_drain_timeout_and_other_data(self):
+        rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B], stop=0, ab=57, e1=True,
+                                      sns_over={"st": "0x0f", "lv": "[0, 5, 5]", "rds": 0, "drain_us": 100010}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E1 REQUEST SENSE (packet 1, 10 bytes): every step", out)
+        self.assertIn("FAIL tests: no abort: ab=57 (E1: read FIFO staging", out)
+        # REQ_STAT (0x10) after the sense: recorded, not served, a normal end.
+        rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B, [0x0010, 0, 0x000A, 0, 0, 0]], stop=3, e1=True))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("INFO E0b: the data-phase packet (not answered): 0x10 REQ_STAT", out)
 
     def test_no_end_line(self):
         rc, out = self.run_r6("\n".join(ln for ln in log_r6b([TUR_B], stop=0).splitlines() if "r6b end" not in ln))
