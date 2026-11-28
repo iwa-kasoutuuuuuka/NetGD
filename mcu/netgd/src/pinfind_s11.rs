@@ -494,6 +494,69 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
     })
 }
 
+/// `ps-run6d`: [`write`] with the settle and NWE times given (cycles) and
+/// the D lines sampled into `s` ([`psload::run6::DR_D0`] order: released,
+/// early, settled, just before NWE rises; 0 where the cycle stopped). The
+/// same rules: nothing strobed unless every released line read high and
+/// the D lines read `val` before NWE.
+#[cfg(feature = "ps-run6d")]
+#[inline(never)]
+pub(super) fn write_d(addr: u8, val: u16, c_settle: u32, c_nwe: u32, s: &mut [u16; 4]) -> Result<(), WrErr> {
+    const C_EARLY: u32 = cyc(psload::run6::DEARLY_US * 1_000);
+    let dm = dl::TOUCH.load(Relaxed);
+    *s = [0; 4];
+    cortex_m::interrupt::free(|_| {
+        if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) || dm != DM {
+            return Err(WrErr::Trip);
+        }
+        if pio(1).pdsr.read().bits() & NRD_BIT == 0 || pio(2).pdsr.read().bits() & NCS_BIT == 0 {
+            return Err(WrErr::Busy);
+        }
+        release(1, dm);
+        cortex_m::asm::delay(c_settle);
+        let d0 = t::data_of(pio(1).pdsr.read().bits());
+        s[0] = d0;
+        if d0 != 0xFFFF {
+            return Err(WrErr::Driven(d0));
+        }
+        let am = t::addr_low_mask(addr);
+        for port in 0..3 {
+            release(port, ADDR_MASK[port] & !am[port]);
+            low(port, am[port] | NBS_MASK[port]);
+        }
+        // Only latch-0, open-drain D lines of dl::TOUCH (= DM, checked).
+        let zm = psload::run6::data_low_mask(val) & dm;
+        unsafe { pio(1).oer.write_with_zero(|w| w.bits(zm)) };
+        cortex_m::asm::delay(C_EARLY);
+        s[1] = t::data_of(pio(1).pdsr.read().bits());
+        cortex_m::asm::delay(c_settle.saturating_sub(C_EARLY));
+        let d1 = t::data_of(pio(1).pdsr.read().bits());
+        s[2] = d1;
+        if d1 != val {
+            release(1, dm);
+            for port in 0..3 {
+                release(port, NBS_MASK[port]);
+            }
+            return Err(WrErr::Settle(d1));
+        }
+        low(2, NCS_BIT);
+        cortex_m::asm::delay(C_CS);
+        low(1, NWE_BIT);
+        cortex_m::asm::delay(c_nwe);
+        s[3] = t::data_of(pio(1).pdsr.read().bits());
+        release(1, NWE_BIT);
+        cortex_m::asm::delay(C_RDH);
+        release(2, NCS_BIT);
+        cortex_m::asm::delay(C_CS);
+        release(1, dm);
+        for port in 0..3 {
+            release(port, NBS_MASK[port]);
+        }
+        cortex_m::asm::delay(C_IDLE);
+        Ok(())
+    })
+}
+
 /// `ps-run6`: MCU_IRQn (PA22, an input; high = no request, or not driven).
 #[cfg(feature = "ps-run6")]
 #[inline(always)]

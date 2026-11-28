@@ -475,3 +475,77 @@ pub const WERR_NONE: u8 = 0;
 pub const WERR_BUSY: u8 = 1;
 pub const WERR_DRIVEN: u8 = 2;
 pub const WERR_SETTLE: u8 = 3;
+
+// ---- ps-run6d: the write-path diagnostic (Run E0 failed in the write test) -------------------------
+
+/// `ps-run6d` (run6e0 2026-11-28: slot 4 took 0, 0xFFFF and walking 1 bits
+/// 0..4, then 0x0020 read back 0x0000): E-pre's preamble only (core out of
+/// reset, ID / DEV_ID / CMD_SEQ), then three write passes that never stop
+/// at a mismatch, each word with the D lines sampled four times and the
+/// core's free-running counter (slot 14) read around it; then the rest of
+/// E-pre recorded without stopping, wrapper mode, the normal end. No group
+/// is ever enabled.
+///
+/// Pass 0: [`WTEST`] at Run E's timing; pass 1: [`WTEST`] with a long
+/// settle and a long NWE; pass 2: [`WREP`] at Run E's timing (the failing
+/// 0x0010 -> 0x0020 step, eight times).
+pub const DPASSES: usize = 3;
+pub const NWREP: usize = 16;
+pub const WREP: [u16; NWREP] = {
+    let mut w = [0u16; NWREP];
+    let mut k = 0;
+    while k < NWREP {
+        w[k] = if k % 2 == 0 { 0x0010 } else { 0x0020 };
+        k += 1;
+    }
+    w
+};
+/// Words per pass, and in all.
+pub const DPASS_N: [usize; DPASSES] = [NWT, NWT, NWREP];
+pub const NDW: usize = NWT + NWT + NWREP;
+/// Settle before the read-back / NWE, and NWE low, per pass (us).
+pub const DSETTLE_US: [u32; DPASSES] = [WR_SETTLE_US, 100, WR_SETTLE_US];
+pub const DNWE_US: [u32; DPASSES] = [NWE_LOW_US, 10, NWE_LOW_US];
+/// The early D sample, this long after the 0 bits were pulled low (us).
+pub const DEARLY_US: u32 = 1;
+const _: () = {
+    let mut p = 0;
+    while p < DPASSES {
+        assert!(DSETTLE_US[p] > DEARLY_US && DSETTLE_US[p] <= 100 && DNWE_US[p] <= 10);
+        p += 1;
+    }
+    assert!(DPASS_N[0] + DPASS_N[1] + DPASS_N[2] == NDW);
+};
+/// The word written at record `k` (pass, value).
+pub const fn dword(k: usize) -> (usize, u16) {
+    if k < NWT {
+        (0, WTEST[k])
+    } else if k < 2 * NWT {
+        (1, WTEST[k - NWT])
+    } else {
+        (2, WREP[k - 2 * NWT])
+    }
+}
+/// The core's free-running counter (48 MHz, wraps every 1.37 ms): a core
+/// reset between two reads shows as a step back.
+pub const SL_FREE: u8 = 14;
+/// One record (`PF r6d w`): slot 4 before, slot 14 before, the kind (bits
+/// 0..3 the write error `WERR_*`, bit 4 read-back unstable, bit 5 pre-read
+/// unstable), D with every line released (`d0`), D [`DEARLY_US`] after
+/// the 0 bits went low (`de`), D at the end of the settle (`d1`), D just
+/// before NWE rises (`dn`), slot 4 after, slot 14 after.
+pub const DREC_W: usize = 9;
+pub const DR_PRE: usize = 0;
+pub const DR_FR0: usize = 1;
+pub const DR_KIND: usize = 2;
+pub const DR_D0: usize = 3;
+pub const DR_DE: usize = 4;
+pub const DR_D1: usize = 5;
+pub const DR_DN: usize = 6;
+pub const DR_RB: usize = 7;
+pub const DR_FR1: usize = 8;
+pub const DK_RB_UNST: u16 = 0x10;
+pub const DK_PRE_UNST: u16 = 0x20;
+/// After the passes: wait this long for the core's 0x50 (a core reset
+/// during the passes restarts its 175 ms counter).
+pub const DREADY_WAIT_MS: u32 = 1_000;

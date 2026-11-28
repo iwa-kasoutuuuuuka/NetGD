@@ -197,3 +197,30 @@ fn helpers() {
     ];
     assert_eq!(codes, [31, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55]);
 }
+
+#[test]
+fn run6d_tables() {
+    assert_eq!(NDW, 86);
+    assert_eq!(dword(0), (0, 0));
+    assert_eq!(dword(7), (0, 0x0020));
+    assert_eq!(dword(NWT + 7), (1, 0x0020));
+    assert_eq!(dword(2 * NWT), (2, 0x0010));
+    assert_eq!(dword(2 * NWT + 1), (2, 0x0020));
+    assert_eq!(dword(NDW - 1), (2, 0x0020));
+    // Every word written is one ps-run6 may write to slot 4 in E-pre.
+    for k in 0..NDW {
+        let (_, v) = dword(k);
+        assert!(write_value_ok(SL_CMD, v, STAGE));
+    }
+    assert!(core_write_ok(SL_CMD, STAGE, true) && core_read_ok(SL_FREE) && core_read_ok(SL_CMD));
+    assert_eq!(DSETTLE_US[0], WR_SETTLE_US);
+    assert_eq!(DNWE_US[2], NWE_LOW_US);
+    assert_eq!(DR_FR1 + 1, DREC_W);
+    // ps-run6d's E-pre writes (slots 0, 3, 4, 6) pass as ACC_CWR_EPRE; slot 3
+    // (ERROR) does NOT pass as ACC_CWR in E0a (ps-run6's `epre` writes it so:
+    // it would stop with ab 54 after a passed write test).
+    for a in [SL_HW, SL_ERROR, SL_CMD, SL_SECNR] {
+        assert!(access_ok(MODE_CORE, ACC_CWR_EPRE, a, STAGE));
+    }
+    assert!(!access_ok(MODE_CORE, ACC_CWR, SL_ERROR, STAGE));
+}

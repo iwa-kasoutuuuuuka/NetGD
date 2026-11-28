@@ -443,7 +443,7 @@ fn snap(w: &mut [u16; t::NSNAP_W]) -> Result<(), u8> {
 
 // ---- set-up and G0 (Run B / C) ------------------------------------------------------------------
 
-fn run_e(r: &mut Res) -> Result<(), u8> {
+#[cfg_attr(feature = "ps-run6d", allow(unreachable_code))] fn run_e(r: &mut Res) -> Result<(), u8> {
     let dwt = r.tb;
     let c0 = s11::now(dwt);
     loop {
@@ -507,7 +507,7 @@ fn run_e(r: &mut Res) -> Result<(), u8> {
         return fail(t::AB_STATUS);
     }
     r.done |= 8;
-
+    #[cfg(feature = "ps-run6d")] return diag::run(r); // ps-run6d: the write-path diagnostic instead of E-pre / E0a
     epre(r)?;
     r.epre_ok = true;
     r.done |= t::DONE_EPRE;
@@ -1024,7 +1024,7 @@ pub fn log_results() {
             c.s1
         );
         gap();
-    }
+    } #[cfg(feature = "ps-run6d")] diag::log();
     info!(
         "PF r6 end endb={=u8} alt={=u16} srst={=u8} secnr=0x{=u16:04x} core={=[?]}",
         r.endb,
@@ -1051,4 +1051,257 @@ pub fn log_results() {
         r.us,
         s11::all_restored()
     );
+}
+
+// ---- ps-run6d: the write-path diagnostic -------------------------------------------------------------
+
+/// `ps-run6d` (`psload::run6::DPASSES`): E-pre's preamble (as [`epre`]: core
+/// out of reset, DMACKn, core mode, ID / DEV_ID / CMD_SEQ), the three write
+/// passes on slot 4 (every word, no stop at a mismatch: slot 4 and the
+/// free-running slot 14 read before and after, the D lines sampled four
+/// times), then E-pre's IRQn / SECNR / ERROR / 0x50 steps recorded without
+/// stopping, wrapper mode and its words, the normal end. No group command
+/// is ever read on this path, so the core drives nothing on the Dreamcast
+/// bus.
+#[cfg(feature = "ps-run6d")]
+mod diag {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct Diag {
+        pub n: u8,
+        pub w: [[u16; t::DREC_W]; t::NDW],
+        /// Slot 0, slot 1 right after the passes.
+        pub hw: u16,
+        pub s1: u16,
+        /// Slot 1 at the end of the ready wait, and ms since the reset
+        /// release (u32::MAX: not 0x50 within `DREADY_WAIT_MS`).
+        pub s1r: u16,
+        pub rdy_ms: u32,
+        pub irq: [u16; 3],
+        pub hw_irq: u16,
+        pub secnr: u16,
+        pub err: u16,
+        /// The wrapper words at the end, as `Epre::ctr`.
+        pub ctr: [u16; 9],
+        /// Bit 0 passes done, 1 IRQn test, 2 SECNR / ERROR, 3 ready wait,
+        /// 4 wrapper words read.
+        pub st: u8,
+    }
+
+    impl Diag {
+        const fn new() -> Self {
+            Diag {
+                n: 0,
+                w: [[0; t::DREC_W]; t::NDW],
+                hw: 0,
+                s1: 0,
+                s1r: 0,
+                rdy_ms: 0,
+                irq: [0; 3],
+                hw_irq: 0,
+                secnr: 0,
+                err: 0,
+                ctr: [0; 9],
+                st: 0,
+            }
+        }
+    }
+
+    /// A core read that never stops on an unstable word: (last word, stable).
+    fn crd_d(a: u8) -> Result<(u16, bool), u8> {
+        guard(t::ACC_CRD, a)?;
+        let mut last = (0, false);
+        for _ in 0..4 {
+            last = s11::read_core(a).ok_or(t::AB_TRIP)?;
+            if last.1 {
+                return Ok(last);
+            }
+            UNST.fetch_add(1, Relaxed);
+        }
+        Ok(last)
+    }
+
+    /// A slot-4 write that records Driven / Settle (nothing strobed then)
+    /// instead of stopping; Trip / Busy stop the run.
+    fn cwr_d(v: u16, cs: u32, cn: u32, s: &mut [u16; 4]) -> Result<u8, u8> {
+        guard(t::ACC_CWR_EPRE, t::SL_CMD)?;
+        if !t::write_value_ok(t::SL_CMD, v, t::STAGE) {
+            return fail(t::AB_GUARD);
+        }
+        match s11::write_d(t::SL_CMD, v, cs, cn, s) {
+            Ok(()) => Ok(t::WERR_NONE),
+            Err(s11::WrErr::Trip) => fail(t::AB_TRIP),
+            Err(s11::WrErr::Busy) => fail(t::AB_WPATH),
+            Err(s11::WrErr::Driven(_)) => Ok(t::WERR_DRIVEN),
+            Err(s11::WrErr::Settle(_)) => Ok(t::WERR_SETTLE),
+        }
+    }
+
+    static mut DG: Diag = Diag::new();
+    fn dg() -> &'static mut Diag {
+        unsafe { &mut *core::ptr::addr_of_mut!(DG) }
+    }
+
+    pub(super) fn run(r: &mut Res) -> Result<(), u8> {
+        let d = dg();
+        // E-pre's preamble, as `epre`.
+        check()?;
+        cmd(t::C_CLEAR)?;
+        cortex_m::asm::delay(C_SHORT);
+        cmd(t::C_CORE_ON)?;
+        cortex_m::asm::delay(C_SHORT);
+        r.ep.st_run = wrd(t::W_ST)?;
+        if let Some(ab) = t::health6(r.ep.st_run, t::ST_RUN) {
+            return fail(ab);
+        }
+        s11::line_release(t::CORE_RST_PIN);
+        let t_rel = ms(r);
+        wait(r, t::CORE_RST_WAIT_MS)?;
+        r.ep.a[0] = wrd(t::W_ALT)?;
+        r.ep.bus[1] = wrd(t::W_LV1)?;
+        r.ep.bus[2] = wrd(t::W_LV2)?;
+        if !t::dmackn_high(r.ep.bus[1]) {
+            return fail(t::AB_DMACK);
+        }
+        to_core()?;
+        r.ep.c[0] = crd(t::SL_HOSTRD)?;
+        r.ep.s1[0] = crd(t::SL_STATUS)?;
+        r.ep.bus[0] = crd(t::SL_BUS)?;
+        r.ep.hw = crd(t::SL_HW)?;
+        r.ep.hw1 = crd(t::DEV1)?;
+        r.ep.id1 = crd(t::DEV1_ID)?;
+        if r.ep.id1 != t::CORE_ID || r.ep.hw & t::HW_DEV_ID != 0 || r.ep.hw & t::HW_ACK_BY_SEQ == 0 || r.ep.hw1 & t::HW_DEV_ID == 0
+        {
+            return fail(t::AB_CORE);
+        }
+
+        // The passes: every word, no stop at a mismatch.
+        let mut s = [0u16; 4];
+        for k in 0..t::NDW {
+            let (p, v) = t::dword(k);
+            let cs = s11::cyc(t::DSETTLE_US[p] * 1_000);
+            let cn = s11::cyc(t::DNWE_US[p] * 1_000);
+            let (pre, pst) = crd_d(t::SL_CMD)?;
+            let (fr0, _) = crd_d(t::SL_FREE)?;
+            let kind = cwr_d(v, cs, cn, &mut s)?;
+            let (rb, rst) = crd_d(t::SL_CMD)?;
+            let (fr1, _) = crd_d(t::SL_FREE)?;
+            let mut kd = kind as u16;
+            if !rst {
+                kd |= t::DK_RB_UNST;
+            }
+            if !pst {
+                kd |= t::DK_PRE_UNST;
+            }
+            d.w[k] = [pre, fr0, kd, s[0], s[1], s[2], s[3], rb, fr1];
+            d.n = k as u8 + 1;
+            check()?;
+        }
+        d.st |= 1;
+        d.hw = crd(t::SL_HW)?;
+        d.s1 = crd(t::SL_STATUS)?;
+
+        // MCU_IRQn on COMMAND_PEND (as `epre`, recorded). E-pre writes go
+        // through ACC_CWR_EPRE (slots 0 / 3 / 4 / 6): `epre` writes ERROR
+        // (slot 3) as ACC_CWR, which E0a's whitelist refuses (ab 54).
+        let irq0 = s11::irq_high();
+        d.irq = [irq0 as u16, 0xFFFF, 0xFFFF];
+        cwr(r, t::SL_HW, t::IRQ_TEST_ON, true)?;
+        for us in 0..=t::IRQ_WAIT_US {
+            if !s11::irq_high() {
+                d.irq[1] = us as u16;
+                break;
+            }
+            cortex_m::asm::delay(C_US);
+        }
+        cwr(r, t::SL_HW, t::IRQ_TEST_OFF, true)?;
+        for us in 0..=t::IRQ_WAIT_US {
+            if s11::irq_high() {
+                d.irq[2] = us as u16;
+                break;
+            }
+            cortex_m::asm::delay(C_US);
+        }
+        d.hw_irq = crd(t::SL_HW)?;
+        d.st |= 2;
+
+        // SECNR and ERROR (as `epre`, recorded, no stop).
+        cwr(r, t::SL_SECNR, t::SECNR_WORD, true)?;
+        d.secnr = crd(t::SL_SECNR)?;
+        cwr(r, t::SL_ERROR, 0, true)?;
+        d.err = crd(t::SL_ERROR)?;
+        d.st |= 4;
+
+        // The core's 0x50 (a core reset in the passes restarts its counter).
+        d.rdy_ms = u32::MAX;
+        loop {
+            let s1 = crd(t::SL_STATUS)?;
+            d.s1r = s1;
+            let el = ms(r).wrapping_sub(t_rel);
+            if s1 == t::ST_CORE_READY {
+                d.rdy_ms = el;
+                break;
+            }
+            if el > t::DREADY_WAIT_MS {
+                break;
+            }
+            wait(r, 1)?;
+        }
+        r.ep.c[1] = crd(t::SL_HOSTRD)?;
+        d.st |= 8;
+
+        // Wrapper mode and its words (as the end of `epre`, recorded).
+        to_wrap()?;
+        r.ep.a[1] = wrd(t::W_ALT)?;
+        d.ctr[0] = wrd(t::W_ST)?;
+        d.ctr[1] = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)? | wrd(t::W_MIS)?;
+        for k in 0..5 {
+            d.ctr[2 + k] = wrd(t::W_RDO + k as u8)?;
+        }
+        d.ctr[8] = wrd(t::W_LV1)?;
+        d.st |= 16;
+        if let Some(ab) = t::health6(d.ctr[0], t::ST_RUN) {
+            return fail(ab);
+        }
+        if d.ctr[1] != 0 {
+            return fail(t::AB_FAULT6);
+        }
+        r.done |= t::DONE_EPRE;
+        Ok(())
+    }
+
+    /// `PF r6d cfg / w / end`.
+    pub(super) fn log() {
+        let gap = || cortex_m::asm::delay(C_LOG_GAP);
+        let d = dg();
+        info!(
+            "PF r6d cfg n={=[?]} settle_us={=[?]} nwe_us={=[?]} early_us={=u32} rec={=u8}",
+            &[t::DPASS_N[0] as u8, t::DPASS_N[1] as u8, t::DPASS_N[2] as u8][..],
+            &t::DSETTLE_US[..],
+            &t::DNWE_US[..],
+            t::DEARLY_US,
+            t::DREC_W as u8
+        );
+        for k in 0..d.n as usize {
+            let (p, v) = t::dword(k);
+            info!("PF r6d w k={=u8} p={=u8} v=0x{=u16:04x} r={=[?]}", k as u8, p as u8, v, &d.w[k][..]);
+            gap();
+        }
+        info!(
+            "PF r6d end st={=u8} n={=u8} hw=0x{=u16:04x} s1=0x{=u16:04x} s1r=0x{=u16:04x} rdy_ms={=u32} irq={=[?]} hwirq=0x{=u16:04x} secnr=0x{=u16:04x} err=0x{=u16:04x} ctr={=[?]}",
+            d.st,
+            d.n,
+            d.hw,
+            d.s1,
+            d.s1r,
+            d.rdy_ms,
+            &d.irq[..],
+            d.hw_irq,
+            d.secnr,
+            d.err,
+            &d.ctr[..]
+        );
+        gap();
+    }
 }

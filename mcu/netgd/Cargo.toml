@@ -269,6 +269,15 @@ ps-run5 = ["ps-run4"]
 # ps-run5 or ps-run4-source.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6
 ps-run6 = ["ps-run4"]
+# Run E write-path diagnostic (run6e0 2026-11-28 stopped at slot-4 word 7:
+# 0x0020 read back 0x0000): ps-run6's set-up and E-pre preamble, then
+# psload::run6::DPASSES write passes on slot 4 that never stop at a
+# mismatch (Run E timing, long settle / NWE, the 0x0010 -> 0x0020 step x8;
+# D sampled 4x per word, slot 4 and the free-running slot 14 read around
+# each), E-pre's IRQn / SECNR / 0x50 steps recorded, no group ever on,
+# the normal end. psmodel --run6 reads the PF r6d lines.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6d
+ps-run6d = ["ps-run6"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no
