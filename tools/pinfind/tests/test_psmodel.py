@@ -2225,7 +2225,7 @@ def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", cap
         wt = wt_over(wt)
     L.append(f"[INFO ] PF r6 wt w=[{j(wt)}]")
     evv = {"rdy0_ms": 176, "s1": "0x0050", "st": 2, "w": "[0, 0, 0, 0, 0, 0]",
-           "e": "[1000, 32768, 4608, 0, 0, 4600]"}
+           "e": "[1000, 32768, 4608, 0, 0, 4600]", "nk": 16000, "k": "[0, 0, 0, 0]"}
     evv.update(evd or {})
     L.append("[INFO ] PF r6 ev " + " ".join(f"{a}={b}" for a, b in evv.items()))
     done = 15 | 16 | 32 | 128
@@ -2451,7 +2451,7 @@ class Run6(unittest.TestCase):
         rc, out = self.run_r6(log_r6())
         self.assertIn("PASS E-pre: core 0x50 (post-reset BSY over) before the slot-4 test, within 500 ms: "
                       "0x50 (DRDY|DSC) after 176 ms", out)
-        self.assertIn("INFO E-pre end evidence: no core reset", out)
+        self.assertIn("INFO E-pre end evidence: no counter restart seen", out)
         # Still BSY at 500 ms: the run stops (ab 48) before the write test.
         rc, out = self.run_r6(log_r6(evd={"rdy0_ms": 501, "s1": "0x0080", "st": 0}, epre={"nwt": 0},
                                      wt_over=lambda w: [], stop_epre=48))
@@ -2470,6 +2470,24 @@ class Run6(unittest.TestCase):
         rc, out = self.run_r6(log_r6(drop=("r6 ev",)))
         self.assertEqual(rc, 1)
         self.assertIn("FAIL E-pre: core 0x50 (post-reset BSY over) before the slot-4 test: no r6 ev line", out)
+        self.assertIn("not proof of no core reset", self.run_r6(log_r6())[1])
+        # E-pre stopped before the wait (ab 48 on the core ID): one FAIL for it, the wait not judged.
+        rc, out = self.run_r6(log_r6(evd={"rdy0_ms": 0, "s1": "0x0000", "st": 0}, epre={"nwt": 0, "id1": "0x0000"},
+                                     wt_over=lambda w: [], stop_epre=48))
+        self.assertEqual(rc, 1)
+        self.assertIn("INFO E-pre: core 0x50 before the slot-4 test: not reached", out)
+        self.assertNotIn("FAIL E-pre: core 0x50", out)
+
+    def test_e0a_secnr(self):
+        rc, out = self.run_r6(log_r6())
+        self.assertIn("PASS E0a: SECNR (slot 6 low byte 0x07) held in every service pass (no core reset seen): "
+                      "16000 check(s)", out)
+        for k, want in (("[5249, 235, 1234, 32768]", "core reset (LBA_LOW back to its 0x81"),
+                        ("[5129, 1989, 1234, 32768]", "the host wrote the Sector Number register")):
+            rc, out = self.run_r6(log_r6(evd={"st": 6, "nk": 900, "k": k}, tests={"ab": 56}, cmds="none"))
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL E0a: SECNR (slot 6 low byte 0x07) held in every service pass: " + want, out)
+            self.assertIn("ab=56 (E0a: SECNR", out)
 
     def test_missing_lines(self):
         for drop, want in ((("r6 cfg",), "FAIL r6 cfg"), (("r6 epre",), "FAIL E-pre: no r6 epre line"),

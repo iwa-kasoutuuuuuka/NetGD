@@ -4212,7 +4212,8 @@ AB_R6.update({31: "INTRQ rose (group 1 never on)", 40: "wrapper status not as ex
               50: "packet: 6 words not in the FIFO in 50 ms / more / not empty after",
               51: "dev1 COMMAND_PEND", 52: "mode check after a PA26 change", 53: "SECNR rewrite after a reset",
               54: "access outside the whitelist / wrong mode (firmware bug)",
-              55: "core AltStatus count disagrees with g1gate's"})
+              55: "core AltStatus count disagrees with g1gate's",
+              56: "E0a: SECNR (slot 6 low byte 0x07) lost without RESET_SEEN (core reset / host Sector Number write)"})
 # GD-ROM packet opcodes (names only).
 OPCODE_R6 = {0x00: "TEST_UNIT", 0x10: "REQ_STAT", 0x11: "REQ_MODE", 0x12: "SET_MODE", 0x13: "REQ_SENSE",
              0x14: "GET_TOC", 0x15: "REQ_SES", 0x16: "CD_OPEN", 0x20: "CD_PLAY", 0x21: "CD_SEEK", 0x22: "CD_SCAN",
@@ -4274,7 +4275,7 @@ SR6 = {
                  f"a={_L}", f"c={_L}", f"bus={_L}", f"nwt={_N}", f"hwwt={_X}", f"irq={_L}", f"hwirq={_X}",
                  f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
     "wt": r6re("wt", f"w={_L}"),
-    "ev": r6re("ev", f"rdy0_ms={_N}", f"s1={_X}", f"st={_N}", f"w={_L}", f"e={_L}"),
+    "ev": re.compile(rf"PF r6 ev rdy0_ms={_N} s1={_X} st={_N} w={_L} e={_L}(?: nk={_N} k={_L})?"),
     "ref": r6re("ref", f"k={_N}", f"w={_L}"),
     "cmd": r6re("cmd", f"k={_N}", f"t={_N}", f"tok={_X}", f"tries={_N}", f"w={_L}", f"lvl={_N}", f"pk={_L}",
                 f"pu={_X}", f"lend={_N}", f"s1={_X}"),
@@ -4308,7 +4309,8 @@ def parse_log_r6(text):
                              "bus": ints(g[9]), "nwt": int(g[10]), "hwwt": hx(g[11]), "irq": ints(g[12]),
                              "hwirq": hx(g[13]), "secnr": hx(g[14]), "err": hx(g[15]), "ctr": ints(g[16])}
             elif key == "ev":
-                s["ev"] = {"rdy0_ms": int(g[0]), "s1": hx(g[1]), "st": int(g[2]), "w": ints(g[3]), "e": ints(g[4])}
+                s["ev"] = {"rdy0_ms": int(g[0]), "s1": hx(g[1]), "st": int(g[2]), "w": ints(g[3]), "e": ints(g[4]),
+                           "nk": int(g[5]) if g[5] is not None else None, "k": ints(g[6]) if g[6] else []}
             elif key == "wt":
                 s["wt"] = ints(g[0])
             elif key == "ref":
@@ -4346,7 +4348,7 @@ def parse_log_r6(text):
 EV_STEP_R6 = (1000, 20000)
 
 
-def ev_class_r6(w, host_wr=None, rst_fall=None):
+def ev_class_r6(w, host_wr=None, rst_fall=None, end=False):
     """(kind, text) of an evidence record: kind "core" (free counter
     restarted: core reset), "host" (host reset / host accesses beyond
     AltStatus polling), "input" (neither: the D input path)."""
@@ -4371,7 +4373,9 @@ def ev_class_r6(w, host_wr=None, rst_fall=None):
         return "core", f"core reset (free counter restarted); {base}"
     if host:
         return "host", "host activity: " + ", ".join(host) + f"; {base}"
-    return "input", f"no core reset, no host access beyond AltStatus: the D input path; {base}"
+    quiet = ("no counter restart seen (the 16-bit counter can miss one: not proof of no core reset), no host "
+             "access beyond AltStatus")
+    return "input", (f"{quiet}; {base}" if end else f"{quiet}: the D input path is the likelier cause; {base}")
 
 
 def ab_name_r6(ab):
@@ -4432,8 +4436,15 @@ def check_r6(attempts, tab, tab6, log):
                                             for k, a, b in bad[:3]) or "all read back"))
         ev = s.get("ev")
         fin0 = s.get("fin") or {}
-        if ev is None:
+        # The wait runs right before the slot-4 test: judged only if E-pre got there (no double count of
+        # an earlier abort).
+        reached = ev is not None and (ev["rdy0_ms"] or ev["s1"])
+        if ev is None and e["nwt"] == 0:
+            info("E-pre: core 0x50 before the slot-4 test", "no r6 ev line; E-pre stopped before it")
+        elif ev is None:
             add("E-pre: core 0x50 (post-reset BSY over) before the slot-4 test", False, "no r6 ev line")
+        elif not reached:
+            info("E-pre: core 0x50 before the slot-4 test", "not reached (E-pre stopped earlier)")
         else:
             add(f"E-pre: core 0x50 (post-reset BSY over) before the slot-4 test, within {tab6['ready_ms']} ms",
                 ev["s1"] == 0x50 and ev["rdy0_ms"] <= tab6["ready_ms"],
@@ -4442,7 +4453,7 @@ def check_r6(attempts, tab, tab6, log):
                 kind, txt = ev_class_r6(ev["w"], fin0.get(0x14), fin0.get(0x16))
                 info(f"E-pre: write-test mismatch evidence ({kind})", txt)
             if ev["st"] & 2:
-                kind, txt = ev_class_r6(ev["e"])
+                kind, txt = ev_class_r6(ev["e"], end=True)
                 (info if kind == "input" else warn)("E-pre end evidence", txt)
         if nwt == len(WTEST_R6):
             add("E-pre: the slot-4 writes left COMMAND_PEND clear", e["hwwt"] & 2 == 0, f"slot 0 {e['hwwt']:#06x}")
@@ -4576,6 +4587,26 @@ def check_r6(attempts, tab, tab6, log):
                 " ".join(f"{a:#06x}/{b:#06x}" for a, b in zip(dat_caps[:n], pk_words[:n])) + " (capture/FIFO)")
         elif dat_caps:
             info("capture: DATA writes", "no FIFO words to compare")
+
+    # ---- E0a: SECNR kept (a core reset reloads LBA_LOW 0x81 and clears RESET_SEEN)
+    ev = s.get("ev")
+    if ran_e0a and ev is not None and ev.get("nk") is not None:
+        k = ev["k"]
+        if ev["st"] & 4 and len(k) == 4:
+            s6, s7, fr, hw = k
+            if s7 >> 8 == SECNR_R6 & 0xFF:
+                why = "the host wrote the Sector Number register (LBA_LOW_PREV = 0x07)"
+            elif s6 & 0xFF == 0x81 and s7 >> 8 == 0:
+                why = "core reset (LBA_LOW back to its 0x81 signature, LBA_LOW_PREV 0, RESET_SEEN clear)"
+            else:
+                why = "unclassified"
+            add("E0a: SECNR (slot 6 low byte 0x07) held in every service pass", False,
+                f"{why}: slot 6 {s6:#06x}, slot 7 {s7:#06x}, slot 14 {fr}, slot 0 {hw:#06x} after {ev['nk']} check(s)")
+        else:
+            add("E0a: SECNR (slot 6 low byte 0x07) held in every service pass (no core reset seen)",
+                ev["nk"] > 0 and not ev["st"] & 4, f"{ev['nk']} check(s)")
+    elif ran_e0a:
+        add("E0a: SECNR check", False, "no nk / k in the r6 ev line")
 
     # ---- the end
     en = s.get("end")
