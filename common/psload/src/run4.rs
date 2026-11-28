@@ -759,3 +759,30 @@ pub const FIN: [u8; 19] = [
     W_ALT, W_RDO, W_WR, W_DMACK, W_RST, W_INTRQ, W_MIS, W_VALID_LO, W_VALID_HI, W_LV2, W_ID,
 ];
 pub const NFIN: usize = FIN.len();
+
+// ---- v55s: v55g with a synchronised, filtered MCU port ------------------------------------------
+
+/// `H:\OpenGDEmu-ep2c5\out-ci\v55s-run1\v55s-ep2c5-rbf\v55s.rbf` (ep2c5
+/// a7975427, CI run 46161495120): v55g's pins, drive strengths, G1 paths
+/// and g1gate (wrapper map, ID 0x5C55, version 1); NCS / NWE / NRE /
+/// G_WRAPn / MCU_RSTn synchronised with a 2-sample glitch filter, ADDR / D
+/// frozen during the strobe, one write pulse after the filtered NWE rise,
+/// weak pull-ups on MCU_ADDR / MCU_RSTn. Chosen by the firmware's
+/// `ps-v55s` feature (`pinfind::R4_IMG`); read by psmodel.
+pub const V55S: Image = Image {
+    len: 87019,
+    cksum: 3296333318,
+    sha256: "7a09df72b0b0fd3667146fe47106290fe09a81d0fdad10949410b27557cf9fcc",
+    hdr_bits: 696152,
+    ff_tail: 86972,
+    done_clk: 696135,
+};
+const _: () = {
+    assert!(V55S.hdr_bits as usize <= V55S.len * 8 && V55S.hdr_bits as usize + 8 > V55S.len * 8);
+    assert!(V55S.done_clk + s10::DONE_BEFORE_END == V55S.hdr_bits);
+    assert!(V55S.ff_tail < V55S.len && V55S.done_clk as usize > V55S.ff_tail * 8, "CONF_DONE in the ff tail");
+    assert!(V55S.sha256.len() == 64);
+    // The budget above is v55g's: v55s is 20 bytes (160 clocks) longer, far
+    // inside the pad cap and the margins.
+    assert!(V55S.len - V55G.len < 64);
+};

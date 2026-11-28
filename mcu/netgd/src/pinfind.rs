@@ -2298,7 +2298,7 @@ mod sweep3 {
     /// the log lines (nCONFIG low). Returns 1 if the walk ran, else 0.
     #[cfg(feature = "ps-run4")]
     fn full_r4(clk: &mut cyclone::McuClock) -> u8 {
-        use psload::run4 as t4;
+        use super::r4sel as t4;
         let t0 = Instant::now();
         let r = psload::sweep10::load_measure(
             &PROFILE,
@@ -3277,7 +3277,7 @@ mod s12;
 mod v4 {
     include!(concat!(env!("OUT_DIR"), "/pinfind_run4.rs"));
     use defmt::info;
-    use psload::run4 as t;
+    use super::r4sel as t;
 
     const _: () = {
         assert!(V55G_LEN == t::V55G.len, "ps-run4: the v55g length differs from psload::run4");
@@ -4358,3 +4358,15 @@ compile_error!("ps-run5 and ps-run6 are separate builds: pick one");
 mod r6;
 #[cfg(feature = "ps-run6")]
 use r6 as rx;
+
+/// `ps-run4` family: `psload::run4` with the FPGA image the build loads in
+/// `V55G` (v55g; `ps-v55s`: v55s, the synchronised MCU port). build.rs
+/// embeds the matching file.
+#[cfg(feature = "ps-run4")]
+mod r4sel {
+    pub use psload::run4::*;
+    #[cfg(feature = "ps-v55s")]
+    pub const V55G: Image = V55S;
+}
+#[cfg(all(feature = "ps-v55s", not(feature = "ps-run4")))]
+compile_error!("ps-v55s selects the image of the ps-run4 family: build it with ps-run4 / ps-run6*");

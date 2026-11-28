@@ -171,6 +171,12 @@ const V55G_RBF: &str = "../../../OpenGDEmu-ep2c5/out-ci/v55g-run1/v55g-ep2c5-rbf
 const V55G: (usize, &str, u32, u32, usize) =
     (86999, "e1af92f4a56ed3147a67b399ac22ca15200c0bdeb73e42a4964600ef930ed526", 3406778782, 695988, 86952);
 
+/// `ps-v55s`: the v55s image in v55g's place (same output files), as
+/// `psload::run4::V55S` (ep2c5 a7975427, CI run 46161495120).
+const V55S_RBF: &str = "../../../OpenGDEmu-ep2c5/out-ci/v55s-run1/v55s-ep2c5-rbf/v55s.rbf";
+const V55S: (usize, &str, u32, u32, usize) =
+    (87019, "7a09df72b0b0fd3667146fe47106290fe09a81d0fdad10949410b27557cf9fcc", 3296333318, 696152, 86972);
+
 /// The one target both this firmware and the updater are built for.
 const TARGET: &str = "thumbv7m-none-eabi";
 
@@ -278,7 +284,11 @@ fn main() {
         scan2_streams(&out_dir);
     }
     if std::env::var_os("CARGO_FEATURE_PS_RUN4").is_some() {
-        v55g_stream(&out_dir);
+        if std::env::var_os("CARGO_FEATURE_PS_V55S").is_some() {
+            v55g_stream(&out_dir, "ps-v55s", "NETGD_V55S_RBF", V55S_RBF, V55S);
+        } else {
+            v55g_stream(&out_dir, "ps-run4", "NETGD_V55G_RBF", V55G_RBF, V55G);
+        }
     }
 
     std::fs::write(out_dir.join("bitstream.lzma"), &packed).expect("write bitstream.lzma");
@@ -913,14 +923,16 @@ fn scan2_streams(out_dir: &Path) {
 /// `ps-run4`: the v55g image as an LZMA source (`bitstream_v55g.lzma`) and
 /// its constants (`pinfind_run4.rs`). Hard checks first: a wrong file fails
 /// the build. Nothing of it is written into the repository.
-fn v55g_stream(out_dir: &Path) {
-    const FEAT: &str = "ps-run4";
-    println!("cargo:rerun-if-env-changed=NETGD_V55G_RBF");
-    let path = std::env::var("NETGD_V55G_RBF").unwrap_or_else(|_| V55G_RBF.to_string());
+/// (`ps-v55s`: the same for the v55s image, written under the same names.)
+fn v55g_stream(out_dir: &Path, feat: &str, env: &str, default: &str, img: (usize, &str, u32, u32, usize)) {
+    #[allow(non_snake_case)]
+    let FEAT = feat;
+    println!("cargo:rerun-if-env-changed={env}");
+    let path = std::env::var(env).unwrap_or_else(|_| default.to_string());
     println!("cargo:rerun-if-changed={path}");
-    let (len, want_sha, want_ck, hdr_bits, ff_tail) = V55G;
+    let (len, want_sha, want_ck, hdr_bits, ff_tail) = img;
     let data = std::fs::read(&path).unwrap_or_else(|e| {
-        panic!("{FEAT}: cannot read the v55g image {path} ({e}); set NETGD_V55G_RBF to out-ci/v55g-run1/v55g-ep2c5-rbf/v55g.rbf")
+        panic!("{FEAT}: cannot read the FPGA image {path} ({e}); set {env} to {default}")
     });
     assert_eq!(data.len(), len, "{FEAT}: {path} is not the v55g.rbf of the run-4 table (length)");
     let sha = sha256_hex(&data);
