@@ -2773,6 +2773,19 @@ class Run6b(unittest.TestCase):
         self.assertIn("0x17 4, taken 4, writes 4", out)
         self.assertIn("PASS tests: stage E1", out)
 
+    def test_e1_fifo_push_retry_and_intrq_count(self):
+        text = log_r6b([TUR_B, SENSE_B, TUR_B], stop=0, e1=True)
+        lines = [ln.replace("rt=0x00", "") + " rt=0x80" if "PF r6b pkt k=1 " in ln else ln for ln in text.splitlines()]
+        rc, out = self.run_r6("\n".join(lines))
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertIn("packet 1: FIFO push", out)
+        # A sense exchange that stopped after the ack posted no INTRQ: 0x17 counts only the TUR.
+        text = log_r6b([TUR_B, SENSE_B], stop=0, ab=57, e1=True, sns_over={"st": "0x01", "lv": "[0, 2, 0]"})
+        text = text.replace("nstat=3", "nstat=1")
+        text = "\n".join(ln.replace("intrq=3", "intrq=1") if "PF r6 ref" in ln else ln for ln in text.splitlines())
+        rc, out = self.run_r6(text)
+        self.assertIn("FAIL tests: no abort: ab=57", out)
+
     def test_e1_drain_timeout_and_other_data(self):
         rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B], stop=0, ab=57, e1=True,
                                       sns_over={"st": "0x0f", "lv": "[0, 5, 5]", "rds": 0, "drain_us": 100010}))

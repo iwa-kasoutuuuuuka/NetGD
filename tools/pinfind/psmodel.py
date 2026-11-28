@@ -4393,9 +4393,9 @@ def ev_class_r6(w, host_wr=None, rst_fall=None, end=False):
     if c26 >> 8:
         host.append(f"Device Control writes {c26 >> 8} (last {c26 & 0xFF:#04x})")
     if host_wr:
-        host.append(f"host writes 0x14={host_wr}")
+        host.append(f"host writes 0x14={host_wr} (final counter; the run stopped here)")
     if rst_fall:
-        host.append(f"DC_RSTn falls 0x16={rst_fall}")
+        host.append(f"DC_RSTn falls 0x16={rst_fall} (final counter; the run stopped here)")
     base = (f"free counter {fr0}->{fr1} (+{step}), slot 0 {hw:#06x}, AltStatus {c24 >> 8}, Status {c24 & 0xFF}, "
             f"Data {c25}, DevCtl {c26 >> 8}")
     if s1 is not None:
@@ -4498,7 +4498,9 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         info("E0b: the data-phase packet (not answered)", opcode_name(pkts[-1]["pk"][0] & 0xFF))
     fin = s.get("fin") or {}
     if fin:
-        n_ok = sum(1 for p in pkts if p["ans"] == 1) + 2 * sum(1 for p in pkts if p["ans"] == 3)
+        # E1: one rise per STATUS the sense exchange really posted (DRQ, completion).
+        n_ok = sum(1 for p in pkts if p["ans"] == 1) + sum(
+            bool(q["st"] & 4) + bool(q["st"] & 32) for q in s.get("sns") or [])
         add("E0b: INTRQ rises (0x17) between the answers taken and the STATUS / INTRQ writes made",
             n_ok <= fin[0x17] <= bend["nstat"],
             f"0x17 {fin[0x17]}, taken {n_ok}, writes {bend['nstat']} ({bend['drop']} overtaken)")
@@ -4508,7 +4510,8 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
                  "; ".join(f"packet {k}: " + ",".join(n for b, n in ((1, "IRR"), (2, "ERROR"), (4, "STATUS"),
                                                                     (8, "INTRQ"), (16, "ack"),
                                                                     (32, "STATUS without INTRQ"),
-                                                                    (64, "byte count")) if m & b)
+                                                                    (64, "byte count"), (128, "FIFO push"))
+                                    if m & b)
                            for k, m in rtp))
     for q in s.get("sns") or []:
         nw = (q["n"] + 1) // 2
@@ -4646,7 +4649,10 @@ def check_r6(attempts, tab, tab6, log):
                 ev["s1"] == 0x50 and ev["rdy0_ms"] <= tab6["ready_ms"],
                 f"{status_name(ev['s1'] & 0xFF)} after {ev['rdy0_ms']} ms (model 175 ms)")
             if ev["st"] & 1:
-                kind, txt = ev_class_r6(ev["w"], fin0.get(0x14), fin0.get(0x16))
+                # The final 0x14 / 0x16 describe the mismatch only if the run stopped there (ab 46).
+                stopped = ts.get("ab") == 46
+                kind, txt = ev_class_r6(ev["w"], fin0.get(0x14) if stopped else None,
+                                        fin0.get(0x16) if stopped else None)
                 info(f"E-pre: write-test mismatch evidence ({kind})", txt)
             if ev["st"] & 2:
                 kind, txt = ev_class_r6(ev["e"], end=True)
