@@ -87,8 +87,8 @@ psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
 ```
 
-- `tools\pinfind\out\run5.elf` (not committed), sha256 `ecd14ea07085679f8512a6bc0de5ff777112262ffddc98b0828b76bba0a35f3a`, commit 7dfe7f3a, `run5.txt` beside it.
-- Flash **114,528 B** (vector 184 + text 36,868 + rodata 5,036 + data 96 + flash1 72,344, the same streams as run4): 8,352 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,900 + .uninit 4,096.
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `eb4724a47d80ebf6e573bf5e9e7ef2ffe121ff2c1e05f4e5a5be01eb46703156`, commit a0f94ccf, `run5.txt` beside it.
+- Flash **114,576 B** (vector 184 + text 36,948 + rodata 5,004 + data 96 + flash1 72,344, the same streams as run4): 8,304 B free in the 122,880-byte application region. RAM .data 96 + .bss 3,236 + .uninit 4,096.
 - Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
 - **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
 
@@ -166,3 +166,43 @@ Changes (firmware 7dfe7f3a):
 - **Restores:** only DATA[7:0] normally. After a Dreamcast write, all 16 balls are restored, best effort, judged on DATA[7:0].
 - **End of run (success):** DATA8..15 driven back to 1 (`PF r5 end fr=`, `rn=` = balls found low).
 - **Diagnostic, every exit:** an end dwell after R14 is released and before PCK0 off, so nothing can drive but the live levels are still sampled. 6 samples of {AltStatus count, DATA}, 100 ms apart (`PF r5 end dn= dw=`). After a successful run DATA starts at 0xFFFF, so this measures the upper byte's drift with no DATA[7:0] edges at all. If it still drifts, the cause is leakage or a keeper; if it stays 0xFF for 500 ms, the drops come from the multi-low edges.
+
+## 11. Fourth hardware run (2026-11-28): the BIOS reacted (PACKET protocol)
+
+Log `H:\PicoSWD\census\run5d_20261128.log` (not committed), ELF ecd14ea0, the old step order (walk1 DATA0..7, ready last). TV: BIOS menu throughout.
+
+| step | bus showed | windows / AltStatus | writes (cumulative) | DATA right after | result |
+|---|---|---|---|---|---|
+| 0..7 walk0 | 0xFF minus bit j (0x7F included) | 4 / 4 | 0 | 0xFFFF minus bit j | pass, no reaction |
+| 8, 9 bsy | 0x80 | 1 / 1, 4 / 4 | 0 | 0xFF80 | pass, no reaction |
+| 10 walk1 DATA0 | 0x01 (ERR, BSY clear) | 2 / 3 | **1** | **0x00A0** | pass; 14 balls restored (all but DATA5 / DATA7) |
+| 11, 12 walk1 DATA1, 2 | 0x02, 0x04 | 2 / 2 | 1 | 0xFF02, 0xFF04 | pass, no new write |
+| 13 walk1 DATA3 | 0x08 (DRQ) | 1 / 1, then no AltStatus read | **7** at the end | - | ab 28 (step too slow), R14 released |
+
+End: the end dwell read DATA = 0x0000 at all 6 samples with +0 AltStatus reads. Final words: writes 7, other CS reads 0, DMACK 0, INTRQ rises 0, 0x1A = 0x9000 (**4 captures stored**).
+
+Reading:
+- **The ATAPI PACKET protocol.** The first status with BSY = 0 (0x01) made the BIOS write one byte 0xA0. 0xA0 is the PACKET command, written to the command register (CS0 A = 7; the capture would have shown it). It then waited for DRQ: 0x02 and 0x04 got no reaction. When 0x08 (DRQ) came, it wrote 6 more words, the 12-byte command packet to the data register. It then stopped reading AltStatus, probably waiting for INTRQ, which is never driven. The last packet word was 0x0000.
+- **DATA map:**
+  - BSY: 0x80 with only DATA7 high read as busy, and 0x01 read as not busy. So BSY = DATA7.
+  - DRQ: the packet came exactly when only DATA3 was high, so DRQ = DATA3.
+  - The command byte: Holly drove DATA7 and DATA5 to 1 and DATA0..4 and 6 to 0, i.e. 0xA0, consistent with v5.5 order for those bits.
+  - The 16-bit write path: the upper byte went 1 to 0 in the same write, so Holly drives all of DATA8..15 on a write. DATA0, 5, 7 and 8..15 changed level because Holly drove them, which proves those 11 balls are on Holly's data bus. DATA1..4 and 6 were already 0.
+  - The zeros after the packet are another full 16-bit write.
+- **Why the capture was empty:** the 4 captures were taken. 0x1A said 4 stored, and they were the first 4 non-AltStatus cycles since the init clear: the 0xA0 command plus 3 packet words. The firmware read the capture words only just before the ready step and at the end of a successful run, so on the stop path nothing read them, and the log showed the never-filled buffers as zeros. Not an FPGA problem.
+- **psmodel bug:** the end-dwell check passed with DATA[7:0] = 0x00 because a run with an abort skipped the check. Fixed: after a stop it is a WARN ("the pattern or Holly's last write stays on the bus"); after a successful run, DATA[7:0] off 1 fails.
+
+Changes for the next run (run 5e, firmware a0f94ccf):
+- **Captures per step.** Counters and captures are cleared (0xB3, status checked first) right before every step. Each step's 0x1A and 8 capture words are read right after it, pass or fail (`PF r5 s ... cp=[9]`), and again at the exit after the end dwell (`PF r5 end ... cp=[9]`: cycles after the last step, e.g. the packet after a stop). Each capture holds up to 4 cycles: {WR, CSn1, CSn0, A2..A0} plus DATA at the WRn rise. psmodel decodes them as task-file registers.
+- **Post-stop snapshot.** A failing step gets one more snapshot (reads only, R14 already released), so a reaction after the stop (the packet writes) is visible. A run ended by ab 28 / 32 after a reaction is a WARN, and its engine words are not judged.
+- **New order:** walk0 x8, bsy x2, walk1 DATA7 (0x80, the busy control), **ready 0x50**, walk1 DATA6, 5, 4, 2, 1, 0, **walk1 DATA3 (DRQ) last**.
+  - Ready runs only while nothing has reacted yet (`ready_allowed`), so 0x50 is the first not-busy status. Its PACKET write is captured with CS / A.
+  - The non-DRQ bits should then show no reaction.
+  - DRQ last makes the BIOS write the packet (first 4 words captured) and go quiet. The run then ends with ab 28 / 32 as a BIOS-ended WARN.
+  - If ready is skipped, the walk1 steps still run.
+- **D7 rule** (`d7_decide`): only the steps up to the first reaction count, since the reaction moves the BIOS on.
+  - If exactly one walk0 step reacted, D7 is that ball.
+  - Otherwise every quiet single-high step before the first reacting step (bsy, walk1) names its high ball. D7 is found if they all name the same ball and the reacting pattern does not have it set.
+  - On run 5d's data this gives D7 = DATA7.
+- Still never: INTRQ / DMARQ drive, core_run, group enables, mode 0, RELEASE.
+- psmodel decodes logs against the current table. To read the 5a..5d logs, use the commit they were built with.
