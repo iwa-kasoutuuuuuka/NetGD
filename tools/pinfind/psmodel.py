@@ -4179,6 +4179,422 @@ def main_run5(attempts, tab, tab5, log, strict=False):
     return 1 if strict and nfail else 0
 
 
+# ---- Run E (ps-run6): E-pre and E0a, the v5.5 core behind g1gate ---------------------
+
+TABLE_R6 = os.path.join(REPO, "common", "psload", "src", "run6.rs")
+# psload::run6 constants (checked against the file in parse_table_r6).
+ST_RUN_R6 = ST_HELD_R4 | ST_R4["core_run"]
+CORE_ID_R6 = 0xC0DE
+SECNR_R6 = 0x1407
+GRP4_R6 = 1 << 4
+LV2_GRP_R6 = 0x007E
+PACKET_R6 = 0xA0
+ALT_TOL_R6 = 2
+BUS_IDLE_R6 = 0x07
+WTEST_R6 = [0, 0xFFFF] + [1 << k for k in range(16)] + [0xFFFF ^ (1 << k) for k in range(16)] + [0]
+FIN6_R6 = list(range(0x02, 0x1B)) + list(range(0x20, 0x28)) + [0x00]
+# The refresh record: t, status, 0x12..0x17, 0x10 / 0x11, 0x1A, core slot 0 / 1 / 24 / 26.
+REF_W_R6 = ["t", "st", "alt", "rdo", "wr", "dmack", "rst", "intrq", "vlo", "vhi", "lv2", "hw", "s1", "c24", "c26"]
+DONE_R6 = {"epre": 16, "grp": 32, "cmd": 64, "e0a": 128}
+WERR_R6 = {0: "none", 1: "NRD / NCS3 not high", 2: "a released D line low (FPGA driving MCU_DATA?)",
+           3: "the D lines did not take the value before NWE"}
+ENDB_R6 = {0: "not tried (the run stopped)", 1: "skipped (the BIOS was not polling AltStatus)",
+           2: "BSY written, two AltStatus reads", 3: "BSY written, fewer than two AltStatus reads"}
+AB_R6 = dict(AB_R4)
+AB_R6.update({31: "INTRQ rose (group 1 never on)", 40: "wrapper status not as expected",
+              41: "fault / mismatching sample", 42: "DC_RSTn fell or low", 43: "DMACKn fell (DMARQ never driven)",
+              44: "refresh late (> 1.5 s) or grp_en wrong", 45: "write path (D line / NWE / NRD / NCS)",
+              46: "write test / SECNR / ERROR read-back", 47: "MCU_IRQn did not follow COMMAND_PEND",
+              48: "core ID / DEV_ID / CMD_SEQ bit / not 0x50 in 0.5 s", 49: "INTRQ high too long",
+              50: "packet: 6 words not in the FIFO in 50 ms / more / not empty after",
+              51: "dev1 COMMAND_PEND", 52: "mode check after a PA26 change", 53: "SECNR rewrite after a reset",
+              54: "access outside the whitelist / wrong mode (firmware bug)",
+              55: "core AltStatus count disagrees with g1gate's"})
+# GD-ROM packet opcodes (names only).
+OPCODE_R6 = {0x00: "TEST_UNIT", 0x10: "REQ_STAT", 0x11: "REQ_MODE", 0x12: "SET_MODE", 0x13: "REQ_SENSE",
+             0x14: "GET_TOC", 0x15: "REQ_SES", 0x16: "CD_OPEN", 0x20: "CD_PLAY", 0x21: "CD_SEEK", 0x22: "CD_SCAN",
+             0x30: "CD_READ", 0x31: "CD_READ2", 0x40: "GET_SCD", 0x70: "SYS_0x70 (security)",
+             0x71: "SYS_0x71 (security)"}
+
+
+def parse_table_r6(path=TABLE_R6):
+    """run6.rs: the constants psmodel mirrors."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    got = {}
+    for name, ty in (("REFRESH_MS", "u32"), ("REFRESH_MAX_MS", "u32"), ("E0A_MS", "u32"), ("OBS_MS", "u32"),
+                     ("NWT", "usize"), ("ALT_TOL", "u16"), ("READY_WAIT_MS", "u32"), ("PKT_WORDS", "u16"),
+                     ("STAGE", "u8"), ("E0A", "u8")):
+        m = re.search(rf"pub const {name}: {ty} = ([0-9_]+|E0A);", text)
+        if not m:
+            raise ValueError(f"{path}: no {name}")
+        got[name] = m.group(1)
+    for name, want in (("ALT_TOL", "2"), ("NWT", "35"), ("PKT_WORDS", "6"), ("STAGE", "E0A"), ("E0A", "0")):
+        if got[name] != want:
+            raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
+    for pat in (r"pub const PACKET: u8 = 0xA0;", r"pub const LBA_MID_SIG: u8 = 0x14;",
+                r"pub const DRIVE_NODISC: u8 = 0x07;", r"pub const CORE_ID: u16 = 0xC0DE;",
+                r"pub const BUS_IDLE: u16 = 0x07;", r"pub const GRP_CMDS: \[u8; 1\] = \[c_grp_on\(GRP_DATA_LO\)\];"):
+        if not re.search(pat, text):
+            raise ValueError(f"{path}: '{pat}' not found (update psmodel)")
+    num = lambda k: int(got[k].replace("_", ""))  # noqa: E731
+    return {"ref_ms": num("REFRESH_MS"), "ref_max": num("REFRESH_MAX_MS"), "e0a_ms": num("E0A_MS"),
+            "obs_ms": num("OBS_MS"), "ready_ms": num("READY_WAIT_MS"), "nwt": 35, "stage": 0}
+
+
+def bus_from_g1_r6(lv1, lv2):
+    """psload::run6::bus_from_g1: core slot 17 from g1gate 0x19 / 0x1A."""
+    return ((lv2 >> 15 & 1) | (lv1 >> 11 & 1) << 1 | (lv1 >> 12 & 1) << 2 | (~lv1 >> 13 & 1) << 3
+            | (~lv1 >> 14 & 1) << 4)
+
+
+def opcode_name(op):
+    return f"{op:#04x} {OPCODE_R6.get(op, '?')}"
+
+
+def pkt_bytes(words):
+    """The 12 packet bytes, low byte of each word first."""
+    out = []
+    for w in words:
+        out += [w & 0xFF, w >> 8 & 0xFF]
+    return out
+
+
+def r6re(name, *fields):
+    return re.compile(rf"PF r6 {name} " + " ".join(fields))
+
+
+SR6 = {
+    "cfg": r6re("cfg", f"stage={_N}", f"run_ms={_N}", f"ref_ms={_N}", f"ref_max={_N}", f"e0a_ms={_N}",
+                f"obs_ms={_N}", f"nwt={_N}", f"secnr={_X}", f"grp={_X}"),
+    "epre": r6re("epre", f"ok={_B}", f"st={_X}", f"hw={_X}", f"hw1={_X}", f"id1={_X}", f"s1={_L}", f"rdy_ms={_N}",
+                 f"a={_L}", f"c={_L}", f"bus={_L}", f"nwt={_N}", f"hwwt={_X}", f"irq={_L}", f"hwirq={_X}",
+                 f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
+    "wt": r6re("wt", f"w={_L}"),
+    "ref": r6re("ref", f"k={_N}", f"w={_L}"),
+    "cmd": r6re("cmd", f"k={_N}", f"t={_N}", f"tok={_X}", f"tries={_N}", f"w={_L}", f"lvl={_N}", f"pk={_L}",
+                f"pu={_X}", f"lend={_N}", f"s1={_X}"),
+    "end": r6re("end", f"endb={_N}", f"alt={_N}", f"srst={_N}", f"secnr={_X}", f"core={_L}"),
+    "fin": r6re("fin", f"n={_N}", f"w={_L}"),
+    "tests": r6re("tests", f"ab={_N}", f"done={_N}", f"stage={_N}", f"ncmd={_N}", f"nref={_N}", f"werr={_N}",
+                  f"wslot={_N}", f"wval={_X}", f"wseen={_X}", f"mode={_N}", f"unst={_N}", f"tb={_B}", f"us={_N}",
+                  f"restored={_B}"),
+}
+
+
+def parse_log_r6(text):
+    """parse_log_r4 (gate, load, pre, init, g0, end) and the run-6 lines."""
+    out = parse_log_r4(text)
+    s = {"ref": {}, "cmd": {}}
+    tf = lambda x: x == "true"  # noqa: E731
+    hx = lambda x: int(x, 16)  # noqa: E731
+    for line in text.splitlines():
+        for key, rx in SR6.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            if key == "cfg":
+                s["cfg"] = {"stage": int(g[0]), "run_ms": int(g[1]), "ref_ms": int(g[2]), "ref_max": int(g[3]),
+                            "e0a_ms": int(g[4]), "obs_ms": int(g[5]), "nwt": int(g[6]), "secnr": hx(g[7]),
+                            "grp": hx(g[8])}
+            elif key == "epre":
+                s["epre"] = {"ok": tf(g[0]), "st": hx(g[1]), "hw": hx(g[2]), "hw1": hx(g[3]), "id1": hx(g[4]),
+                             "s1": ints(g[5]), "rdy_ms": int(g[6]), "a": ints(g[7]), "c": ints(g[8]),
+                             "bus": ints(g[9]), "nwt": int(g[10]), "hwwt": hx(g[11]), "irq": ints(g[12]),
+                             "hwirq": hx(g[13]), "secnr": hx(g[14]), "err": hx(g[15]), "ctr": ints(g[16])}
+            elif key == "wt":
+                s["wt"] = ints(g[0])
+            elif key == "ref":
+                k = int(g[0])
+                if k in s["ref"]:
+                    raise ValueError(f"two PF r6 ref lines for record {k}")
+                w = ints(g[1])
+                if len(w) != len(REF_W_R6):
+                    raise ValueError(f"PF r6 ref {k}: {len(w)} words")
+                s["ref"][k] = dict(zip(REF_W_R6, w))
+            elif key == "cmd":
+                k = int(g[0])
+                s["cmd"][k] = {"t": int(g[1]), "tok": hx(g[2]), "tries": int(g[3]), "w": ints(g[4]),
+                               "lvl": int(g[5]), "pk": ints(g[6]), "pu": hx(g[7]), "lend": int(g[8]), "s1": hx(g[9])}
+            elif key == "end":
+                s["end"] = {"endb": int(g[0]), "alt": int(g[1]), "srst": int(g[2]), "secnr": hx(g[3]),
+                            "core": ints(g[4])}
+            elif key == "fin":
+                w = ints(g[1])
+                s["fin"] = dict(zip(FIN6_R6, w)) if int(g[0]) == len(w) == len(FIN6_R6) else {}
+                s["fin_n"] = int(g[0])
+            elif key == "tests":
+                s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "stage": int(g[2]), "ncmd": int(g[3]),
+                              "nref": int(g[4]), "werr": int(g[5]), "wslot": int(g[6]), "wval": hx(g[7]),
+                              "wseen": hx(g[8]), "mode": int(g[9]), "unst": int(g[10]), "tb": tf(g[11]),
+                              "us": int(g[12]), "restored": tf(g[13])}
+            break
+    out["r6"] = s
+    return out
+
+
+def ab_name_r6(ab):
+    return f"ab={ab} ({AB_R6.get(ab, '?')})"
+
+
+def check_r6(attempts, tab, tab6, log):
+    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    def warn(name, detail):
+        res.append((name, "WARN", detail))
+
+    src = check_r4_head(res, attempts, tab, log)
+    add("Run E never walks INTRQ / DMARQ in the engine (src=false)", not src, f"src={src}")
+    s = log["r6"]
+    ts = s.get("tests") or {}
+    c = s.get("cfg")
+    add("r6 cfg (stage E0a, 35 write words, SECNR 0x1407, group 4, refresh 500 / 1500 ms)",
+        c is not None and c["stage"] == tab6["stage"] and c["nwt"] == tab6["nwt"] and c["secnr"] == SECNR_R6
+        and c["grp"] == GRP4_R6 and c["ref_ms"] == tab6["ref_ms"] and c["ref_max"] == tab6["ref_max"],
+        "no r6 cfg line" if c is None else
+        f"stage={c['stage']} nwt={c['nwt']} secnr={c['secnr']:#06x} grp={c['grp']:#06x} ref={c['ref_ms']}/"
+        f"{c['ref_max']} run_ms={c['run_ms']}")
+
+    # ---- E-pre
+    e = s.get("epre")
+    seq0 = None
+    if e is None:
+        add("E-pre", False, "no r6 epre line" + (f" ({ab_name_r6(ts['ab'])})" if ts else ""))
+    else:
+        add("E-pre: wrapper status with core_run = 0x03e0", e["st"] == ST_RUN_R6, f"{e['st']:#06x}")
+        add("E-pre: core ID 0xc0de on dev1 (slot 0x8C; dev0 slot 12 at every mode change)",
+            e["id1"] == CORE_ID_R6, f"{e['id1']:#06x}")
+        add("E-pre: dev0 slot 0: DEV_ID 0, CMD_SEQ present (bit 15)", e["hw"] & 1 == 0 and e["hw"] & 0x8000 != 0,
+            f"{e['hw']:#06x}")
+        add("E-pre: dev1 slot 0x80: DEV_ID 1", e["hw1"] & 1 == 1, f"{e['hw1']:#06x}")
+        seq0 = e["hw"] >> 8 & 0x7F
+        info("E-pre: CMD_SEQ after the core reset", f"{seq0}")
+        if e["ok"] or len(e["s1"]) == 2:
+            add("E-pre: status right after the reset release = 0x80 (BSY)", e["s1"][0] == 0x80,
+                status_name(e["s1"][0] & 0xFF))
+        nwt = e["nwt"]
+        wt = s.get("wt") or []
+        bad = [(k, WTEST_R6[k], w) for k, w in enumerate(wt) if k < len(WTEST_R6) and w != WTEST_R6[k]]
+        add(f"E-pre: slot-4 write test ({len(WTEST_R6)} words written, each read back)",
+            nwt == len(WTEST_R6) and len(wt) == nwt and not bad,
+            f"{nwt} written; " + ("; ".join(f"word {k}: wrote {a:#06x} read {b:#06x} (bits {a ^ b:#06x})"
+                                            for k, a, b in bad[:3]) or "all read back"))
+        if nwt == len(WTEST_R6):
+            add("E-pre: the slot-4 writes left COMMAND_PEND clear", e["hwwt"] & 2 == 0, f"slot 0 {e['hwwt']:#06x}")
+            irq = e["irq"]
+            add("E-pre: MCU_IRQn high, low on COMMAND_PEND, high again (within 100 us)",
+                len(irq) == 3 and irq[0] == 1 and irq[1] != 0xFFFF and irq[2] != 0xFFFF and e["hwirq"] & 2 == 0,
+                f"high before={irq[0]} low after {irq[1]} us, high after {irq[2]} us, slot 0 {e['hwirq']:#06x}"
+                if len(irq) == 3 else f"irq={irq}")
+            if irq and irq[1] != 0xFFFF:
+                add("E-pre: SECNR 0x1407 (NO DISC) and ERROR 0 read back", e["secnr"] == SECNR_R6 and e["err"] == 0,
+                    f"slot 6 {e['secnr']:#06x}, slot 3 {e['err']:#06x}")
+        if e["ok"] or e["s1"][1] == 0x50:
+            add(f"E-pre: status 0x50 (DRDY|DSC) within {tab6['ready_ms']} ms of the reset release",
+                e["s1"][1] == 0x50 and e["rdy_ms"] <= tab6["ready_ms"],
+                f"{status_name(e['s1'][1] & 0xFF)} after {e['rdy_ms']} ms (model: 2^23 ticks = 175 ms)")
+        if e["ok"]:
+            da = (e["a"][1] - e["a"][0]) & 0xFFFF
+            c0, c1 = e["c"][0] >> 8, e["c"][1] >> 8
+            dc = c1 - c0
+            add(f"E-pre: the core counts Holly's AltStatus reads as g1gate does (+-{ALT_TOL_R6}, nothing driven)",
+                da > 0 and c1 < 0xFF and abs(da - dc) <= ALT_TOL_R6,
+                f"g1gate 0x12 +{da}, core slot 24 high byte +{dc} ({c0} -> {c1})")
+            b17, lv1, lv2 = e["bus"]
+            want = bus_from_g1_r6(lv1, lv2)
+            if b17 & 0x1F == want == BUS_IDLE_R6:
+                add("E-pre: core slot 17 (bus state) = g1gate 0x19 / 0x1A, idle", True, f"{b17 & 0x1F:#04x}")
+            else:
+                warn("E-pre: core slot 17 (bus state) vs g1gate 0x19 / 0x1A",
+                     f"core {b17 & 0x1F:#04x}, g1gate {want:#04x} (idle {BUS_IDLE_R6:#04x}; a read in flight?)")
+            ct = e["ctr"]
+            add("E-pre end: healthy, no fault / mismatch, no other CS read / write / DMACK / DC_RSTn / INTRQ, "
+                "no dev1 command",
+                ct[0] == ST_RUN_R6 and ct[1] == 0 and ct[2:7] == [0] * 5 and ct[7] & 2 == 0,
+                f"st={ct[0]:#06x} flt|mis={ct[1]} rdo={ct[2]} wr={ct[3]} dmack={ct[4]} rst={ct[5]} intrq={ct[6]} "
+                f"dev1={ct[7]:#06x}")
+        add("E-pre passed", e["ok"], "yes" if e["ok"] else ab_name_r6(ts.get("ab", -1)))
+
+    # ---- E0a: the refreshes
+    refs = [s["ref"][k] for k in sorted(s["ref"])]
+    ran_e0a = bool(e and e["ok"])
+    if ran_e0a:
+        add("E0a: group 4 enabled (refresh records)", len(refs) >= 1, f"{len(refs)} record(s)")
+    elif refs:
+        add("E0a: no refresh without a passed E-pre", False, f"{len(refs)} record(s)")
+    if refs:
+        sick = [f"#{k} st={r['st']:#06x} rst={r['rst']} dmack={r['dmack']} intrq={r['intrq']}"
+                for k, r in enumerate(refs)
+                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"]]
+        add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK, no INTRQ rise)", not sick,
+            "; ".join(sick[:3]) or f"{len(refs)} records")
+        grp = [f"#{k} 0x1A={r['lv2']:#06x}" for k, r in enumerate(refs) if r["lv2"] & LV2_GRP_R6 != GRP4_R6]
+        add("E0a: grp_en = group 4 only after every refresh", not grp, "; ".join(grp[:3]) or "bit 4 only")
+        gaps = [(refs[k]["t"] - refs[k - 1]["t"]) & 0xFFFF for k in range(1, len(refs))]
+        add(f"E0a: refresh intervals <= {tab6['ref_max']} ms", all(g <= tab6["ref_max"] for g in gaps),
+            f"max {max(gaps)} ms over {len(gaps)} interval(s)" if gaps else "one record")
+        v0 = refs[0]["vhi"] << 16 | refs[0]["vlo"]
+        v1 = refs[-1]["vhi"] << 16 | refs[-1]["vlo"]
+        if v1 > v0:
+            add("E0a: compared samples grew after group 4 (the core's drive was monitored)", True, f"{v0} -> {v1}")
+        else:
+            warn("E0a: compared samples did not grow after group 4",
+                 f"{v0} -> {v1}: the core may not have driven DATA[7:0]")
+        alt = [r["alt"] for r in refs]
+        info("E0a: per refresh (t ms: AltStatus, other CS reads, writes)",
+             ", ".join(f"{r['t']}: {r['alt']}/{r['rdo']}/{r['wr']}" for r in refs))
+        if len(alt) >= 2 and alt[-1] == alt[-2]:
+            warn("E0a: the BIOS stopped polling AltStatus", f"0x12 {alt[-2]} -> {alt[-1]} in the last interval")
+        devctl = refs[-1]["c26"] >> 8
+        info("E0a: Device Control writes (core slot 26)", f"{devctl} (last byte {refs[-1]['c26'] & 0xFF:#04x})")
+
+    # ---- the commands
+    cmds = [s["cmd"][k] for k in sorted(s["cmd"])]
+    pk_words = None
+    if ran_e0a and not cmds:
+        warn("E0a: no command from the BIOS", "the core showed its status but no PACKET came")
+    for k, cm in enumerate(cmds):
+        w = cm["w"]
+        op, feat = w[0] & 0xFF, w[0] >> 8
+        bc = (w[2] >> 8) | (w[3] & 0xFF) << 8
+        seq = cm["tok"] >> 8 & 0x7F
+        tag = f"command {k} ({op:#04x} at {cm['t']} ms, CMD_SEQ {seq})"
+        info(tag, f"features {feat:#04x} (DMA {feat & 1}), byte count {bc}, device {w[4]:#04x}, "
+             f"IRR {w[1] & 0xFF:#04x}, token reads {cm['tries']}")
+        if k == 0 and seq0 is not None:
+            if seq == (seq0 + 1) & 0x7F:
+                add(f"{tag}: CMD_SEQ = E-pre + 1 (the first command)", True, f"{seq0} -> {seq}")
+            else:
+                warn(f"{tag}: CMD_SEQ", f"{seq0} -> {seq}: other commands came first")
+        if op != PACKET_R6:
+            warn(f"{tag}: not PACKET", "recorded, not answered (BSY stays)")
+            continue
+        pk = cm["pk"]
+        add(f"{tag}: PACKET, 6 words in the FIFO, read, FIFO empty after",
+            cm["lvl"] == 6 and len(pk) == 6 and cm["lend"] == 0,
+            f"level {cm['lvl']}, {len(pk)} popped, level after {cm['lend']}")
+        add(f"{tag}: every pop read stable", cm["pu"] == 0, f"unstable mask {cm['pu']:#04x}")
+        add(f"{tag}: BSY up, DRQ down after the 6th word (the core's packet end)",
+            cm["s1"] & 0x80 != 0 and cm["s1"] & 0x08 == 0, status_name(cm["s1"] & 0xFF))
+        if len(pk) == 6:
+            b = pkt_bytes(pk)
+            info(f"{tag}: packet", f"opcode {opcode_name(b[0])}; bytes " + " ".join(f"{x:02x}" for x in b))
+            if pk_words is None:
+                pk_words = pk
+    if len(cmds) >= 2 and cmds[0]["w"][0] & 0xFF == cmds[1]["w"][0] & 0xFF == PACKET_R6:
+        if cmds[0]["pk"] == cmds[1]["pk"]:
+            warn("E0a: the BIOS repeated the same packet", f"{cmds[1]['t'] - cmds[0]['t']} ms later")
+        else:
+            info("E0a: a second packet", f"{cmds[1]['t'] - cmds[0]['t']} ms later")
+
+    # ---- the captures (cleared at the end of E-pre: the first 4 non-AltStatus cycles of E0a)
+    fin = s.get("fin") or {}
+    if fin:
+        ncap = fin[0x1A] >> 10 & 7
+        caps = [(fin[0x20 + 2 * i], fin[0x21 + 2 * i]) for i in range(min(ncap, 4))]
+        info("captures (first non-AltStatus cycles of E0a)", "; ".join(cap_text(m, d) for m, d in caps) or "none")
+        cmd_caps = [d for m, d in caps if m & 1 and m >> 6 & 1 and not m >> 4 & 1 and m >> 5 & 1 and m >> 1 & 7 == 7]
+        dat_caps = [d for m, d in caps if m & 1 and m >> 6 & 1 and not m >> 4 & 1 and m >> 5 & 1 and m >> 1 & 7 == 0]
+        if cmds and cmd_caps:
+            add("capture: the COMMAND write = the core's command register",
+                cmd_caps[0] & 0xFF == cmds[0]["w"][0] & 0xFF,
+                f"captured {cmd_caps[0]:#06x}, core {cmds[0]['w'][0] & 0xFF:#04x}")
+        if dat_caps and pk_words:
+            n = min(len(dat_caps), 6)
+            add("capture: the DATA (CS0 A=0) writes = the FIFO words, in order (A=0 write and 16-bit write path)",
+                dat_caps[:n] == pk_words[:n],
+                " ".join(f"{a:#06x}/{b:#06x}" for a, b in zip(dat_caps[:n], pk_words[:n])) + " (capture/FIFO)")
+        elif dat_caps:
+            info("capture: DATA writes", "no FIFO words to compare")
+
+    # ---- the end
+    en = s.get("end")
+    if en is None:
+        add("r6 end", False, "no r6 end line")
+    else:
+        if en["endb"] == 2:
+            add("end: BSY (0x80) left on DATA[7:0]", True, ENDB_R6[2] + f" (+{en['alt']})")
+        elif en["endb"] == 3:
+            warn("end: BSY (0x80) left on DATA[7:0]", ENDB_R6[3] + f" (+{en['alt']})")
+        else:
+            info("end: BSY on DATA[7:0]", ENDB_R6.get(en["endb"], "?"))
+        if en["srst"]:
+            add("RESET_SEEN: SECNR 0x1407 written again and read back", en["secnr"] == SECNR_R6,
+                f"{en['srst']} reset(s), slot 6 {en['secnr']:#06x}")
+        else:
+            info("RESET_SEEN (SRST / RSTn)", "none")
+    if not fin:
+        add("final words", False, f"no / short r6 fin line (n={s.get('fin_n')})")
+    else:
+        flt = fin[0x04] << 16 | fin[0x03]
+        add("final: no fault latched", flt == 0 and not fin[0x05] & 0x8000,
+            f"fault {flt:#08x} first {fin[0x05]:#06x}")
+        if fin[0x05] & 0x8000:
+            info("first fault", f"ball {fin[0x05] >> 8 & 31}; levels {fin[0x07]:#06x}{fin[0x06]:04x}")
+        add("final: ID word", fin[0x00] == ID_R4, f"{fin[0x00]:#06x}")
+        add("final: no DC_RSTn fall, no DMACK, no INTRQ rise, no mismatch",
+            fin[0x16] == 0 and fin[0x15] == 0 and fin[0x17] == 0 and fin[0x0F] == 0,
+            f"rst={fin[0x16]} dmack={fin[0x15]} intrq={fin[0x17]} mis={fin[0x0F]}")
+        add("final: core_run off, no group (0xB2 after R14)", not fin[0x02] & ST_R4["core_run"]
+            and fin[0x1A] & LV2_GRP_R6 == 0, f"status {fin[0x02]:#06x}, 0x1A {fin[0x1A]:#06x}")
+        info("final counters", f"AltStatus {fin[0x12]}, other CS reads {fin[0x13]}, writes {fin[0x14]}, compared "
+             f"samples {fin[0x11] << 16 | fin[0x10]}, DATA {fin[0x18]:#06x}")
+    if not ts:
+        add("tests", False, "no r6 tests line")
+    else:
+        add("tests: no abort", ts["ab"] == 0, ab_name_r6(ts["ab"]))
+        if ts["werr"]:
+            add("tests: write path", False, f"{WERR_R6.get(ts['werr'], '?')}: slot {ts['wslot']} value "
+                f"{ts['wval']:#06x} read {ts['wseen']:#06x}")
+        full = 255
+        if ts["done"] == full:
+            add("tests: every stage ran, a command was taken (done = 255)", True, "")
+        elif ts["ab"] == 0 and ts["done"] == full & ~DONE_R6["cmd"]:
+            warn("tests: E0a ran to its end without a command", f"done={ts['done']}")
+        else:
+            add("tests: every stage ran (done = 255)", False, f"done={ts['done']}")
+        add("tests: stage E0a", ts["stage"] == 0, f"stage={ts['stage']}")
+        add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
+        info("tests", f"commands {ts['ncmd']}, refreshes {ts['nref']}, unstable re-reads {ts['unst']}, "
+             f"{ts['us'] / 1e6:.2f} s, tb={ts['tb']}")
+    e9 = log.get("end")
+    add("s9 end: nCONFIG low, not tripped, restored",
+        e9 is not None and e9.get("ncfg_low") and not e9.get("tripped") and e9.get("restored"),
+        "no PF s9 end line" if e9 is None else
+        f"ncfg_low={e9.get('ncfg_low')} tripped={e9.get('tripped')} restored={e9.get('restored')}")
+    add("end: drive lines restored", log["r4"].get("end", {}).get("restored") is True,
+        "no r4 end line" if "end" not in log["r4"] else f"restored={log['r4']['end']['restored']}")
+    return res
+
+
+def main_run6(attempts, tab, tab6, log, strict=False):
+    print(f"Run E (ps-run6): v55g sha256 {tab['img']['sha256'][:8]}; E-pre + E0a (group 4), refresh "
+          f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms")
+    if log is None:
+        return 0
+    res = check_r6(attempts, tab, tab6, log)
+    for name, v, detail in res:
+        print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    s = log["r6"]
+    e = s.get("epre") or {}
+    pk = next((c["pk"] for k, c in sorted(s["cmd"].items()) if c["w"] and c["w"][0] & 0xFF == PACKET_R6
+               and len(c["pk"]) == 6), None)
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; E-pre {'passed' if e.get('ok') else 'NOT passed'}, "
+          f"packet {opcode_name(pk[0] & 0xFF) if pk else 'none'}")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -4210,7 +4626,7 @@ def main(argv=None):
     ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
     ap.add_argument("--model", action="store_true",
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
-    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12 / run4 / run5: exit 1 on any failed expectation")
+    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12 / run4 / run5 / run6: exit 1 on any failed expectation")
     ap.add_argument("--run4", action="store_true",
                     help="Run B (ps-run4): the v55g load and the gated G1 walk of run4.rs WALK, pass / fail per "
                          "check and step (exit 1 with --strict on any fail; the --sweep value is ignored)")
@@ -4218,6 +4634,10 @@ def main(argv=None):
                     help="Run C (ps-run5): the v55g load and the mode-3 status answers of run5.rs STEPS, pass / fail "
                          "per check, the BIOS reactions, the D7 decision and the captured cycles (exit 1 with --strict "
                          "on any fail)")
+    ap.add_argument("--run6", action="store_true",
+                    help="Run E (ps-run6, stages E-pre and E0a): the v55g load, the core checks and the write path "
+                         "of E-pre, the group-4 refreshes, the PACKET command and its 12 bytes, the captures "
+                         "(exit 1 with --strict on any fail)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
                     help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
@@ -4231,6 +4651,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.run6:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log_r6(select_run(f.read()))
+        return main_run6(parse_table8(args.table or TABLE9), parse_table_r4(), parse_table_r6(), log, args.strict)
     if args.run5:
         log = None
         if args.log:

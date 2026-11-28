@@ -2189,5 +2189,238 @@ class Run5(unittest.TestCase):
             self.assertEqual(rc, 1, drop)
             self.assertIn(want, out, drop)
 
+
+# ---- Run E (ps-run6): E-pre and E0a ---------------------------------------------------
+
+# A plausible first packet (REQ_MODE-like words; any 6 words do).
+PKT_R6 = [0x0011, 0x0000, 0x000A, 0x0000, 0x0000, 0x0000]
+
+
+def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", caps=None, end=None, fin=None,
+           tests=None, drop=(), stop_epre=None):
+    """A synthetic Run-E log: E-pre passes, group 4 refreshed every 500 ms,
+    the BIOS writes PACKET (0xA0) and its 6 words at 40 ms, BSY left on
+    DATA[7:0] at the end. epre / end / fin / tests: field overrides (fin by
+    address); wt_over(words) -> words; refs: the number of records;
+    ref_over(k, rec) -> rec; cmds: "packet", "none", or a list of command
+    dicts; caps: [(meta, data)] the 4 capture slots (default: the COMMAND
+    write and three packet words); stop_epre: an abort code in E-pre (no
+    E0a lines)."""
+    keep = ("s9 hdr", "r4 cfg", "s11 bus", "s9 a=", "s9 gate", "r4 load", "r4 pre", "r4 init", "r4 g0")
+    head = [ln for ln in log_r4().splitlines() if any(f"PF {k}" in ln for k in keep)]
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    L = list(head)
+    L.append("[INFO ] PF r6 cfg stage=0 run_ms=11801 ref_ms=500 ref_max=1500 e0a_ms=8000 obs_ms=2000 nwt=35 "
+             "secnr=0x1407 grp=0x0010")
+    ev = {"ok": "true", "st": "0x03e0", "hw": "0x8000", "hw1": "0x8001", "id1": "0xc0de", "s1": "[128, 80]",
+          "rdy_ms": 176, "a": "[40, 58]", "c": "[0, 4608]", "bus": "[7, 65276, 32768]", "nwt": 35,
+          "hwwt": "0x8000", "irq": "[1, 0, 0]", "hwirq": "0x8000", "secnr": "0x1407", "err": "0x0000",
+          "ctr": "[992, 0, 0, 0, 0, 0, 0, 32769]"}
+    if stop_epre:
+        ev["ok"] = "false"
+    ev.update(epre or {})
+    L.append("[INFO ] PF r6 epre " + " ".join(f"{a}={b}" for a, b in ev.items()))
+    wt = list(psmodel.WTEST_R6)
+    if wt_over:
+        wt = wt_over(wt)
+    L.append(f"[INFO ] PF r6 wt w=[{j(wt)}]")
+    done = 15 | 16 | 32 | 128
+    ncmd = 0
+    if not stop_epre:
+        if cmds == "packet":
+            cmds = [{"t": 1240, "tok": 0x8100, "tries": 1, "w": [0x00A0, 0x0001, 0x0007, 0x0000, 0x0000], "lvl": 6,
+                     "pk": PKT_R6, "pu": 0, "lend": 0, "s1": 0x00D0}]
+        elif cmds == "none":
+            cmds = []
+        nref = refs if refs is not None else 21
+        valid = 100
+        for k in range(nref):
+            alt = 2 + 30 * k
+            rec = {"t": 1200 + 500 * k, "st": 0x03E0, "alt": alt, "rdo": 0, "wr": 7 if cmds else 0, "dmack": 0,
+                   "rst": 0, "intrq": 0, "vlo": (valid + 60 * k) & 0xFFFF, "vhi": 0, "lv2": 0x8010 | (4 << 10),
+                   "hw": 0x8102, "s1": 0x00D0, "c24": 0, "c26": 0}
+            if k == 0:
+                rec.update({"wr": 0, "lv2": 0x8010, "hw": 0x8000, "s1": 0x50})
+            if ref_over:
+                rec = ref_over(k, rec)
+            L.append(f"[INFO ] PF r6 ref k={k} w=[{j(rec[f] for f in psmodel.REF_W_R6)}]")
+        for k, c in enumerate(cmds):
+            L.append(f"[INFO ] PF r6 cmd k={k} t={c['t']} tok=0x{c['tok']:04x} tries={c['tries']} w=[{j(c['w'])}] "
+                     f"lvl={c['lvl']} pk=[{j(c['pk'])}] pu=0x{c['pu']:02x} lend={c['lend']} s1=0x{c['s1']:04x}")
+        ncmd = len(cmds)
+        if ncmd:
+            done |= 64
+    else:
+        nref = 0
+        done = 15
+    endv = {"endb": 2 if not stop_epre else 0, "alt": 2, "srst": 0, "secnr": "0x0000", "core": "[33026, 208, 0, 0]"}
+    endv.update(end or {})
+    L.append("[INFO ] PF r6 end " + " ".join(f"{a}={b}" for a, b in endv.items()))
+    if caps is None:
+        caps = [(0x6F, 0x00A0)] + [(0x61, w) for w in PKT_R6[:3]] if ncmd else []
+    fv = {a: 0 for a in psmodel.FIN6_R6}
+    fv.update({0x02: 0x09E0 & ~0x0200, 0x00: 0x5C55, 0x12: 2 + 30 * nref, 0x14: 7 if ncmd else 0,
+               0x10: 100 + 60 * nref, 0x18: 0xFF80, 0x19: 0xFEFC, 0x1A: 0x8000 | len(caps) << 10})
+    for i, (m, d) in enumerate(caps):
+        fv[0x20 + 2 * i], fv[0x21 + 2 * i] = m, d
+    fv.update(fin or {})
+    L.append(f"[INFO ] PF r6 fin n={len(fv)} w=[{j(fv[a] for a in psmodel.FIN6_R6)}]")
+    tv = {"ab": stop_epre or 0, "done": done, "stage": 0, "ncmd": ncmd, "nref": nref, "werr": 0, "wslot": 0,
+          "wval": "0x0000", "wseen": "0x0000", "mode": 0, "unst": 0, "tb": "true", "us": 11500000,
+          "restored": "true"}
+    tv.update(tests or {})
+    L.append("[INFO ] PF r6 tests " + " ".join(f"{a}={b}" for a, b in tv.items()))
+    L.append("[INFO ] PF s9 end Done ms=20000 tripped=false ncfg_low=true cdtrip=false full=1 restored=true")
+    L.append("[INFO ] PF r4 end restored=true")
+    return "\n".join(x for x in L if not any(f"PF {d}" in x for d in drop))
+
+
+class Run6(unittest.TestCase):
+    def run_r6(self, text, strict=True):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--run6", "--log", path] + (["--strict"] if strict else []))
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    def test_table(self):
+        t6 = psmodel.parse_table_r6()
+        self.assertEqual((t6["ref_ms"], t6["ref_max"], t6["e0a_ms"], t6["obs_ms"], t6["nwt"]), (500, 1500, 8000, 2000, 35))
+        self.assertEqual(len(psmodel.WTEST_R6), 35)
+        self.assertEqual(len(psmodel.FIN6_R6), 34)
+        self.assertEqual(psmodel.ST_RUN_R6, 0x03E0)
+        self.assertEqual(psmodel.bus_from_g1_r6(0xFEFC, 0x8000), 0x07)
+        self.assertEqual(psmodel.pkt_bytes([0x0011, 0x0A00]), [0x11, 0x00, 0x00, 0x0A])
+        self.assertEqual(psmodel.opcode_name(0x11), "0x11 REQ_MODE")
+
+    def test_perfect_run(self):
+        rc, out = self.run_r6(log_r6())
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertNotIn("FAIL", out)
+        self.assertNotIn("WARN", out)
+        self.assertIn("PASS E-pre: slot-4 write test (35 words written, each read back)", out)
+        self.assertIn("PASS E-pre: the core counts Holly's AltStatus reads as g1gate does", out)
+        self.assertIn("PASS command 0 (0xa0 at 1240 ms, CMD_SEQ 1): CMD_SEQ = E-pre + 1", out)
+        self.assertIn("opcode 0x11 REQ_MODE; bytes 11 00 00 00 0a 00 00 00 00 00 00 00", out)
+        self.assertIn("PASS capture: the DATA (CS0 A=0) writes = the FIFO words", out)
+        self.assertIn("PASS capture: the COMMAND write = the core's command register", out)
+        self.assertIn("PASS end: BSY (0x80) left on DATA[7:0]", out)
+        self.assertIn("summary:", out)
+        self.assertIn("E-pre passed, packet 0x11 REQ_MODE", out)
+
+    def test_fault_in_a_refresh(self):
+        def ro(k, r):
+            if k == 5:
+                r["st"] |= 0x10
+            return r
+        rc, out = self.run_r6(log_r6(refs=6, ref_over=ro, fin={0x03: 1 << 3, 0x05: 0x8000 | 3 << 8},
+                                     tests={"ab": 41}, end={"endb": 0}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: every refresh healthy", out)
+        self.assertIn("FAIL final: no fault latched", out)
+        self.assertIn("FAIL tests: no abort: ab=41 (fault / mismatching sample)", out)
+
+    def test_refresh_late_and_wrong_group(self):
+        def ro(k, r):
+            if k >= 3:
+                r["t"] += 1100
+            if k == 4:
+                r["lv2"] |= 1 << 1
+            return r
+        rc, out = self.run_r6(log_r6(refs=6, ref_over=ro, tests={"ab": 44}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: refresh intervals <= 1500 ms: max 1600 ms", out)
+        self.assertIn("FAIL E0a: grp_en = group 4 only after every refresh: #4", out)
+
+    def test_capture_fifo_mismatch(self):
+        caps = [(0x6F, 0x00A0), (0x61, PKT_R6[0]), (0x61, 0x1234), (0x61, PKT_R6[2])]
+        rc, out = self.run_r6(log_r6(caps=caps))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL capture: the DATA (CS0 A=0) writes = the FIFO words", out)
+        rc, out = self.run_r6(log_r6(caps=[(0x6F, 0x00A1)]))
+        self.assertIn("FAIL capture: the COMMAND write = the core's command register", out)
+
+    def test_intrq_rise_and_other_traffic(self):
+        def ro(k, r):
+            if k == 2:
+                r["intrq"] = 1
+            return r
+        rc, out = self.run_r6(log_r6(refs=3, ref_over=ro, fin={0x17: 1}, tests={"ab": 31}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: every refresh healthy", out)
+        self.assertIn("FAIL final: no DC_RSTn fall, no DMACK, no INTRQ rise, no mismatch", out)
+
+    def test_no_packet_is_a_warning(self):
+        rc, out = self.run_r6(log_r6(cmds="none"))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("WARN E0a: no command from the BIOS", out)
+        self.assertIn("WARN tests: E0a ran to its end without a command", out)
+        self.assertIn("packet none", out)
+
+    def test_packet_faults(self):
+        c = {"t": 40, "tok": 0x8100, "tries": 1, "w": [0x00A0, 1, 7, 0, 0], "lvl": 4, "pk": [], "pu": 0, "lend": 4,
+             "s1": 0x0058}
+        rc, out = self.run_r6(log_r6(cmds=[c], caps=[(0x6F, 0xA0)], tests={"ab": 50}))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL command 0 (0xa0 at 40 ms, CMD_SEQ 1): PACKET, 6 words in the FIFO", out)
+        self.assertIn("FAIL command 0 (0xa0 at 40 ms, CMD_SEQ 1): BSY up, DRQ down", out)
+        # Another command first: recorded, not answered.
+        c2 = {"t": 40, "tok": 0x8100, "tries": 1, "w": [0x00EF, 1, 7, 0, 0], "lvl": 0, "pk": [], "pu": 0, "lend": 0,
+              "s1": 0x0080}
+        rc, out = self.run_r6(log_r6(cmds=[c2], caps=[(0x6F, 0xEF)]))
+        self.assertIn("WARN command 0 (0xef at 40 ms, CMD_SEQ 1): not PACKET", out)
+
+    def test_epre_failures(self):
+        def bad(w):
+            w = list(w)
+            w[7] ^= 0x0100
+            return w
+        rc, out = self.run_r6(log_r6(epre={"nwt": 6}, wt_over=lambda w: bad(w)[:6], stop_epre=46))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E-pre: slot-4 write test (35 words written, each read back): 6 written", out)
+        self.assertIn("FAIL E-pre passed: ab=46", out)
+        self.assertNotIn("E0a: every refresh", out)
+        rc, out = self.run_r6(log_r6(epre={"c": "[0, 3072]"}))
+        self.assertIn("FAIL E-pre: the core counts Holly's AltStatus reads as g1gate does (+-2, nothing driven): "
+                      "g1gate 0x12 +18, core slot 24 high byte +12", out)
+        rc, out = self.run_r6(log_r6(epre={"irq": "[1, 65535, 0]"}))
+        self.assertIn("FAIL E-pre: MCU_IRQn high, low on COMMAND_PEND", out)
+        rc, out = self.run_r6(log_r6(epre={"bus": "[15, 65276, 32768]"}))
+        self.assertIn("WARN E-pre: core slot 17 (bus state)", out)
+        rc, out = self.run_r6(log_r6(tests={"werr": 2, "wslot": 4, "wval": "0xffff", "wseen": "0xfeff", "ab": 45}))
+        self.assertIn("FAIL tests: write path: a released D line low (FPGA driving MCU_DATA?): slot 4 value 0xffff "
+                      "read 0xfeff", out)
+
+    def test_repeat_and_stop_polling(self):
+        c = {"t": 40, "tok": 0x8100, "tries": 1, "w": [0x00A0, 1, 7, 0, 0], "lvl": 6, "pk": PKT_R6, "pu": 0,
+             "lend": 0, "s1": 0x00D0}
+        c2 = dict(c, t=1500, tok=0x8200)
+
+        def ro(k, r):
+            if k >= 19:
+                r["alt"] = 2 + 30 * 18
+            return r
+        rc, out = self.run_r6(log_r6(cmds=[c, c2], ref_over=ro, end={"endb": 1}))
+        self.assertIn("WARN E0a: the BIOS repeated the same packet: 1460 ms later", out)
+        self.assertIn("WARN E0a: the BIOS stopped polling AltStatus", out)
+        self.assertIn("INFO end: BSY on DATA[7:0]: skipped", out)
+
+    def test_missing_lines(self):
+        for drop, want in ((("r6 cfg",), "FAIL r6 cfg"), (("r6 epre",), "FAIL E-pre: no r6 epre line"),
+                           (("r6 tests",), "FAIL tests: no r6 tests line"), (("r6 fin",), "FAIL final words"),
+                           (("r6 end",), "FAIL r6 end: no r6 end line"), (("r4 end",), "FAIL end: drive lines")):
+            rc, out = self.run_r6(log_r6(drop=drop))
+            self.assertEqual(rc, 1, drop)
+            self.assertIn(want, out, drop)
+
+
 if __name__ == "__main__":
     unittest.main()
