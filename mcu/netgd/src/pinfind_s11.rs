@@ -92,6 +92,26 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 static BOOT_ABSR21: AtomicU32 = AtomicU32::new(0);
 static PCK_ON: AtomicBool = AtomicBool::new(false);
 
+/// `ps-run6`: D0..D15 (all PIOB) become open-drain outputs for the MCU ->
+/// FPGA write cycle (latch 0, MCU pull-up; a 0 bit is pulled low, a 1 bit
+/// released, never driven high). Their boot state, kept apart from
+/// `DRIVE_MASK` (sweep 11's tables say "never an output"), and the lines
+/// that were plain PIO inputs at boot (0 until [`capture_boot`]).
+#[cfg(feature = "ps-run6")]
+mod dl {
+    use core::sync::atomic::AtomicU32;
+    pub static PSR: AtomicU32 = AtomicU32::new(0);
+    pub static OSR: AtomicU32 = AtomicU32::new(0);
+    pub static MDSR: AtomicU32 = AtomicU32::new(0);
+    pub static PUSR: AtomicU32 = AtomicU32::new(0);
+    pub static ODSR: AtomicU32 = AtomicU32::new(0);
+    pub static TOUCH: AtomicU32 = AtomicU32::new(0);
+}
+#[cfg(feature = "ps-run6")]
+const DM: u32 = t::DATA_MASK[1];
+#[cfg(feature = "ps-run6")]
+const _: () = assert!(t::DATA_MASK[0] == 0 && t::DATA_MASK[2] == 0 && DM & t::DRIVE_MASK[1] == 0);
+
 fn pmc() -> &'static pac::pmc::RegisterBlock {
     unsafe { &*pac::PMC::PTR }
 }
@@ -113,9 +133,26 @@ pub fn capture_boot() {
         TOUCH[port].store(psr & !osr & !mdsr & m, Relaxed);
     }
     BOOT_ABSR21.store(pio(0).absr.read().bits() & PA21_BIT, Relaxed);
+    #[cfg(feature = "ps-run6")]
+    {
+        let p = pio(1);
+        let psr = p.psr.read().bits() & DM;
+        let osr = p.osr.read().bits() & DM;
+        let mdsr = p.mdsr.read().bits() & DM;
+        dl::PSR.store(psr, Relaxed);
+        dl::OSR.store(osr, Relaxed);
+        dl::MDSR.store(mdsr, Relaxed);
+        dl::PUSR.store(p.pusr.read().bits() & DM, Relaxed);
+        dl::ODSR.store(p.odsr.read().bits() & DM, Relaxed);
+        dl::TOUCH.store(psr & !osr & !mdsr & DM, Relaxed);
+    }
 }
 
 pub(super) fn all_touchable() -> bool {
+    #[cfg(feature = "ps-run6")]
+    if dl::TOUCH.load(Relaxed) != DM {
+        return false;
+    }
     (0..3).all(|p| TOUCH[p].load(Relaxed) == t::DRIVE_MASK[p])
 }
 
@@ -128,6 +165,28 @@ pub fn release_all() {
     // FPGA) before any other line moves or nCONFIG falls.
     #[cfg(feature = "ps-run4")]
     master_release();
+    // `ps-run6`: the D lines released and back to their boot state (a
+    // write cycle cut here leaves NWE / NCS3 to the loop below).
+    #[cfg(feature = "ps-run6")]
+    {
+        let m = dl::TOUCH.load(Relaxed);
+        if m != 0 {
+            let p = pio(1);
+            let odsr = dl::ODSR.load(Relaxed);
+            let mdsr = dl::MDSR.load(Relaxed);
+            let pusr = dl::PUSR.load(Relaxed);
+            unsafe {
+                p.odr.write_with_zero(|w| w.bits(m));
+                p.per.write_with_zero(|w| w.bits(m));
+                p.sodr.write_with_zero(|w| w.bits(odsr & m));
+                p.codr.write_with_zero(|w| w.bits(!odsr & m));
+                p.mder.write_with_zero(|w| w.bits(mdsr & m));
+                p.mddr.write_with_zero(|w| w.bits(!mdsr & m));
+                p.pudr.write_with_zero(|w| w.bits(pusr & m));
+                p.puer.write_with_zero(|w| w.bits(!pusr & m));
+            }
+        }
+    }
     for port in 0..3 {
         let m = TOUCH[port].load(Relaxed);
         if m == 0 {
@@ -176,6 +235,11 @@ pub fn master_release() {
 /// is not one of [`TOUCH`].
 #[cfg(feature = "ps-run4")]
 pub(super) fn line_low(pin: u8) -> bool {
+    // `ps-run6`: PA22 (MCU_IRQn) is driven by the FPGA in core mode.
+    #[cfg(feature = "ps-run6")]
+    if pin == psload::run6::IRQ_PIN {
+        return false;
+    }
     let (port, bit) = ((pin / 32) as usize, 1u32 << (pin % 32));
     cortex_m::interrupt::free(|_| {
         if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) || TOUCH[port].load(Relaxed) & bit == 0 || t::TEST_MASK[port] & bit == 0 {
@@ -204,6 +268,23 @@ pub fn all_restored() -> bool {
             && p.odsr.read().bits() & m == BOOT_ODSR[port].load(Relaxed)
     }) && pio(0).absr.read().bits() & PA21_BIT == BOOT_ABSR21.load(Relaxed)
         && !PCK_ON.load(Relaxed)
+        && data_restored()
+}
+
+#[cfg(not(feature = "ps-run6"))]
+#[inline(always)]
+fn data_restored() -> bool {
+    true
+}
+/// `ps-run6`: the D lines as at boot.
+#[cfg(feature = "ps-run6")]
+fn data_restored() -> bool {
+    let p = pio(1);
+    p.psr.read().bits() & DM == dl::PSR.load(Relaxed)
+        && p.osr.read().bits() & DM == dl::OSR.load(Relaxed)
+        && p.mdsr.read().bits() & DM == dl::MDSR.load(Relaxed)
+        && p.pusr.read().bits() & DM == dl::PUSR.load(Relaxed)
+        && p.odsr.read().bits() & DM == dl::ODSR.load(Relaxed)
 }
 
 /// Every drive line: latch 0, open drain, pull-up on, output off (still an
@@ -218,6 +299,16 @@ pub(super) fn setup_lines() {
             p.mder.write_with_zero(|w| w.bits(m));
             p.puer.write_with_zero(|w| w.bits(m));
         }
+    }
+    // `ps-run6`: the D lines the same way (inputs until a write cycle).
+    #[cfg(feature = "ps-run6")]
+    unsafe {
+        let m = dl::TOUCH.load(Relaxed);
+        let p = pio(1);
+        p.odr.write_with_zero(|w| w.bits(m));
+        p.codr.write_with_zero(|w| w.bits(m));
+        p.mder.write_with_zero(|w| w.bits(m));
+        p.puer.write_with_zero(|w| w.bits(m));
     }
     LIVE.store(true, Relaxed);
 }
@@ -266,6 +357,150 @@ pub(super) fn read(addr: u8) -> Option<(u16, bool)> {
         let (d1, d2) = (t::data_of(s1), t::data_of(s2));
         Some((d2, d1 == d2))
     })
+}
+
+#[cfg(feature = "ps-run6")]
+const NBS_MASK: [u32; 3] = {
+    use psload::run6 as r6;
+    let mut m = [0u32; 3];
+    m[(r6::NBS0_PIN / 32) as usize] |= 1 << (r6::NBS0_PIN % 32);
+    m[(r6::NBS1_PIN / 32) as usize] |= 1 << (r6::NBS1_PIN % 32);
+    m
+};
+#[cfg(feature = "ps-run6")]
+const NWE_BIT: u32 = 1 << (psload::run6::NWE_PIN % 32);
+#[cfg(feature = "ps-run6")]
+const _: () = {
+    assert!(psload::run6::NWE_PIN / 32 == 1);
+    // NBS0 / NBS1 / NWE are sweep 11 test lines (TOUCH, open drain).
+    let mut p = 0;
+    while p < 3 {
+        assert!(NBS_MASK[p] & !t::TEST_MASK[p] == 0);
+        p += 1;
+    }
+    assert!(NWE_BIT & !t::TEST_MASK[1] == 0);
+};
+#[cfg(feature = "ps-run6")]
+const C_WSETTLE: u32 = cyc(psload::run6::WR_SETTLE_US * 1_000);
+#[cfg(feature = "ps-run6")]
+const C_NWE: u32 = cyc(psload::run6::NWE_LOW_US * 1_000);
+
+/// `ps-run6`: one read of the core map (PA26 high): [`read`] with NBS0 and
+/// NBS1 low for the cycle (v55g drives MCU_DATA in core mode only with
+/// `~MCU_NBS`). `None` if something had tripped (nothing driven).
+#[cfg(feature = "ps-run6")]
+#[inline(never)]
+pub(super) fn read_core(addr: u8) -> Option<(u16, bool)> {
+    cortex_m::interrupt::free(|_| {
+        if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) {
+            return None;
+        }
+        let am = t::addr_low_mask(addr);
+        for port in 0..3 {
+            release(port, ADDR_MASK[port] & !am[port]);
+            low(port, am[port] | NBS_MASK[port]);
+        }
+        cortex_m::asm::delay(C_ADDR);
+        low(2, NCS_BIT);
+        cortex_m::asm::delay(C_CS);
+        low(1, NRD_BIT);
+        cortex_m::asm::delay(C_RD);
+        let s1 = pio(1).pdsr.read().bits();
+        cortex_m::asm::delay(C_SAMPLE);
+        let s2 = pio(1).pdsr.read().bits();
+        release(1, NRD_BIT);
+        cortex_m::asm::delay(C_RDH);
+        release(2, NCS_BIT);
+        for port in 0..3 {
+            release(port, NBS_MASK[port]);
+        }
+        cortex_m::asm::delay(C_IDLE);
+        let (d1, d2) = (t::data_of(s1), t::data_of(s2));
+        Some((d2, d1 == d2))
+    })
+}
+
+/// `ps-run6`: why a write cycle did not happen (nothing was strobed).
+#[cfg(feature = "ps-run6")]
+#[derive(Clone, Copy)]
+pub(super) enum WrErr {
+    /// Tripped, or the D lines are not ours.
+    Trip,
+    /// NRD or NCS3 not high before the cycle.
+    Busy,
+    /// With every D line released, this word was read (a 0: something,
+    /// the FPGA, holds that line low).
+    Driven(u16),
+    /// The D lines did not read the value before NWE.
+    Settle(u16),
+}
+
+/// `ps-run6`: one MCU -> FPGA write cycle of `val` to core slot `addr`
+/// (`ag16k-ps-plan-runE.md` 5). Every line open drain, never driven high:
+/// NRD and NCS3 high; every D line released, [`C_WSETTLE`], none low; the
+/// address, NBS0/1 low and the 0 bits of `val` low, [`C_WSETTLE`], the D
+/// lines must read `val`; then NCS3 low, NWE low for [`C_NWE`], NWE
+/// released, NCS3 released, the D lines and NBS released. The core takes a
+/// register write as a level (`cs & wr`), so the data is settled and
+/// checked before NWE falls. Interrupts masked (~35 us).
+#[cfg(feature = "ps-run6")]
+#[inline(never)]
+pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
+    let dm = dl::TOUCH.load(Relaxed);
+    cortex_m::interrupt::free(|_| {
+        if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) || dm != DM {
+            return Err(WrErr::Trip);
+        }
+        if pio(1).pdsr.read().bits() & NRD_BIT == 0 || pio(2).pdsr.read().bits() & NCS_BIT == 0 {
+            return Err(WrErr::Busy);
+        }
+        release(1, dm);
+        cortex_m::asm::delay(C_WSETTLE);
+        let d0 = t::data_of(pio(1).pdsr.read().bits());
+        if d0 != 0xFFFF {
+            return Err(WrErr::Driven(d0));
+        }
+        let am = t::addr_low_mask(addr);
+        for port in 0..3 {
+            release(port, ADDR_MASK[port] & !am[port]);
+            low(port, am[port] | NBS_MASK[port]);
+        }
+        // Only latch-0, open-drain D lines of dl::TOUCH (= DM, checked).
+        let zm = psload::run6::data_low_mask(val) & dm;
+        unsafe { pio(1).oer.write_with_zero(|w| w.bits(zm)) };
+        cortex_m::asm::delay(C_WSETTLE);
+        let d1 = t::data_of(pio(1).pdsr.read().bits());
+        if d1 != val {
+            release(1, dm);
+            for port in 0..3 {
+                release(port, NBS_MASK[port]);
+            }
+            return Err(WrErr::Settle(d1));
+        }
+        low(2, NCS_BIT);
+        cortex_m::asm::delay(C_CS);
+        low(1, NWE_BIT);
+        cortex_m::asm::delay(C_NWE);
+        release(1, NWE_BIT);
+        cortex_m::asm::delay(C_RDH);
+        release(2, NCS_BIT);
+        cortex_m::asm::delay(C_CS);
+        release(1, dm);
+        for port in 0..3 {
+            release(port, NBS_MASK[port]);
+        }
+        cortex_m::asm::delay(C_IDLE);
+        Ok(())
+    })
+}
+
+/// `ps-run6`: MCU_IRQn (PA22, an input; high = no request, or not driven).
+#[cfg(feature = "ps-run6")]
+#[inline(always)]
+pub(super) fn irq_high() -> bool {
+    const B: u32 = 1 << (psload::run6::IRQ_PIN % 32);
+    const _: () = assert!(psload::run6::IRQ_PIN / 32 == 0);
+    pio(0).pdsr.read().bits() & B != 0
 }
 
 /// The raw words (0x60..0x68). `None` on a trip.

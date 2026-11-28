@@ -255,6 +255,20 @@ ps-run4-srconly = ["ps-run4-source"]
 # consistent D7 (= the v5.5 DATA7 ball) was found. Never with ps-run4-source.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5
 ps-run5 = ["ps-run4"]
+# Run E of docs/research/ag16k-ps-plan-runE.md, stages E-pre and E0a only:
+# the same v55g load and set-up as ps-run4 (no FPGA change), then the v5.5
+# core itself behind g1gate's group enables. E-pre (every group off):
+# core_run, the core out of reset (PA30), its MCU registers in core mode
+# (PA26 high; NBS0/1 low on core reads), the first MCU -> FPGA writes (NWE,
+# D0..D15 open drain, read back before NWE; walking test on slot 4),
+# MCU_IRQn, SECNR 0x1407 (NO DISC), the core's AltStatus count against
+# g1gate's. E0a (group 4 = DATA[7:0] only, refreshed every 500 ms, 1.5 s
+# stop): the core shows its status, takes the PACKET command and its 6
+# words; the MCU reads and logs the 12 bytes and answers nothing (no
+# INTRQ). Whitelists psload::run6 (cmd_allowed6, access_ok). Never with
+# ps-run5 or ps-run4-source.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6
+ps-run6 = ["ps-run4"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

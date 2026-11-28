@@ -4340,7 +4340,21 @@ fn got_frame(i: usize, p: &mut Pin, f: Frame, clock: &mut Option<Frame>, last: &
 #[cfg(feature = "ps-run5")]
 #[path = "pinfind_run5.rs"]
 mod r5;
-#[cfg(not(feature = "ps-run5"))]
+#[cfg(not(any(feature = "ps-run5", feature = "ps-run6")))]
 use r4 as rx;
 #[cfg(feature = "ps-run5")]
 use r5 as rx;
+
+// ---- ps-run6: Run E (E-pre, E0a) in place of Run B's walk ---------------------
+
+/// `ps-run6`: the same v55g load and hold as `ps-run4`, with
+/// `pinfind_run6.rs` (Run E, stages E-pre and E0a: the v5.5 core behind
+/// g1gate's group enables) as the measurement. Declared at the end, as
+/// `r5`, so the ps-run4 / ps-run5 builds stay byte-identical.
+#[cfg(all(feature = "ps-run5", feature = "ps-run6"))]
+compile_error!("ps-run5 and ps-run6 are separate builds: pick one");
+#[cfg(feature = "ps-run6")]
+#[path = "pinfind_run6.rs"]
+mod r6;
+#[cfg(feature = "ps-run6")]
+use r6 as rx;

@@ -1,0 +1,1032 @@
+//! `ps-run6`: Run E, stages E-pre and E0a, on the v55g image
+//! (`psload::run6`, plan `docs/research/ag16k-ps-plan-runE.md`), run inside
+//! the hold (CONF_DONE .. nCONFIG low) by `sweep3::full_r4` in place of Run
+//! B's walk.
+//!
+//! Set-up exactly as Run B / C (`pinfind_run5.rs`): PA30 low, PA26 low, the
+//! pre-H16 words, PCK0, status, clear, R14 low, G0. Then:
+//!
+//! - E-pre (every group off): 0xB3, 0xB4 (`core_run`), PA30 released, core
+//!   mode (PA26 high): ID 0xC0DE on dev0 and dev1, DEV_ID, CMD_SEQ bit; the
+//!   slot-4 write test (35 words, each read back), MCU_IRQn on COMMAND_PEND,
+//!   SECNR 0x1407 and ERROR 0, the status 0x80 -> 0x50, the core's
+//!   AltStatus count against g1gate's 0x12, the wrapper words, 0xB3.
+//! - E0a: 0xBC (group 4 = DATA[7:0]), then the service loop every 0.5 ms in
+//!   core mode (slot 0, slot 1, dev1 slot 0x80): a RESET_SEEN gets SECNR
+//!   written again; a new command is snapshotted (`take_command`'s way) and,
+//!   if it is PACKET, its 6 words are read from the FIFO; nothing is
+//!   answered. Group 4 is refreshed in wrapper mode every 500 ms (health,
+//!   faults, counters, 0xBC, 0x1A). 2 s after the first command, or 8 s.
+//! - The end: if the BIOS still polls, STATUS = 0x80 (BSY on DATA[7:0])
+//!   for two AltStatus reads; R14 released; 0xB2; PCK0 off; the last words;
+//!   PA30 low; `release_all`.
+//!
+//! R14 is released FIRST on every exit (`fail`). The bus mode (PA26) is
+//! held in [`MODE`]; every bus access goes through [`guard`]
+//! (`psload::run6::access_ok`): the wrong mode, a command outside
+//! `cmd_allowed6` or a slot outside the core lists stops the run (ab 54).
+
+use super::s11::{self, read};
+use super::{tb, TRIPPED};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use defmt::info;
+use embassy_time::Instant;
+use psload::run6 as t;
+use psload::sweep8::{L_CONF_DONE, L_NSTATUS};
+
+/// Run E never stages INTRQ / DMARQ in the engine (for `PF r4 cfg src=`).
+pub const SOURCE_ON: bool = false;
+#[cfg(feature = "ps-run4-source")]
+compile_error!("ps-run6 never walks INTRQ / DMARQ: build it without ps-run4-source");
+
+const MCK_MS: u32 = bootcore::part::MCK_HZ / 1000;
+const C_MASTER: u32 = s11::cyc(t::MASTER_SETTLE_US * 1_000);
+const C_SHORT: u32 = s11::cyc(10_000);
+const C_MODE: u32 = s11::cyc(t::MODE_SETTLE_US * 1_000);
+const C_SERVICE: u32 = s11::cyc(t::SERVICE_US * 1_000);
+const C_US: u32 = s11::cyc(1_000);
+const C_LOG_GAP: u32 = bootcore::part::MCK_HZ / 50;
+
+/// The bus mode the firmware holds (PA26): [`t::MODE_WRAP`] / [`t::MODE_CORE`].
+static MODE: AtomicU8 = AtomicU8::new(t::MODE_WRAP);
+static UNST: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct Epre {
+    st_run: u16,
+    hw: u16,
+    hw1: u16,
+    id1: u16,
+    /// Slot 1 right after the reset release, and once 0x50.
+    s1: [u16; 2],
+    rdy_ms: u32,
+    /// g1gate 0x12 and core slot 24 at the start / end of the count window.
+    a: [u16; 2],
+    c: [u16; 2],
+    /// Core slot 17, g1gate 0x19, 0x1A (at the window start).
+    bus: [u16; 3],
+    nwt: u8,
+    wt: [u16; t::NWT],
+    hw_wt: u16,
+    /// IRQn high before, us to low, us to high (0xFFFF: never).
+    irq: [u16; 3],
+    hw_irq: u16,
+    secnr: u16,
+    err: u16,
+    /// 0x02, faults | 0x0F, 0x13 .. 0x17, slot 0x80 at the end.
+    ctr: [u16; 8],
+}
+
+#[derive(Clone, Copy)]
+struct Cmd {
+    t: u32,
+    tok: u16,
+    tries: u8,
+    /// Slots 4 (command | features), 5, 6, 7, 2.
+    w: [u16; 5],
+    /// The lower FIFO level seen last before the pops.
+    lvl: u16,
+    npk: u8,
+    pk: [u16; 6],
+    /// Pops whose two samples differed.
+    pu: u8,
+    lend: u16,
+    s1: u16,
+}
+
+impl Cmd {
+    const fn new() -> Self {
+        Cmd { t: 0, tok: 0, tries: 0, w: [0; 5], lvl: 0, npk: 0, pk: [0; 6], pu: 0, lend: 0, s1: 0 }
+    }
+}
+
+struct Res {
+    ab: u8,
+    tb: bool,
+    done: u8,
+    pre: [u16; t::NPRE],
+    pre_n: u8,
+    pre_bad: u8,
+    pre_unst: u8,
+    pre_h16: bool,
+    st_on: u16,
+    st_clr: u16,
+    stage0: u16,
+    seq0: u16,
+    lv2_0: u16,
+    flt0: u16,
+    st_held: u16,
+    g0: [[u16; t::NSNAP_W]; 2],
+    g0_n: u8,
+    epre_ok: bool,
+    ep: Epre,
+    nref: u8,
+    refs: [[u16; t::NREF_W]; t::NREF],
+    /// The core's slots 0, 1, 24, 26 last read in the service loop.
+    core: [u16; 4],
+    ncmd: u8,
+    cmds: [Cmd; t::NCMD],
+    nsrst: u8,
+    srst_secnr: u16,
+    /// End step 1: 0 not tried (stopped), 1 skipped (no AltStatus poll), 2
+    /// BSY written and read twice, 3 BSY written, fewer reads.
+    endb: u8,
+    end_alt: u16,
+    fin: [u16; t::NFIN6],
+    fin_n: u8,
+    werr: u8,
+    wseen: u16,
+    wslot: u8,
+    wval: u16,
+    /// DWT / tick origin of the tests; the last refresh (ms).
+    org: u32,
+    t_ref: u32,
+    us: u32,
+}
+
+impl Res {
+    const fn new() -> Self {
+        Res {
+            ab: t::AB_NONE,
+            tb: false,
+            done: 0,
+            pre: [0; t::NPRE],
+            pre_n: 0,
+            pre_bad: 0,
+            pre_unst: 0,
+            pre_h16: false,
+            st_on: 0,
+            st_clr: 0,
+            stage0: 0,
+            seq0: 0,
+            lv2_0: 0,
+            flt0: 0,
+            st_held: 0,
+            g0: [[0; t::NSNAP_W]; 2],
+            g0_n: 0,
+            epre_ok: false,
+            ep: Epre {
+                st_run: 0,
+                hw: 0,
+                hw1: 0,
+                id1: 0,
+                s1: [0; 2],
+                rdy_ms: 0,
+                a: [0; 2],
+                c: [0; 2],
+                bus: [0; 3],
+                nwt: 0,
+                wt: [0; t::NWT],
+                hw_wt: 0,
+                irq: [0; 3],
+                hw_irq: 0,
+                secnr: 0,
+                err: 0,
+                ctr: [0; 8],
+            },
+            nref: 0,
+            refs: [[0; t::NREF_W]; t::NREF],
+            core: [0; 4],
+            ncmd: 0,
+            cmds: [Cmd::new(); t::NCMD],
+            nsrst: 0,
+            srst_secnr: 0,
+            endb: 0,
+            end_alt: 0,
+            fin: [0; t::NFIN6],
+            fin_n: 0,
+            werr: t::WERR_NONE,
+            wseen: 0,
+            wslot: 0,
+            wval: 0,
+            org: 0,
+            t_ref: 0,
+            us: 0,
+        }
+    }
+}
+
+static mut RES: Res = Res::new();
+
+fn res() -> &'static mut Res {
+    unsafe { &mut *core::ptr::addr_of_mut!(RES) }
+}
+
+/// Run E (the measurement of `load_measure`). On return R14 has been
+/// released first, then the core stopped (0xB2), PCK0, PA30 low, then
+/// every other line.
+pub fn tests(l: u8) -> u32 {
+    let t0 = Instant::now();
+    let r = res();
+    MODE.store(t::MODE_WRAP, Relaxed);
+    r.ab = run_tests(r, l);
+    s11::release_all();
+    r.us = (Instant::now() - t0).as_micros() as u32;
+    r.us
+}
+
+fn run_tests(r: &mut Res, l: u8) -> u8 {
+    if TRIPPED.load(Relaxed) {
+        return t::AB_TRIP;
+    }
+    if l != L_NSTATUS | L_CONF_DONE {
+        return t::AB_LINES;
+    }
+    if !s11::all_touchable() {
+        return t::AB_BOOT;
+    }
+    r.tb = tb::ensure(false).ok;
+    r.org = s11::now(r.tb);
+    s11::setup_lines();
+
+    if !s11::line_low(t::CORE_RST_PIN) || !s11::line_low(t::WRAP_PIN) {
+        return t::AB_TRIP;
+    }
+    MODE.store(t::MODE_WRAP, Relaxed);
+    cortex_m::asm::delay(C_SHORT);
+
+    // The pre-H16 words (H16 stopped: no command can execute; the status
+    // is checked to read 0 before every command address).
+    for (i, &a) in t::PRE_ADDRS.iter().enumerate() {
+        if a >= 0x40 {
+            match read(t::W_ST) {
+                Some((t::ST_PRE, true)) => {}
+                Some(_) => {
+                    r.pre_bad = r.pre_bad.saturating_add(1);
+                    r.pre_h16 = true;
+                    return t::AB_PRE;
+                }
+                None => return t::AB_TRIP,
+            }
+        }
+        let Some((w, st)) = read(a) else { return t::AB_TRIP };
+        r.pre[i] = w;
+        r.pre_n = i as u8 + 1;
+        if !st {
+            r.pre_unst = r.pre_unst.saturating_add(1);
+        }
+        if Some(w) != t::pre_model(a) {
+            r.pre_bad = r.pre_bad.saturating_add(1);
+        }
+    }
+    if r.pre.iter().all(|&w| w == 0xFFFF) {
+        return t::AB_DEAD;
+    }
+    if r.pre_unst != 0 {
+        return t::AB_UNST;
+    }
+    if r.pre_bad != 0 {
+        return t::AB_PRE;
+    }
+    r.done |= 1;
+    if !s11::state_ok() {
+        return s11::abort();
+    }
+
+    if !s11::pck0_on() {
+        s11::pck0_off();
+        return t::AB_PCK;
+    }
+    r.done |= 2;
+    let out = run_e(r);
+
+    // Every exit: R14 first (again: `fail` already did), then the wrapper
+    // mode for 0xB2 (core_run off; H16 still runs so it executes), PCK0
+    // off, the final words (reads below 0x40 only, combinational), PA30
+    // low, then `release_all` in `tests`.
+    s11::master_release();
+    if s11::line_low(t::WRAP_PIN) {
+        MODE.store(t::MODE_WRAP, Relaxed);
+        cortex_m::asm::delay(C_MODE);
+        let _ = cmd(t::C_RELEASE);
+        cortex_m::asm::delay(C_SHORT);
+    }
+    s11::pck0_off();
+    if MODE.load(Relaxed) == t::MODE_WRAP {
+        for (k, &a) in t::FIN6.iter().enumerate() {
+            let Ok(w) = wrd(a) else { break };
+            r.fin[k] = w;
+            r.fin_n = k as u8 + 1;
+        }
+    }
+    let _ = s11::line_low(t::CORE_RST_PIN);
+    match out {
+        Ok(()) => t::AB_NONE,
+        Err(ab) => ab,
+    }
+}
+
+// ---- the bus, by mode ---------------------------------------------------------------------------
+
+fn fail<T>(ab: u8) -> Result<T, u8> {
+    s11::master_release();
+    Err(ab)
+}
+
+fn check() -> Result<(), u8> {
+    if s11::state_ok() {
+        Ok(())
+    } else {
+        fail(s11::abort())
+    }
+}
+
+/// Every access: allowed for the mode held, else R14 released and ab 54.
+fn guard(acc: u8, a: u8) -> Result<(), u8> {
+    if t::access_ok(MODE.load(Relaxed), acc, a, t::STAGE) {
+        Ok(())
+    } else {
+        fail(t::AB_GUARD)
+    }
+}
+
+/// A wrapper table read (two equal samples, up to 4 tries).
+fn wrd(a: u8) -> Result<u16, u8> {
+    guard(t::ACC_WRD, a)?;
+    for _ in 0..4 {
+        let (w, st) = read(a).ok_or(t::AB_TRIP)?;
+        if st {
+            return Ok(w);
+        }
+        UNST.fetch_add(1, Relaxed);
+    }
+    fail(t::AB_UNST)
+}
+
+/// A wrapper command read. Only [`t::cmd_allowed6`].
+fn cmd(a: u8) -> Result<(), u8> {
+    guard(t::ACC_CMD, a)?;
+    read(a).ok_or(t::AB_TRIP)?;
+    Ok(())
+}
+
+/// A core register read (never slot 9).
+fn crd(a: u8) -> Result<u16, u8> {
+    guard(t::ACC_CRD, a)?;
+    for _ in 0..4 {
+        let (w, st) = s11::read_core(a).ok_or(t::AB_TRIP)?;
+        if st {
+            return Ok(w);
+        }
+        UNST.fetch_add(1, Relaxed);
+    }
+    fail(t::AB_UNST)
+}
+
+/// The one popping read (slot 9): one read, never repeated.
+fn cpop() -> Result<(u16, bool), u8> {
+    guard(t::ACC_POP, t::SL_FIFO)?;
+    s11::read_core(t::SL_FIFO).ok_or(t::AB_TRIP)
+}
+
+/// A core register write (`epre`: the slot-4 test).
+fn cwr(r: &mut Res, a: u8, v: u16, epre: bool) -> Result<(), u8> {
+    guard(if epre { t::ACC_CWR_EPRE } else { t::ACC_CWR }, a)?;
+    let (k, seen) = match s11::write(a, v) {
+        Ok(()) => return Ok(()),
+        Err(s11::WrErr::Trip) => return fail(t::AB_TRIP),
+        Err(s11::WrErr::Busy) => (t::WERR_BUSY, 0),
+        Err(s11::WrErr::Driven(d)) => (t::WERR_DRIVEN, d),
+        Err(s11::WrErr::Settle(d)) => (t::WERR_SETTLE, d),
+    };
+    r.werr = k;
+    r.wseen = seen;
+    r.wslot = a;
+    r.wval = v;
+    fail(t::AB_WPATH)
+}
+
+/// Wrapper mode (PA26 low), then 0x00 / 0x01 must read the ID / version.
+fn to_wrap() -> Result<(), u8> {
+    if !s11::line_low(t::WRAP_PIN) {
+        return fail(t::AB_TRIP);
+    }
+    MODE.store(t::MODE_WRAP, Relaxed);
+    cortex_m::asm::delay(C_MODE);
+    if wrd(t::W_ID)? != t::ID_WORD || wrd(t::W_VER)? != t::VERSION {
+        return fail(t::AB_MODE);
+    }
+    Ok(())
+}
+
+/// Core mode (PA26 released), then slot 12 must read 0xC0DE.
+fn to_core() -> Result<(), u8> {
+    s11::line_release(t::WRAP_PIN);
+    MODE.store(t::MODE_CORE, Relaxed);
+    cortex_m::asm::delay(C_MODE);
+    if crd(t::SL_ID)? != t::CORE_ID {
+        return fail(t::AB_MODE);
+    }
+    Ok(())
+}
+
+fn ms(r: &Res) -> u32 {
+    s11::now(r.tb).wrapping_sub(r.org) / MCK_MS
+}
+
+fn wait(r: &Res, n: u32) -> Result<(), u8> {
+    match s11::wait_ms(r.tb, n) {
+        Ok(()) => Ok(()),
+        Err(ab) => fail(ab),
+    }
+}
+
+fn snap(w: &mut [u16; t::NSNAP_W]) -> Result<(), u8> {
+    for (k, &a) in t::SNAP.iter().enumerate() {
+        w[k] = wrd(a)?;
+    }
+    Ok(())
+}
+
+// ---- set-up and G0 (Run B / C) ------------------------------------------------------------------
+
+fn run_e(r: &mut Res) -> Result<(), u8> {
+    let dwt = r.tb;
+    let c0 = s11::now(dwt);
+    loop {
+        let st = wrd(t::W_ST)?;
+        r.st_on = st;
+        if st == t::ST_IDLE {
+            break;
+        }
+        if s11::now(dwt).wrapping_sub(c0) > t::ALIVE_WAIT_MS * MCK_MS {
+            return fail(t::AB_STATUS);
+        }
+        check()?;
+        cortex_m::asm::delay(s11::cyc(100_000));
+    }
+    cmd(t::C_CLEAR)?;
+    cortex_m::asm::delay(C_SHORT);
+    r.st_clr = wrd(t::W_ST)?;
+    r.stage0 = wrd(t::W_STAGE)?;
+    r.seq0 = wrd(t::W_SEQ)?;
+    r.lv2_0 = wrd(t::W_LV2)?;
+    r.flt0 = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)? | wrd(t::W_F0)?;
+    if r.st_clr != t::ST_IDLE
+        || r.stage0 != t::STAGE_RESET
+        || r.seq0 != 0
+        || r.lv2_0 & t::LV2_MASK != t::LV2_IDLE
+        || r.flt0 != 0
+    {
+        return fail(t::AB_STATUS);
+    }
+    r.done |= 4;
+    check()?;
+
+    if !s11::line_low(t::MASTER_PIN) {
+        return fail(t::AB_TRIP);
+    }
+    cortex_m::asm::delay(C_MASTER);
+    r.st_held = wrd(t::W_ST)?;
+    if r.st_held != t::ST_HELD {
+        return fail(t::AB_STATUS);
+    }
+
+    // G0: passive baseline (DATA[15:8] floats: not judged, as Run C).
+    snap(&mut r.g0[0])?;
+    r.g0_n = 1;
+    quiet(&r.g0[0])?;
+    let g0 = ms(r);
+    while ms(r).wrapping_sub(g0) < t::G0_MS {
+        wait(r, t::WATCH_MS)?;
+        if let Some(ab) = t::health(wrd(t::W_ST)?) {
+            return fail(ab);
+        }
+    }
+    snap(&mut r.g0[1])?;
+    r.g0_n = 2;
+    let g = &r.g0[1];
+    quiet(g)?;
+    if g[t::SN_ALT] == r.g0[0][t::SN_ALT] || g[t::SN_RDO] != 0 || g[t::SN_WR] != 0 || g[t::SN_DMACK] != 0 {
+        return fail(t::AB_POLL);
+    }
+    if g[7] != 0 {
+        return fail(t::AB_STATUS);
+    }
+    r.done |= 8;
+
+    epre(r)?;
+    r.epre_ok = true;
+    r.done |= t::DONE_EPRE;
+    e0a(r)
+}
+
+/// No DC_RSTn fall, no INTRQ rise, no mismatch, DATA[7:0] and the non-DATA
+/// balls at rest.
+fn quiet(w: &[u16; t::NSNAP_W]) -> Result<(), u8> {
+    if w[t::SN_RST] != 0 {
+        return fail(t::AB_RST);
+    }
+    if w[t::SN_INTRQ] != 0 {
+        return fail(t::AB_INTRQ);
+    }
+    if w[t::SN_MIS] != 0 {
+        return fail(t::AB_MISMATCH);
+    }
+    if !t::rest_ok(w[t::SN_LV0], w[t::SN_LV1], true) {
+        return fail(t::AB_LEVEL);
+    }
+    Ok(())
+}
+
+// ---- E-pre ------------------------------------------------------------------------------------------
+
+fn epre(r: &mut Res) -> Result<(), u8> {
+    check()?;
+    cmd(t::C_CLEAR)?;
+    cortex_m::asm::delay(C_SHORT);
+    cmd(t::C_CORE_ON)?;
+    cortex_m::asm::delay(C_SHORT);
+    r.ep.st_run = wrd(t::W_ST)?;
+    if let Some(ab) = t::health6(r.ep.st_run, t::ST_RUN) {
+        return fail(ab);
+    }
+    // The core out of reset (it needs core_run and MCU_RSTn high).
+    s11::line_release(t::CORE_RST_PIN);
+    let t_rel = ms(r);
+    wait(r, t::CORE_RST_WAIT_MS)?;
+    // The count window opens (g1gate side, then the core side).
+    r.ep.a[0] = wrd(t::W_ALT)?;
+    r.ep.bus[1] = wrd(t::W_LV1)?;
+    r.ep.bus[2] = wrd(t::W_LV2)?;
+    to_core()?;
+    r.ep.c[0] = crd(t::SL_HOSTRD)?;
+    let t_c0 = ms(r);
+    r.ep.s1[0] = crd(t::SL_STATUS)?;
+    r.ep.bus[0] = crd(t::SL_BUS)?;
+    r.ep.hw = crd(t::SL_HW)?;
+    r.ep.hw1 = crd(t::DEV1)?;
+    r.ep.id1 = crd(t::DEV1_ID)?;
+    if r.ep.id1 != t::CORE_ID || r.ep.hw & t::HW_DEV_ID != 0 || r.ep.hw & t::HW_ACK_BY_SEQ == 0 || r.ep.hw1 & t::HW_DEV_ID == 0
+    {
+        return fail(t::AB_CORE);
+    }
+
+    // The write path: slot 4, every word read back.
+    for (k, &v) in t::WTEST.iter().enumerate() {
+        cwr(r, t::SL_CMD, v, true)?;
+        let b = crd(t::SL_CMD)?;
+        r.ep.wt[k] = b;
+        r.ep.nwt = k as u8 + 1;
+        if b != v {
+            return fail(t::AB_WTEST);
+        }
+    }
+    r.ep.hw_wt = crd(t::SL_HW)?;
+    if r.ep.hw_wt & t::HW_CMD_PEND != 0 {
+        return fail(t::AB_WTEST);
+    }
+
+    // MCU_IRQn follows COMMAND_PEND (plain form; the host sees nothing).
+    let irq0 = s11::irq_high();
+    r.ep.irq = [irq0 as u16, 0xFFFF, 0xFFFF];
+    cwr(r, t::SL_HW, t::IRQ_TEST_ON, false)?;
+    for us in 0..=t::IRQ_WAIT_US {
+        if !s11::irq_high() {
+            r.ep.irq[1] = us as u16;
+            break;
+        }
+        cortex_m::asm::delay(C_US);
+    }
+    cwr(r, t::SL_HW, t::IRQ_TEST_OFF, false)?;
+    for us in 0..=t::IRQ_WAIT_US {
+        if s11::irq_high() {
+            r.ep.irq[2] = us as u16;
+            break;
+        }
+        cortex_m::asm::delay(C_US);
+    }
+    r.ep.hw_irq = crd(t::SL_HW)?;
+    if !irq0 || r.ep.irq[1] == 0xFFFF || r.ep.irq[2] == 0xFFFF || r.ep.hw_irq & t::HW_CMD_PEND != 0 {
+        return fail(t::AB_IRQ);
+    }
+
+    // SECNR (NO DISC) and ERROR 0.
+    cwr(r, t::SL_SECNR, t::SECNR_WORD, false)?;
+    r.ep.secnr = crd(t::SL_SECNR)?;
+    cwr(r, t::SL_ERROR, 0, false)?;
+    r.ep.err = crd(t::SL_ERROR)?;
+    if r.ep.secnr != t::SECNR_WORD || r.ep.err != 0 {
+        return fail(t::AB_WTEST);
+    }
+
+    // The post-reset counter: 0x80 -> 0x50.
+    loop {
+        let s1 = crd(t::SL_STATUS)?;
+        r.ep.s1[1] = s1;
+        r.ep.rdy_ms = ms(r).wrapping_sub(t_rel);
+        if s1 == t::ST_CORE_READY {
+            break;
+        }
+        if r.ep.rdy_ms > t::READY_WAIT_MS {
+            return fail(t::AB_CORE);
+        }
+        wait(r, 1)?;
+    }
+    // The count window closes (core side, then g1gate side).
+    while ms(r).wrapping_sub(t_c0) < t::ALT_WIN_MS {
+        wait(r, t::WATCH_MS)?;
+    }
+    r.ep.c[1] = crd(t::SL_HOSTRD)?;
+    r.ep.ctr[7] = crd(t::DEV1)?;
+    if r.ep.ctr[7] & t::HW_CMD_PEND != 0 {
+        return fail(t::AB_DEV1);
+    }
+    to_wrap()?;
+    r.ep.a[1] = wrd(t::W_ALT)?;
+    let da = r.ep.a[1].wrapping_sub(r.ep.a[0]);
+    let (c0, c1) = (r.ep.c[0] >> 8, r.ep.c[1] >> 8);
+    if da == 0 {
+        return fail(t::AB_POLL);
+    }
+    if c1 >= 0xFF || c1 < c0 || !t::alt_agree(da, c1 - c0) {
+        return fail(t::AB_ALTCNT);
+    }
+
+    // The wrapper words: healthy, nothing but AltStatus reads so far.
+    let st = wrd(t::W_ST)?;
+    r.ep.ctr[0] = st;
+    r.ep.ctr[1] = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)? | wrd(t::W_MIS)?;
+    for k in 0..5 {
+        r.ep.ctr[2 + k] = wrd(t::W_RDO + k as u8)?;
+    }
+    if let Some(ab) = t::health6(st, t::ST_RUN) {
+        return fail(ab);
+    }
+    let c = r.ep.ctr;
+    if c[1] != 0 {
+        return fail(t::AB_FAULT6);
+    }
+    if c[5] != 0 {
+        return fail(t::AB_RSTFALL);
+    }
+    if c[4] != 0 {
+        return fail(t::AB_DMACK);
+    }
+    if c[6] != 0 {
+        return fail(t::AB_INTRQ);
+    }
+    if c[2] != 0 || c[3] != 0 {
+        return fail(t::AB_POLL);
+    }
+    // Fresh counters and captures for E0a.
+    cmd(t::C_CLEAR)?;
+    cortex_m::asm::delay(C_SHORT);
+    Ok(())
+}
+
+// ---- E0a --------------------------------------------------------------------------------------------
+
+/// One refresh in wrapper mode (`first`: the group's own enable):
+/// health, faults, counters, the group command, 0x1A, a record.
+fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
+    let now = ms(r);
+    if !first && t::refresh_late(now, r.t_ref) {
+        return fail(t::AB_REFRESH);
+    }
+    check()?;
+    let st = wrd(t::W_ST)?;
+    if let Some(ab) = t::health6(st, t::ST_RUN) {
+        return fail(ab);
+    }
+    let flt = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)?;
+    let mis = wrd(t::W_MIS)?;
+    if flt != 0 || mis != 0 {
+        return fail(t::AB_FAULT6);
+    }
+    let mut w = [0u16; t::NREF_W];
+    w[1] = st;
+    for k in 0..6 {
+        w[2 + k] = wrd(t::W_ALT + k as u8)?;
+    }
+    if w[6] != 0 {
+        return fail(t::AB_RSTFALL);
+    }
+    if w[5] != 0 {
+        return fail(t::AB_DMACK);
+    }
+    if w[7] != 0 {
+        return fail(t::AB_INTRQ);
+    }
+    for &c in t::GRP_CMDS.iter() {
+        cmd(c)?;
+    }
+    let t_cmd = ms(r);
+    cortex_m::asm::delay(C_SHORT);
+    let lv2 = wrd(t::W_LV2)?;
+    w[0] = t_cmd as u16;
+    w[8] = wrd(t::W_VALID_LO)?;
+    w[9] = wrd(t::W_VALID_HI)?;
+    w[10] = lv2;
+    w[11..15].copy_from_slice(&r.core);
+    let k = r.nref as usize;
+    if k < t::NREF {
+        r.refs[k] = w;
+        r.nref += 1;
+    }
+    if lv2 & t::LV2_GRP != t::grp_want(t::STAGE) {
+        return fail(t::AB_REFRESH);
+    }
+    r.t_ref = t_cmd;
+    Ok(())
+}
+
+fn e0a(r: &mut Res) -> Result<(), u8> {
+    refresh(r, true)?;
+    r.done |= t::DONE_GRP;
+    to_core()?;
+    let t0 = ms(r);
+    let mut t_cmd0 = 0u32;
+    let mut seq_last = 0xFFu8;
+    loop {
+        cortex_m::asm::delay(C_SERVICE);
+        check()?;
+        let hw = crd(t::SL_HW)?;
+        let s1 = crd(t::SL_STATUS)?;
+        r.core[0] = hw;
+        r.core[1] = s1;
+        if crd(t::DEV1)? & t::HW_CMD_PEND != 0 {
+            return fail(t::AB_DEV1);
+        }
+        if hw & t::HW_RESET_SEEN != 0 {
+            srst(r)?;
+        }
+        let seq = t::cmd_seq(hw);
+        if hw & t::HW_CMD_PEND != 0 && seq != seq_last && (r.ncmd as usize) < t::NCMD {
+            seq_last = seq;
+            if r.ncmd == 0 {
+                t_cmd0 = ms(r);
+            }
+            take(r, hw)?;
+            r.done |= t::DONE_CMD;
+        }
+        let now = ms(r);
+        if t::refresh_due(now, r.t_ref) {
+            r.core[2] = crd(t::SL_HOSTRD)?;
+            r.core[3] = crd(t::SL_DEVCTL)?;
+            to_wrap()?;
+            refresh(r, false)?;
+            to_core()?;
+        }
+        let now = ms(r);
+        if (r.ncmd > 0 && now.wrapping_sub(t_cmd0) >= t::OBS_MS) || now.wrapping_sub(t0) >= t::E0A_MS {
+            break;
+        }
+    }
+    r.done |= t::DONE_E0A;
+    end_bsy(r)
+}
+
+/// RESET_SEEN (SRST or RSTn): wait for IN_RESET to end, write SECNR again
+/// (the reset reloads LBA_LOW 0x81 = "GD-ROM, ready"), clear RESET_SEEN.
+fn srst(r: &mut Res) -> Result<(), u8> {
+    r.nsrst = r.nsrst.saturating_add(1);
+    let c0 = ms(r);
+    let mut hw = crd(t::SL_HW)?;
+    while hw & t::HW_IN_RESET != 0 {
+        if ms(r).wrapping_sub(c0) > t::SRST_WAIT_MS {
+            return fail(t::AB_SECNR);
+        }
+        cortex_m::asm::delay(C_SERVICE);
+        check()?;
+        hw = crd(t::SL_HW)?;
+    }
+    cwr(r, t::SL_SECNR, t::SECNR_WORD, false)?;
+    r.srst_secnr = crd(t::SL_SECNR)?;
+    if r.srst_secnr != t::SECNR_WORD {
+        return fail(t::AB_SECNR);
+    }
+    let hw = crd(t::SL_HW)?;
+    cwr(r, t::SL_HW, t::clear_reset_seen_word(hw), false)?;
+    if crd(t::SL_HW)? & t::HW_RESET_SEEN != 0 {
+        return fail(t::AB_SECNR);
+    }
+    Ok(())
+}
+
+/// Two reads of the write-FIFO level: (lower, higher).
+fn lvl2() -> Result<(u16, u16), u8> {
+    let (a, b) = (crd(t::SL_WLVL)?, crd(t::SL_WLVL)?);
+    Ok(if a < b { (a, b) } else { (b, a) })
+}
+
+/// A new command: its registers with the number read on both sides
+/// (`ide.rs` `take_command`); if PACKET, its 6 words. Nothing answered.
+fn take(r: &mut Res, hw: u16) -> Result<(), u8> {
+    let k = r.ncmd as usize;
+    r.ncmd += 1;
+    let tm = ms(r);
+    let mut tok = hw & t::HW_TOKEN;
+    let mut w = [0u16; 5];
+    let mut tries = 0u8;
+    loop {
+        for (i, &a) in [t::SL_CMD, t::SL_IRR, t::SL_SECNR, t::SL_LBAH, t::SL_DEVICE].iter().enumerate() {
+            w[i] = crd(a)?;
+        }
+        tries += 1;
+        let again = crd(t::SL_HW)? & t::HW_TOKEN;
+        if again == tok || tries >= 4 {
+            tok = again;
+            break;
+        }
+        tok = again;
+    }
+    {
+        let c = &mut r.cmds[k];
+        c.t = tm;
+        c.tok = tok;
+        c.tries = tries;
+        c.w = w;
+    }
+    if w[0] & 0xFF != t::PACKET as u16 {
+        return Ok(());
+    }
+    let c0 = ms(r);
+    loop {
+        let (lo, hi) = lvl2()?;
+        r.cmds[k].lvl = lo;
+        if hi > t::PKT_WORDS {
+            return fail(t::AB_PKT);
+        }
+        if lo == t::PKT_WORDS {
+            break;
+        }
+        if ms(r).wrapping_sub(c0) > t::PKT_WAIT_MS {
+            return fail(t::AB_PKT);
+        }
+        cortex_m::asm::delay(s11::cyc(100_000));
+        check()?;
+    }
+    for i in 0..t::PKT_WORDS {
+        let (lo, hi) = lvl2()?;
+        if !t::pop_ok(lo, hi, t::PKT_WORDS - i) {
+            return fail(t::AB_PKT);
+        }
+        let (v, st) = cpop()?;
+        let c = &mut r.cmds[k];
+        c.pk[i as usize] = v;
+        c.npk = i as u8 + 1;
+        if !st {
+            c.pu |= 1 << i;
+        }
+    }
+    let (_, hi) = lvl2()?;
+    r.cmds[k].lend = hi;
+    r.cmds[k].s1 = crd(t::SL_STATUS)?;
+    if hi != 0 {
+        return fail(t::AB_PKT);
+    }
+    Ok(())
+}
+
+/// The end of a run that did not stop: if the BIOS still polls AltStatus
+/// (the last refresh saw new reads), STATUS = 0x80 (BSY, no INTRQ) and two
+/// AltStatus reads, so DATA[7:0] keeps BSY after the group is gone.
+fn end_bsy(r: &mut Res) -> Result<(), u8> {
+    let n = r.nref as usize;
+    let polling = n >= 2 && r.refs[n - 1][2] != r.refs[n - 2][2];
+    if !polling {
+        r.endb = 1;
+        return Ok(());
+    }
+    // The group must still be on for the two reads.
+    if ms(r).wrapping_sub(r.t_ref) + t::END_ALT_MS > t::REFRESH_MAX_MS {
+        to_wrap()?;
+        refresh(r, false)?;
+        to_core()?;
+    }
+    cwr(r, t::SL_STATUS, t::END_BSY, false)?;
+    to_wrap()?;
+    let a0 = wrd(t::W_ALT)?;
+    let c0 = ms(r);
+    r.endb = 3;
+    loop {
+        r.end_alt = wrd(t::W_ALT)?.wrapping_sub(a0);
+        if r.end_alt >= t::END_NALT {
+            r.endb = 2;
+            break;
+        }
+        if ms(r).wrapping_sub(c0) > t::END_ALT_MS {
+            break;
+        }
+        wait(r, 1)?;
+    }
+    Ok(())
+}
+
+// ---- the log ----------------------------------------------------------------------------------------
+
+/// `PF r6 cfg`, `PF r4 pre / init / g0` (Run B's format), `PF r6 epre /
+/// wt / ref / cmd / end / fin / tests`.
+pub fn log_results() {
+    let r = res();
+    let gap = || cortex_m::asm::delay(C_LOG_GAP);
+    info!(
+        "PF r6 cfg stage={=u8} run_ms={=u32} ref_ms={=u32} ref_max={=u32} e0a_ms={=u32} obs_ms={=u32} nwt={=u8} secnr=0x{=u16:04x} grp=0x{=u16:04x}",
+        t::STAGE,
+        t::RUN6_MS,
+        t::REFRESH_MS,
+        t::REFRESH_MAX_MS,
+        t::E0A_MS,
+        t::OBS_MS,
+        t::NWT as u8,
+        t::SECNR_WORD,
+        t::grp_want(t::STAGE)
+    );
+    info!(
+        "PF r4 pre n={=u8} bad={=u8} unst={=u8} h16={=bool} w={=[?]}",
+        r.pre_n,
+        r.pre_bad,
+        r.pre_unst,
+        r.pre_h16,
+        &r.pre[..r.pre_n as usize]
+    );
+    if r.done & 2 != 0 {
+        info!(
+            "PF r4 init st_on=0x{=u16:04x} st_clr=0x{=u16:04x} stage=0x{=u16:04x} seq=0x{=u16:04x} lv2=0x{=u16:04x} flt=0x{=u16:04x} held=0x{=u16:04x}",
+            r.st_on,
+            r.st_clr,
+            r.stage0,
+            r.seq0,
+            r.lv2_0,
+            r.flt0,
+            r.st_held
+        );
+    }
+    if r.g0_n == 2 {
+        info!("PF r4 g0 a={=[?]} b={=[?]}", &r.g0[0][..], &r.g0[1][..]);
+    }
+    gap();
+    if r.done & 8 != 0 {
+        let e = &r.ep;
+        info!(
+            "PF r6 epre ok={=bool} st=0x{=u16:04x} hw=0x{=u16:04x} hw1=0x{=u16:04x} id1=0x{=u16:04x} s1={=[?]} rdy_ms={=u32} a={=[?]} c={=[?]} bus={=[?]} nwt={=u8} hwwt=0x{=u16:04x} irq={=[?]} hwirq=0x{=u16:04x} secnr=0x{=u16:04x} err=0x{=u16:04x} ctr={=[?]}",
+            r.epre_ok,
+            e.st_run,
+            e.hw,
+            e.hw1,
+            e.id1,
+            &e.s1[..],
+            e.rdy_ms,
+            &e.a[..],
+            &e.c[..],
+            &e.bus[..],
+            e.nwt,
+            e.hw_wt,
+            &e.irq[..],
+            e.hw_irq,
+            e.secnr,
+            e.err,
+            &e.ctr[..]
+        );
+        info!("PF r6 wt w={=[?]}", &e.wt[..e.nwt as usize]);
+        gap();
+    }
+    for k in 0..r.nref as usize {
+        info!("PF r6 ref k={=u8} w={=[?]}", k as u8, &r.refs[k][..]);
+        gap();
+    }
+    for k in 0..r.ncmd as usize {
+        let c = &r.cmds[k];
+        info!(
+            "PF r6 cmd k={=u8} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x}",
+            k as u8,
+            c.t,
+            c.tok,
+            c.tries,
+            &c.w[..],
+            c.lvl,
+            &c.pk[..c.npk as usize],
+            c.pu,
+            c.lend,
+            c.s1
+        );
+        gap();
+    }
+    info!(
+        "PF r6 end endb={=u8} alt={=u16} srst={=u8} secnr=0x{=u16:04x} core={=[?]}",
+        r.endb,
+        r.end_alt,
+        r.nsrst,
+        r.srst_secnr,
+        &r.core[..]
+    );
+    info!("PF r6 fin n={=u8} w={=[?]}", r.fin_n, &r.fin[..r.fin_n as usize]);
+    info!(
+        "PF r6 tests ab={=u8} done={=u8} stage={=u8} ncmd={=u8} nref={=u8} werr={=u8} wslot={=u8} wval=0x{=u16:04x} wseen=0x{=u16:04x} mode={=u8} unst={=u32} tb={=bool} us={=u32} restored={=bool}",
+        r.ab,
+        r.done,
+        t::STAGE,
+        r.ncmd,
+        r.nref,
+        r.werr,
+        r.wslot,
+        r.wval,
+        r.wseen,
+        MODE.load(Relaxed),
+        UNST.load(Relaxed),
+        r.tb,
+        r.us,
+        s11::all_restored()
+    );
+}
