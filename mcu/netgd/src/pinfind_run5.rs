@@ -62,11 +62,14 @@ struct PRec {
     wrote: bool,
     /// DATA8..15 driven to 1 before the step ([`t::refresh_upper`]).
     fr: u16,
+    /// 0x1A and the 8 capture words right after the step (counters and
+    /// captures are cleared right before it).
+    cap: [u16; NCAP],
 }
 
 impl PRec {
     const fn new() -> Self {
-        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false, wrote: false, fr: 0 }
+        PRec { ran: false, ab: 0, st: [0; NST], nsnap: 0, snap: [[0; t::NSNAP_W]; NSN], rneed: 0, rok: 0, rcnt: 0, rlast: [0; NRL], react: false, wrote: false, fr: 0, cap: [0; NCAP] }
     }
 }
 
@@ -93,17 +96,11 @@ struct Res {
     nstep: u8,
     /// 1 + the index of the step the run stopped in (0: none).
     stop: u8,
-    /// D7 decision reached, its code and ball (all-zero record: .bss).
-    d7_ran: bool,
-    d7: u8,
-    d7j: u8,
     ready: bool,
-    /// Status after the clear before the ready step.
-    st_clr2: u16,
     steps: [PRec; t::NSTEPS],
-    /// 0x1A and the 8 capture words: before the clear (a) and at the end (b).
-    cap_a: [u16; NCAP],
-    cap_b: [u16; NCAP],
+    /// 0x1A and the 8 capture words at the exit (after the end dwell):
+    /// cycles after the last step's own capture read (e.g. after a stop).
+    cap_end: [u16; NCAP],
     /// The end refresh of DATA8..15 (success only) and the end dwell:
     /// samples {AltStatus count, DATA} every [`t::DWELL_MS`].
     endrec: PRec,
@@ -136,14 +133,9 @@ impl Res {
             g0_n: 0,
             nstep: 0,
             stop: 0,
-            d7_ran: false,
-            d7: 0,
-            d7j: 0,
             ready: false,
-            st_clr2: 0,
             steps: [PRec::new(); t::NSTEPS],
-            cap_a: [0; NCAP],
-            cap_b: [0; NCAP],
+            cap_end: [0; NCAP],
             endrec: PRec::new(),
             dwell: [[0; 2]; t::NDWELL],
             dwell_n: 0,
@@ -241,6 +233,7 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
     // `release_all` in `tests`.
     s11::master_release();
     dwell(r);
+    let _ = caps(&mut r.cap_end);
     s11::pck0_off();
     for (k, &a) in t::FIN.iter().enumerate() {
         let Some((w, _)) = read(a) else { break };
@@ -338,6 +331,16 @@ fn watch(dwt: bool, ms: u32) -> Result<(), u8> {
     Ok(())
 }
 
+/// Per step: reacted, ran (the D7 decision and the ready gate).
+fn flags(r: &Res) -> ([bool; t::NSTEPS], [bool; t::NSTEPS]) {
+    let (mut react, mut ran) = ([false; t::NSTEPS], [false; t::NSTEPS]);
+    for (k, s) in r.steps.iter().enumerate() {
+        react[k] = s.react;
+        ran[k] = s.ran;
+    }
+    (react, ran)
+}
+
 fn caps(w: &mut [u16; NCAP]) -> Result<(), u8> {
     w[0] = rdw(t::W_LV2)?;
     for k in 0..t::NCAP_W {
@@ -409,24 +412,16 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
     for i in 0..t::NSTEPS {
         let p = &t::STEPS[i];
         if i == t::READY_IX {
-            let (mut r0, mut r1) = ([false; 8], [false; 8]);
-            for (k, s) in t::STEPS.iter().enumerate() {
-                match s.kind {
-                    t::K_WALK0 => r0[s.j as usize] = r.steps[k].react,
-                    t::K_WALK1 => r1[s.j as usize] = r.steps[k].react,
-                    _ => {}
-                }
+            let (react, ran) = flags(r);
+            if !t::ready_allowed(&react, &ran) {
+                // The BIOS is no longer idle: 0x50 skipped, walk1 goes on.
+                continue;
             }
-            let (code, j) = t::d7_decide(&r0, r.steps[t::BSY_IX].react, &r1);
-            r.d7_ran = true;
-            r.d7 = code;
-            r.d7j = j;
-            caps(&mut r.cap_a)?;
-            if !t::ready_allowed(code, j) {
-                break;
-            }
-            // Fresh counters and captures for the ready step (the status is
-            // checked first: the clear also drops the sticky DC_RSTn flag).
+            r.ready = true;
+        }
+        // Fresh counters and captures for every step (the status is
+        // checked first: the clear also drops the sticky DC_RSTn flag).
+        if t::CLEAR_EACH_STEP {
             let st = rdw(t::W_ST)?;
             if let Some(ab) = t::health(st) {
                 return fail(ab);
@@ -434,23 +429,33 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
             check()?;
             cmd(t::C_CLEAR)?;
             cortex_m::asm::delay(C_SHORT);
-            r.st_clr2 = rdw(t::W_ST)?;
-            if let Some(ab) = t::health(r.st_clr2) {
+            let st = rdw(t::W_ST)?;
+            if let Some(ab) = t::health(st) {
                 return fail(ab);
             }
-            if r.st_clr2 & t::ST_ARMED != 0 {
+            if st & t::ST_ARMED != 0 {
                 return fail(t::AB_STATUS);
             }
             INTRQ0.store(0, Relaxed);
-            r.ready = true;
         }
         r.stop = i as u8 + 1;
         let rec = &mut r.steps[i];
         rec.ran = true;
         let out = pstep(dwt, p, rec, i == t::READY_IX);
         r.nstep = i as u8 + 1;
+        // This step's captures (reads below 0x40 only), pass or fail.
+        let _ = caps(&mut rec.cap);
         if let Err(ab) = out {
             rec.ab = ab;
+            // R14 is released; a last snapshot (reads only) shows what the
+            // Dreamcast did (run 5d: it wrote its packet after the stop).
+            let k = rec.nsnap as usize;
+            if k >= 1 && k < NSN && snap(&mut rec.snap[k]).is_ok() {
+                rec.nsnap = k as u8 + 1;
+            }
+            if rec.nsnap >= 2 {
+                rec.react = t::reacted(&rec.snap[0], &rec.snap[rec.nsnap as usize - 1]);
+            }
             return fail(ab);
         }
         // A walk0 ball whose pattern check was skipped (Holly wrote) is not
@@ -460,7 +465,7 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
             return fail(t::AB_UNPROVEN);
         }
         // The last step of its kind passed: that stage is done.
-        if i + 1 == t::NSTEPS || t::STEPS[i + 1].kind != p.kind {
+        if i == t::last_of(p.kind) {
             r.done |= match p.kind {
                 t::K_WALK0 => t::DONE_WALK0,
                 t::K_BSY => t::DONE_BSY,
@@ -470,7 +475,6 @@ fn run_c(r: &mut Res) -> Result<(), u8> {
         }
     }
     r.stop = 0;
-    caps(&mut r.cap_b)?;
     // DATA8..15 back to 1 at the end (they drift by themselves).
     check()?;
     refresh(dwt, &mut r.endrec)?;
@@ -843,7 +847,7 @@ pub fn log_results() {
         let p = &t::STEPS[i];
         let sn: [u16; t::NSNAP_W * NSN] = flat(&s.snap, s.nsnap as usize);
         info!(
-            "PF r5 s i={=u8} kind={=u8} j={=u8} mask=0x{=u8:02x} pat=0x{=u8:02x} ab={=u8} st={=[?]} s={=[?]} rn=0x{=u16:04x} rk=0x{=u16:04x} rc={=u8} rl={=[?]} re={=bool} fr=0x{=u16:04x}",
+            "PF r5 s i={=u8} kind={=u8} j={=u8} mask=0x{=u8:02x} pat=0x{=u8:02x} ab={=u8} st={=[?]} s={=[?]} rn=0x{=u16:04x} rk=0x{=u16:04x} rc={=u8} rl={=[?]} re={=bool} fr=0x{=u16:04x} cp={=[?]}",
             i as u8,
             p.kind,
             p.j,
@@ -857,43 +861,38 @@ pub fn log_results() {
             s.rcnt,
             &s.rlast[..],
             s.react,
-            s.fr
+            s.fr,
+            &s.cap[..]
         );
         gap();
     }
-    let (d7, d7j) = if r.d7_ran { (r.d7, r.d7j) } else { (t::D7_NOT_RUN, t::J_NONE) };
-    let (mut r0, mut r1) = (0u8, 0u8);
-    for (k, p) in t::STEPS.iter().enumerate() {
-        if r.steps[k].react {
-            match p.kind {
-                t::K_WALK0 => r0 |= 1 << p.j,
-                t::K_WALK1 => r1 |= 1 << p.j,
-                _ => {}
-            }
-        }
+    let (react, ran) = flags(r);
+    let (d7, d7j) = t::d7_decide(&react, &ran);
+    let (mut rm, mut nm) = (0u32, 0u32);
+    for k in 0..t::NSTEPS {
+        rm |= (react[k] as u32) << k;
+        nm |= (ran[k] as u32) << k;
     }
     info!(
-        "PF r5 d7 code={=u8} j={=u8} r0=0x{=u8:02x} rb={=bool} r1=0x{=u8:02x} ready={=bool} st_clr=0x{=u16:04x}",
+        "PF r5 d7 code={=u8} j={=u8} re=0x{=u32:05x} ran=0x{=u32:05x} ready={=bool}",
         d7,
         d7j,
-        r0,
-        r.steps[t::BSY_IX].react,
-        r1,
-        r.ready,
-        r.st_clr2
+        rm,
+        nm,
+        r.ready
     );
-    info!("PF r5 cap a={=[?]} b={=[?]}", &r.cap_a[..], &r.cap_b[..]);
     let mut dw = [0u16; 2 * t::NDWELL];
     for (k, w) in r.dwell.iter().enumerate() {
         dw[2 * k..2 * k + 2].copy_from_slice(w);
     }
     info!(
-        "PF r5 end fr=0x{=u16:04x} rn=0x{=u16:04x} rl={=[?]} dn={=u8} dw={=[?]}",
+        "PF r5 end fr=0x{=u16:04x} rn=0x{=u16:04x} rl={=[?]} dn={=u8} dw={=[?]} cp={=[?]}",
         r.endrec.fr,
         r.endrec.rneed,
         &r.endrec.rlast[..],
         r.dwell_n,
-        &dw[..2 * r.dwell_n as usize]
+        &dw[..2 * r.dwell_n as usize],
+        &r.cap_end[..]
     );
     info!("PF r4 fin n={=u8} w={=[?]}", r.fin_n, &r.fin[..r.fin_n as usize]);
     info!(

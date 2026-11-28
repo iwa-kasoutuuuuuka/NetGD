@@ -39,7 +39,11 @@ fn whitelist_adds_exactly_mode3_and_the_used_nibbles() {
 fn steps_and_lows() {
     assert_eq!(NSTEPS, 19);
     let kinds: Vec<u8> = STEPS.iter().map(|p| p.kind).collect();
-    assert_eq!(kinds, [vec![K_WALK0; 8], vec![K_BSY; 2], vec![K_WALK1; 8], vec![K_READY]].concat());
+    assert_eq!(kinds, [vec![K_WALK0; 8], vec![K_BSY; 2], vec![K_WALK1], vec![K_READY], vec![K_WALK1; 7]].concat());
+    let w1: Vec<u8> = STEPS.iter().filter(|p| p.kind == K_WALK1).map(|p| p.j).collect();
+    assert_eq!(w1, WALK1_ORDER, "DATA7 control first, DRQ (DATA3) last");
+    assert_eq!(STEPS[READY_IX].kind, K_READY);
+    assert_eq!((last_of(K_WALK0), last_of(K_BSY), last_of(K_READY), last_of(K_WALK1)), (7, 9, 11, 18));
     for p in STEPS.iter() {
         let l = lows(p);
         assert!((1..=MAX_LOWS).contains(&l));
@@ -66,7 +70,7 @@ fn words() {
     assert_eq!(a1, 3 << 11 | 3);
     assert_eq!(pat_lv0(&p), 0xFF80);
     assert_eq!(pat_lv0(&STEPS[2]), 0xFFFB, "walk0 j=2: only DATA2 low");
-    assert_eq!(pat_lv0(&STEPS[10 + 6]), 0xFF40, "walk1 j=6");
+    assert_eq!(pat_lv0(&STEPS[12]), 0xFF40, "walk1 j=6");
     assert_eq!(pat_lv0(&STEPS[READY_IX]), 0xFF50);
     assert_eq!(cap_n(0x8000 | 3 << 10), 3);
     assert_eq!(data_entry(7).name, "DATA7");
@@ -96,37 +100,42 @@ fn judge5_order() {
     assert_eq!(poll_verdict5(3, 2, 0, 3), Some(AB_FOLLOW));
 }
 
+fn flags(react: &[usize]) -> [bool; NSTEPS] {
+    let mut r = [false; NSTEPS];
+    for &i in react {
+        r[i] = true;
+    }
+    r
+}
+
 #[test]
 fn d7_decision() {
-    let f = [false; 8];
-    let one = |j: usize| {
-        let mut a = [false; 8];
-        a[j] = true;
-        a
-    };
-    let all_but = |j: usize| {
-        let mut a = [true; 8];
-        a[j] = false;
-        a
-    };
-    // Nothing reacted anywhere: no decision, no ready step.
-    assert_eq!(d7_decide(&f, false, &f), (D7_NONE, J_NONE));
-    // walk0 names DATA7 (0x7F made the BIOS move), walk1 DATA7 = 0x80 quiet like bsy.
-    assert_eq!(d7_decide(&one(7), false, &f), (D7_FOUND, 7));
-    // walk0 quiet (as Run B), but every walk1 pattern except DATA7's (0x80) reacted.
-    assert_eq!(d7_decide(&f, false, &all_but(7)), (D7_FOUND, 7));
-    // Only DRDY (walk1 DATA6) reacted: B has 7 members -> no decision.
-    assert_eq!(d7_decide(&f, false, &one(6)), (D7_NONE, J_NONE));
-    // The map is swapped: DATA3 is the real D7.
-    assert_eq!(d7_decide(&one(3), false, &all_but(3)), (D7_FOUND, 3));
-    assert!(!ready_allowed(D7_FOUND, 3));
-    assert!(ready_allowed(D7_FOUND, 7));
-    // Two walk0 balls reacted / walk0 and walk1 disagree.
-    assert_eq!(d7_decide(&{ let mut a = one(1); a[2] = true; a }, false, &f), (D7_INCONSISTENT, J_NONE));
-    assert_eq!(d7_decide(&one(7), false, &one(7)), (D7_INCONSISTENT, J_NONE));
-    // bsy itself reacted (busy -> a reset / SRST write): the D7 ball's walk1 reacts the same way.
-    assert_eq!(d7_decide(&f, true, &one(7)), (D7_FOUND, 7));
-    assert!(!ready_allowed(D7_NONE, 7) && !ready_allowed(D7_INCONSISTENT, 7));
+    let all = [true; NSTEPS];
+    // Nothing reacted: no decision.
+    assert_eq!(d7_decide(&flags(&[]), &all), (D7_NONE, J_NONE));
+    // The expected run: quiet up to the busy control, ready (0x50) reacts
+    // (PACKET write), DRQ last reacts: BSY = DATA7 (0x80 quiet, 0x50 not).
+    assert_eq!(d7_decide(&flags(&[READY_IX, 18]), &all), (D7_FOUND, 7));
+    // Run 5d in this order: the first not-busy walk1 reacts.
+    assert_eq!(d7_decide(&flags(&[12]), &all), (D7_FOUND, 7));
+    // 0x80 itself reacted (bsy probe): the BIOS reacts to busy, nothing named.
+    assert_eq!(d7_decide(&flags(&[8]), &all), (D7_NONE, J_NONE));
+    // A swapped map: the "0x80" control reacts after bsy was quiet: the
+    // reacting pattern has the candidate set -> inconsistent.
+    assert_eq!(d7_decide(&flags(&[10]), &all), (D7_INCONSISTENT, J_NONE));
+    // One walk0 ball reacted: that ball is D7.
+    assert_eq!(d7_decide(&flags(&[3]), &all), (D7_FOUND, 3));
+    assert_eq!(d7_decide(&flags(&[3, 5]), &all), (D7_INCONSISTENT, J_NONE));
+    // A step not run before any reaction: none.
+    let mut ran = all;
+    ran[10] = false;
+    assert_eq!(d7_decide(&flags(&[12]), &ran), (D7_NONE, J_NONE));
+    // Ready gate: everything before it ran and was quiet.
+    assert!(ready_allowed(&flags(&[]), &all));
+    assert!(ready_allowed(&flags(&[12]), &all), "later steps do not matter");
+    assert!(!ready_allowed(&flags(&[10]), &all));
+    assert!(!ready_allowed(&flags(&[0]), &all));
+    assert!(!ready_allowed(&flags(&[]), &ran));
 }
 
 #[test]

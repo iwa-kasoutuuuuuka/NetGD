@@ -3734,13 +3734,13 @@ def parse_table_r5(path=TABLE_R5):
     if not m or int(m.group(1)) != len(steps) or not steps:
         raise ValueError(f"{path}: could not read STEPS")
     for name, want in (("ALT_SLACK", "u16 = 1"), ("D7_HYP", "u8 = 7"), ("AB_NOPOLL", "u8 = 32"),
-                       ("BSY_IX", "usize = 9")):
+                       ("BSY_IX", "usize = 9"), ("READY_IX", "usize = 11")):
         if not re.search(rf"pub const {name}: {re.escape(want)};", text):
             raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
     ready = [i for i, p in enumerate(steps) if p["kind"] == 3]
-    if ready != [len(steps) - 1]:
-        raise ValueError(f"{path}: the ready step must be the last one")
-    return {"steps": steps, "bsy_ix": 9, "ready_ix": len(steps) - 1}
+    if ready != [11]:
+        raise ValueError(f"{path}: the ready step must be step 11")
+    return {"steps": steps, "bsy_ix": 9, "ready_ix": 11}
 
 
 def lows_r5(p):
@@ -3756,17 +3756,33 @@ def status_name(v):
     return f"{v:#04x} ({'|'.join(bits) or 'none'})"
 
 
-def d7_decide_r5(r0, rb, r1):
-    """psload::run5::d7_decide."""
-    a = [j for j in range(8) if r0[j]]
-    b = [j for j in range(8) if r1[j] == rb]
+def d7_decide_r5(steps, react, ran):
+    """psload::run5::d7_decide over the steps in run order."""
+    a = [p["j"] for i, p in enumerate(steps) if p["kind"] == 0 and ran[i] and react[i]]
     if len(a) >= 2:
         return D7_INCONSISTENT, J_NONE_R5
     if len(a) == 1:
-        return (D7_FOUND, a[0]) if r1[a[0]] == rb else (D7_INCONSISTENT, J_NONE_R5)
-    if len(b) == 1:
-        return D7_FOUND, b[0]
+        return D7_FOUND, a[0]
+    cand = 0
+    for i, p in enumerate(steps):
+        if not ran[i]:
+            return D7_NONE, J_NONE_R5
+        if p["kind"] == 0:
+            continue
+        if react[i]:
+            if cand == 0:
+                return D7_NONE, J_NONE_R5
+            if bin(cand).count("1") != 1 or p["pat"] & cand:
+                return D7_INCONSISTENT, J_NONE_R5
+            return D7_FOUND, cand.bit_length() - 1
+        if p["kind"] in (1, 2):
+            cand |= p["pat"]
     return D7_NONE, J_NONE_R5
+
+
+def ready_allowed_r5(react, ran, ready_ix):
+    """psload::run5::ready_allowed."""
+    return all(ran[i] and not react[i] for i in range(ready_ix))
 
 
 def judge5_r5(st, p, lv0, wrote):
@@ -3806,10 +3822,9 @@ SR5 = {
     "cfg": r5re("cfg", f"nsteps={_N}", f"run_ms={_N}", f"max_lows={_N}", f"slack={_N}", f"ready_ix={_N}",
                 f"bsy_ix={_N}", f"hyp={_N}"),
     "s": r5re("s", f"i={_N}", f"kind={_N}", f"j={_N}", f"mask={_X}", f"pat={_X}", f"ab={_N}", f"st={_L}",
-              f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}", r"?(?:fr=0x([0-9a-fA-F]+))?"),
-    "d7": r5re("d7", f"code={_N}", f"j={_N}", f"r0={_X}", f"rb={_B}", f"r1={_X}", f"ready={_B}", f"st_clr={_X}"),
-    "cap": r5re("cap", f"a={_L}", f"b={_L}"),
-    "end": r5re("end", f"fr={_X}", f"rn={_X}", f"rl={_L}", f"dn={_N}", f"dw={_L}"),
+              f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}", r"?(?:fr=0x([0-9a-fA-F]+))?", r"?(?:cp=\[(.*?)\])?"),
+    "d7": r5re("d7", f"code={_N}", f"j={_N}", f"re={_X}", f"ran={_X}", f"ready={_B}"),
+    "end": r5re("end", f"fr={_X}", f"rn={_X}", f"rl={_L}", f"dn={_N}", f"dw={_L}", r"?(?:cp=\[(.*?)\])?"),
     "tests": r5re("tests", f"ab={_N}", f"done={_N}", f"nstep={_N}", f"stop={_N}", f"d7={_N}", f"ready={_B}",
                   f"unst={_N}", f"tb={_B}", f"us={_N}", f"restored={_B}"),
 }
@@ -3836,15 +3851,14 @@ def parse_log_r5(text):
                 s["s"][i] = {"kind": int(g[1]), "j": int(g[2]), "mask": int(g[3], 16), "pat": int(g[4], 16),
                              "ab": int(g[5]), "st": ints(g[6]), "s": ints(g[7]), "rn": int(g[8], 16),
                              "rk": int(g[9], 16), "rc": int(g[10]), "rl": ints(g[11]), "re": tf(g[12]),
-                             "fr": None if g[13] is None else int(g[13], 16)}
+                             "fr": None if g[13] is None else int(g[13], 16),
+                             "cp": None if g[14] is None else ints(g[14])}
             elif key == "d7":
-                s["d7"] = {"code": int(g[0]), "j": int(g[1]), "r0": int(g[2], 16), "rb": tf(g[3]),
-                           "r1": int(g[4], 16), "ready": tf(g[5]), "st_clr": int(g[6], 16)}
-            elif key == "cap":
-                s["cap"] = (ints(g[0]), ints(g[1]))
+                s["d7"] = {"code": int(g[0]), "j": int(g[1]), "re": int(g[2], 16), "ran": int(g[3], 16),
+                           "ready": tf(g[4])}
             elif key == "end":
                 s["end"] = {"fr": int(g[0], 16), "rn": int(g[1], 16), "rl": ints(g[2]), "dn": int(g[3]),
-                            "dw": ints(g[4])}
+                            "dw": ints(g[4]), "cp": None if g[5] is None else ints(g[5])}
             elif key == "tests":
                 s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "nstep": int(g[2]), "stop": int(g[3]),
                               "d7": int(g[4]), "ready": tf(g[5]), "unst": int(g[6]), "tb": tf(g[7]),
@@ -3920,7 +3934,11 @@ def check_r5(attempts, tab, tab5, log):
         snaps = [sl["s"][k:k + NSNAP_W_R4] for k in range(0, len(sl["s"]), NSNAP_W_R4)]
         st = sl["st"]
         wrote = len(snaps) >= 2 and snaps[1][SN_R4["wr"]] != snaps[0][SN_R4["wr"]]
-        if len(st) == NST_R5 and len(snaps) >= 2:
+        r_any = len(snaps) >= 2 and any(snaps[-1][SN_R4[k]] != snaps[0][SN_R4[k]] for k in ("rdo", "wr", "dmack"))
+        bios_end_early = sl["ab"] in (28, 32) and r_any
+        if bios_end_early:
+            info(f"{tag}: engine", f"st={st}: the BIOS left its poll after a reaction (not judged)")
+        elif len(st) == NST_R5 and len(snaps) >= 2:
             jj = judge5_r5(st, p, snaps[1][SN_R4["lv0"]], wrote)
             add(f"{tag}: engine ({p['n'] + 1} window(s))", jj == 0,
                 f"arm={st[0]:#06x} ({REF_R4.get(st[0] >> 12, '?')}) end={st[1]:#06x} windows={st[2]} follow={st[3]} "
@@ -4003,49 +4021,47 @@ def check_r5(attempts, tab, tab5, log):
             add(f"{tag}: passed", True, "step, restores, passive window")
     if stopped:
         res.append(("RUN STOPPED", "FAIL", stopped))
-    # The D7 decision.
-    w0 = [i for i, p in enumerate(steps) if p["kind"] == 0]
-    w1 = [i for i, p in enumerate(steps) if p["kind"] == 2]
+    # The D7 decision (steps up to the first reaction) and the ready gate.
+    react = [reacts.get(i, False) for i in range(len(steps))]
+    ran = [i in s5["s"] for i in range(len(steps))]
     if d7 is None:
         add("D7 decision", False, "no r5 d7 line")
     else:
-        if all(i in reacts and s5["s"][i]["ab"] == 0 for i in w0 + w1 + [tab5["bsy_ix"]]):
-            r0, r1, rb = [reacts[i] for i in w0], [reacts[i] for i in w1], reacts[tab5["bsy_ix"]]
-            code, j = d7_decide_r5(r0, rb, r1)
-            add("D7 decision recomputed = log", (code, j) == (d7["code"], d7["j"]),
-                f"log code={d7['code']} j={d7['j']}, recomputed {code} {j}")
-            add("D7 reaction masks = steps", sum(x << k for k, x in enumerate(r0)) == d7["r0"]
-                and sum(x << k for k, x in enumerate(r1)) == d7["r1"] and rb == d7["rb"],
-                f"r0={d7['r0']:#04x} rb={d7['rb']} r1={d7['r1']:#04x}")
-        else:
-            add("D7 decision not reached (a step did not complete)", d7["code"] == D7_NOT_RUN, f"code={d7['code']}")
-        code, j = d7["code"], d7["j"]
+        code, j = d7_decide_r5(steps, react, ran)
+        add("D7 decision recomputed = log", (code, j) == (d7["code"], d7["j"]),
+            f"log code={d7['code']} j={d7['j']}, recomputed {code} {j}")
+        add("D7 reaction / ran masks = steps",
+            sum(x << k for k, x in enumerate(react)) == d7["re"] and sum(x << k for k, x in enumerate(ran)) == d7["ran"],
+            f"re={d7['re']:#07x} ran={d7['ran']:#07x}")
         if code == D7_FOUND and j < 8:
             ball = walk[1 + j]
             res.append(("D7 (BSY) ball", "INFO" if j == D7_HYP_R5 else "WARN",
                         f"DATA{j} ({ball['f256']})" + (": the v5.5 DATA7, as hypothesised" if j == D7_HYP_R5 else
-                                                       ": NOT the v5.5 DATA7: the DATA map differs, ready skipped")))
+                                                       ": NOT the v5.5 DATA7: the DATA map differs")))
         else:
             info("D7 (BSY) ball", D7_NAME_R5.get(code, "?"))
-        allowed = code == D7_FOUND and j == D7_HYP_R5
-        add("ready step ran iff a single consistent D7 = DATA7", d7["ready"] == allowed,
-            f"ready={d7['ready']} allowed={allowed}")
-        for i in w1:
-            if reacts.get(i):
-                p = steps[i]
-                info(f"walk1 DATA{p['j']} reaction", f"the BIOS acted on {status_name(pat_lv0_r5(p) & 0xFF)} "
-                     f"(names as in the v5.5 map): DATA{p['j']} carries a status bit the BIOS checks")
-    cp = s5.get("cap")
-    if cp:
-        for tagc, w in (("before the ready step", cp[0]), ("at the end", cp[1])):
-            if len(w) != 9:
-                continue
-            n = w[0] >> 10 & 7
-            if n:
-                items = [cap_text(w[1 + 2 * k], w[2 + 2 * k]) for k in range(min(n, 4))]
-                warn(f"captured bus cycles {tagc} ({n})", "; ".join(items))
-            else:
-                info(f"captured bus cycles {tagc}", "none")
+        rix = tab5["ready_ix"]
+        if all(ran[i] for i in range(rix)) and (rix in s5["s"] or any(i > rix for i in s5["s"])):
+            allowed = ready_allowed_r5(react, ran, rix)
+            add("ready step ran iff nothing reacted before it", d7["ready"] == allowed and (rix in s5["s"]) == allowed,
+                f"ready={d7['ready']} allowed={allowed}")
+        for i, p in enumerate(steps):
+            if p["kind"] in (2, 3) and react[i]:
+                info(f"step {i} {KIND_NAME_R5[p['kind']]} reaction",
+                     f"the BIOS acted on {status_name(pat_lv0_r5(p) & 0xFF)} (names as in the v5.5 map)")
+
+    def show_caps(tagc, w):
+        if not w or len(w) != 9:
+            return
+        n = w[0] >> 10 & 7
+        if n:
+            items = [cap_text(w[1 + 2 * k], w[2 + 2 * k]) for k in range(min(n, 4))]
+            warn(f"captured bus cycles {tagc} ({n}{', more not recorded' if n >= 4 else ''})", "; ".join(items))
+
+    for i in sorted(s5["s"]):
+        show_caps(f"in step {i} {KIND_NAME_R5[steps[i]['kind']]}", s5["s"][i].get("cp"))
+    if s5.get("end"):
+        show_caps("after the last step (exit)", s5["end"].get("cp"))
     en = s5.get("end")
     if en is None:
         add("end refresh + dwell", False, "no r5 end line")
@@ -4058,8 +4074,14 @@ def check_r5(attempts, tab, tab5, log):
             a0 = dw[0]
             text = ", ".join(f"{k * 100} ms (+{(dw[2 * k] - a0) & 0xFFFF} reads) {dw[2 * k + 1]:#06x}"
                              for k in range(en["dn"]))
-            add("end dwell: DATA[7:0] at 1 (R14 released, nothing driven)",
-                all(dw[2 * k + 1] & 0xFF == 0xFF for k in range(en["dn"])) or (ts and ts.get("ab")), text)
+            low_ok = all(dw[2 * k + 1] & 0xFF == 0xFF for k in range(en["dn"]))
+            if not ts or ts.get("ab") == 0:
+                add("end dwell: DATA[7:0] at 1 (R14 released, nothing driven)", low_ok, text)
+            elif low_ok:
+                info("end dwell (after a stop)", text)
+            else:
+                warn("end dwell (after a stop): DATA[7:0] not at 1", text + "; the pattern or Holly's last write "
+                     "stays on the bus until the next write or the power-off")
             first = next((k for k in range(en["dn"]) if dw[2 * k + 1] >> 8 != 0xFF), None)
             info("end dwell: DATA[15:8] drift with DATA[7:0] at rest",
                  "stayed 0xff" if first is None else f"first low at {first * 100} ms: {upper_text(dw[2 * first + 1])}; "

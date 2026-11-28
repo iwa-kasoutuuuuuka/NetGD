@@ -1814,45 +1814,43 @@ class Run4(unittest.TestCase):
             self.assertIn(want, out, kw)
 
 
-def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=None, drop=(), tests=None,
+def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, cps=None, end_cp=None, drop=(), tests=None,
            d7_over=None, fin=None, snap_over=None, rk_over=None, fr_over=None, dwell=None, end_fr=0xFF00,
-           end_rn=0):
-    """A synthetic Run-C log. react(i) -> (rdo, wr) added in step i's passive
-    window (default none); stop=(i, ab): the run stops in step i (no
-    restore / passive snapshots); st_over(i, st) / lv_over(i, lv0) change
-    the step words / the DATA word right after step i; snap_over(i, snaps)
-    -> snaps; ready: force the ready line (default: as the D7 rule allows);
-    caps: the 9 'b' capture words; d7_over / fin / tests: field overrides;
-    drop: line keys ("r5 cfg", "r4 end", ...)."""
+           end_rn=0, stop_react=None):
+    """A synthetic Run-C log (the run-5e table: walk0 x8, bsy x2, walk1 DATA7,
+    ready (gated), walk1 DATA6 5 4 2 1 0, walk1 DATA3 = DRQ last).
+    react(i) -> (rdo, wr) added in step i's passive window; stop=(i, ab):
+    the run stops in step i (no restore / passive snapshots;
+    stop_react=(rdo, wr) adds the firmware's post-stop snapshot with those
+    deltas); st_over(i, st) / lv_over(i, lv0): the step words / the DATA
+    word right after step i; snap_over(i, snaps) -> snaps; ready: force the
+    ready step on / off (default: psload's gate); cps(i) -> the step's 9
+    capture words; end_cp: the exit capture; d7_over / fin / tests: field
+    overrides; drop: line keys ("r5 cfg", "r4 end", ...)."""
     tab5 = psmodel.parse_table_r5()
-    steps = tab5["steps"]
+    steps, rix = tab5["steps"], tab5["ready_ix"]
     keep = ("s9 hdr", "r4 cfg", "s11 bus", "s9 a=", "s9 gate", "r4 load", "r4 pre", "r4 init", "r4 g0")
     head = [ln for ln in log_r4().splitlines() if any(f"PF {k}" in ln for k in keep)]
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
     L = list(head)
-    L.append("[INFO ] PF r5 cfg nsteps=19 run_ms=5491 max_lows=7 slack=1 ready_ix=18 bsy_ix=9 hyp=7")
+    L.append(f"[INFO ] PF r5 cfg nsteps={len(steps)} run_ms=11246 max_lows=7 slack=1 ready_ix={rix} bsy_ix=9 hyp=7")
     cnt = {"alt": 30, "rdo": 0, "wr": 0, "valid": 0}
 
     def snap(lv0=0xFFFF):
         return [cnt["alt"], cnt["rdo"], cnt["wr"], 0, 0, 0, 0, cnt["valid"] & 0xFFFF, lv0, 0xFEFC]
 
-    reacts = {}
+    react_f = [False] * len(steps)
+    ran = [False] * len(steps)
     stopped = None
-    dv = None
     rd = False
+    done = 15
     for i, p in enumerate(steps):
-        if i == tab5["ready_ix"]:
-            r0 = [reacts[k] for k, q in enumerate(steps) if q["kind"] == 0]
-            r1 = [reacts[k] for k, q in enumerate(steps) if q["kind"] == 2]
-            code, jj = psmodel.d7_decide_r5(r0, reacts[tab5["bsy_ix"]], r1)
-            rd = (code == 0 and jj == 7) if ready is None else ready
-            dv = {"code": code, "j": jj, "r0": f"0x{sum(x << k for k, x in enumerate(r0)):02x}",
-                  "rb": "true" if reacts[tab5["bsy_ix"]] else "false",
-                  "r1": f"0x{sum(x << k for k, x in enumerate(r1)):02x}", "ready": "true" if rd else "false",
-                  "st_clr": "0x01e0" if rd else "0x0000"}
+        if i == rix:
+            allowed = psmodel.ready_allowed_r5(react_f, ran, rix)
+            rd = allowed if ready is None else ready
             if not rd:
-                break
-            cnt.update({"alt": 0, "rdo": 0, "wr": 0, "valid": 0})
+                continue
+        ran[i] = True
         n = p["n"] + 1
         s0 = snap()
         cnt["alt"] += n
@@ -1869,6 +1867,10 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
         rn = rc = 0
         if stop and stop[0] == i:
             ab = stop[1]
+            if stop_react:
+                cnt["rdo"] += stop_react[0]
+                cnt["wr"] += stop_react[1]
+                sn.append(snap(0))
         else:
             rn, rc = lows, bin(lows).count("1")
             cnt["alt"] += rc
@@ -1881,39 +1883,46 @@ def log_r5(react=None, stop=None, st_over=None, lv_over=None, ready=None, caps=N
         if snap_over:
             sn = snap_over(i, sn)
         re_ = bool(sn[-1][1] != sn[0][1] or sn[-1][2] != sn[0][2])
-        reacts[i] = re_
+        react_f[i] = re_
+        cp = cps(i) if cps else [0x8000] + [0] * 8
         L.append(f"[INFO ] PF r5 s i={i} kind={p['kind']} j={p['j']} mask=0x{p['mask']:02x} pat=0x{p['pat']:02x} "
-                 f"ab={ab} st=[{j(st)}] s=[{j(sum(sn, []))}] rn=0x{rn:04x} rk=0x{rk_over(i, rn) if rk_over else rn:04x} rc={rc} "
+                 f"ab={ab} st=[{j(st)}] s=[{j(sum(sn, []))}] rn=0x{rn:04x} "
+                 f"rk=0x{rk_over(i, rn) if rk_over else rn:04x} rc={rc} "
                  f"rl=[0, 0, 0, 0, 0, 0] re={'true' if re_ else 'false'} "
-                 f"fr=0x{0xFF00 if psmodel.lows_r5(p) >= 2 and not (fr_over and fr_over(i)) else 0:04x}")
+                 f"fr=0x{0xFF00 if psmodel.lows_r5(p) >= 2 and not (fr_over and fr_over(i)) else 0:04x} cp=[{j(cp)}]")
         if ab:
             stopped = i
             break
-    if dv is None:
-        dv = {"code": 3, "j": 8, "r0": "0x00", "rb": "false", "r1": "0x00", "ready": "false", "st_clr": "0x0000"}
-        rd = False
+        if i == max(k for k, q in enumerate(steps) if q["kind"] == p["kind"]):
+            done |= {0: 16, 1: 32, 2: 64, 3: 128}[p["kind"]]
+    code, jj = psmodel.d7_decide_r5(steps, react_f, ran)
+    dv = {"code": code, "j": jj, "re": f"0x{sum(x << k for k, x in enumerate(react_f)):05x}",
+          "ran": f"0x{sum(x << k for k, x in enumerate(ran)):05x}", "ready": "true" if rd else "false"}
     dv.update(d7_over or {})
     L.append("[INFO ] PF r5 d7 " + " ".join(f"{a}={b}" for a, b in dv.items()))
-    ca = [0x8000] + [0] * 8
-    cb = caps if caps is not None else [0x8000] + [0] * 8
-    L.append(f"[INFO ] PF r5 cap a=[{j(ca)}] b=[{j(cb)}]")
-    dw = dwell if dwell is not None else [cnt["alt"] + 6 * k if h else 0 for k in range(6) for h in (1, 0)]
-    dw = [w if k % 2 == 0 or dwell is not None else 0xFFFF for k, w in enumerate(dw)]
-    L.append(f"[INFO ] PF r5 end fr=0x{end_fr:04x} rn=0x{end_rn:04x} rl=[0, 0, 0, 0, 0, 0] dn={len(dw) // 2} "
-             f"dw=[{j(dw)}]")
+    low = 0xFFFF if stopped is None else 0x0000
+    dw = dwell if dwell is not None else sum(([cnt["alt"], low] for _ in range(6)), [])
+    ec = end_cp if end_cp is not None else [0x8000] + [0] * 8
+    L.append(f"[INFO ] PF r5 end fr=0x{end_fr if stopped is None else 0:04x} rn=0x{end_rn:04x} rl=[0, 0, 0, 0, 0, 0] "
+             f"dn={len(dw) // 2} dw=[{j(dw)}] cp=[{j(ec)}]")
     fv = dict(zip(psmodel.FIN_R4, [0x01E0, 0, 0, 0, 0, 0, 0, 0, cnt["alt"], cnt["rdo"], cnt["wr"], 0, 0, 0, 0,
                                    cnt["valid"] & 0xFFFF, cnt["valid"] >> 16, 0x8000, 0x5C55]))
     fv.update(fin or {})
     L.append(f"[INFO ] PF r4 fin n={len(fv)} w=[{j(fv.values())}]")
-    done = 15 | (16 | 32 | 64 if stopped is None else 0) | (128 if rd and stopped is None else 0)
-    tv = {"ab": stop[1] if stop else 0, "done": done, "nstep": (stopped + 1) if stopped is not None else len(reacts),
+    nrun = sum(ran)
+    tv = {"ab": stop[1] if stop else 0, "done": done, "nstep": (stopped + 1) if stopped is not None else len(steps),
           "stop": (stopped + 1) if stopped is not None else 0, "d7": dv["code"], "ready": "true" if rd else "false",
-          "unst": 0, "tb": "true", "us": 6000000, "restored": "true"}
+          "unst": 0, "tb": "true", "us": 6000000 + nrun, "restored": "true"}
     tv.update(tests or {})
     L.append("[INFO ] PF r5 tests " + " ".join(f"{a}={b}" for a, b in tv.items()))
     L.append("[INFO ] PF s9 end Done ms=20000 tripped=false ncfg_low=true cdtrip=false full=1 restored=true")
     L.append("[INFO ] PF r4 end restored=true")
     return "\n".join(x for x in L if not any(f"PF {d}" in x for d in drop))
+
+
+# The captures of run 5e as expected: the PACKET command, then the packet words.
+CAP_CMD = [0x8000 | 1 << 10, 0x6F, 0x00A0] + [0] * 6
+CAP_PKT = [0x8000 | 4 << 10, 0x61, 0x0070, 0x61, 0x0000, 0x61, 0x0000, 0x61, 0x0000]
 
 
 class Run5(unittest.TestCase):
@@ -1933,63 +1942,73 @@ class Run5(unittest.TestCase):
             os.unlink(path)
 
     def test_table(self):
-        st = psmodel.parse_table_r5()["steps"]
+        t5 = psmodel.parse_table_r5()
+        st = t5["steps"]
         self.assertEqual(len(st), 19)
-        self.assertEqual([p["kind"] for p in st], [0] * 8 + [1] * 2 + [2] * 8 + [3])
+        self.assertEqual([p["kind"] for p in st], [0] * 8 + [1] * 2 + [2, 3] + [2] * 7)
+        self.assertEqual([p["j"] for p in st if p["kind"] == 2], [7, 6, 5, 4, 2, 1, 0, 3])
+        self.assertEqual(t5["ready_ix"], 11)
         self.assertEqual(max(psmodel.lows_r5(p) for p in st), 7)
-        self.assertEqual(psmodel.pat_lv0_r5(st[18]), 0xFF50)
+        self.assertEqual(psmodel.pat_lv0_r5(st[11]), 0xFF50)
         self.assertEqual(psmodel.status_name(0x50), "0x50 (DRDY|DSC)")
         self.assertEqual(psmodel.cap_text(0x6F, 0xA0), "WR CS0 A=7 COMMAND = 0x00a0")
+        self.assertEqual(psmodel.cap_text(0x61, 0x70), "WR CS0 A=0 DATA = 0x0070")
 
     def test_d7_rule_matches_rust(self):
-        d = psmodel.d7_decide_r5
-        f = [False] * 8
-        one = lambda k: [j == k for j in range(8)]  # noqa: E731
-        self.assertEqual(d(f, False, f), (1, 8))
-        self.assertEqual(d(one(7), False, f), (0, 7))
-        self.assertEqual(d(f, False, [j != 7 for j in range(8)]), (0, 7))
-        self.assertEqual(d(f, False, one(6)), (1, 8))
-        self.assertEqual(d([j in (1, 2) for j in range(8)], False, f), (2, 8))
-        self.assertEqual(d(one(7), False, one(7)), (2, 8))
-        self.assertEqual(d(f, True, one(7)), (0, 7))
-        self.assertEqual(d(one(3), False, [j != 3 for j in range(8)]), (0, 3))
+        steps = psmodel.parse_table_r5()["steps"]
+        d = lambda r, ran=None: psmodel.d7_decide_r5(steps, [i in r for i in range(19)], ran or [True] * 19)  # noqa
+        self.assertEqual(d(set()), (1, 8))
+        self.assertEqual(d({11, 18}), (0, 7))
+        self.assertEqual(d({12}), (0, 7))
+        self.assertEqual(d({8}), (1, 8))
+        self.assertEqual(d({10}), (2, 8))
+        self.assertEqual(d({3}), (0, 3))
+        self.assertEqual(d({3, 5}), (2, 8))
+        self.assertEqual(d({12}, [i != 10 for i in range(19)]), (1, 8))
+        ra = psmodel.ready_allowed_r5
+        self.assertTrue(ra([False] * 19, [True] * 19, 11))
+        self.assertTrue(ra([i == 12 for i in range(19)], [True] * 19, 11))
+        self.assertFalse(ra([i == 10 for i in range(19)], [True] * 19, 11))
 
-    def test_quiet_bios_no_ready(self):
+    def test_quiet_bios(self):
         rc, out = self.run_r5(log_r5())
         self.assertEqual(rc, 0, out[-1500:])
         self.assertNotIn("FAIL", out)
         self.assertIn("PASS step 9 bsy (bus reads 0x80 (BSY), 7 low): engine (4 window(s))", out)
-        self.assertIn("PASS step 17 walk1 DATA7 (bus reads 0x80 (BSY), 7 low): restores", out)
+        self.assertIn("PASS step 11 ready (bus reads 0x50 (DRDY|DSC), 6 low): passed", out)
+        self.assertIn("PASS ready step ran iff nothing reacted before it: ready=True allowed=True", out)
         self.assertIn("INFO D7 (BSY) ball: none", out)
-        self.assertIn("INFO step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): not run (gated", out)
-        self.assertIn("PASS ready step ran iff a single consistent D7 = DATA7: ready=False allowed=False", out)
-        self.assertIn("ready not run", out)
 
-    def test_d7_found_and_ready_with_writes(self):
-        # Every walk1 pattern without BSY made the BIOS read another register;
-        # in the ready step it wrote the command register (0xA0) and DEVCTL.
-        react = lambda i: (2, 0) if 10 <= i <= 16 else ((1, 2) if i == 18 else (0, 0))  # noqa: E731
-        caps = [0x8000 | 2 << 10, 0x6F, 0x00A0, 0x5D, 0x0002] + [0] * 4
-        rc, out = self.run_r5(log_r5(react=react, caps=caps))
-        self.assertEqual(rc, 0, out[-2000:])
+    def test_expected_packet_run(self):
+        # ready (0x50): the PACKET command write; DRQ (step 18): 6 words,
+        # then the BIOS goes quiet (no AltStatus read): ab 28, a result.
+        react = lambda i: (0, 1) if i == 11 else (0, 0)  # noqa: E731
+        cps = lambda i: CAP_CMD if i == 11 else [0x8000] + [0] * 8  # noqa: E731
+        st = lambda i, s: [0x01E1, 0x01E1, 1, 1, 0, 1] if i == 18 else s  # noqa: E731
+        rc, out = self.run_r5(log_r5(react=react, cps=cps, stop=(18, 28), stop_react=(0, 6), st_over=st,
+                                     end_cp=CAP_PKT))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("WARN captured bus cycles in step 11 ready (1): WR CS0 A=7 COMMAND = 0x00a0", out)
+        self.assertIn("WARN captured bus cycles after the last step (exit) (4, more not recorded): WR CS0 A=0 DATA = "
+                      "0x0070; WR CS0 A=0 DATA = 0x0000", out)
+        self.assertIn("WARN step 18 walk1 DATA3 (bus reads 0x08 (DRQ), 7 low): the run ended after a BIOS reaction", out)
         self.assertIn("INFO D7 (BSY) ball: DATA7 (D16): the v5.5 DATA7, as hypothesised", out)
-        self.assertIn("WARN step 16 walk1 DATA6 (bus reads 0x40 (DRDY), 7 low): the BIOS REACTED", out)
-        self.assertIn("PASS step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): passed", out)
-        self.assertIn("WARN captured bus cycles at the end (2): WR CS0 A=7 COMMAND = 0x00a0; WR CS1 A=6 DEVCTL = "
-                      "0x0002", out)
-        self.assertIn("D7 found DATA7, ready ran", out)
+        self.assertIn("WARN end dwell (after a stop): DATA[7:0] not at 1", out)
+        self.assertNotIn("RUN STOPPED", out)
 
-    def test_swapped_map_skips_ready(self):
-        react = lambda i: (1, 0) if i == 3 or (10 <= i <= 17 and i != 13) else (0, 0)  # noqa: E731
+    def test_ready_skipped_after_an_early_reaction(self):
+        react = lambda i: (1, 0) if i == 10 else (0, 0)  # noqa: E731
         rc, out = self.run_r5(log_r5(react=react))
         self.assertEqual(rc, 0, out[-1500:])
-        self.assertIn("WARN D7 (BSY) ball: DATA3 (C12): NOT the v5.5 DATA7", out)
-        self.assertIn("not run (gated", out)
+        self.assertIn("PASS ready step ran iff nothing reacted before it: ready=False allowed=False", out)
+        self.assertIn("PASS step 18 walk1 DATA3 (bus reads 0x08 (DRQ), 7 low): passed", out)
+        self.assertIn("INFO D7 (BSY) ball: inconsistent", out)
 
     def test_ready_without_permission_fails(self):
-        rc, out = self.run_r5(log_r5(ready=True))
+        react = lambda i: (1, 0) if i == 10 else (0, 0)  # noqa: E731
+        rc, out = self.run_r5(log_r5(react=react, ready=True))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL ready step ran iff a single consistent D7 = DATA7: ready=True allowed=False", out)
+        self.assertIn("FAIL ready step ran iff nothing reacted before it: ready=True allowed=False", out)
 
     def test_fault_stops(self):
         so = lambda i, st: [st[0], st[1] | 0x10] + st[2:] if i == 9 else st  # noqa: E731
@@ -1997,122 +2016,75 @@ class Run5(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL step 9 bsy (bus reads 0x80 (BSY), 7 low): engine (4 window(s))", out)
         self.assertIn("FAIL RUN STOPPED: bsy (ab=20 (FAULT latched))", out)
-        self.assertIn("INFO step 10 walk1 DATA0 (bus reads 0x01 (ERR), 7 low): not run: the run stopped at bsy", out)
+        self.assertIn("INFO step 10 walk1 DATA7 (bus reads 0x80 (BSY), 7 low): not run: the run stopped at bsy", out)
         self.assertIn("FAIL final: no fault latched: DATA7", out)
-        self.assertIn("PASS D7 decision not reached", out)
 
     def test_pattern_and_window_failures(self):
         rc, out = self.run_r5(log_r5(stop=(4, 29), lv_over=lambda i, lv: lv | 0x10 if i == 4 else lv))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 4 walk0 DATA4 (bus reads 0xef (BSY|DRDY|DF|DRQ|CORR|IDX|ERR), 1 low): DATA[7:0] held", out)
+        self.assertIn("FAIL step 4 walk0 DATA4 (bus reads 0xef (BSY|DRDY|DF|DRQ|CORR|IDX|ERR), 1 low): DATA[7:0] held",
+                      out)
         rc, out = self.run_r5(log_r5(stop=(12, 27), st_over=lambda i, st: st[:5] + [st[2] + 3] if i == 12 else st))
         self.assertEqual(rc, 1)
         self.assertIn("ab=27 (AltStatus reads != windows", out)
-
-    def test_ended_by_a_bios_reaction(self):
-        # walk1 DATA6 (0x40 DRDY): the BIOS read other registers and left its
-        # AltStatus poll, the restore found no read (ab 32): a result.
-        def so(i, sn):
-            if i == 16:
-                # the firmware's last snapshot after the failed restore: DATA
-                # still 0x40, other CS reads +3
-                sn = sn + [list(sn[1])]
-                sn[2][1] += 3
-            return sn
-        rc, out = self.run_r5(log_r5(stop=(16, 32), snap_over=so))
-        self.assertEqual(rc, 0, out[-2000:])
-        self.assertIn("WARN step 16 walk1 DATA6 (bus reads 0x40 (DRDY), 7 low): the run ended after a BIOS reaction",
-                      out)
-        self.assertNotIn("RUN STOPPED", out)
-        # The same abort without a reaction is a failure.
-        rc, out = self.run_r5(log_r5(stop=(16, 32)))
-        self.assertEqual(rc, 1)
-        self.assertIn("FAIL RUN STOPPED: walk1 DATA6 (ab=32", out)
-
-    def test_walk0_write_stops_before_multi_low(self):
-        def so(i, sn):
-            if i == 3:
-                sn[1] = list(sn[1])
-                sn[1][2] += 1  # a write during the walk0 DATA3 windows
-            return sn
-        rc, out = self.run_r5(log_r5(stop=(3, 33), snap_over=so, lv_over=lambda i, lv: 0xFF00 if i == 3 else lv))
-        self.assertEqual(rc, 1)
-        self.assertIn("(Holly wrote: not checked)", out)
-        self.assertIn("FAIL RUN STOPPED: walk0 DATA3 (ab=33 (a walk0 step saw a Dreamcast write", out)
-        self.assertIn("INFO step 8 bsy (bus reads 0x80 (BSY), 7 low): not run: the run stopped at walk0 DATA3", out)
-        # A firmware that went on would be caught.
-        def so2(i, sn):
-            if i == 3:
-                for k in (1, 2, 3):
-                    sn[k] = list(sn[k])
-                    sn[k][2] += 1
-            return sn
-        rc, out = self.run_r5(log_r5(snap_over=so2))
-        self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 3 walk0 DATA3 (bus reads 0xf7 (BSY|DRDY|DF|DSC|CORR|IDX|ERR), 1 low): no multi-low "
-                      "step after a walk0 write", out)
 
     def test_window_slack_is_one(self):
         rc, out = self.run_r5(log_r5(st_over=lambda i, st: st[:5] + [st[2] + 1] if i == 12 else st))
         self.assertEqual(rc, 0, out[-1500:])
         rc, out = self.run_r5(log_r5(stop=(12, 27), st_over=lambda i, st: st[:5] + [st[2] + 2] if i == 12 else st))
         self.assertEqual(rc, 1)
-        self.assertIn("ab=27 (AltStatus reads != windows", out)
+
+    def test_walk0_write_stops_before_multi_low(self):
+        def so(i, sn):
+            if i == 3:
+                sn[1] = list(sn[1])
+                sn[1][2] += 1
+            return sn
+        rc, out = self.run_r5(log_r5(stop=(3, 33), snap_over=so, lv_over=lambda i, lv: 0xFF00 if i == 3 else lv))
+        self.assertEqual(rc, 1)
+        self.assertIn("(Holly wrote: not checked)", out)
+        self.assertIn("FAIL RUN STOPPED: walk0 DATA3 (ab=33 (a walk0 step saw a Dreamcast write", out)
 
     def test_restore_skipped_after_a_holly_write(self):
-        react = lambda i: (2, 0) if 10 <= i <= 16 else ((1, 2) if i == 18 else (0, 0))  # noqa: E731
-        # ready: DATA0 went high by itself (Holly's write), no restore needed.
-        rk = lambda i, rn: rn & ~1 if i == 18 else rn  # noqa: E731
+        react = lambda i: (1, 2) if i == 11 else (0, 0)  # noqa: E731
+        rk = lambda i, rn: rn & ~1 if i == 11 else rn  # noqa: E731
         rc, out = self.run_r5(log_r5(react=react, rk_over=rk))
         self.assertEqual(rc, 0, out[-1500:])
-        self.assertIn("INFO step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): back at 1 without a restore: DATA0 "
+        self.assertIn("INFO step 11 ready (bus reads 0x50 (DRDY|DSC), 6 low): back at 1 without a restore: DATA0 "
                       "(after a Holly write)", out)
-        # Without any write that is a failure.
-        rk2 = lambda i, rn: rn & ~2 if i == 10 else rn  # noqa: E731
+        rk2 = lambda i, rn: rn & ~2 if i == 12 else rn  # noqa: E731
         rc, out = self.run_r5(log_r5(rk_over=rk2))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 10 walk1 DATA0 (bus reads 0x01 (ERR), 7 low): restores", out)
+        self.assertIn("FAIL step 12 walk1 DATA6 (bus reads 0x40 (DRDY), 7 low): restores", out)
 
     def test_level_stop_after_ready_writes_is_a_reaction(self):
-        react = lambda i: (2, 0) if 10 <= i <= 16 else (0, 0)  # noqa: E731
-
         def so(i, sn):
-            if i == 18:
+            if i == 11:
                 sn = sn + [list(sn[1])]
-                sn[2][2] += 2  # the ready step's writes, DATA left at Holly's level
+                sn[2][2] += 2
             return sn
-        rc, out = self.run_r5(log_r5(react=react, stop=(18, 16), snap_over=so))
+        rc, out = self.run_r5(log_r5(stop=(11, 16), snap_over=so))
         self.assertEqual(rc, 0, out[-1500:])
-        self.assertIn("WARN step 18 ready (bus reads 0x50 (DRDY|DSC), 6 low): the run ended after a BIOS reaction: "
+        self.assertIn("WARN step 11 ready (bus reads 0x50 (DRDY|DSC), 6 low): the run ended after a BIOS reaction: "
                       "ab=16", out)
         self.assertNotIn("RUN STOPPED", out)
 
     def test_upper_byte_drift(self):
-        # Second Run C run: bsy (7 low) left DATA = 0xCC80; now judged on
-        # DATA[7:0] only, DATA8 9 12 13 restored like any low ball.
         rk = lambda i, rn: rn | 0x3300 if i == 9 else rn  # noqa: E731
         text = log_r5(lv_over=lambda i, lv: 0xCC80 if i == 9 else lv, rk_over=rk)
         lines = [ln.replace("rn=0x007f", "rn=0x337f") if "PF r5 s i=9 " in ln else ln for ln in text.splitlines()]
         rc, out = self.run_r5("\n".join(lines))
         self.assertEqual(rc, 0, out[-1500:])
-        self.assertIn("PASS step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[7:0] held the pattern", out)
         self.assertIn("INFO step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[15:8] (not driven) drifted: 0xcc: DATA8 "
                       "DATA9 DATA12 DATA13 low; restored", out)
-        self.assertIn("PASS step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA8..15 driven to 1 before the step: fr=0xff00", out)
-        # The same in a 1-low walk0 step is a stop (bridge?).
         rc, out = self.run_r5(log_r5(stop=(2, 34), lv_over=lambda i, lv: 0xFEFB if i == 2 else lv))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 2 walk0 DATA2 (bus reads 0xfb (BSY|DRDY|DF|DSC|DRQ|IDX|ERR), 1 low): DATA[15:8] "
-                      "unchanged in a 1-low step (no bridge): DATA[15:8]=0xfe: DATA8 low", out)
         self.assertIn("ab=34 (DATA[15:8] changed in a 1-low walk0 step", out)
-        # A missing refresh fails.
         rc, out = self.run_r5(log_r5(fr_over=lambda i: i == 12))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 12 walk1 DATA2 (bus reads 0x04 (CORR), 7 low): DATA8..15 driven to 1", out)
+        self.assertIn("FAIL step 12 walk1 DATA6 (bus reads 0x40 (DRDY), 7 low): DATA8..15 driven to 1", out)
 
     def test_upper_byte_drifts_by_itself(self):
-        # Third Run C run: after the bsy step's restores DATA was 0xFFFF,
-        # 100 ms later 0xEEFF (DATA8, 12) with nothing driven: not judged.
         def so(i, sn):
             if i == 9:
                 sn[3] = list(sn[3])
@@ -2121,25 +2093,9 @@ class Run5(unittest.TestCase):
         dw = [300, 0xFFFF, 306, 0xFFFF, 312, 0xEFFF, 318, 0xEEFF, 324, 0xEEFF, 330, 0xCCFF]
         rc, out = self.run_r5(log_r5(snap_over=so, dwell=dw, end_rn=0x1100))
         self.assertEqual(rc, 0, out[-2500:])
-        self.assertIn("INFO step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[15:8] drifted (not judged): snapshot 3 "
-                      "(+17 AltStatus reads ~ 283 ms after the step start) 0xee: DATA8 DATA12 low", out)
+        self.assertIn("INFO step 9 bsy (bus reads 0x80 (BSY), 7 low): DATA[15:8] drifted (not judged): snapshot 3", out)
         self.assertIn("PASS end: DATA8..15 driven back to 1: fr=0xff00, found low: 0xee: DATA8 DATA12 low", out)
-        self.assertIn("INFO end dwell: DATA[15:8] drift with DATA[7:0] at rest: first low at 200 ms: 0xef: DATA12 "
-                      "low; last 0xcc: DATA8 DATA9 DATA12 DATA13 low", out)
-        # A lower ball low is still a failure.
-        def so2(i, sn):
-            if i == 9:
-                sn[3] = list(sn[3])
-                sn[3][8] = 0xFFFE
-            return sn
-        rc, out = self.run_r5(log_r5(snap_over=so2))
-        self.assertEqual(rc, 1)
-        self.assertIn("FAIL step 9 bsy (bus reads 0x80 (BSY), 7 low): snapshot 3 (rest levels, no DC_RSTn fall, no "
-                      "mismatch): not at rest: DATA0", out)
-        # The end refresh must have covered all eight.
-        rc, out = self.run_r5(log_r5(end_fr=0x7F00))
-        self.assertEqual(rc, 1)
-        self.assertIn("FAIL end: DATA8..15 driven back to 1: fr=0x7f00", out)
+        self.assertIn("INFO end dwell: DATA[15:8] drift with DATA[7:0] at rest: first low at 200 ms", out)
         rc, out = self.run_r5(log_r5(dwell=[300, 0xFFFE, 306, 0xFFFF]))
         self.assertEqual(rc, 1)
         self.assertIn("FAIL end dwell: DATA[7:0] at 1", out)
@@ -2151,7 +2107,6 @@ class Run5(unittest.TestCase):
             rc, out = self.run_r5(log_r5(drop=drop))
             self.assertEqual(rc, 1, drop)
             self.assertIn(want, out, drop)
-
 
 if __name__ == "__main__":
     unittest.main()

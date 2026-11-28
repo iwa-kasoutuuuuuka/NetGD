@@ -74,23 +74,24 @@ pub struct Pat {
 /// N is small on purpose: DATA keeps the driven level (no pull-up), so the
 /// BIOS sees a pattern from its first window until the restore read, and a
 /// BIOS that reacts may leave its AltStatus poll (then no further window
-/// and no restore can happen: the run ends, `AB_NOPOLL`).
+/// and no restore can happen: the run ends, `AB_NOPOLL` / `AB_SLOW`).
 ///
-/// 1. `walk0` (8): one ball low, the others not driven (0xFF minus bit j),
-///    4 reads. Electrically Run B's opposite step, now through mode 3 (1
-///    low). Only the real D7 makes this "not busy" (0x7F); Run B saw no
-///    reaction to it in 16 reads.
-/// 2. `bsy` (2): 0x80 on all eight (7 lows), first a single read (probe),
-///    then 4 reads. BSY stays set: no reaction expected.
-/// 3. `walk1` (8): only ball j high, the other seven low (7 lows), 2 reads:
-///    the bus reads 1 << bit(j). For the real D7 that is 0x80 (busy, as
-///    `bsy`); for every other ball BSY is clear with one other bit set (0x40
-///    DRDY, 0x10 DSC, 0x08 DRQ, 0x01 ERR, ...), so a BIOS reaction there
-///    names the bit.
-/// 4. `ready` (1): 0x50 (DRDY | DSC) on all eight (6 lows), 1 read, ONLY if
-///    steps 1..3 named one consistent D7 and it is the v5.5 DATA7 ball
-///    ([`ready_allowed`]); the BIOS may then write (command / control
-///    registers), captured by g1gate's first four non-AltStatus cycles.
+/// Run 5d (`ag16k-ps-plan-run5-fw.md` 11) showed the BIOS drive probe: on
+/// the first not-busy status it writes one byte 0xA0 (ATAPI PACKET), then
+/// waits for DRQ, writes 6 words (the 12-byte packet) and goes quiet
+/// waiting for INTRQ (never driven here). So the order is:
+///
+/// 1. `walk0` (8): one ball low (0xFF minus bit j), 4 reads, 1 low. Run B /
+///    C: no reaction (0x7F included).
+/// 2. `bsy` (2): 0x80 on all eight (7 lows), a single read, then 4 reads.
+/// 3. `walk1` DATA7 (control): 0x80 again, 2 reads (busy: no reaction).
+/// 4. `ready`: 0x50 (DRDY | DSC), 1 read, 6 lows, only while the BIOS is
+///    still idle (nothing reacted before, [`ready_allowed`]): the first
+///    not-busy status, so its writes (the PACKET command) are captured.
+/// 5. `walk1` DATA6, 5, 4, 2, 1, 0 (7 lows, 2 reads): one bit high each;
+///    while the BIOS waits for DRQ these should not react.
+/// 6. `walk1` DATA3 last: 0x08 (DRQ): the BIOS writes its packet and goes
+///    quiet; the run then ends (`AB_SLOW` / `AB_NOPOLL` after a reaction).
 #[rustfmt::skip]
 pub const STEPS: [Pat; 19] = [
     Pat { kind: K_WALK0, j: 0, mask: 0x01, pat: 0x00, n: 3 },
@@ -103,21 +104,34 @@ pub const STEPS: [Pat; 19] = [
     Pat { kind: K_WALK0, j: 7, mask: 0x80, pat: 0x00, n: 3 },
     Pat { kind: K_BSY, j: 8, mask: 0xFF, pat: 0x80, n: 0 },
     Pat { kind: K_BSY, j: 8, mask: 0xFF, pat: 0x80, n: 3 },
-    Pat { kind: K_WALK1, j: 0, mask: 0xFF, pat: 0x01, n: 1 },
-    Pat { kind: K_WALK1, j: 1, mask: 0xFF, pat: 0x02, n: 1 },
-    Pat { kind: K_WALK1, j: 2, mask: 0xFF, pat: 0x04, n: 1 },
-    Pat { kind: K_WALK1, j: 3, mask: 0xFF, pat: 0x08, n: 1 },
-    Pat { kind: K_WALK1, j: 4, mask: 0xFF, pat: 0x10, n: 1 },
-    Pat { kind: K_WALK1, j: 5, mask: 0xFF, pat: 0x20, n: 1 },
-    Pat { kind: K_WALK1, j: 6, mask: 0xFF, pat: 0x40, n: 1 },
     Pat { kind: K_WALK1, j: 7, mask: 0xFF, pat: 0x80, n: 1 },
     Pat { kind: K_READY, j: 8, mask: 0xFF, pat: 0x50, n: 0 },
+    Pat { kind: K_WALK1, j: 6, mask: 0xFF, pat: 0x40, n: 1 },
+    Pat { kind: K_WALK1, j: 5, mask: 0xFF, pat: 0x20, n: 1 },
+    Pat { kind: K_WALK1, j: 4, mask: 0xFF, pat: 0x10, n: 1 },
+    Pat { kind: K_WALK1, j: 2, mask: 0xFF, pat: 0x04, n: 1 },
+    Pat { kind: K_WALK1, j: 1, mask: 0xFF, pat: 0x02, n: 1 },
+    Pat { kind: K_WALK1, j: 0, mask: 0xFF, pat: 0x01, n: 1 },
+    Pat { kind: K_WALK1, j: 3, mask: 0xFF, pat: 0x08, n: 1 },
 ];
 pub const NSTEPS: usize = STEPS.len();
-/// The index of the (gated) ready step: the last one.
-pub const READY_IX: usize = NSTEPS - 1;
-/// The bsy step whose reaction the D7 decision compares with (the 4-read one).
+/// The index of the (gated) ready step.
+pub const READY_IX: usize = 11;
+/// The 4-read bsy step.
 pub const BSY_IX: usize = 9;
+/// The walk1 balls in run order (DATA7 the busy control first, DRQ last).
+pub const WALK1_ORDER: [u8; 8] = [7, 6, 5, 4, 2, 1, 0, 3];
+/// The last step of each kind (its `done` bit is set when it passed).
+pub const fn last_of(kind: u8) -> usize {
+    let mut i = NSTEPS;
+    while i > 0 {
+        i -= 1;
+        if STEPS[i].kind == kind {
+            return i;
+        }
+    }
+    NSTEPS
+}
 
 /// Balls driven low at once by a step (mask & !pat).
 pub const fn lows(p: &Pat) -> u32 {
@@ -130,33 +144,31 @@ pub const MAX_N: u8 = 7;
 
 const _: () = {
     let mut i = 0;
-    let mut k = 0;
     let mut nlow = 0;
+    let mut w1 = 0;
+    let mut seen1 = 0u32;
     while i < NSTEPS {
         let p = STEPS[i];
         assert!(p.mask != 0 && p.pat & !p.mask == 0, "pattern bits only under the mask");
         assert!(lows(&p) <= MAX_LOWS && lows(&p) >= 1, "1..7 sinking balls");
         assert!(p.n <= MAX_N);
-        assert!(p.kind >= k, "kinds in run order");
-        k = p.kind;
         match p.kind {
-            K_WALK0 => {
-                assert!(p.j < 8 && p.mask == 1 << p.j && p.pat == 0 && p.j as usize == i);
-            }
+            K_WALK0 => assert!(i < 8 && p.j < 8 && p.mask == 1 << p.j && p.pat == 0 && p.j as usize == i),
+            K_BSY => assert!((i == 8 || i == 9) && p.j == J_NONE && p.mask == 0xFF && p.pat == 0x80),
             K_WALK1 => {
-                assert!(p.j < 8 && p.mask == 0xFF && p.pat == 1 << p.j && p.j as usize == i - 10);
+                assert!(p.j < 8 && p.mask == 0xFF && p.pat == 1 << p.j && p.j == WALK1_ORDER[w1]);
+                seen1 |= 1 << p.j;
+                w1 += 1;
             }
-            K_BSY => assert!(p.j == J_NONE && p.mask == 0xFF && p.pat == 0x80),
-            _ => assert!(p.j == J_NONE && p.mask == 0xFF && p.pat == 0x50 && i == READY_IX),
-        }
-        // lows never increase within a kind, and the 1-low steps come first
-        if i > 0 && p.kind == K_WALK0 {
-            assert!(lows(&p) == 1);
+            _ => assert!(i == READY_IX && p.j == J_NONE && p.mask == 0xFF && p.pat == 0x50),
         }
         nlow += lows(&p);
         i += 1;
     }
+    assert!(w1 == 8 && seen1 == 0xFF);
     assert!(STEPS[BSY_IX].kind == K_BSY && STEPS[BSY_IX].n == 3 && STEPS[BSY_IX - 1].n == 0);
+    assert!(STEPS[10].pat == 0x80 && STEPS[READY_IX - 1].kind == K_WALK1, "the busy control right before ready");
+    assert!(STEPS[NSTEPS - 1].pat == 0x08, "DRQ last");
     assert!(nlow == 8 + 7 + 7 + 8 * 7 + 6);
 };
 
@@ -392,58 +404,84 @@ pub const fn reacted(a: &[u16; NSNAP_W], b: &[u16; NSNAP_W]) -> bool {
 pub const D7_FOUND: u8 = 0;
 /// No step named a ball (the BIOS did not react to any pattern).
 pub const D7_NONE: u8 = 1;
-/// Two or more walk0 balls reacted, or the walk0 ball's walk1 step did not
-/// behave like the bsy step.
+/// Two or more walk0 balls reacted, or the quiet single-high steps before
+/// the first reaction named different balls (or the reacting pattern has
+/// the named ball set).
 pub const D7_INCONSISTENT: u8 = 2;
 /// The decision could not run (a step before it did not complete).
 pub const D7_NOT_RUN: u8 = 3;
 /// The ball the v5.5 map calls DATA7.
 pub const D7_HYP: u8 = 7;
 
-/// `r0[j]` = walk0 step j reacted, `rb` = the 8-read bsy step reacted,
-/// `r1[j]` = walk1 step j reacted. Rules: only the real D7 clears BSY in
-/// walk0 (0x7F), and only the real D7 sets BSY in walk1 (0x80, the bsy
-/// pattern). Let A = {j: r0[j]} and B = {j: r1[j] == rb}.
-/// - |A| = 1: D7 = that j, consistent only if it is in B.
-/// - |A| = 0 and |B| = 1: D7 = the one ball whose walk1 step behaved like bsy.
-/// - else: none (nothing reacted, or no single ball stands out) /
-///   inconsistent (|A| >= 2).
+/// The D7 decision over the steps in run order (`react[i]`, `ran[i]`).
+/// It assumes that the BIOS, while idle, reacts to a not-busy status and
+/// that its reaction can change its state (run 5d: after the first
+/// not-busy it waits for DRQ), so only the steps up to the first reaction
+/// are used:
+/// - walk0 (0xFF minus bit j): exactly one reacted: D7 = that j (its BSY was
+///   cleared); two or more: inconsistent.
+/// - otherwise the first reacting bsy / walk1 / ready step k0: every quiet
+///   single-high step before it (bsy, walk1: only ball b high) says "BSY is
+///   b"; if they all name the same b and k0 does not have b set, D7 = b;
+///   several different b, or k0 with b set: inconsistent; none, a step not
+///   run before any reaction, or no reaction at all: none.
 ///
 /// Returns (code, j); j = [`J_NONE`] unless found.
-pub const fn d7_decide(r0: &[bool; 8], rb: bool, r1: &[bool; 8]) -> (u8, u8) {
-    let (mut na, mut a, mut nb, mut b) = (0, J_NONE, 0, J_NONE);
-    let mut j = 0;
-    while j < 8 {
-        if r0[j] {
+pub const fn d7_decide(react: &[bool; NSTEPS], ran: &[bool; NSTEPS]) -> (u8, u8) {
+    let (mut na, mut a) = (0, J_NONE);
+    let mut i = 0;
+    while i < NSTEPS {
+        if STEPS[i].kind == K_WALK0 && ran[i] && react[i] {
             na += 1;
-            a = j as u8;
+            a = STEPS[i].j;
         }
-        if r1[j] == rb {
-            nb += 1;
-            b = j as u8;
-        }
-        j += 1;
+        i += 1;
     }
     if na >= 2 {
-        (D7_INCONSISTENT, J_NONE)
-    } else if na == 1 {
-        if r1[a as usize] == rb {
-            (D7_FOUND, a)
-        } else {
-            (D7_INCONSISTENT, J_NONE)
-        }
-    } else if nb == 1 {
-        (D7_FOUND, b)
-    } else {
-        (D7_NONE, J_NONE)
+        return (D7_INCONSISTENT, J_NONE);
     }
+    if na == 1 {
+        return (D7_FOUND, a);
+    }
+    let mut cand = 0u8;
+    let mut i = 0;
+    while i < NSTEPS {
+        let p = STEPS[i];
+        if !ran[i] {
+            return (D7_NONE, J_NONE);
+        }
+        if p.kind != K_WALK0 {
+            if react[i] {
+                if cand == 0 {
+                    return (D7_NONE, J_NONE);
+                }
+                if cand.count_ones() != 1 || p.pat & cand != 0 {
+                    return (D7_INCONSISTENT, J_NONE);
+                }
+                return (D7_FOUND, cand.trailing_zeros() as u8);
+            }
+            if p.kind == K_BSY || p.kind == K_WALK1 {
+                cand |= p.pat;
+            }
+        }
+        i += 1;
+    }
+    (D7_NONE, J_NONE)
 }
 
-/// The ready step (0x50) runs only with one consistent D7 that is the v5.5
-/// DATA7 ball (otherwise 0x50 written with the v5.5 names would be some
-/// other byte on the real bus).
-pub const fn ready_allowed(code: u8, j: u8) -> bool {
-    code == D7_FOUND && j == D7_HYP
+/// The ready step (0x50) runs only while the BIOS is still idle: every step
+/// before it ran and nothing reacted (else its state has moved on and 0x50
+/// would not be the first not-busy status it sees). If it is skipped, the
+/// walk1 steps after it still run.
+pub const fn ready_allowed(react: &[bool; NSTEPS], ran: &[bool; NSTEPS]) -> bool {
+    let mut i = 0;
+    while i < READY_IX {
+        if !ran[i] || react[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 // ---- the step verdict ----------------------------------------------------------------------------------
@@ -560,6 +598,12 @@ pub const AB_BRIDGE: u8 = 34;
 pub const fn walk0_unproven(p: &Pat, wrote: bool) -> bool {
     p.kind == K_WALK0 && wrote
 }
+
+/// Clear counters and captures (0xB3) right before every step, so each
+/// step's 4 captures are its own first non-AltStatus cycles (run 5d: 7
+/// writes, the captures held the first 4 and were never read on the stop
+/// path).
+pub const CLEAR_EACH_STEP: bool = true;
 
 /// `PF r5 tests done=` bits: 1 pre, 2 PCK0, 4 init, 8 R14 + G0, 16 walk0,
 /// 32 bsy, 64 walk1, 128 ready (ran and passed).
