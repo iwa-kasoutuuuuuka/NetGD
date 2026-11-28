@@ -3927,8 +3927,8 @@ def check_r5(attempts, tab, tab5, log):
                 info(f"{tag}: last restore", f"ball {rl[0]} arm={rl[1]:#06x} end={rl[2]:#06x} pulses={rl[3]} "
                      f"follow={rl[4]} mis={rl[5]}")
         for k, x in enumerate(snaps):
-            if k == 1:
-                continue  # right after the step: DATA holds the pattern
+            if k == 1 or (k >= 2 and sl["ab"]):
+                continue  # right after the step DATA holds the pattern; after a stop nothing was restored
             ok = not not_rest(x) and x[SN_R4["rst"]] == 0 and x[SN_R4["mis"]] == snaps[0][SN_R4["mis"]]
             if not ok:
                 add(f"{tag}: snapshot {k} (rest levels, no DC_RSTn fall, no mismatch)", False,

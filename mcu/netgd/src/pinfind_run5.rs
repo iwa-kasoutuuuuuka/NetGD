@@ -657,7 +657,14 @@ fn pstep(dwt: bool, p: &t::Pat, rec: &mut PRec, ready: bool) -> Result<(), u8> {
         return fail(j);
     }
 
-    restore_data(dwt, rec)?;
+    if let Err(ab) = restore_data(dwt, rec) {
+        // R14 is released; one more snapshot (reads only) shows what the
+        // Dreamcast did meanwhile (e.g. it left its AltStatus poll).
+        if snap(&mut rec.snap[2]).is_ok() {
+            rec.nsnap = 3;
+        }
+        return Err(ab);
+    }
     snap(&mut rec.snap[2])?;
     rec.nsnap = 3;
     quiet(&rec.snap[2], mis)?;

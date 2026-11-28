@@ -2008,8 +2008,10 @@ class Run5(unittest.TestCase):
         # AltStatus poll, the restore found no read (ab 32): a result.
         def so(i, sn):
             if i == 16:
-                sn[1] = list(sn[1])
-                sn[1][1] += 3
+                # the firmware's last snapshot after the failed restore: DATA
+                # still 0x40, other CS reads +3
+                sn = sn + [list(sn[1])]
+                sn[2][1] += 3
             return sn
         rc, out = self.run_r5(log_r5(stop=(16, 32), snap_over=so))
         self.assertEqual(rc, 0, out[-2000:])
