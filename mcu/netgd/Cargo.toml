@@ -242,6 +242,14 @@ ps-run4 = ["ps-sweep9"]
 # ps-run4 plus the sourcing groups G1 INTRQ and G2 DMARQ (drive high into a
 # low-resting line, near the -25 mA abs-max). OFF for the first Run B.
 ps-run4-source = ["ps-run4"]
+# Run C of docs/research/ag16k-ps-plan-run4.md 3.4 (Phase C,
+# docs/research/ag16k-ps-plan-run5-fw.md): the same v55g load and set-up as
+# ps-run4, then instead of the walk g1gate's mode 3 (status bytes on the
+# masked DATA[7:0], only inside the Dreamcast's AltStatus reads) per
+# psload::run5::STEPS: walk0, 0x80, walk1, and 0x50 only if a single
+# consistent D7 (= the v5.5 DATA7 ball) was found. Never with ps-run4-source.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5
+ps-run5 = ["ps-run4"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

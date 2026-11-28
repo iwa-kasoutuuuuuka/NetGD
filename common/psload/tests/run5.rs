@@ -52,7 +52,7 @@ fn steps_and_lows() {
     assert_eq!(STEPS[READY_IX].pat, 0x50);
     assert_eq!(STEPS[BSY_IX].pat, 0x80);
     let reads: u32 = STEPS.iter().map(|p| p.n as u32 + 1).sum();
-    assert_eq!(reads, 8 * 8 + 1 + 8 + 8 * 8 + 4, "141 windows in all");
+    assert_eq!(reads, 8 * 4 + 1 + 4 + 8 * 2 + 1, "54 windows in all");
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn words() {
     assert_eq!(sa, 0xFF80);
     let (a0, a1) = pat_act(&p);
     assert_eq!(a0, 0xFF00 | 3 << 6 | 1 << 1);
-    assert_eq!(a1, 3 << 11 | 7);
+    assert_eq!(a1, 3 << 11 | 3);
     assert_eq!(pat_lv0(&p), 0xFF80);
     assert_eq!(pat_lv0(&STEPS[2]), 0xFFFB, "walk0 j=2: only DATA2 low");
     assert_eq!(pat_lv0(&STEPS[10 + 6]), 0xFF40, "walk1 j=6");
@@ -81,16 +81,16 @@ fn good(n: u8) -> Step {
 fn judge5_order() {
     let p = STEPS[BSY_IX];
     let lv = pat_lv0(&p);
-    assert_eq!(judge5(&good(7), &p, 8, lv, false), AB_NONE);
-    assert_eq!(judge5(&good(7), &p, 10, lv, false), AB_NONE, "two extra reads at the edges");
-    assert_eq!(judge5(&good(7), &p, 11, lv, false), AB_WINDOW, "merged windows");
-    assert_eq!(judge5(&good(7), &p, 7, lv, false), AB_WINDOW, "a window without a read");
-    assert_eq!(judge5(&good(7), &p, 8, 0xFF81, false), AB_PATTERN);
-    assert_eq!(judge5(&good(7), &p, 8, 0xFF81, true), AB_NONE, "the Dreamcast wrote: levels are Holly's");
-    assert_eq!(judge5(&Step { follow: 7, ..good(7) }, &p, 8, lv, false), AB_FOLLOW);
-    assert_eq!(judge5(&Step { pulses: 7, follow: 7, ..good(7) }, &p, 7, lv, false), AB_COUNT);
-    assert_eq!(judge5(&Step { faults: 1 << 10, ..good(7) }, &p, 8, lv, false), AB_FAULT);
-    assert_eq!(judge5(&Step { st: ST_HELD | ST_EXPIRED, ..good(7) }, &p, 8, lv, false), AB_EXPIRED);
+    assert_eq!(judge5(&good(3), &p, 4, lv, false), AB_NONE);
+    assert_eq!(judge5(&good(3), &p, 6, lv, false), AB_NONE, "two extra reads at the edges");
+    assert_eq!(judge5(&good(3), &p, 7, lv, false), AB_WINDOW, "merged windows");
+    assert_eq!(judge5(&good(3), &p, 3, lv, false), AB_WINDOW, "a window without a read");
+    assert_eq!(judge5(&good(3), &p, 4, 0xFF81, false), AB_PATTERN);
+    assert_eq!(judge5(&good(3), &p, 4, 0xFF81, true), AB_NONE, "the Dreamcast wrote: levels are Holly's");
+    assert_eq!(judge5(&Step { follow: 3, ..good(3) }, &p, 4, lv, false), AB_FOLLOW);
+    assert_eq!(judge5(&Step { pulses: 3, follow: 3, ..good(3) }, &p, 3, lv, false), AB_COUNT);
+    assert_eq!(judge5(&Step { faults: 1 << 10, ..good(3) }, &p, 4, lv, false), AB_FAULT);
+    assert_eq!(judge5(&Step { st: ST_HELD | ST_EXPIRED, ..good(3) }, &p, 4, lv, false), AB_EXPIRED);
     assert_eq!(poll_verdict5(3, 3, 0, 4), None);
     assert_eq!(poll_verdict5(3, 3, 0, 7), Some(AB_WINDOW));
     assert_eq!(poll_verdict5(3, 2, 0, 3), Some(AB_FOLLOW));

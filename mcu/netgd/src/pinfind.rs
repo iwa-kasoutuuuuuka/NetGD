@@ -2310,7 +2310,7 @@ mod sweep3 {
             t4::SLOT,
             || Src3 { inner: super::v4::source(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false },
             || super::m9::hold_start_ms(t4::HOLD_HARD_MS),
-            &mut |_slot, l| super::r4::tests(l),
+            &mut |_slot, l| super::rx::tests(l),
         );
         super::m9::hold_over();
         let ms = (Instant::now() - t0).as_millis() as u32;
@@ -2340,7 +2340,7 @@ mod sweep3 {
             defmt::warn!("PF r4 load guard {}", g);
         }
         if r.measured {
-            super::r4::log_results();
+            super::rx::log_results();
         }
         r.measured as u8
     }
@@ -3312,7 +3312,7 @@ mod v4 {
             t::BUDGET_MS as u32,
             t::LOAD_LIMIT_MS,
             t::NBALL as u8,
-            super::r4::SOURCE_ON,
+            super::rx::SOURCE_ON,
             t::NPRE as u8
         );
         super::s11::log_cfg();
@@ -4327,3 +4327,20 @@ fn got_frame(i: usize, p: &mut Pin, f: Frame, clock: &mut Option<Frame>, last: &
         *clock = Some(f);
     }
 }
+
+// ---- ps-run5: Run C (Phase C) in place of Run B's walk ------------------------
+
+/// `ps-run5`: the same v55g load and hold as `ps-run4` (`full_r4`, `v4`),
+/// with `pinfind_run5.rs` (Run C) as the measurement instead of the walk.
+/// The shared code calls `super::rx` (`tests`, `log_results`, `SOURCE_ON`).
+/// Declared here at the end (and `r4` left as it was) so that the ps-run4
+/// build is byte-identical: defmt's interned-string order follows the
+/// source offsets of the log macros. `r4` is still compiled in ps-run5 but
+/// unused (the linker drops it).
+#[cfg(feature = "ps-run5")]
+#[path = "pinfind_run5.rs"]
+mod r5;
+#[cfg(not(feature = "ps-run5"))]
+use r4 as rx;
+#[cfg(feature = "ps-run5")]
+use r5 as rx;

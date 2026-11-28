@@ -71,45 +71,52 @@ pub struct Pat {
 
 /// THE STEPS, in order (fewest simultaneous lows first):
 ///
-/// 1. `walk0` (8): one ball low, the others not driven (0xFF minus bit j).
-///    Electrically Run B's opposite step, now through mode 3 (1 low). Only
-///    the real D7 makes this "not busy" (0x7F); Run B saw no reaction to it.
+/// N is small on purpose: DATA keeps the driven level (no pull-up), so the
+/// BIOS sees a pattern from its first window until the restore read, and a
+/// BIOS that reacts may leave its AltStatus poll (then no further window
+/// and no restore can happen: the run ends, `AB_NOPOLL`).
+///
+/// 1. `walk0` (8): one ball low, the others not driven (0xFF minus bit j),
+///    4 reads. Electrically Run B's opposite step, now through mode 3 (1
+///    low). Only the real D7 makes this "not busy" (0x7F); Run B saw no
+///    reaction to it in 16 reads.
 /// 2. `bsy` (2): 0x80 on all eight (7 lows), first a single read (probe),
-///    then 8 reads. BSY stays set: no reaction expected.
-/// 3. `walk1` (8): only ball j high, the other seven low (7 lows): the bus
-///    reads 1 << bit(j). For the real D7 that is 0x80 (busy, as `bsy`); for
-///    every other ball BSY is clear with one other bit set (0x40 DRDY, 0x10
-///    DSC, 0x08 DRQ, 0x01 ERR, ...), so a BIOS reaction there names the bit.
-/// 4. `ready` (1): 0x50 (DRDY | DSC) on all eight (6 lows), 4 reads, ONLY if
+///    then 4 reads. BSY stays set: no reaction expected.
+/// 3. `walk1` (8): only ball j high, the other seven low (7 lows), 2 reads:
+///    the bus reads 1 << bit(j). For the real D7 that is 0x80 (busy, as
+///    `bsy`); for every other ball BSY is clear with one other bit set (0x40
+///    DRDY, 0x10 DSC, 0x08 DRQ, 0x01 ERR, ...), so a BIOS reaction there
+///    names the bit.
+/// 4. `ready` (1): 0x50 (DRDY | DSC) on all eight (6 lows), 1 read, ONLY if
 ///    steps 1..3 named one consistent D7 and it is the v5.5 DATA7 ball
 ///    ([`ready_allowed`]); the BIOS may then write (command / control
 ///    registers), captured by g1gate's first four non-AltStatus cycles.
 #[rustfmt::skip]
 pub const STEPS: [Pat; 19] = [
-    Pat { kind: K_WALK0, j: 0, mask: 0x01, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 1, mask: 0x02, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 2, mask: 0x04, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 3, mask: 0x08, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 4, mask: 0x10, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 5, mask: 0x20, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 6, mask: 0x40, pat: 0x00, n: 7 },
-    Pat { kind: K_WALK0, j: 7, mask: 0x80, pat: 0x00, n: 7 },
+    Pat { kind: K_WALK0, j: 0, mask: 0x01, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 1, mask: 0x02, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 2, mask: 0x04, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 3, mask: 0x08, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 4, mask: 0x10, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 5, mask: 0x20, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 6, mask: 0x40, pat: 0x00, n: 3 },
+    Pat { kind: K_WALK0, j: 7, mask: 0x80, pat: 0x00, n: 3 },
     Pat { kind: K_BSY, j: 8, mask: 0xFF, pat: 0x80, n: 0 },
-    Pat { kind: K_BSY, j: 8, mask: 0xFF, pat: 0x80, n: 7 },
-    Pat { kind: K_WALK1, j: 0, mask: 0xFF, pat: 0x01, n: 7 },
-    Pat { kind: K_WALK1, j: 1, mask: 0xFF, pat: 0x02, n: 7 },
-    Pat { kind: K_WALK1, j: 2, mask: 0xFF, pat: 0x04, n: 7 },
-    Pat { kind: K_WALK1, j: 3, mask: 0xFF, pat: 0x08, n: 7 },
-    Pat { kind: K_WALK1, j: 4, mask: 0xFF, pat: 0x10, n: 7 },
-    Pat { kind: K_WALK1, j: 5, mask: 0xFF, pat: 0x20, n: 7 },
-    Pat { kind: K_WALK1, j: 6, mask: 0xFF, pat: 0x40, n: 7 },
-    Pat { kind: K_WALK1, j: 7, mask: 0xFF, pat: 0x80, n: 7 },
-    Pat { kind: K_READY, j: 8, mask: 0xFF, pat: 0x50, n: 3 },
+    Pat { kind: K_BSY, j: 8, mask: 0xFF, pat: 0x80, n: 3 },
+    Pat { kind: K_WALK1, j: 0, mask: 0xFF, pat: 0x01, n: 1 },
+    Pat { kind: K_WALK1, j: 1, mask: 0xFF, pat: 0x02, n: 1 },
+    Pat { kind: K_WALK1, j: 2, mask: 0xFF, pat: 0x04, n: 1 },
+    Pat { kind: K_WALK1, j: 3, mask: 0xFF, pat: 0x08, n: 1 },
+    Pat { kind: K_WALK1, j: 4, mask: 0xFF, pat: 0x10, n: 1 },
+    Pat { kind: K_WALK1, j: 5, mask: 0xFF, pat: 0x20, n: 1 },
+    Pat { kind: K_WALK1, j: 6, mask: 0xFF, pat: 0x40, n: 1 },
+    Pat { kind: K_WALK1, j: 7, mask: 0xFF, pat: 0x80, n: 1 },
+    Pat { kind: K_READY, j: 8, mask: 0xFF, pat: 0x50, n: 0 },
 ];
 pub const NSTEPS: usize = STEPS.len();
 /// The index of the (gated) ready step: the last one.
 pub const READY_IX: usize = NSTEPS - 1;
-/// The bsy step whose reaction the D7 decision compares with (the 8-read one).
+/// The bsy step whose reaction the D7 decision compares with (the 4-read one).
 pub const BSY_IX: usize = 9;
 
 /// Balls driven low at once by a step (mask & !pat).
@@ -149,7 +156,7 @@ const _: () = {
         nlow += lows(&p);
         i += 1;
     }
-    assert!(STEPS[BSY_IX].kind == K_BSY && STEPS[BSY_IX].n == 7 && STEPS[BSY_IX - 1].n == 0);
+    assert!(STEPS[BSY_IX].kind == K_BSY && STEPS[BSY_IX].n == 3 && STEPS[BSY_IX - 1].n == 0);
     assert!(nlow == 8 + 7 + 7 + 8 * 7 + 6);
 };
 
@@ -398,6 +405,10 @@ const _: () = assert!(RUN5_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS, "ps-run5 must 
 pub const AB_WINDOW: u8 = 27;
 /// A step took longer than [`step_limit_ms`] (STOP sent).
 pub const AB_SLOW: u8 = 28;
+/// A restore found no AltStatus read within the short expiry: the BIOS left
+/// its poll (a reaction); DATA keeps the levels until a Holly write or the
+/// power-off.
+pub const AB_NOPOLL: u8 = 32;
 /// Right after a step without a Dreamcast write, DATA did not hold the
 /// pattern (a masked ball did not take its level).
 pub const AB_PATTERN: u8 = 29;
