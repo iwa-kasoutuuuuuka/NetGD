@@ -86,8 +86,8 @@ psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
 ```
 
-- `tools\pinfind\out\run5.elf` (not committed), sha256 `5af289a6139783478ea536214e57fdeba49691a968d646b26d23726a27565da1`, commit d6e68601, `run5.txt` beside it.
-- Flash **113,572 B** (vector 184 + text 35,952 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,308 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `405ebad5b517d8692b3cb96ae888567dce969462c10460f796be10a8e2a38beb`, commit debca3c1, `run5.txt` beside it.
+- Flash **113,548 B** (vector 184 + text 35,928 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,332 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
 - Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
 - **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
 
@@ -101,3 +101,13 @@ DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --feature
 - The D7 rule needs either one walk0 reaction or seven walk1 reactions with one quiet ball; a BIOS that reacts only to DRDY (walk1 DATA6) leaves D7 undecided (logged, ready skipped).
 - The ready step lets Holly write: write data is captured only for the first 4 non-AltStatus cycles; reads of other registers return the retained bus level (our last pattern / Holly's last write), which may take the BIOS further than intended (e.g. a packet command) before it times out or resets the bus.
 - The 4 mA driver's real peak current is unmodelled; the monitor sees only the FPGA pad.
+
+## 8. First hardware run (2026-11-28): ab 18 at the first restore, fixed
+
+Log `H:\PicoSWD\censusun5_20261128.log` (not committed), ELF 5af289a6. Load, pre words, init, R14, G0 passed (G0: 30 AltStatus reads, nothing else). Step 0 walk0 DATA0: `st=[0x01e1, 0x01e4, 4, 4, 0, 4]` (armed, done, 4 windows, 4 followed, no mismatch, 4 AltStatus reads), DATA right after = 0xFFFE (DATA0 held the 0, as designed). The restore of DATA0 then armed (`rl=[3, 0x01e1, ...]`: ball 3, status armed, ARM result 0) and the active-word check right after the ARM failed: `stop(AB_STAGE)`, R14 released, STOP. Final status 0x09C0 (master released, "master dropped while armed" = this stop, no fault, ARM seq 2), valid compared samples 17 both before and after the restore ARM, mismatches 0.
+
+Cause (firmware only): g1gate copies the staged mask into 0x1B (`{a_msk, a_mode, a_w, 2'b0, a_rest, 0}`) at every ARM, whatever the mode. walk0 DATA0 staged mask 0x01, the restore (Run B's staging: ball, mode, W, rest, expiry, N) did not touch the mask, so 0x1B read 0x0180 where the firmware expected Run B's 0x0080. In Run B the mask was never staged (always 0), so this never showed. Mode 2 ignores the mask (it drives only the staged ball), so the restore itself was the right one.
+
+Driven: nothing unexpected. The restore was armed for DATA0 high for one AltStatus read, and stopped and R14 released within the few us of the active-word reads, before the next read (the compared-sample counter did not move). **DATA0 was not restored**: it kept 0 (snapshot 2: 0xFFFE), so the BIOS read 0xFE (BSY still set) until the power-off.
+
+Fix: restores also stage mask 0 (`psload::run5::restore_cmds`: + 0x60, 0x70, both already whitelisted) and check the staged mask and the exact active words (`restore_words`). Host test `staging_and_active_words_through_the_whole_sequence` models g1gate's staging / ARM copy command for command, reproduces 0x0180 with the old restore commands, and checks every step followed by every possible restore and the next step.
