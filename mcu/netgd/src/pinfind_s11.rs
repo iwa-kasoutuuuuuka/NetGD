@@ -380,9 +380,9 @@ const _: () = {
     }
     assert!(NWE_BIT & !t::TEST_MASK[1] == 0);
 };
-#[cfg(feature = "ps-run6")]
+#[cfg(feature = "ps-run6d")]
 const C_WSETTLE: u32 = cyc(psload::run6::WR_SETTLE_US * 1_000);
-#[cfg(feature = "ps-run6")]
+#[cfg(feature = "ps-run6d")]
 const C_NWE: u32 = cyc(psload::run6::NWE_LOW_US * 1_000);
 
 /// `ps-run6`: one read of the core map (PA26 high): [`read`] with NBS0 and
@@ -455,7 +455,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
             return Err(WrErr::Busy);
         }
         release(1, dm);
-        cortex_m::asm::delay(C_WSETTLE);
+        cortex_m::asm::delay(C_WSETTLE0);
         let d0 = t::data_of(pio(1).pdsr.read().bits());
         if d0 != 0xFFFF {
             return Err(WrErr::Driven(d0));
@@ -1212,3 +1212,16 @@ fn test_pins() -> [u8; t::NTEST] {
     }
     p
 }
+
+/// `ps-run6`: the released-lines check of [`write`] keeps Run E's 10 us
+/// (only the 0 bits' settle and NWE are long from run6b2).
+#[cfg(feature = "ps-run6")]
+const C_WSETTLE0: u32 = cyc(psload::run6::WR_SETTLE_US * 1_000);
+/// From run6b2 (every ps-run6 build but ps-run6d): the 0 bits' settle and
+/// NWE at the long timing (`psload::run6::WR_SETTLE2_US` / `NWE2_US`).
+/// Interrupts stay masked for one write ~10 + 100 + 1 + 10 + 4 + 1 + 2 =
+/// 128 us nominal (~0.33 ms measured scale), well under 1 ms.
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+const C_WSETTLE: u32 = cyc(psload::run6::WR_SETTLE2_US * 1_000);
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+const C_NWE: u32 = cyc(psload::run6::NWE2_US * 1_000);

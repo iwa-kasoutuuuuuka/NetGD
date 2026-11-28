@@ -236,24 +236,41 @@ fn take_b(r: &mut Res, hw: u16, k: usize) -> Result<(), u8> {
     Ok(())
 }
 
-/// CHECK CONDITION / NOT READY for record `k` (`finish_check`), the
-/// numbered ack, then INTRQ down within 20 ms.
+/// CHECK CONDITION / NOT READY for record `k` (`finish_check`), then
+/// INTRQ down within 20 ms.
 ///
-/// Every write is read back and written once more if it did not take (two
-/// E-pre runs saw a lone 1 bit of a slot-4 write land as 0; `PF r6b pkt
-/// rt=` bits `t::BRT_*`): IRR (slot 5 low byte), ERROR (slot 3), STATUS
-/// (slot 1 low byte 0x11, unless a newer command came), INTRQ (slot 13 = 1
-/// if the STATUS write lost bit 8 and the host has not read Status since),
-/// the ack (COMMAND_PEND still set with the same number). Losses that a
-/// read-back cannot see: bit 15 of STATUS or of the ack (the plain form:
-/// a STATUS over a newer command / an ack that clears a newer latch) -- the
-/// window is the BIOS writing its next command within these few us. The
-/// INTRQ clear writes 0 (every line low), which a lost 1 cannot change.
+/// The numbered ack comes FIRST and is read back (COMMAND_PEND 0, the
+/// number unchanged): the BIOS writes no next command before INTRQ /
+/// BSY = 0, so an ack that lost bit 15 (the plain form) cannot clear a
+/// newer command's latch. A newer number there = the command was replaced:
+/// nothing is answered (`ANS_DROPPED`), the next pass takes the new one.
+/// Then IRR (slot 5), ERROR (slot 3), STATUS 0x11 | INTRQ | number (slot 1;
+/// the core drops it if a newer command came), each read back and written
+/// once more if it did not take (`PF r6b pkt rt=`, `t::BRT_*`). A STATUS
+/// retry carries INTRQ only if it has not risen (slot 13 = 0) and the host
+/// has not read Status since (slot 24's low byte); a STATUS that took
+/// without bit 8 gets slot 13 = 1 under the same rule. The INTRQ clear
+/// writes 0 (every line low), which a lost 1 cannot change.
 fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
     let b = get();
     let tok = b.p[k].tok;
     let seq = t::cmd_seq(tok);
     let mut rtb = 0u8;
+    cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+    let mut hwa = crd(t::SL_HW)?;
+    if t::cmd_seq(hwa) == seq && hwa & t::HW_CMD_PEND != 0 {
+        rtb |= t::BRT_ACK;
+        cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+        hwa = crd(t::SL_HW)?;
+    }
+    b.p[k].hwa = hwa;
+    if t::cmd_seq(hwa) != seq {
+        let p = &mut b.p[k];
+        p.rt = rtb;
+        p.ans = t::ANS_DROPPED;
+        b.ndrop = b.ndrop.saturating_add(1);
+        return Ok(());
+    }
     cwr(r, t::SL_IRR, t::IRR_CHECK, false)?;
     if crd(t::SL_IRR)? & 0xFF != t::IRR_CHECK {
         rtb |= t::BRT_IRR;
@@ -271,35 +288,29 @@ fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
     cwr(r, t::SL_STATUS, t::check_word(tok), false)?;
     let mut s1a = crd(t::SL_STATUS)?;
     let mut i0 = crd(t::SL_INTRQ)? & 1;
-    if t::cmd_seq(crd(t::SL_HW)?) == seq {
-        if s1a & 0xFF != t::ST_CHECK as u16 {
+    let mut newer = t::cmd_seq(crd(t::SL_HW)?) != seq;
+    if !newer && s1a & 0xFF != t::ST_CHECK as u16 {
+        let raised = i0 != 0 || crd(t::SL_HOSTRD)? & 0xFF != st0;
+        if raised {
+            rtb |= t::BRT_ST_NOIRQ;
+            cwr(r, t::SL_STATUS, t::status_word(t::ST_CHECK, false, tok), false)?;
+        } else {
             rtb |= t::BRT_ST;
             b.nstat = b.nstat.saturating_add(1);
             cwr(r, t::SL_STATUS, t::check_word(tok), false)?;
-            s1a = crd(t::SL_STATUS)?;
-            i0 = crd(t::SL_INTRQ)? & 1;
         }
-        if s1a & 0xFF == t::ST_CHECK as u16 && i0 == 0 && crd(t::SL_HOSTRD)? & 0xFF == st0 {
-            rtb |= t::BRT_IRQ;
-            b.nstat = b.nstat.saturating_add(1);
-            cwr(r, t::SL_INTRQ, 1, false)?;
-        }
+        s1a = crd(t::SL_STATUS)?;
+        i0 = crd(t::SL_INTRQ)? & 1;
+        newer = t::cmd_seq(crd(t::SL_HW)?) != seq;
     }
-    cwr(r, t::SL_HW, t::ack_word(tok), false)?;
-    let mut hwa = crd(t::SL_HW)?;
-    if t::cmd_seq(hwa) == seq && hwa & t::HW_CMD_PEND != 0 {
-        rtb |= t::BRT_ACK;
-        cwr(r, t::SL_HW, t::ack_word(tok), false)?;
-        hwa = crd(t::SL_HW)?;
+    if !newer && s1a & 0xFF == t::ST_CHECK as u16 && i0 == 0 && crd(t::SL_HOSTRD)? & 0xFF == st0 {
+        rtb |= t::BRT_IRQ;
+        b.nstat = b.nstat.saturating_add(1);
+        cwr(r, t::SL_INTRQ, 1, false)?;
     }
-    // A newer command (its number in slot 0) replaced this one: the core
-    // dropped the STATUS write if it came first; either way the newer one
-    // is pending and the next pass takes it.
-    let newer = t::cmd_seq(hwa) != seq;
     {
         let p = &mut b.p[k];
         p.s1a = s1a;
-        p.hwa = hwa;
         p.rt = rtb;
         p.ans = if newer { t::ANS_DROPPED } else { t::ANS_OK };
     }

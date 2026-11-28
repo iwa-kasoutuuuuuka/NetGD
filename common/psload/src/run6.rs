@@ -665,3 +665,18 @@ pub const BRT_ERR: u8 = 2;
 pub const BRT_ST: u8 = 4;
 pub const BRT_IRQ: u8 = 8;
 pub const BRT_ACK: u8 = 16;
+
+// ---- run6b2: every core write at the long timing ---------------------------------------------------
+
+/// From run6b2 every core write (`s11::write`, all ps-run6 builds but
+/// ps-run6d) holds the 0 bits [`WR_SETTLE2_US`] before NCS3 / NWE and NWE
+/// low [`NWE2_US`] (run6d's long pass, 35 / 35): the lone released line
+/// (MCU pull-up only) gets time to recover from the coupling dip of the
+/// falling lines. The released-lines check before keeps [`WR_SETTLE_US`].
+/// ps-run6d keeps Run E's timing (its passes compare both).
+pub const WR_SETTLE2_US: u32 = DSETTLE_US[1];
+pub const NWE2_US: u32 = DNWE_US[1];
+const _: () = assert!(WR_SETTLE2_US == 100 && NWE2_US == 10);
+/// E0b: the STATUS retry without INTRQ (bit 8 already raised, or the host
+/// already read Status): `PF r6b pkt rt=` bit.
+pub const BRT_ST_NOIRQ: u8 = 32;

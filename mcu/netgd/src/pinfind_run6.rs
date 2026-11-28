@@ -577,7 +577,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         r.ep.wt[k] = b;
         r.ep.nwt = k as u8 + 1;
         if b != v {
-            let _ = ev::mismatch(fr0); if !ev::retry(r, k, v)? { return fail(t::AB_WTEST); } // evidence best-effort; a lone glitch retried (PF r6 rt)
+            if ev::mismatch(fr0).is_err() || !ev::retry(r, k, v)? { return fail(t::AB_WTEST); } // evidence best-effort; a lone glitch retried (PF r6 rt)
         }
     }
     r.ep.hw_wt = crd(t::SL_HW)?;

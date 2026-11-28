@@ -283,3 +283,15 @@ fn retry_and_e0b_retry_writes_pass_the_guard() {
     assert_eq!(EV_SLOTS[1], SL_STATUS);
     assert_eq!((RT_SETTLE_US, RT_NWE_US, RT_W), (100, 10, 11));
 }
+
+#[test]
+fn run6b2_long_write_timing() {
+    // The long timing is run6d pass 1 (35 / 35); ps-run6d keeps Run E timing.
+    assert_eq!((WR_SETTLE2_US, NWE2_US), (DSETTLE_US[1], DNWE_US[1]));
+    assert_eq!((WR_SETTLE_US, NWE_LOW_US), (10, 2));
+    assert_eq!(BRT_ST_NOIRQ, 32);
+    // E0b: the ack goes first, numbered (bit 15 set, bit 1 clear).
+    assert_eq!(ack_word(0x8300) & 0x8002, 0x8000);
+    // The STATUS retry without INTRQ keeps the number.
+    assert_eq!(status_word(ST_CHECK, false, 0x8300), check_word(0x8300) & !0x0100);
+}
