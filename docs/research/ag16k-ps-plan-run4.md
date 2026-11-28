@@ -173,3 +173,6 @@ Hardware (each one run, one power-on, user present, census restored afterwards):
 - The v55g image size versus MCU flash.
 - The 6.0 board may have parts on the G1 side (series resistors, buffers) that v5.5 lacks; the readback / collision monitor sees only the FPGA pad, not the connector.
 - Async counters clocked by B4 / RDn add clock domains: Quartus timing warnings, and metastable reads if read with the window open.
+
+
+- 2026-11-28: Run B (sinking groups, 22 balls) DONE — 177 pass / 0 fail, run4 93f37778 (see ag16k-ps-runs-20261124.md §21). INTRQ/DMARQ (source) not yet walked.
