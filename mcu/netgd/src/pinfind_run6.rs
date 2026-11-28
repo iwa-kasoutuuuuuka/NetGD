@@ -1479,6 +1479,8 @@ mod ev {
         for n in 0..q.na as usize {
             info!("PF r6 rt n={=u8} nw={=u8} a={=[?]}", n as u8, q.nw, &q.a[n][..]);
         }
+        let (n, wv, wd) = s11::wdn();
+        info!("PF r6 wdn n={=u32} val=0x{=u16:04x} dn=0x{=u16:04x}", n, wv, wd);
     }
 }
 

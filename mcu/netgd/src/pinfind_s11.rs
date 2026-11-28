@@ -463,7 +463,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
         let am = t::addr_low_mask(addr);
         for port in 0..3 {
             release(port, ADDR_MASK[port] & !am[port]);
-            low(port, am[port] | NBS_MASK[port]);
+            low(port, am[port] | WR_NBS[port]); // run6b3: NBS0/1 stay high on a write (WR_NBS)
         }
         // Only latch-0, open-drain D lines of dl::TOUCH (= DM, checked).
         let zm = psload::run6::data_low_mask(val) & dm;
@@ -480,7 +480,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
         low(2, NCS_BIT);
         cortex_m::asm::delay(C_CS);
         low(1, NWE_BIT);
-        cortex_m::asm::delay(C_NWE);
+        cortex_m::asm::delay(C_NWE); #[cfg(not(feature = "ps-run6d"))] wdn_check(t::data_of(pio(1).pdsr.read().bits()), val);
         release(1, NWE_BIT);
         cortex_m::asm::delay(C_RDH);
         release(2, NCS_BIT);
@@ -522,7 +522,7 @@ pub(super) fn write_d(addr: u8, val: u16, c_settle: u32, c_nwe: u32, s: &mut [u1
         let am = t::addr_low_mask(addr);
         for port in 0..3 {
             release(port, ADDR_MASK[port] & !am[port]);
-            low(port, am[port] | NBS_MASK[port]);
+            low(port, am[port] | WR_NBS[port]); // run6b3: NBS0/1 stay high on a write (WR_NBS)
         }
         // Only latch-0, open-drain D lines of dl::TOUCH (= DM, checked).
         let zm = psload::run6::data_low_mask(val) & dm;
@@ -1225,3 +1225,41 @@ const C_WSETTLE0: u32 = cyc(psload::run6::WR_SETTLE_US * 1_000);
 const C_WSETTLE: u32 = cyc(psload::run6::WR_SETTLE2_US * 1_000);
 #[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
 const C_NWE: u32 = cyc(psload::run6::NWE2_US * 1_000);
+
+/// run6b3: the NBS lines of a write cycle. v55g drives MCU_DATA in core
+/// mode whenever MCU_READ (= ~NCS & ~NRE, unsynchronised) is true AND the
+/// lane's NBS is low (v55g.v:57,61-62); the core ignores NBS on writes
+/// (`ide_device.py` declares `mcu_bs` and never reads it). With NBS low
+/// during a write, any moment the FPGA sees NRE low (NRE high only by the
+/// pull-ups) makes it drive the slot's OLD value against the MCU's 0 bits,
+/// and the core's level-latched write (`wmcu`, every clock) takes old &
+/// new: exactly 0x0000 for every failure seen (0x0000 -> 0xFFFF, 0x0002 ->
+/// 0x0004, 0x0010 -> 0x0020, 0x1000 -> 0x2000). With NBS released (high)
+/// the FPGA cannot drive MCU_DATA in core mode during a write at all.
+/// ps-run6d keeps NBS low (its image is a record of run6d).
+#[cfg(feature = "ps-run6d")]
+const WR_NBS: [u32; 3] = NBS_MASK;
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+const WR_NBS: [u32; 3] = [0; 3];
+
+/// run6b3: D read just before NWE rises in every write; a difference from
+/// the value (the FPGA driving, or a line dip under the strobe) is counted
+/// and the last one kept (`wdn()`, logged in `PF r6 ev`).
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+static WDN_N: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+static WDN_LAST: AtomicU32 = AtomicU32::new(0);
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[inline(always)]
+fn wdn_check(dn: u16, val: u16) {
+    if dn != val {
+        WDN_N.fetch_add(1, Relaxed);
+        WDN_LAST.store((val as u32) << 16 | dn as u32, Relaxed);
+    }
+}
+/// (count, last value written, last D seen under NWE).
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+pub(super) fn wdn() -> (u32, u16, u16) {
+    let l = WDN_LAST.load(Relaxed);
+    (WDN_N.load(Relaxed), (l >> 16) as u16, l as u16)
+}
