@@ -32,11 +32,12 @@ Run B's codes 1..26 apply (the mismatch counter must be 0 in every snapshot: it 
 |---|---|
 | 27 | AltStatus reads during a step (0x12 read right before the ARM to right after the disarm) not in [windows, windows + 1]: merged windows (two back-to-back reads inside one window) or a changed poll. Slack 1 is what the read timing explains: the two counter reads bracket ~0.6 ms outside the engine's windows, where a 60 Hz read lands with ~4 % probability (both ends ~0.1 %). On every poll the limit is windows + 2 (an open window's read is already counted at its RDn fall, the window only at its end, plus the one edge read). A single merge is indistinguishable from one edge read, but then at most one extra read saw a level the retained bus shows anyway |
 | 28 | a step longer than 2 x (N + 4) x 17 ms (STOP sent) |
-| 29 | right after a step without a Dreamcast write, DATA did not hold the pattern (follow only says "some masked ball matched"; this is the per-ball check) |
+| 29 | right after a step without a Dreamcast write, DATA[7:0] did not hold the pattern (follow only says "some masked ball matched"; this is the per-ball check) |
 | 30 | DATA not 0xFFFF after the restore rounds |
 | 31 | an INTRQ rise (never driven) |
 | 32 | a restore found no AltStatus read in 43.7 ms: the BIOS left its poll |
 | 33 | a walk0 step saw a Dreamcast write during its windows: the per-ball pattern check (29) was skipped, so that ball is not proven to be its own net; the run stops before any multi-low step (`psload::run5::walk0_unproven`) |
+| 34 | DATA[15:8] (never driven by a pattern) changed during a 1-low walk0 step without a Dreamcast write: a possible bridge to the walked ball (section 9). After a multi-low step DATA[15:8] is not judged, only logged and restored |
 
 Bounds: at most 54 pattern windows in the whole run (8 x 4 + 1 + 4 + 8 x 2 + 1) plus one window per restore; every window is one Dreamcast read strobe (~65 ns of drive, Run B); every step bounded by N, by time (28) and by the engine's 2.8 s expiry; the window count is cross-checked against the AltStatus counter (27) because g1gate counts windows, not RDn falls.
 
@@ -86,8 +87,8 @@ psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
 ```
 
-- `tools\pinfind\out\run5.elf` (not committed), sha256 `405ebad5b517d8692b3cb96ae888567dce969462c10460f796be10a8e2a38beb`, commit debca3c1, `run5.txt` beside it.
-- Flash **113,548 B** (vector 184 + text 35,928 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,332 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `b58d4f9158775abd93ee70ce4cf05dde9d39b12a7a0a4eea89997d4bbf05b300`, commit 7c9c8590, `run5.txt` beside it.
+- Flash **113,956 B** (vector 184 + text 36,312 + rodata 5,020 + data 96 + flash1 72,344, the same streams as run4): 8,924 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,764 + .uninit 4,096.
 - Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
 - **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
 
@@ -111,3 +112,25 @@ Cause (firmware only): g1gate copies the staged mask into 0x1B (`{a_msk, a_mode,
 Driven: nothing unexpected. The restore was armed for DATA0 high for one AltStatus read, and stopped and R14 released within the few us of the active-word reads, before the next read (the compared-sample counter did not move). **DATA0 was not restored**: it kept 0 (snapshot 2: 0xFFFE), so the BIOS read 0xFE (BSY still set) until the power-off.
 
 Fix: restores also stage mask 0 (`psload::run5::restore_cmds`: + 0x60, 0x70, both already whitelisted) and check the staged mask and the exact active words (`restore_words`). Host test `staging_and_active_words_through_the_whole_sequence` models g1gate's staging / ARM copy command for command, reproduces 0x0180 with the old restore commands, and checks every step followed by every possible restore and the next step.
+
+## 9. Second hardware run (2026-11-28): the undriven upper byte drifted, fixed
+
+Log `H:\PicoSWD\census\run5b_20261128.log` (not committed), ELF 405ebad5.
+
+- Steps 0..7 (walk0, 1 low): all passed. Each one: 4 windows, follow 4, mis 0, 4 AltStatus reads. DATA right after the step was exactly 0xFFFF minus that bit, so **the upper byte stayed 0xFF in all eight**. The restore passed every time, and the BIOS did not react (AltStatus +11 per step, nothing else).
+- Step 8 (bsy probe, 0x80, 7 low, 1 window): passed. DATA right after = 0xFF80, upper byte still 0xFF. All seven restores passed, then 0xFFFF.
+- Step 9 (bsy, 0x80, 7 low, 4 windows): it started at 0xFFFF. The engine was clean: follow 4, mis 0, 4 AltStatus reads, no write, no fault. But right after the step DATA read **0xCC80**: DATA[7:0] exactly 0x80 as driven, and DATA8, 9, 12, 13 low. The old firmware judged all 16 bits, so it stopped with ab 29 before any restore. No compared sample was added after the step (232 both in the snapshot and the final words).
+- End state: DATA was left at 0xCC80, so the BIOS read 0x80 (BSY still set) until the power-off.
+
+Judgement: **coupling into floating lines, not a bridge.**
+- DATA[15:8] is never driven in Run C and has no pull-up, so since power-on it sat at whatever level charge and leakage gave it, which reads as 1 but may be well below 3.3 V.
+- The upper byte changed only after 4 windows of 7 simultaneous falling edges, and only on four lines.
+- A low-impedance bridge from a DATA[7:0] ball to the upper byte would have pulled it in the 1-low walk0 steps, where that ball was driven low alone for 4 reads. None of the 8 walk0 steps moved it.
+- Run B also drove every DATA ball separately and saw only the driven ball move.
+- A Holly bus keeper can't be excluded. It would also explain the solid rail levels.
+
+Fix (firmware only):
+- **Upper byte refresh:** before every multi-low step, DATA8..15 are driven to a solid 1 for one AltStatus read each. This is Run B's level step: mode 1, rest 1, N 1, short expiry, mask 0. A ball that reads 0 gets Run B's restore instead. Logged as `fr=0x` in `PF r5 s` (0xFF00 = all eight). Cost: 8 reads (~140 ms) per multi-low step.
+- **Pattern verdict on DATA[7:0] only (ab 29):** after a multi-low step, DATA[15:8] is logged (psmodel INFO "drifted") and any low upper ball is restored like every other low DATA ball.
+- **New stop ab 34:** DATA[15:8] changing during a 1-low walk0 step without a Dreamcast write stops the run, since that would hint at a bridge to the walked ball.
+- Tests: psload `upper_byte_drift`, plus the staging-model test extended with the level-step commands. psmodel `test_upper_byte_drift` covers the run's 0xCC80, the walk0 bridge stop and a missing refresh.
