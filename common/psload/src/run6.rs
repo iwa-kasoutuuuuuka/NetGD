@@ -741,3 +741,5 @@ pub const AB_E1: u8 = 57;
 pub const ANS_DATA: u8 = 3;
 /// E1: the byte count (slots 6 / 7) retried (`PF r6b pkt rt=` bit).
 pub const BRT_BC: u8 = 64;
+/// E1: a read-FIFO push made once more (`PF r6b pkt rt=` bit).
+pub const BRT_FIFO: u8 = 128;

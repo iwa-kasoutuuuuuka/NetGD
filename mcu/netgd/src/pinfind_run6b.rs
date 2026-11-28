@@ -566,8 +566,22 @@ fn sense_steps(r: &mut Res, k: usize, q: &mut Sns, rt: &mut u8) -> Result<(), u8
     if q.lv[0] != 0 {
         return fail(t::AB_E1);
     }
+    // Each push counted (slot 10); a push that did not land is made once
+    // more (run6c0 lost 3 of 5), one that landed twice stops (no way to
+    // take a word back out).
     for i in 0..nw {
-        cwr(r, t::SL_FIFO, t::sense_word(&t::SENSE_NODISC, n, i), false)?;
+        let w = t::sense_word(&t::SENSE_NODISC, n, i);
+        cwr(r, t::SL_FIFO, w, false)?;
+        let mut lv = crd(t::SL_RLVL)?;
+        if lv == i as u16 {
+            *rt |= t::BRT_FIFO;
+            cwr(r, t::SL_FIFO, w, false)?;
+            lv = crd(t::SL_RLVL)?;
+        }
+        if lv != i as u16 + 1 {
+            q.lv[1] = lv;
+            return fail(t::AB_E1);
+        }
     }
     q.lv[1] = crd(t::SL_RLVL)?;
     if q.lv[1] as usize != nw {

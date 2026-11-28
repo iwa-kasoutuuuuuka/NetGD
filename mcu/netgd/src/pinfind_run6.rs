@@ -237,7 +237,7 @@ fn run_tests(r: &mut Res, l: u8) -> u8 {
     }
     r.tb = tb::ensure(false).ok;
     r.org = s11::now(r.tb);
-    s11::setup_lines();
+    s11::setup_lines(); #[cfg(not(feature = "ps-run6d"))] s11::pp_setup();
 
     if !s11::line_low(t::CORE_RST_PIN) || !s11::line_low(t::WRAP_PIN) {
         return t::AB_TRIP;
@@ -1347,6 +1347,12 @@ mod ev {
     /// Else up to `t::RT_TRIES` attempts: slot 4 read again (the word back
     /// = the read path lost it: no rewrite), else written again at the long
     /// timing and read back. Ok(true): the word is in slot 4, the test goes on.
+    /// ps-run6c (flash): no retry, a mismatch stops with ab 46.
+    #[cfg(feature = "ps-run6c")]
+    pub(super) fn retry(_r: &mut Res, _k: usize, _v: u16) -> Result<bool, u8> {
+        Ok(false)
+    }
+    #[cfg(not(feature = "ps-run6c"))]
     pub(super) fn retry(r: &mut Res, k: usize, v: u16) -> Result<bool, u8> {
         let e = get();
         if e.st & 1 == 0 || e.w[2] != t::ST_CORE_READY {
@@ -1479,8 +1485,11 @@ mod ev {
         for n in 0..q.na as usize {
             info!("PF r6 rt n={=u8} nw={=u8} a={=[?]}", n as u8, q.nw, &q.a[n][..]);
         }
-        let (n, wv, wd) = s11::wdn();
-        info!("PF r6 wdn n={=u32} val=0x{=u16:04x} dn=0x{=u16:04x}", n, wv, wd);
+        #[cfg(not(feature = "ps-run6c"))]
+        {
+            let (n, wv, wd) = s11::wdn();
+            info!("PF r6 wdn n={=u32} val=0x{=u16:04x} dn=0x{=u16:04x}", n, wv, wd);
+        }
     }
 }
 

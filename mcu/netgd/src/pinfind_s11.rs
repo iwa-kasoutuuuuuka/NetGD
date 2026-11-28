@@ -164,7 +164,7 @@ pub fn release_all() {
     // anything else, so every G1 output is off (combinationally in the
     // FPGA) before any other line moves or nCONFIG falls.
     #[cfg(feature = "ps-run4")]
-    master_release();
+    master_release(); pp_off();
     // `ps-run6`: the D lines released and back to their boot state (a
     // write cycle cut here leaves NWE / NCS3 to the loop below).
     #[cfg(feature = "ps-run6")]
@@ -317,11 +317,11 @@ pub(super) fn setup_lines() {
 fn low(port: usize, m: u32) {
     // Only latch-0, open-drain lines of TOUCH.
     let m = m & TOUCH[port].load(Relaxed);
-    unsafe { pio(port).oer.write_with_zero(|w| w.bits(m)) }
+    pp_low(port, m); unsafe { pio(port).oer.write_with_zero(|w| w.bits(m)) }
 }
 #[inline(always)]
 fn release(port: usize, m: u32) {
-    unsafe { pio(port).odr.write_with_zero(|w| w.bits(m)) }
+    let m = pp_high(port, m); unsafe { pio(port).odr.write_with_zero(|w| w.bits(m)) }
 }
 
 /// Neither tripped nor unconfigured.
@@ -480,7 +480,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
         low(2, NCS_BIT);
         cortex_m::asm::delay(C_CS);
         low(1, NWE_BIT);
-        cortex_m::asm::delay(C_NWE); #[cfg(not(feature = "ps-run6d"))] wdn_check(t::data_of(pio(1).pdsr.read().bits()), val);
+        cortex_m::asm::delay(C_NWE); #[cfg(not(any(feature = "ps-run6d", feature = "ps-run6c")))] wdn_check(t::data_of(pio(1).pdsr.read().bits()), val);
         release(1, NWE_BIT);
         cortex_m::asm::delay(C_RDH);
         release(2, NCS_BIT);
@@ -499,7 +499,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
 /// early, settled, just before NWE rises; 0 where the cycle stopped). The
 /// same rules: nothing strobed unless every released line read high and
 /// the D lines read `val` before NWE. (ps-run6 / ps-run6b: the slot-4 retry.)
-#[cfg(feature = "ps-run6")]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6c")))]
 #[inline(never)]
 pub(super) fn write_d(addr: u8, val: u16, c_settle: u32, c_nwe: u32, s: &mut [u16; 4]) -> Result<(), WrErr> {
     const C_EARLY: u32 = cyc(psload::run6::DEARLY_US * 1_000);
@@ -1245,11 +1245,11 @@ const WR_NBS: [u32; 3] = [0; 3];
 /// run6b3: D read just before NWE rises in every write; a difference from
 /// the value (the FPGA driving, or a line dip under the strobe) is counted
 /// and the last one kept (`wdn()`, logged in `PF r6 ev`).
-#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d"), not(feature = "ps-run6c")))]
 static WDN_N: AtomicU32 = AtomicU32::new(0);
-#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d"), not(feature = "ps-run6c")))]
 static WDN_LAST: AtomicU32 = AtomicU32::new(0);
-#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d"), not(feature = "ps-run6c")))]
 #[inline(always)]
 fn wdn_check(dn: u16, val: u16) {
     if dn != val {
@@ -1258,8 +1258,103 @@ fn wdn_check(dn: u16, val: u16) {
     }
 }
 /// (count, last value written, last D seen under NWE).
-#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d"), not(feature = "ps-run6c")))]
 pub(super) fn wdn() -> (u32, u16, u16) {
     let l = WDN_LAST.load(Relaxed);
     (WDN_N.load(Relaxed), (l >> 16) as u16, l as u16)
 }
+
+// ---- run6c1: the MCU -> FPGA control and address lines push-pull -----------------------------------
+//
+// Every input of the core's MCU port but D was held high only by pull-ups
+// while released (MCU ~100 k; FPGA weak pull-ups on NCS / NRE / NWE / NBS /
+// G_WRAPn, none on MCU_ADDR or MCU_RSTn: v55g.qsf), and v55g takes them
+// unsynchronised (v55g.v:53,57,94,98-103). run6c0 still lost writes with NBS
+// high (a slot-4 word latched 0x0000, 3 of 5 read-FIFO pushes missing). From
+// run6c1 (every ps-run6 build but ps-run6d) A1..A8, NCS3, NRD, NWE, NBS0/1,
+// PA26 (G_WRAPn) and PA30 (MCU_RSTn) are push-pull once `pp_setup` has run:
+// "released" = driven high, "low" = driven low. They are FPGA inputs only
+// (v55g.v ports), never Dreamcast lines. D0..D15 stay open drain (the FPGA
+// drives them on reads), R14 (PA28) stays open drain (`master_release`).
+// `release_all` puts every line back to its boot latch / multi-drive / input
+// state (ODR first), as before.
+
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+const PP_MASK: [u32; 3] = {
+    use psload::run4 as r4;
+    let mut m = ADDR_MASK;
+    m[1] |= NRD_BIT | NWE_BIT;
+    m[2] |= NCS_BIT;
+    let mut p = 0;
+    while p < 3 {
+        m[p] |= NBS_MASK[p];
+        p += 1;
+    }
+    m[(r4::WRAP_PIN / 32) as usize] |= 1 << (r4::WRAP_PIN % 32);
+    m[(r4::CORE_RST_PIN / 32) as usize] |= 1 << (r4::CORE_RST_PIN % 32);
+    // Never a D line, R14, MCU_IRQn (an FPGA output) or a PS line.
+    assert!(m[1] & DM == 0);
+    assert!(m[(r4::MASTER_PIN / 32) as usize] & 1 << (r4::MASTER_PIN % 32) == 0);
+    assert!(m[(psload::run6::IRQ_PIN / 32) as usize] & 1 << (psload::run6::IRQ_PIN % 32) == 0);
+    let mut q = 0;
+    while q < 3 {
+        assert!(m[q] & !(t::DRIVE_MASK[q] | t::TEST_MASK[q]) == 0);
+        q += 1;
+    }
+    m
+};
+
+/// After `setup_lines`: the push-pull lines of TOUCH switch from open drain
+/// to push-pull at their present level (a released one: latch 1 first,
+/// then the driver on; a low one keeps 0).
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+pub(super) fn pp_setup() {
+    cortex_m::interrupt::free(|_| {
+        if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) {
+            return;
+        }
+        for port in 0..3 {
+            let p = pio(port);
+            let m = PP_MASK[port] & TOUCH[port].load(Relaxed);
+            let off = m & !p.osr.read().bits();
+            unsafe {
+                p.sodr.write_with_zero(|w| w.bits(off));
+                p.mddr.write_with_zero(|w| w.bits(m));
+                p.oer.write_with_zero(|w| w.bits(off));
+            }
+        }
+    })
+}
+
+/// `low`: a push-pull line's latch to 0 (its driver is on).
+///
+/// Before `pp_setup` (open drain, latch 0) a CODR changes nothing and a
+/// SODR on an enabled open-drain line releases it as ODR does, so these
+/// need no state; after `release_all` the lines are inputs (SODR only
+/// moves the latch) and nothing calls them.
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[inline(always)]
+fn pp_low(port: usize, m: u32) {
+    unsafe { pio(port).codr.write_with_zero(|w| w.bits(m & PP_MASK[port])) }
+}
+/// `release`: a push-pull line driven high instead of let go; the rest of
+/// `m` is returned for the open-drain release (ODR).
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6d")))]
+#[inline(always)]
+fn pp_high(port: usize, m: u32) -> u32 {
+    let pp = m & PP_MASK[port] & TOUCH[port].load(Relaxed);
+    unsafe { pio(port).sodr.write_with_zero(|w| w.bits(pp)) }
+    m & !pp
+}
+#[cfg(not(all(feature = "ps-run6", not(feature = "ps-run6d"))))]
+#[inline(always)]
+fn pp_low(_port: usize, _m: u32) {}
+#[cfg(not(all(feature = "ps-run6", not(feature = "ps-run6d"))))]
+#[inline(always)]
+fn pp_high(_port: usize, m: u32) -> u32 {
+    m
+}
+/// `release_all`: the lines go back to open drain / input; `low` / `release`
+/// act as before from here.
+#[inline(always)]
+fn pp_off() {}
