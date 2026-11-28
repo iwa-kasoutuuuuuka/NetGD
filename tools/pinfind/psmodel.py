@@ -4274,6 +4274,7 @@ SR6 = {
                  f"a={_L}", f"c={_L}", f"bus={_L}", f"nwt={_N}", f"hwwt={_X}", f"irq={_L}", f"hwirq={_X}",
                  f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
     "wt": r6re("wt", f"w={_L}"),
+    "ev": r6re("ev", f"rdy0_ms={_N}", f"s1={_X}", f"st={_N}", f"w={_L}", f"e={_L}"),
     "ref": r6re("ref", f"k={_N}", f"w={_L}"),
     "cmd": r6re("cmd", f"k={_N}", f"t={_N}", f"tok={_X}", f"tries={_N}", f"w={_L}", f"lvl={_N}", f"pk={_L}",
                 f"pu={_X}", f"lend={_N}", f"s1={_X}"),
@@ -4306,6 +4307,8 @@ def parse_log_r6(text):
                              "s1": ints(g[5]), "rdy_ms": int(g[6]), "a": ints(g[7]), "c": ints(g[8]),
                              "bus": ints(g[9]), "nwt": int(g[10]), "hwwt": hx(g[11]), "irq": ints(g[12]),
                              "hwirq": hx(g[13]), "secnr": hx(g[14]), "err": hx(g[15]), "ctr": ints(g[16])}
+            elif key == "ev":
+                s["ev"] = {"rdy0_ms": int(g[0]), "s1": hx(g[1]), "st": int(g[2]), "w": ints(g[3]), "e": ints(g[4])}
             elif key == "wt":
                 s["wt"] = ints(g[0])
             elif key == "ref":
@@ -4336,6 +4339,39 @@ def parse_log_r6(text):
     s["d"] = parse_log_r6d(text)
     out["r6"] = s
     return out
+
+
+# PF r6 ev evidence: free counter, slot 0, slots 24 / 25 / 26, free counter. The free counter
+# (48 MHz, 16 bit) steps ~3500..5500 ticks over the reads; outside this range it restarted.
+EV_STEP_R6 = (1000, 20000)
+
+
+def ev_class_r6(w, host_wr=None, rst_fall=None):
+    """(kind, text) of an evidence record: kind "core" (free counter
+    restarted: core reset), "host" (host reset / host accesses beyond
+    AltStatus polling), "input" (neither: the D input path)."""
+    fr0, hw, c24, c25, c26, fr1 = w
+    step = (fr1 - fr0) & 0xFFFF
+    host = []
+    if hw & 0x10:
+        host.append("IN_RESET (host reset / SRST)")
+    if c24 & 0xFF:
+        host.append(f"host Status reads {c24 & 0xFF}")
+    if c25:
+        host.append(f"host Data reads {c25}")
+    if c26 >> 8:
+        host.append(f"Device Control writes {c26 >> 8} (last {c26 & 0xFF:#04x})")
+    if host_wr:
+        host.append(f"host writes 0x14={host_wr}")
+    if rst_fall:
+        host.append(f"DC_RSTn falls 0x16={rst_fall}")
+    base = (f"free counter {fr0}->{fr1} (+{step}), slot 0 {hw:#06x}, AltStatus {c24 >> 8}, Status {c24 & 0xFF}, "
+            f"Data {c25}, DevCtl {c26 >> 8}")
+    if not EV_STEP_R6[0] <= step <= EV_STEP_R6[1]:
+        return "core", f"core reset (free counter restarted); {base}"
+    if host:
+        return "host", "host activity: " + ", ".join(host) + f"; {base}"
+    return "input", f"no core reset, no host access beyond AltStatus: the D input path; {base}"
 
 
 def ab_name_r6(ab):
@@ -4394,6 +4430,20 @@ def check_r6(attempts, tab, tab6, log):
             nwt == len(WTEST_R6) and len(wt) == nwt and not bad,
             f"{nwt} written; " + ("; ".join(f"word {k}: wrote {a:#06x} read {b:#06x} (bits {a ^ b:#06x})"
                                             for k, a, b in bad[:3]) or "all read back"))
+        ev = s.get("ev")
+        fin0 = s.get("fin") or {}
+        if ev is None:
+            add("E-pre: core 0x50 (post-reset BSY over) before the slot-4 test", False, "no r6 ev line")
+        else:
+            add(f"E-pre: core 0x50 (post-reset BSY over) before the slot-4 test, within {tab6['ready_ms']} ms",
+                ev["s1"] == 0x50 and ev["rdy0_ms"] <= tab6["ready_ms"],
+                f"{status_name(ev['s1'] & 0xFF)} after {ev['rdy0_ms']} ms (model 175 ms)")
+            if ev["st"] & 1:
+                kind, txt = ev_class_r6(ev["w"], fin0.get(0x14), fin0.get(0x16))
+                info(f"E-pre: write-test mismatch evidence ({kind})", txt)
+            if ev["st"] & 2:
+                kind, txt = ev_class_r6(ev["e"])
+                (info if kind == "input" else warn)("E-pre end evidence", txt)
         if nwt == len(WTEST_R6):
             add("E-pre: the slot-4 writes left COMMAND_PEND clear", e["hwwt"] & 2 == 0, f"slot 0 {e['hwwt']:#06x}")
             irq = e["irq"]
@@ -4737,8 +4787,18 @@ def analyse_r6d(d):
     return out
 
 
-def verdict_r6d(a):
-    """The reading of the diagnostic (one line)."""
+def verdict_r6d(a, ctr=None):
+    """The reading of the diagnostic (one line), with the host's writes
+    (0x14 = ctr[3]) and DC_RSTn falls (0x16 = ctr[5]) of the E-pre end."""
+    v = verdict_r6d_core(a)
+    if ctr and len(ctr) == 9:
+        v += (f" [host: writes 0x14={ctr[3]}, DC_RSTn falls 0x16={ctr[5]}"
+              + (": the host touched the bus -- check before blaming the write path]" if ctr[3] or ctr[5]
+                 else ": none, the host did not cause it]"))
+    return v
+
+
+def verdict_r6d_core(a):
     if not a["recs"]:
         return "no records: the diagnostic did not reach the write passes"
     if a["werr"]:
@@ -4864,7 +4924,7 @@ def check_r6d(attempts, tab, tab6, log):
                 len(ct) == 9 and ct[0] == ST_RUN_R6 and ct[1] == 0 and ct[2:7] == [0] * 5,
                 f"st={ct[0]:#06x} flt|mis={ct[1]} rdo={ct[2]} wr={ct[3]} dmack={ct[4]} rst={ct[5]} intrq={ct[6]}"
                 if len(ct) == 9 else f"ctr={ct}")
-    info("r6d verdict", verdict_r6d(a))
+    info("r6d verdict", verdict_r6d(a, (en or {}).get("ctr")))
     fin = s.get("fin") or {}
     if not fin:
         add("final words", False, f"no / short r6 fin line (n={s.get('fin_n')})")
@@ -4914,7 +4974,8 @@ def main_run6(attempts, tab, tab6, log, strict=False):
     if s.get("d"):
         a = analyse_r6d(s["d"])
         print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; ps-run6d {len(a['recs'])} records, "
-              f"{len(a['bad'])} bad read-back(s), {len(a['reset'])} counter restart(s); {verdict_r6d(a)}")
+              f"{len(a['bad'])} bad read-back(s), {len(a['reset'])} counter restart(s); "
+              f"{verdict_r6d(a, (s['d'].get('end') or {}).get('ctr'))}")
         return 1 if strict and nfail else 0
     e = s.get("epre") or {}
     pk = next((c["pk"] for k, c in sorted(s["cmd"].items()) if c["w"] and c["w"][0] & 0xFF == PACKET_R6

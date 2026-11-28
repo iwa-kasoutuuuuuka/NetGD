@@ -2197,7 +2197,7 @@ PKT_R6 = [0x0011, 0x0000, 0x000A, 0x0000, 0x0000, 0x0000]
 
 
 def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", caps=None, end=None, fin=None,
-           tests=None, drop=(), stop_epre=None):
+           tests=None, drop=(), stop_epre=None, evd=None):
     """A synthetic Run-E log: E-pre passes, group 4 refreshed every 500 ms,
     the BIOS writes PACKET (0xA0) and its 6 words at 40 ms, BSY left on
     DATA[7:0] at the end. epre / end / fin / tests: field overrides (fin by
@@ -2224,6 +2224,10 @@ def log_r6(epre=None, wt_over=None, refs=None, ref_over=None, cmds="packet", cap
     if wt_over:
         wt = wt_over(wt)
     L.append(f"[INFO ] PF r6 wt w=[{j(wt)}]")
+    evv = {"rdy0_ms": 176, "s1": "0x0050", "st": 2, "w": "[0, 0, 0, 0, 0, 0]",
+           "e": "[1000, 32768, 4608, 0, 0, 4600]"}
+    evv.update(evd or {})
+    L.append("[INFO ] PF r6 ev " + " ".join(f"{a}={b}" for a, b in evv.items()))
     done = 15 | 16 | 32 | 128
     ncmd = 0
     if not stop_epre:
@@ -2443,6 +2447,30 @@ class Run6(unittest.TestCase):
         rc, out = self.run_r6(log_r6(fin={0x02: 0x01C0}))
         self.assertEqual(rc, 0, out[-1500:])
 
+    def test_ready_wait_and_evidence(self):
+        rc, out = self.run_r6(log_r6())
+        self.assertIn("PASS E-pre: core 0x50 (post-reset BSY over) before the slot-4 test, within 500 ms: "
+                      "0x50 (DRDY|DSC) after 176 ms", out)
+        self.assertIn("INFO E-pre end evidence: no core reset", out)
+        # Still BSY at 500 ms: the run stops (ab 48) before the write test.
+        rc, out = self.run_r6(log_r6(evd={"rdy0_ms": 501, "s1": "0x0080", "st": 0}, epre={"nwt": 0},
+                                     wt_over=lambda w: [], stop_epre=48))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E-pre: core 0x50 (post-reset BSY over) before the slot-4 test", out)
+        bad = lambda w: w[:7] + [0]  # noqa: E731
+        for evw, fin, want in (("[1000, 32768, 4608, 0, 0, 6000]", None, "(input)"),
+                               ("[1000, 32768, 0, 0, 0, 300]", None, "(core)"),
+                               ("[1000, 32784, 4608, 0, 0, 6000]", None, "(host): host activity: IN_RESET"),
+                               ("[1000, 32768, 4608, 0, 0, 6000]", {0x14: 2}, "host writes 0x14=2")):
+            rc, out = self.run_r6(log_r6(evd={"st": 1, "w": evw}, epre={"nwt": 8}, wt_over=bad, stop_epre=46,
+                                         fin=fin))
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL E-pre: slot-4 write test", out)
+            self.assertIn(want, out, evw)
+        rc, out = self.run_r6(log_r6(drop=("r6 ev",)))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E-pre: core 0x50 (post-reset BSY over) before the slot-4 test: no r6 ev line", out)
+
     def test_missing_lines(self):
         for drop, want in ((("r6 cfg",), "FAIL r6 cfg"), (("r6 epre",), "FAIL E-pre: no r6 epre line"),
                            (("r6 tests",), "FAIL tests: no r6 tests line"), (("r6 fin",), "FAIL final words"),
@@ -2502,6 +2530,7 @@ class Run6d(unittest.TestCase):
         self.assertNotIn("FAIL", out)
         self.assertIn("PASS r6d pass 1 (long (settle 100 us, NWE 10 us)): every word read back", out)
         self.assertIn("did not repeat", out)
+        self.assertIn("[host: writes 0x14=0, DC_RSTn falls 0x16=0: none", out)
         self.assertIn("ps-run6d 86 records, 0 bad", out)
 
     def test_bit5_lost_everywhere(self):
@@ -2535,7 +2564,8 @@ class Run6d(unittest.TestCase):
                 rec["rb"] = 0
                 rec["fr1"] = 300
             return rec
-        rc, out = self.run_r6(log_r6d(ro, end={"rdy_ms": 182}))
+        rc, out = self.run_r6(log_r6d(ro, end={"rdy_ms": 182, "ctr": "[992, 0, 0, 3, 0, 1, 0, 32769, 65276]"}))
+        self.assertIn("writes 0x14=3, DC_RSTn falls 0x16=1: the host touched the bus", out)
         self.assertEqual(rc, 1)
         self.assertIn("FAIL r6d: the free counter (slot 14) never restarted inside a record", out)
         self.assertIn("core reset: every bad read-back coincides", out)
