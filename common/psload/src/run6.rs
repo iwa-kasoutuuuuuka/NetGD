@@ -572,10 +572,11 @@ pub const EPRE_WRITES: [(u8, u16); NWT + 4] = {
 /// Host Data-register reads since the last command.
 pub const SL_HOSTDATA: u8 = 25;
 /// The evidence (`PF r6 ev w= / e=`): the free counter (slot 14) before,
-/// slot 0 (bit 4 IN_RESET = the host's reset / SRST), slots 24 / 25 / 26
+/// slot 0 (bit 4 IN_RESET = the host's reset / SRST), slot 1 (0x50; a
+/// core reset shows 0x80 for 175 ms), slots 24 / 25 / 26
 /// (host Status|AltStatus reads, Data reads, Device Control byte|writes),
 /// the free counter after.
-pub const EV_SLOTS: [u8; 4] = [SL_HW, SL_HOSTRD, SL_HOSTDATA, SL_DEVCTL];
+pub const EV_SLOTS: [u8; 5] = [SL_HW, SL_STATUS, SL_HOSTRD, SL_HOSTDATA, SL_DEVCTL];
 pub const EV_W: usize = EV_SLOTS.len() + 2;
 
 /// E0a: slot 6's low byte is not the SECNR written (0x07) and RESET_SEEN is
@@ -637,3 +638,30 @@ const _: () = assert!(INTRQ_MAX_MS == 20 && AB_INTRQ_LONG == 49);
 /// slot 13 at the first read after it) and the INTRQ time (us from the
 /// answer to slot 13 = 0; 0xFFFF = cleared by the MCU after 20 ms).
 pub const NPKW_B: usize = 5;
+
+// ---- the slot-4 retry (run6e0 / run6b0: a lone 1 read back 0x0000 twice) --------------------------
+
+/// On a write-test mismatch (and slot 1 still 0x50: no core reset), slot 4
+/// is read again (a read-path glitch if it now shows the word), then
+/// written again at the long timing ([`DSETTLE_US`] / [`DNWE_US`] pass 1,
+/// D sampled four times) and read back, up to [`RT_TRIES`] times. The test
+/// goes on if one attempt reads the word; at most [`RT_WORDS`] words may
+/// be recovered so. `PF r6 rt` records every attempt ([`RT_W`] words: the
+/// word index, the first read-back, slot 4 re-read, free counter before, the write kind, D
+/// released / early / settled / under NWE, slot 4 after, free counter
+/// after).
+pub const RT_TRIES: usize = 2;
+pub const RT_WORDS: u8 = 2;
+pub const RT_N: usize = 4;
+pub const RT_W: usize = 11;
+pub const RT_SETTLE_US: u32 = DSETTLE_US[1];
+pub const RT_NWE_US: u32 = DNWE_US[1];
+const _: () = assert!(RT_N >= RT_TRIES * RT_WORDS as usize && RT_SETTLE_US == 100 && RT_NWE_US == 10);
+/// E0b answer retries (`PF r6b pkt rt=` bits): IRR, ERROR, STATUS, the
+/// INTRQ re-assert (slot 13 = 1: the STATUS write lost bit 8 and the host
+/// had not read Status), the ack.
+pub const BRT_IRR: u8 = 1;
+pub const BRT_ERR: u8 = 2;
+pub const BRT_ST: u8 = 4;
+pub const BRT_IRQ: u8 = 8;
+pub const BRT_ACK: u8 = 16;

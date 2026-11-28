@@ -577,7 +577,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         r.ep.wt[k] = b;
         r.ep.nwt = k as u8 + 1;
         if b != v {
-            let _ = ev::mismatch(fr0); return fail(t::AB_WTEST); // evidence best-effort: ab 46 stays
+            let _ = ev::mismatch(fr0); if !ev::retry(r, k, v)? { return fail(t::AB_WTEST); } // evidence best-effort; a lone glitch retried (PF r6 rt)
         }
     }
     r.ep.hw_wt = crd(t::SL_HW)?;
@@ -720,7 +720,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         t::AB_RSTFALL
     } else if w[5] != 0 || !t::dmackn_high(w[15]) {
         t::AB_DMACK
-    } else if w[7] > intrq_ok() {
+    } else if w[7] > intrq_ok() || intrq_pad_high(w[15]) {
         t::AB_INTRQ
     } else {
         t::AB_NONE
@@ -1329,6 +1329,69 @@ mod ev {
         k: [u16; 4],
     }
     static mut EV: Ev = Ev { rdy0_ms: 0, s1: 0, st: 0, w: [0; t::EV_W], e: [0; t::EV_W], nk: 0, k: [0; 4] };
+
+    /// The slot-4 retries (`t::RT_*`): words recovered, attempts recorded.
+    struct Rt {
+        nw: u8,
+        na: u8,
+        a: [[u16; t::RT_W]; t::RT_N],
+    }
+    static mut RT: Rt = Rt { nw: 0, na: 0, a: [[0; t::RT_W]; t::RT_N] };
+    fn rt() -> &'static mut Rt {
+        unsafe { &mut *core::ptr::addr_of_mut!(RT) }
+    }
+
+    /// A write-test mismatch on word `k` (value `v`): `mismatch` has kept
+    /// the evidence. No retry if slot 1 is not 0x50 there (a core reset
+    /// shows BSY for 175 ms) or `t::RT_WORDS` words were recovered already.
+    /// Else up to `t::RT_TRIES` attempts: slot 4 read again (the word back
+    /// = the read path lost it: no rewrite), else written again at the long
+    /// timing and read back. Ok(true): the word is in slot 4, the test goes on.
+    pub(super) fn retry(r: &mut Res, k: usize, v: u16) -> Result<bool, u8> {
+        let e = get();
+        if e.st & 1 == 0 || e.w[2] != t::ST_CORE_READY {
+            return Ok(false);
+        }
+        let q = rt();
+        if q.nw >= t::RT_WORDS {
+            return Ok(false);
+        }
+        let b0 = r.ep.wt[k];
+        let cs = s11::cyc(t::RT_SETTLE_US * 1_000);
+        let cn = s11::cyc(t::RT_NWE_US * 1_000);
+        for _ in 0..t::RT_TRIES {
+            let rr = crd(t::SL_CMD)?;
+            let fr0 = super::cfree()?;
+            let mut d = [0u16; 4];
+            let mut kind = t::WERR_NONE;
+            if rr != v {
+                guard(t::ACC_CWR_EPRE, t::SL_CMD)?;
+                if !t::write_value_ok(t::SL_CMD, v, STG) {
+                    return fail(t::AB_GUARD);
+                }
+                kind = match s11::write_d(t::SL_CMD, v, cs, cn, &mut d) {
+                    Ok(()) => t::WERR_NONE,
+                    Err(s11::WrErr::Trip) => return fail(t::AB_TRIP),
+                    Err(s11::WrErr::Busy) => return fail(t::AB_WPATH),
+                    Err(s11::WrErr::Driven(_)) => t::WERR_DRIVEN,
+                    Err(s11::WrErr::Settle(_)) => t::WERR_SETTLE,
+                };
+            }
+            let rb = crd(t::SL_CMD)?;
+            let fr1 = super::cfree()?;
+            if (q.na as usize) < t::RT_N {
+                q.a[q.na as usize] = [k as u16, b0, rr, fr0, kind as u16, d[0], d[1], d[2], d[3], rb, fr1];
+                q.na += 1;
+            }
+            r.ep.wt[k] = rb;
+            if rb == v {
+                q.nw += 1;
+                return Ok(true);
+            }
+            check()?;
+        }
+        Ok(false)
+    }
     fn get() -> &'static mut Ev {
         unsafe { &mut *core::ptr::addr_of_mut!(EV) }
     }
@@ -1412,6 +1475,10 @@ mod ev {
             v.nk,
             &v.k[..]
         );
+        let q = rt();
+        for n in 0..q.na as usize {
+            info!("PF r6 rt n={=u8} nw={=u8} a={=[?]}", n as u8, q.nw, &q.a[n][..]);
+        }
     }
 }
 
@@ -1450,3 +1517,16 @@ compile_error!("ps-run6b (E0b) and ps-run6d (the write diagnostic) are separate 
 #[cfg(feature = "ps-run6b")]
 #[path = "pinfind_run6b.rs"]
 mod e0b;
+
+/// E0b: INTRQ (0x19 bit 0) must be low at every refresh (each answer waits
+/// for slot 13 = 0 before the loop goes on). E0a: never judged here.
+#[cfg(not(feature = "ps-run6b"))]
+#[inline(always)]
+fn intrq_pad_high(_lv1: u16) -> bool {
+    false
+}
+#[cfg(feature = "ps-run6b")]
+#[inline(always)]
+fn intrq_pad_high(lv1: u16) -> bool {
+    lv1 & 1 != 0
+}

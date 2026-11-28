@@ -498,8 +498,8 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
 /// the D lines sampled into `s` ([`psload::run6::DR_D0`] order: released,
 /// early, settled, just before NWE rises; 0 where the cycle stopped). The
 /// same rules: nothing strobed unless every released line read high and
-/// the D lines read `val` before NWE.
-#[cfg(feature = "ps-run6d")]
+/// the D lines read `val` before NWE. (ps-run6 / ps-run6b: the slot-4 retry.)
+#[cfg(feature = "ps-run6")]
 #[inline(never)]
 pub(super) fn write_d(addr: u8, val: u16, c_settle: u32, c_nwe: u32, s: &mut [u16; 4]) -> Result<(), WrErr> {
     const C_EARLY: u32 = cyc(psload::run6::DEARLY_US * 1_000);

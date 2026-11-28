@@ -238,7 +238,7 @@ fn every_epre_write_passes_the_guard() {
         assert!(access_ok(MODE_CORE, ACC_CRD, a, STAGE));
     }
     assert!(access_ok(MODE_CORE, ACC_CRD, SL_FREE, STAGE));
-    assert_eq!(EV_W, 6);
+    assert_eq!(EV_W, 7);
 }
 
 #[test]
@@ -271,4 +271,15 @@ fn e0b_answer_words_and_guards() {
     assert!(!access_ok(MODE_WRAP, ACC_CMD, 0xB9, E0A));
     assert!(pkt_no_data(0x00) && !pkt_no_data(0x13) && !pkt_no_data(0x10) && !pkt_no_data(0x30));
     assert!(NPKT_B == 8 && BSTOP_DATA == 3);
+}
+
+#[test]
+fn retry_and_e0b_retry_writes_pass_the_guard() {
+    assert!(access_ok(MODE_CORE, ACC_CWR_EPRE, SL_CMD, STAGE) && access_ok(MODE_CORE, ACC_CWR_EPRE, SL_CMD, STAGE_B));
+    assert!(access_ok(MODE_CORE, ACC_CWR, SL_INTRQ, STAGE_B) && write_value_ok(SL_INTRQ, 1, STAGE_B));
+    for a in [SL_IRR, SL_ERROR, SL_STATUS, SL_HW, SL_INTRQ, SL_CMD, SL_FREE] {
+        assert!(access_ok(MODE_CORE, ACC_CRD, a, STAGE_B));
+    }
+    assert_eq!(EV_SLOTS[1], SL_STATUS);
+    assert_eq!((RT_SETTLE_US, RT_NWE_US, RT_W), (100, 10, 11));
 }

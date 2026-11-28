@@ -44,6 +44,8 @@ struct Pkt {
     /// MCU after 20 ms); slot 24 (host Status | AltStatus reads) then.
     irq_us: u16,
     c24: u16,
+    /// The writes retried (`t::BRT_*`).
+    rt: u8,
 }
 
 impl Pkt {
@@ -64,6 +66,7 @@ impl Pkt {
             hwa: 0,
             irq_us: 0,
             c24: 0,
+            rt: 0,
         }
     }
 }
@@ -235,26 +238,69 @@ fn take_b(r: &mut Res, hw: u16, k: usize) -> Result<(), u8> {
 
 /// CHECK CONDITION / NOT READY for record `k` (`finish_check`), the
 /// numbered ack, then INTRQ down within 20 ms.
+///
+/// Every write is read back and written once more if it did not take (two
+/// E-pre runs saw a lone 1 bit of a slot-4 write land as 0; `PF r6b pkt
+/// rt=` bits `t::BRT_*`): IRR (slot 5 low byte), ERROR (slot 3), STATUS
+/// (slot 1 low byte 0x11, unless a newer command came), INTRQ (slot 13 = 1
+/// if the STATUS write lost bit 8 and the host has not read Status since),
+/// the ack (COMMAND_PEND still set with the same number). Losses that a
+/// read-back cannot see: bit 15 of STATUS or of the ack (the plain form:
+/// a STATUS over a newer command / an ack that clears a newer latch) -- the
+/// window is the BIOS writing its next command within these few us. The
+/// INTRQ clear writes 0 (every line low), which a lost 1 cannot change.
 fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
     let b = get();
     let tok = b.p[k].tok;
+    let seq = t::cmd_seq(tok);
+    let mut rtb = 0u8;
     cwr(r, t::SL_IRR, t::IRR_CHECK, false)?;
+    if crd(t::SL_IRR)? & 0xFF != t::IRR_CHECK {
+        rtb |= t::BRT_IRR;
+        cwr(r, t::SL_IRR, t::IRR_CHECK, false)?;
+    }
     cwr(r, t::SL_ERROR, t::ERR_NOT_READY, false)?;
+    if crd(t::SL_ERROR)? & 0xFF != t::ERR_NOT_READY {
+        rtb |= t::BRT_ERR;
+        cwr(r, t::SL_ERROR, t::ERR_NOT_READY, false)?;
+    }
+    let st0 = crd(t::SL_HOSTRD)? & 0xFF;
     let us_c = (MCK_MS / 1000).max(1);
     let c0 = s11::now(r.tb);
     b.nstat = b.nstat.saturating_add(1);
     cwr(r, t::SL_STATUS, t::check_word(tok), false)?;
-    let s1a = crd(t::SL_STATUS)?;
+    let mut s1a = crd(t::SL_STATUS)?;
+    let mut i0 = crd(t::SL_INTRQ)? & 1;
+    if t::cmd_seq(crd(t::SL_HW)?) == seq {
+        if s1a & 0xFF != t::ST_CHECK as u16 {
+            rtb |= t::BRT_ST;
+            b.nstat = b.nstat.saturating_add(1);
+            cwr(r, t::SL_STATUS, t::check_word(tok), false)?;
+            s1a = crd(t::SL_STATUS)?;
+            i0 = crd(t::SL_INTRQ)? & 1;
+        }
+        if s1a & 0xFF == t::ST_CHECK as u16 && i0 == 0 && crd(t::SL_HOSTRD)? & 0xFF == st0 {
+            rtb |= t::BRT_IRQ;
+            b.nstat = b.nstat.saturating_add(1);
+            cwr(r, t::SL_INTRQ, 1, false)?;
+        }
+    }
     cwr(r, t::SL_HW, t::ack_word(tok), false)?;
-    let hwa = crd(t::SL_HW)?;
+    let mut hwa = crd(t::SL_HW)?;
+    if t::cmd_seq(hwa) == seq && hwa & t::HW_CMD_PEND != 0 {
+        rtb |= t::BRT_ACK;
+        cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+        hwa = crd(t::SL_HW)?;
+    }
     // A newer command (its number in slot 0) replaced this one: the core
     // dropped the STATUS write if it came first; either way the newer one
     // is pending and the next pass takes it.
-    let newer = t::cmd_seq(hwa) != t::cmd_seq(tok);
+    let newer = t::cmd_seq(hwa) != seq;
     {
         let p = &mut b.p[k];
         p.s1a = s1a;
         p.hwa = hwa;
+        p.rt = rtb;
         p.ans = if newer { t::ANS_DROPPED } else { t::ANS_OK };
     }
     if newer {
@@ -269,7 +315,10 @@ fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
         }
         if us > t::INTRQ_MAX_MS * 1_000 {
             b.p[k].irq_us = 0xFFFF;
-            cwr(r, t::SL_INTRQ, 0, false)?;
+            // R14 first (the groups go: INTRQ is no longer driven), then
+            // the latch cleared, then stop.
+            s11::master_release();
+            let _ = cwr(r, t::SL_INTRQ, 0, false);
             return fail(t::AB_INTRQ_LONG);
         }
         check()?;
@@ -285,7 +334,7 @@ pub(super) fn log() {
     for k in 0..(b.n as usize).min(NREC) {
         let p = &b.p[k];
         info!(
-            "PF r6b pkt k={=u8} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x} ans={=u8} s1a=0x{=u16:04x} hwa=0x{=u16:04x} irq_us={=u16} c24=0x{=u16:04x}",
+            "PF r6b pkt k={=u8} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x} ans={=u8} s1a=0x{=u16:04x} hwa=0x{=u16:04x} irq_us={=u16} c24=0x{=u16:04x} rt=0x{=u8:02x}",
             k as u8,
             p.t,
             p.tok,
@@ -300,7 +349,8 @@ pub(super) fn log() {
             p.s1a,
             p.hwa,
             p.irq_us,
-            p.c24
+            p.c24,
+            p.rt
         );
         gap();
     }
