@@ -1,0 +1,102 @@
+# Run C firmware: ps-run5, status answers on DATA[7:0] (2026-11-28)
+
+Plan: `ag16k-ps-plan-run4.md` 3.4 (Phase C). Previous run: Run B (`ag16k-ps-runs-20261124.md` §20 / §21: all 22 sinking balls pass at 4 mA; DATA0..15 have no pull-up and keep the last driven level; the BIOS polls AltStatus (CSn1 = 0, A = 6) at 60 Hz, RDn low ~100 ns). FPGA: the same v55g image (rbf `e1af92f4…`, 86,999 B), g1gate mode 3 (`H:\OpenGDEmu-ep2c5\docs\research\ep2c5-v55g.md`). **No FPGA change.** Built, not run on hardware.
+
+Goal: prove which DATA ball is the Dreamcast's D7 (BSY) and, if the BIOS reacts, more of the DATA map and the write path. No ball is ever sourced against a low-resting line: mode 3 drives DATA only inside a Dreamcast AltStatus read strobe, when Holly is reading.
+
+## 1. What it does
+
+One power-on, the same as Run B up to G0 (ps-sweep9 gate, v55g load, PA30 / PA26 low, pre-H16 words, PCK0, status 0x01C0, clear, R14 low, status 0x01E0, 0.5 s passive baseline). The set-up code is a copy of `pinfind_run4.rs` (`pinfind_run5.rs`), so that the ps-run4 build is unchanged. Then the steps of `psload::run5::STEPS`, in order:
+
+| # | stage | pattern / mask (bit j = v5.5 DATAj) | lows | reads | the BIOS sees | expected |
+|---|---|---|---|---|---|---|
+| 0..7 | walk0 j | 0x00 / 1 << j | 1 | 4 | 0xFF minus bit j (D7: 0x7F) | no reaction (Run B saw none in 16 reads) |
+| 8 | bsy probe | 0x80 / 0xFF | 7 | 1 | 0x80 (BSY) | no reaction |
+| 9 | bsy | 0x80 / 0xFF | 7 | 4 | 0x80 | no reaction |
+| 10..17 | walk1 j | 1 << j / 0xFF | 7 | 2 | 1 << bit(j): D7 gives 0x80 (busy), every other ball BSY = 0 plus one bit (0x01 ERR .. 0x40 DRDY) | the real D7 behaves like bsy; others may make the BIOS move |
+| 18 | ready (gated) | 0x50 / 0xFF | 6 | 1 | 0x50 (DRDY, DSC) | the BIOS may start its drive init (writes) |
+
+Per step: snapshot (every ball at rest, no DC_RSTn fall, no new INTRQ rise, no mismatch); stage (ball 3, mode 3, W 0, rest 1, long expiry, N, pattern lo / hi, mask lo / hi); staging (0x09, 0x0A, 0x0B) read back; DATA = 0xFFFF; status healthy, not armed; ARM; status armed, ARM result 0, active words (0x1B / 0x1C) as staged; every 0.5 ms until disarmed: health, windows, follow, mismatches, AltStatus reads; then the verdict (`psload::run5::judge5`), the snapshot right after the step (DATA must hold the pattern unless Holly wrote), the restores, snapshot, passive 100 ms (500 ms after ready), snapshot. A Dreamcast write in the passive window is followed by another round of restores.
+
+**Restores.** DATA has no pull-up, so every ball left low is driven back to 1 by Run B's restore step (mode 2, the rest flag inverted, one AltStatus read strobe, short expiry 43.7 ms), the v5.5 DATA7 first (with the map right, every read the BIOS sees during the restores has BSY set again), then DATA0..6, DATA8..15. Up to 3 rounds (a Holly write between the level read and the ARM makes g1gate refuse with code 5; the ball is retried). DATA must be 0xFFFF afterwards (`AB_RESTORE` 30).
+
+**The D7 decision** (`psload::run5::d7_decide`, after step 17). A step "reacted" if, between its first and last snapshot, there was a CS read other than AltStatus, a CS write or a DMACK fall. Let A = walk0 balls that reacted, B = walk1 balls that behaved like the bsy step. |A| = 1: D7 = that ball, consistent only if it is in B. |A| = 0 and |B| = 1: D7 = that ball. Otherwise none (nothing stood out) or inconsistent (|A| >= 2, or the walk0 ball's walk1 step differs from bsy). **The ready step runs only if D7 was found and is the v5.5 DATA7 ball** (otherwise "0x50" with the v5.5 names would be some other byte on the real bus); before it, the captures are logged and the counters / captures cleared (status checked first: the clear also drops the sticky DC_RSTn flag).
+
+Every exit (pass or fail): R14 released first, PCK0 off, the final words, `release_all`, nCONFIG low (Run B's exit). **After a failed step nothing is driven again, not even a restore**: DATA then keeps the pattern (or Holly's last write) until the next Holly write or the power-off. Power-cycle the Dreamcast after the run.
+
+## 2. Stop rules (Run B's, plus)
+
+Run B's codes 1..26 apply (`ag16k-ps-plan-run4-fw.md` 2): fault, refusal, health, ID, DC_RSTn, rest level, staging, expiry, count N, follow < windows, any mismatching sample, hang, whitelist. New:
+
+| ab | cause |
+|---|---|
+| 27 | AltStatus reads during a step not in [windows, windows + 2] (merged windows from back-to-back reads, or the BIOS changed its poll); also checked on every poll (> windows + 3) |
+| 28 | a step longer than 2 x (N + 4) x 17 ms (STOP sent) |
+| 29 | right after a step without a Dreamcast write, DATA did not hold the pattern (follow only says "some masked ball matched"; this is the per-ball check) |
+| 30 | DATA not 0xFFFF after the restore rounds |
+| 31 | an INTRQ rise (never driven) |
+| 32 | a restore found no AltStatus read in 43.7 ms: the BIOS left its poll |
+
+Bounds: at most 54 pattern windows in the whole run (8 x 4 + 1 + 4 + 8 x 2 + 1) plus one window per restore; every window is one Dreamcast read strobe (~65 ns of drive, Run B); every step bounded by N, by time (28) and by the engine's 2.8 s expiry; the window count is cross-checked against the AltStatus counter (27) because g1gate counts windows, not RDn falls.
+
+## 3. Safety and the current budget
+
+- Whitelist (`psload::run5::cmd_allowed5`, host test `whitelist_adds_exactly_mode3_and_the_used_nibbles`): Run B's list with the sourcing balls off, plus exactly 0xA3 (mode 3) and the 22 pattern / mask nibble commands the table uses (0x40 41 42 44 48, 0x50 51 52 54 55 58, 0x60 61 62 64 68 6F, 0x70 71 72 74 78 7F). Never: modes 0, W 3, RELEASE, core_run, group enables, INTRQ / DMARQ staging (0x80 / 0x81), anything below 0x40. `psload::run4::cmd_allowed` is unchanged (still no Phase C in ps-run4). `ps-run5` with `ps-run4-source` does not compile.
+- INTRQ (B4) and DMARQ (D11) are never driven; IORDY and the audio lines are never driven; only DATA0..7 by mode 3 and DATA0..15 by restores (driving 1, as Run B's level steps).
+- **Simultaneous lows.** At most 7 of the 8 DATA[7:0] balls sink at once (bsy, walk1; ready 6; walk0 1; 0x00 is never used, `MAX_LOWS`). The low-lows-first order puts the 1-low walk0 before any multi-low step, and the first 7-low step is a single read (bsy probe).
+- **Why 7 is acceptable** (`cyclone2-drive-limits.md`: sink abs-max +40 mA DC per pin, no per-bank limit in the handbook, only SSO guidance): the DATA lines have no pull-up and Holly does not drive them while it reads, so the steady current is ~0; each edge only moves the line capacitance (tens of pF x 3.3 V, ~0.1 nC per ball) through the 4 mA-setting driver. Run B drove each of the 16 DATA balls low inside 18 AltStatus reads without a single mismatch or fault, so no ball is held by something else at that moment. Even if a ball were a Holly output driving high, the estimate is ~22-26 mA for <= ~60 ns before its fault latch removes it (per ball, independent), inside the +40 mA sink rating; 7 such balls would be ~180 mA for tens of ns, once, after which every faulted ball is off and the run stops. With the 4 mA (slowest) setting, 7 balls switching is a small SSO case.
+- Debugger: as Run B (no SWD / RTT memory window on the SMC range while PA28 is low).
+
+## 4. What to watch on the TV (ask the user)
+
+Setup as Run B: Dreamcast on, no disc, at the BIOS menu; the NetGD run starts ~10 s after its power-on and the steps take ~6-7.5 s after the load.
+
+- **Expected (most likely): the menu does not change at all.** walk0 / bsy look to the BIOS like "drive busy / garbage" as before.
+- During walk1 (about 3-4 s into the steps) the BIOS reads, for 2 reads each, "not busy" with one status bit: it may react. Possible visible effects: the disc icon / "no disc" area of the menu changes, the menu briefly stalls, the console resets (Dreamcast logo again: DC_RSTn stops the run) or the picture freezes.
+- If ready (0x50) runs, the BIOS believes a drive is ready and may try to read a disc: watch for a disc / loading indication, an error, a reset to the logo, a freeze or a black screen.
+- Ask the user afterwards: (a) unchanged menu, (b) changed (what, when), (c) frozen, (d) black, (e) reset / logo. Then **power-cycle the Dreamcast** (DATA may still hold a pattern after a stop) and restore census as after Run B.
+
+## 5. Log
+
+```text
+PF r4 cfg ... (Run B's cfg line, from the shared load code)
+PF r5 cfg nsteps= run_ms= max_lows= slack= ready_ix= bsy_ix= hyp=
+PF r4 load / pre / init / g0                (Run B's formats)
+PF r5 s i= kind= j= mask=0x pat=0x ab= st=[6] s=[4 x 10] rn=0x rk=0x rc= rl=[6] re=
+        st = st_arm st_end windows follow mis AltStatus-reads; snapshots: before, right after the step,
+        after the restores, after the passive window; rn / rk = DATA balls restored needed / done, rc =
+        restore steps, rl = the last restore {ball, st_arm, st_end, pulses, follow, mis}, re = reacted
+PF r5 d7 code= j= r0=0x rb= r1=0x ready= st_clr=0x   (code 0 found, 1 none, 2 inconsistent, 3 not reached)
+PF r5 cap a=[0x1A + 8 capture words] b=[...]   (a before the ready clear, b at the end)
+PF r4 fin n= w=[19]
+PF r5 tests ab= done=<1 pre 2 PCK0 4 init 8 G0 16 walk0 32 bsy 64 walk1 128 ready> nstep= stop= d7= ready= unst= tb= us= restored=
+PF s9 end ... / PF r4 end restored=
+```
+
+```powershell
+python H:\OpenGDEmu-stage0\tools\pinfind\psmodel.py --run5 --strict --log run5.log
+```
+
+psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init, G0), each step's verdict (`judge5`), the retained pattern, the restores, the rest snapshots, the reaction per step (WARN with the counter deltas), the D7 decision from the reactions, the ready gate, the captured cycles decoded as task-file registers (e.g. `WR CS0 A=7 COMMAND = 0x00a0`, `WR CS1 A=6 DEVCTL`), the final words and the end lines. A run ended by ab 28 / 32 in a step that shows a reaction is a WARN ("ended after a BIOS reaction"), not a FAIL. Tests: `tools/pinfind/tests/test_psmodel.py` class `Run5` (synthetic logs); `common/psload/tests/run5.rs`.
+
+## 6. Build
+
+```text
+DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
+```
+
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `53963d6eaf30e6a7557edc67e5b0f80a5e982f470c3585c963881b4920a1f333`, commit 0d888771, `run5.txt` beside it.
+- Flash **113,508 B** (vector 184 + text 35,888 + rodata 4,996 + data 96 + flash1 72,344, the same streams as run4): 9,372 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,724 + .uninit 4,096.
+- Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
+- **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
+
+## 7. Open risks
+
+- Nothing in Run C is hardware-tested; mode 3 and the pattern / mask path were simulated (g1gate tb), never run.
+- The BIOS may not react to anything at the menu (Run B: no reaction to 0x7F). Then D7 stays undecided, the ready step does not run, and the result is only "mode 3 with up to 7 lows is electrically clean". A next step would be a longer exposure or the Phase A2 capture after power-on.
+- With 1..4 reads per pattern the BIOS sees each pattern only briefly (plus the retained level until the restore read, ~17 ms); a BIOS that needs several consecutive reads may not react. Longer N is a table change, bounded by the risk below.
+- A reacting BIOS may leave its AltStatus poll: then no further window and no restore is possible (g1gate drives DATA only inside AltStatus reads); the run ends (ab 32 / 28), R14 released, DATA keeps the pattern or Holly's last write. Not an electrical hazard (nothing drives against Holly), but the BIOS keeps reading that level until the power-off.
+- Reactions are attributed per step; a reaction can also change the BIOS state for later steps (the decision rule assumes each step starts from the idle poll).
+- The D7 rule needs either one walk0 reaction or seven walk1 reactions with one quiet ball; a BIOS that reacts only to DRDY (walk1 DATA6) leaves D7 undecided (logged, ready skipped).
+- The ready step lets Holly write: write data is captured only for the first 4 non-AltStatus cycles; reads of other registers return the retained bus level (our last pattern / Holly's last write), which may take the BIOS further than intended (e.g. a packet command) before it times out or resets the bus.
+- The 4 mA driver's real peak current is unmodelled; the monitor sees only the FPGA pad.

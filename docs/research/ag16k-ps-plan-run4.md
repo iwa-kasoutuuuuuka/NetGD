@@ -176,3 +176,4 @@ Hardware (each one run, one power-on, user present, census restored afterwards):
 
 
 - 2026-11-28: Run B (sinking groups, 22 balls) DONE — 177 pass / 0 fail, run4 93f37778 (see ag16k-ps-runs-20261124.md §21). INTRQ/DMARQ (source) not yet walked.
+- 2026-11-28: Run C (Phase C, 3.4) firmware built: ps-run5 (`ag16k-ps-plan-run5-fw.md`), run5.elf 53963d6e, not yet run.
