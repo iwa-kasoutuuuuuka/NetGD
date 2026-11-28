@@ -4276,6 +4276,7 @@ SR6 = {
                  f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
     "wt": r6re("wt", f"w={_L}"),
     "rt": re.compile(rf"PF r6 rt n={_N} nw={_N} a={_L}"),
+    "wdn": re.compile(rf"PF r6 wdn n={_N} val={_X} dn={_X}"),
     "ev": re.compile(rf"PF r6 ev rdy0_ms={_N} s1={_X} st={_N} w={_L} e={_L}(?: nk={_N} k={_L})?"),
     "ref": r6re("ref", f"k={_N}", f"w={_L}"),
     "bpkt": re.compile(rf"PF r6b pkt k={_N} t={_N} tok={_X} tries={_N} w={_L} lvl={_N} pk={_L} pu={_X} lend={_N} "
@@ -4312,6 +4313,8 @@ def parse_log_r6(text):
                              "s1": ints(g[5]), "rdy_ms": int(g[6]), "a": ints(g[7]), "c": ints(g[8]),
                              "bus": ints(g[9]), "nwt": int(g[10]), "hwwt": hx(g[11]), "irq": ints(g[12]),
                              "hwirq": hx(g[13]), "secnr": hx(g[14]), "err": hx(g[15]), "ctr": ints(g[16])}
+            elif key == "wdn":
+                s["wdn"] = {"n": int(g[0]), "val": hx(g[1]), "dn": hx(g[2])}
             elif key == "rt":
                 s.setdefault("rt", {})[int(g[0])] = {"nw": int(g[1]), "a": ints(g[2])}
             elif key == "ev":
@@ -4570,6 +4573,15 @@ def check_r6(attempts, tab, tab6, log):
                 f"free counter {fr0}->{fr1} (+{(fr1 - fr0) & 0xFFFF})")
         if rts:
             info("E-pre: slot-4 words recovered by a retry", f"{rts[-1]['nw']}")
+        wd = s.get("wdn")
+        if wd is not None:
+            if wd["n"]:
+                warn("core writes: D under NWE differed from the value (run6b3 keeps NBS high on writes, so the "
+                     "FPGA cannot drive MCU_DATA: a line dip under the strobe)",
+                     f"{wd['n']} write(s); last wrote {wd['val']:#06x}, saw {wd['dn']:#06x} (bits "
+                     f"{wd['val'] ^ wd['dn']:#06x})")
+            else:
+                add("core writes: D under NWE = the value in every write (no FPGA drive, no dip)", True, "0 differed")
         ev = s.get("ev")
         fin0 = s.get("fin") or {}
         # The wait runs right before the slot-4 test: judged only if E-pre got there (no double count of

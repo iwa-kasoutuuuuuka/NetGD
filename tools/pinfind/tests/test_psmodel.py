@@ -2506,6 +2506,18 @@ class Run6(unittest.TestCase):
         rc, out = self.run_r6(text)
         self.assertIn("(core): core reset likely (slot 1 not 0x50", out)
 
+    def test_wdn(self):
+        base = log_r6()
+        rc, out = self.run_r6(base.replace("[INFO ] PF r6 ref k=0", "[INFO ] PF r6 wdn n=0 val=0x0000 dn=0x0000\n"
+                                           "[INFO ] PF r6 ref k=0"))
+        self.assertEqual(rc, 0, out[-1500:])
+        self.assertIn("PASS core writes: D under NWE = the value in every write", out)
+        rc, out = self.run_r6(base.replace("[INFO ] PF r6 ref k=0", "[INFO ] PF r6 wdn n=2 val=0x0004 dn=0x0000\n"
+                                           "[INFO ] PF r6 ref k=0"))
+        self.assertEqual(rc, 0)
+        self.assertIn("WARN core writes: D under NWE differed", out)
+        self.assertIn("2 write(s); last wrote 0x0004, saw 0x0000 (bits 0x0004)", out)
+
     def test_e0a_secnr(self):
         rc, out = self.run_r6(log_r6())
         self.assertIn("PASS E0a: SECNR (slot 6 low byte 0x07) held in every service pass (no core reset seen): "
