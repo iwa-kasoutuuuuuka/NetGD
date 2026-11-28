@@ -2100,6 +2100,30 @@ class Run5(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL end dwell: DATA[7:0] at 1", out)
 
+    def test_window_stop_after_a_reaction_is_bios_ended(self):
+        # Run 5e: ready (0x50) -> the PACKET write, then the BIOS polled
+        # faster (3 AltStatus reads around 1 window): ab 27 is a result.
+        def so(i, sn):
+            if i == 11:
+                sn = [list(x) for x in sn]
+                sn[1][2] += 1
+                sn[1][8] = 0x00A0
+                sn = sn + [list(sn[1])]
+            return sn
+        st = lambda i, s: [0x01E1, 0x01E4, 1, 1, 0, 3] if i == 11 else s  # noqa: E731
+        cps = lambda i: CAP_CMD if i == 11 else [0x8000] + [0] * 8  # noqa: E731
+        rc, out = self.run_r5(log_r5(stop=(11, 27), st_over=st, snap_over=so, cps=cps, end_cp=CAP_CMD))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("WARN step 11 ready (bus reads 0x50 (DRDY|DSC), 6 low): the run ended after a BIOS reaction: "
+                      "ab=27", out)
+        self.assertIn("WARN captured bus cycles in step 11 ready (1): WR CS0 A=7 COMMAND = 0x00a0", out)
+        self.assertNotIn("RUN STOPPED", out)
+        self.assertIn("PASS tests: no abort (or ended by a BIOS reaction): ab=27", out)
+        # The same ab 27 without any reaction stays a failure.
+        rc, out = self.run_r5(log_r5(stop=(11, 27), st_over=st))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL RUN STOPPED: ready (ab=27", out)
+
     def test_missing_lines(self):
         for drop, want in ((("r5 cfg",), "FAIL r5 cfg"), (("r5 d7",), "FAIL D7 decision: no r5 d7 line"),
                            (("r5 tests",), "FAIL tests: no r5 tests line"), (("r4 end",), "FAIL end:"),

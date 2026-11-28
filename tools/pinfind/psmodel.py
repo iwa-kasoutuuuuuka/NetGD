@@ -3717,6 +3717,10 @@ AB_R5.update({27: "AltStatus reads != windows (merged windows / poll changed)", 
               33: "a walk0 step saw a Dreamcast write: ball not proven, no multi-low step",
               34: "DATA[15:8] changed in a 1-low walk0 step (possible bridge)"})
 NST_R5, NSN_R5 = 6, 4
+# Stops that end a run after a visible BIOS reaction (a result, WARN): the
+# window count (27: the BIOS changed its poll right after the write), too
+# slow (28), no AltStatus read for a restore (32).
+BIOS_END_AB_R5 = (27, 28, 32)
 # ATA status bits (what the BIOS reads in AltStatus).
 ATA_BITS = ["ERR", "IDX", "CORR", "DRQ", "DSC", "DF", "DRDY", "BSY"]
 # Task-file registers by A2..A0.
@@ -3935,7 +3939,7 @@ def check_r5(attempts, tab, tab5, log):
         st = sl["st"]
         wrote = len(snaps) >= 2 and snaps[1][SN_R4["wr"]] != snaps[0][SN_R4["wr"]]
         r_any = len(snaps) >= 2 and any(snaps[-1][SN_R4[k]] != snaps[0][SN_R4[k]] for k in ("rdo", "wr", "dmack"))
-        bios_end_early = sl["ab"] in (28, 32) and r_any
+        bios_end_early = sl["ab"] in BIOS_END_AB_R5 and r_any
         if bios_end_early:
             info(f"{tag}: engine", f"st={st}: the BIOS left its poll after a reaction (not judged)")
         elif len(st) == NST_R5 and len(snaps) >= 2:
@@ -4009,7 +4013,7 @@ def check_r5(attempts, tab, tab5, log):
             add(f"{tag}: no multi-low step after a walk0 write (ball not proven)", False,
                 "the run went on after a walk0 step whose pattern check was skipped")
         if sl["ab"]:
-            bios_end = (sl["ab"] in (28, 32) or (sl["ab"] == 16 and p["kind"] == 3)) and reacts.get(i, False)
+            bios_end = (sl["ab"] in BIOS_END_AB_R5 or (sl["ab"] == 16 and p["kind"] == 3)) and reacts.get(i, False)
             if bios_end:
                 ended_by_bios = f"{kind}{jn} ({ab_name_r5(sl['ab'])})"
                 warn(f"{tag}: the run ended after a BIOS reaction", ab_name_r5(sl["ab"])
@@ -4105,7 +4109,7 @@ def check_r5(attempts, tab, tab5, log):
         add("tests", False, "no r5 tests line")
     else:
         add("tests: no abort (or ended by a BIOS reaction)",
-            ts["ab"] == 0 or (ended_by_bios is not None and ts["ab"] in (16, 28, 32)), ab_name_r5(ts["ab"]))
+            ts["ab"] == 0 or (ended_by_bios is not None and ts["ab"] in (16,) + BIOS_END_AB_R5), ab_name_r5(ts["ab"]))
         want = 1 | 2 | 4 | 8 | DONE_R5["walk0"] | DONE_R5["bsy"] | DONE_R5["walk1"]
         want |= DONE_R5["ready"] if ts["ready"] else 0
         if ended_by_bios is None:
