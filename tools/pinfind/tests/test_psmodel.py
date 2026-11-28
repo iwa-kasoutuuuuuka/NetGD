@@ -2733,6 +2733,10 @@ class Run6b(unittest.TestCase):
         rc, out = self.run_r6(bad)
         self.assertEqual(rc, 1)
         self.assertIn("FAIL E0a: every refresh healthy", out)
+        # run6b2: a STATUS retry without INTRQ (it had risen already).
+        rc, out = self.run_r6(log_r6b([TUR_B], stop=0).replace("c24=0x0301", "c24=0x0301 rt=0x30"))
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertIn("packet 0: ack,STATUS without INTRQ", out)
 
     def test_no_end_line(self):
         rc, out = self.run_r6("\n".join(ln for ln in log_r6b([TUR_B], stop=0).splitlines() if "r6b end" not in ln))

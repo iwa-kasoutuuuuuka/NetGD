@@ -4412,7 +4412,8 @@ NODATA_R6B = {0x00, 0x20, 0x21, 0x22}
 BSTOP_R6B = {0: "time (2 s after the last command, or 8 s)", 1: "8 packets answered, the next one ended E0b",
              2: "a command that is not PACKET (recorded, not answered)",
              3: "a packet with a data phase (recorded, not answered: E1)"}
-ANS_R6B = {0: "not answered", 1: "CHECK taken", 2: "a newer command came (STATUS dropped or overtaken)"}
+ANS_R6B = {0: "not answered", 1: "CHECK taken",
+           2: "a newer command came (seen at the ack: nothing answered; or the STATUS dropped)"}
 
 
 def check_e0b(add, info, warn, s, ran, pkts, bend):
@@ -4444,7 +4445,7 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         add(f"{tag}: INTRQ down (Holly read Status) within 20 ms", p["irq_us"] <= INTRQ_MAX_US_R6B,
             "stuck: cleared by the MCU after 20 ms (ab 49)" if p["irq_us"] == 0xFFFF else
             f"{p['irq_us']} us; host Status reads {p['c24'] & 0xFF}, AltStatus {p['c24'] >> 8}")
-        if p["irq_us"] != 0xFFFF and not p["c24"] & 0xFF:
+        if p["ans"] == 1 and p["irq_us"] != 0xFFFF and not p["c24"] & 0xFF:
             warn(f"{tag}: INTRQ dropped without a Status read in slot 24", f"slot 24 {p['c24']:#06x}")
     # The BIOS's reaction after each answer.
     for k, p in answered:
@@ -4481,7 +4482,8 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         if rtp:
             warn("E0b: answer writes retried (a read-back differed)",
                  "; ".join(f"packet {k}: " + ",".join(n for b, n in ((1, "IRR"), (2, "ERROR"), (4, "STATUS"),
-                                                                    (8, "INTRQ"), (16, "ack")) if m & b)
+                                                                    (8, "INTRQ"), (16, "ack"),
+                                                                    (32, "STATUS without INTRQ")) if m & b)
                            for k, m in rtp))
 
 
