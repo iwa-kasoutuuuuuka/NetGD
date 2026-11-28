@@ -86,7 +86,8 @@ psmodel recomputes every check and the step verdict from `run4.rs` (V55G, WALK, 
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run4   (mcu/netgd; target/openmenu.map backed up and restored)
 ```
 
-- ELF `tools\pinfind\out\run4.elf` (not committed), sha256 `dab017840003b516e1cebe5e5bbd616ade5cea3d049e2199e582d345d8c4f500` (after the review hardening, de24aeb3: status check before the pre command reads, per-pulse follow, tighter whitelist; the first build fcd8c0f2 was ef8e8cca...), `run4.txt` beside it.
+- **Current ELF (restore fix, section 7):** `tools\pinfind\out\run4.elf` (not committed), sha256 `93f37778798f30b95989aa6fb2e846b441390912d2303af15787a21c61ec6f83`, flash 111,096 B (text 33,652), .bss 4,732. The build below (run on 2026-11-28) is kept as `run4_dab01784.elf`.
+- Previous ELF, sha256 `dab017840003b516e1cebe5e5bbd616ade5cea3d049e2199e582d345d8c4f500` (after the review hardening, de24aeb3: status check before the pre command reads, per-pulse follow, tighter whitelist; the first build fcd8c0f2 was ef8e8cca...), `run4.txt` beside it.
 - Flash **110,544 B** of 128 KB (vector 184 + text 33,100 + rodata 4,820 + data 96 + flash1 72,344: AG16K stream 1,699, stage0.rbf 3,294, v55g 67,348 LZMA). 12.3 KB free in the 122,880-byte application region. RAM .data 96 + .bss 4,204 + .uninit 4,096.
 - build.rs `v55g_stream`: `NETGD_V55G_RBF` or `out-ci/v55g-run1/v55g-ep2c5-rbf/v55g.rbf`; length, SHA-256, cksum, DE option byte, header bit count 695,988, ff tail 86,952 pinned; the firmware decodes the stream to its length and cksum before anything is driven. No rbf bytes in the repository.
 - A ps-sweep12 build from the same tree links to the same section sizes as `sweep12.elf`.
@@ -100,3 +101,15 @@ DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --feature
 - The readback of an opposite pulse on IORDY needs an idle bus at the pulse; a pulse cut by a Holly cycle still counts.
 - G1 / G2 (sourcing) are not tested by this build; enabling `ps-run4-source` is a separate decision.
 - Single mismatching samples stop the walk (`STOP_ON_MISMATCH`); a metastable sample (single flop per pad) could cause a false stop.
+
+## 7. Run B on hardware (2026-11-28) and the restore step
+
+Log `H:\PicoSWD\census\run4_20261128.log` (not committed), ELF dab01784. Load, pre words, init, G0 and IORDY (all three steps) passed. DATA0: level (4 reads) and probe (2 reads, pulses 2 follow 2 mis 0) passed, then snapshot 3 (after the probe) read 0x18 = 0xFFFE: **DATA0 still low**, AB_LEVEL (16), walk stopped, R14 released. No fault, no mismatch, no DC_RSTn fall, AltStatus 57 reads, nothing else on the bus.
+
+Decode of snapshot 3 `[57, 0, 0, 0, 0, 0, 0, 57168, 65534, 65276]`: AltStatus 57 = 55 + the probe's 2 (no read between the probe's end and the snapshot); compared samples 57,168 = 57,159 + 9 (~4.5 per read strobe, i.e. ~65 ns of drive per ~100 ns RDn low) and equal to the final word, so **no pad was driven after the probe**; 0x19 = 0xFEFC: INTRQ 0, DMARQ 0, IORDY 1, audio 1, ADDR 6, CSn0 / CSn1 / RDn / WRn / DMACKn all 1 (idle bus, not inside a strobe). The engine was idle (status 0x01e4, done). The read came 0.2..0.8 ms after the second drive (one 0.5 ms poll + ~14 bus reads of ~15 us).
+
+Conclusion: **the DATA lines have no pull-up on the Dreamcast side** (none below a few M at tens of pF), and no FPGA pull or bus hold (v55g qsf): DATA keeps the last driven level (charge, or a Holly bus keeper; Run A's "solid 1 in v0 / v1 / v2" is the same fact). Not a hazard electrically (nothing fights the pad; Holly does not drive DATA outside its writes), but a retained 0 is read by the BIOS on later reads (DATA7 = BSY) and blocks g1gate's next ARM (refusal 5). The firmware rule "back at rest after the step" was wrong for DATA; the RTL is fine.
+
+Fix (firmware only, no FPGA change): after the probe and after the full step, if the ball is not at its rest level, one **restore** step (`psload::run4::restore_of`: the same ball staged with the rest flag inverted, mode 2, W 0.25 us, N 1) drives the rest level for one read strobe (DATA) / one 0.25 us pulse (others), with the usual ARM checks, poll verdicts and judge. Then the snapshot and the rest check as before. Log: `PF r4 b ... rs=<flags> r=[10 words]` (bit j needed, bit j+4 passed; j 0 after the probe, 1 after the full step). psmodel checks each restore and lists the balls that kept the driven level. The walk adds at most 2 x 34 ms per ball.
+
+Risks: the restore drives DATA high (the level step already did so cleanly, 4 / 4 followed); if something really held DATA low the monitor faults within ~50 ns as for any step. Between a step's end and the restore's drive there are ~0.2..0.8 ms in which a BIOS AltStatus read (period 16.7 ms, ~5 % chance) sees the retained bit, the same thing the step itself shows the BIOS for 2 / 16 reads. Waiting or re-sampling would not help (no pull: the level never comes back), and ignoring DATA in the rest check would only move the stop to the next ARM (g1gate refusal 5).

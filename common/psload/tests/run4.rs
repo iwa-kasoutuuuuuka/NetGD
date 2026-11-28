@@ -142,3 +142,33 @@ fn health_words() {
     assert_eq!(health(ST_HELD & !ST_ALIVE), Some(AB_STATUS));
     assert_eq!(health(ST_HELD & !ST_WRAP), Some(AB_STATUS));
 }
+
+#[test]
+fn restore_step() {
+    for e in WALK.iter() {
+        let r = restore_of(e);
+        assert_eq!(r.rest, !e.rest);
+        assert_eq!((r.b, r.w, r.long, r.group), (e.b, e.w, e.long, e.group));
+        let (m, w, n) = step_of(&r, STEP_RESTORE);
+        assert_eq!((m, w, n), (MODE_OPP, W_PROBE, 0), "one shortest pulse / one read");
+        // Mode 2 drives ~rest of the staging = the ball's real rest level.
+        assert_eq!(!r.rest, e.rest);
+        for a in [c_ball(r.b), c_mode(m), c_w(w), c_rest(r.rest), c_exp(r.long), c_n(n), C_ARM, C_STOP] {
+            assert!(cmd_allowed(a, true), "{} restore: {a:#x}", e.name);
+            assert_eq!(cmd_allowed(a, false), !(e.source && a == c_ball(e.b)), "{} restore: {a:#x}", e.name);
+        }
+        // The staging / active words of the restore: rest bit inverted.
+        assert_eq!(stage_word(r.b, m, w, r.rest, r.long) & (1 << 11) != 0, !e.rest);
+        assert_eq!(act_words(r.b, m, w, r.rest, n).0 & 2 != 0, !e.rest);
+    }
+    // Run B 2026-11-28: DATA0 low after the probe (0xFFFE / 0xFEFC).
+    let d0 = &WALK[1];
+    assert_eq!(d0.name, "DATA0");
+    assert!(needs_restore(0xFFFE, 0xFEFC, d0));
+    assert!(!needs_restore(0xFFFF, 0xFEFC, d0));
+    assert!(!needs_restore(0xFFFE, 0xFEFC, &WALK[2]), "only the walked ball's own bit");
+    assert!(needs_restore(0xFFFF, 0xFEF8, &WALK[0]), "IORDY low");
+    assert_eq!(judge(&good(0), 0), AB_NONE);
+    assert_eq!(RS_NEEDED << 1 & RS_PASSED, 0);
+    assert_eq!((RS_PASSED << 1) >> 4, 2);
+}

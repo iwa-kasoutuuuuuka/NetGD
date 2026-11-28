@@ -3271,6 +3271,8 @@ SN_R4 = {"alt": 0, "rdo": 1, "wr": 2, "dmack": 3, "rst": 4, "intrq": 5, "mis": 6
 FIN_R4 = ["st", "f_lo", "f_hi", "f0", "flv0", "flv1", "flv2", "seq", "alt", "rdo", "wr", "dmack", "rst", "intrq",
           "mis", "valid_lo", "valid_hi", "lv2", "id"]
 STEP_NAMES_R4 = ["level", "probe 0.25 us", "full"]
+# psload::run4 NRESTORE / RS_NEEDED / RS_PASSED: restore j after opposite step j + 1.
+NRESTORE_R4, RS_NEEDED_R4, RS_PASSED_R4 = 2, 1, 1 << 4
 AB_R4 = {0: "none", 1: "deadline / hold cap tripped", 2: "nSTATUS / CONF_DONE not high", 3: "dead bus (all 0xFFFF)",
          4: "time base", 5: "a drive line was not a plain input at boot", 10: "pre-H16 word wrong",
          11: "PCK0 did not come up", 12: "status / configuration word not as expected", 13: "unstable read",
@@ -3389,7 +3391,9 @@ SR4 = {
     "init": r4re("init", f"st_on={_X}", f"st_clr={_X}", f"stage={_X}", f"seq={_X}", f"lv2={_X}", f"flt={_X}",
                  f"held={_X}"),
     "g0": r4re("g0", f"a={_L}", f"b={_L}"),
-    "b": r4re("b", f"i={_N}", f"ball={_N}", f"ab={_N}", f"ns={_N}", f"st={_L}", f"s={_L}"),
+    # rs / r (the restores) since 2026-11-28; older logs have neither.
+    "b": re.compile(r4re("b", f"i={_N}", f"ball={_N}", f"ab={_N}", f"ns={_N}", f"st={_L}", f"s={_L}").pattern
+                    + rf"(?: rs={_N} r={_L})?"),
     "fin": r4re("fin", f"n={_N}", f"w={_L}"),
     "tests": r4re("tests", f"ab={_N}", f"done={_N}", f"nball={_N}", f"stop={_N}", f"src={_B}", f"unst={_N}",
                   f"tb={_B}", f"us={_N}", f"restored={_B}"),
@@ -3430,7 +3434,8 @@ def parse_log_r4(text):
                 if i in s["b"]:
                     raise ValueError(f"two PF r4 b lines for walk entry {i}")
                 s["b"][i] = {"ball": int(g[1]), "ab": int(g[2]), "ns": int(g[3]), "st": ints(g[4]),
-                             "s": ints(g[5])}
+                             "s": ints(g[5]), "rs": None if g[6] is None else int(g[6]),
+                             "r": None if g[7] is None else ints(g[7])}
             elif key == "fin":
                 w = ints(g[1])
                 s["fin"] = dict(zip(FIN_R4, w)) if int(g[0]) == len(w) else {}
@@ -3531,6 +3536,7 @@ def check_r4(attempts, tab, log):
             f"rst={b[4]} mis={b[6]} valid={b[7]}")
     # The walk.
     walked = [i for i, e in enumerate(walk) if not e["source"] or src]
+    kept = []
     ts = s.get("tests")
     stopped_at = None
     for i in walked:
@@ -3567,6 +3573,26 @@ def check_r4(attempts, tab, log):
                 if d1[1] != d0[1] or d1[2] != d0[2] or d1[3] != d0[3]:
                     res.append((f"{tag}: {name} step", "WARN",
                                 "the Dreamcast reacted (new CS reads / writes / DMACK): look at the TV"))
+        rs, rw = bl.get("rs"), bl.get("r")
+        if rs is None:
+            info(f"{tag}: restores", "not in this log (firmware before 2026-11-28)")
+        else:
+            for jx in range(NRESTORE_R4):
+                after = STEP_NAMES_R4[jx + 1]
+                if not rs & RS_NEEDED_R4 << jx:
+                    if len(snaps) > jx + 3:
+                        info(f"{tag}: after the {after} step", "back at rest by itself (no restore)")
+                    continue
+                kept.append(e["name"])
+                st_arm, st_end, pulses, follow, mis = (rw or [0] * 10)[jx * NSTEP_W_R4:(jx + 1) * NSTEP_W_R4]
+                jj = judge_r4(st_arm, st_end, pulses, follow, mis, 0)
+                passed = bool(rs & RS_PASSED_R4 << jx)
+                add(f"{tag}: restore after the {after} step (kept the driven level; one "
+                    f"{'read' if is_data_r4(e['b']) else 'pulse of 0.25 us'} at the rest level)",
+                    jj == 0 and passed,
+                    f"arm={st_arm:#06x} ({REF_R4.get(st_arm >> 12, '?')}) end={st_end:#06x} pulses={pulses} "
+                    f"follow={follow} mis={mis}" + ("" if jj == 0 else f": {ab_name_r4(jj)}")
+                    + ("" if passed else " (not passed)"))
         for k, x in enumerate(snaps):
             ok = len(x) == NSNAP_W_R4 and at_rest(x) and x[SN_R4["rst"]] == 0 and x[SN_R4["mis"]] == snaps[0][SN_R4["mis"]]
             if not ok:
@@ -3580,6 +3606,9 @@ def check_r4(attempts, tab, log):
     for i, e in enumerate(walk):
         if i not in walked and i in s["b"]:
             add(f"ball {i} {e['name']}: not walked in this build", False, "a sourcing ball ran with src=false")
+    if kept:
+        info("balls that kept the driven level (no pull back to rest: restored)",
+             ", ".join(dict.fromkeys(kept)))
     if stopped_at:
         res.append(("WALK STOPPED", "FAIL", stopped_at))
     fin = s.get("fin")

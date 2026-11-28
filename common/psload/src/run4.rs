@@ -487,9 +487,10 @@ pub const fn step_ms(e: &Ball, n: u8) -> u32 {
         n as u32 + 2
     }
 }
-/// One ball: two passive windows and the three steps, plus 15 ms of reads.
+/// One ball: two passive windows, the three steps and both possible
+/// restores, plus 15 ms of reads.
 pub const fn ball_ms(e: &Ball) -> u32 {
-    2 * PASSIVE_MS + step_ms(e, e.n_lvl) + step_ms(e, e.n_probe) + step_ms(e, e.n_opp) + 15
+    2 * PASSIVE_MS + step_ms(e, e.n_lvl) + step_ms(e, e.n_probe) + step_ms(e, e.n_opp) + NRESTORE as u32 * step_ms(e, 0) + 15
 }
 /// The whole walk (every ball, sourcing ones included), with the set-up
 /// and G0.
@@ -653,14 +654,48 @@ pub const NSTEP: usize = 3;
 pub const STEP_LVL: usize = 0;
 pub const STEP_PROBE: usize = 1;
 pub const STEP_OPP: usize = 2;
+/// The restore step (not part of the [`NSTEP`] loop): one opposite pulse
+/// of [`W_PROBE`] (DATA: one AltStatus read strobe) staged on
+/// [`restore_of`], i.e. driving the ball back to its rest level.
+pub const STEP_RESTORE: usize = 3;
 /// Step `k` of ball `e`: (mode, width code, N-1).
 pub const fn step_of(e: &Ball, k: usize) -> (u8, u8, u8) {
     match k {
         STEP_LVL => (MODE_LEVEL, e.w, e.n_lvl),
         STEP_PROBE => (MODE_OPP, W_PROBE, e.n_probe),
+        STEP_RESTORE => (MODE_OPP, W_PROBE, 0),
         _ => (MODE_OPP, e.w, e.n_opp),
     }
 }
+
+// ---- the restore (Run B 2026-11-28: DATA0 kept the driven level) -------------------------------
+
+/// Restores per ball: after the probe and after the full step.
+pub const NRESTORE: usize = 2;
+/// The ball as the restore stages it: the rest flag inverted, so g1gate's
+/// ARM check wants the ball at the driven (opposite) level and mode 2
+/// drives the real rest level (`~a_rest`) for one pulse / one read.
+///
+/// Why: Run B (2026-11-28) stopped after the DATA0 probe with DATA0 still
+/// low 0.2..0.8 ms after the drive ended (engine idle, no AltStatus read in
+/// between, no compared sample, so nothing drove it): the DATA lines have
+/// no pull-up on the Dreamcast side (or one far above 1 M), they keep the
+/// last driven level (charge or a Holly bus keeper). A low left on DATA
+/// would also be read by the BIOS (DATA7 = BSY) and blocks the next ARM
+/// (g1gate refuses a ball off its rest level). The level step showed that
+/// driving DATA high inside a read strobe is clean (4 / 4 followed, no
+/// mismatch).
+pub const fn restore_of(e: &Ball) -> Ball {
+    Ball { rest: !e.rest, ..*e }
+}
+/// After an opposite step: the ball did not go back to rest by itself.
+pub const fn needs_restore(lv0: u16, lv1: u16, e: &Ball) -> bool {
+    ball_level(lv0, lv1, e.b) != e.rest
+}
+/// Restore record flags (`PF r4 b ... rs=`): bit `j` the restore after
+/// opposite step `j + 1` was needed (and started), bit `j + 4` it passed.
+pub const RS_NEEDED: u8 = 1;
+pub const RS_PASSED: u8 = 1 << 4;
 pub const SN_ALT: usize = 0;
 pub const SN_RDO: usize = 1;
 pub const SN_WR: usize = 2;

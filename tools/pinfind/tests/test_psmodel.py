@@ -1589,12 +1589,13 @@ class Sweep12(unittest.TestCase):
 
 
 def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=None, g0_alt=30, fin=None,
-           tests=None, pre_word=None, h16=False):
+           tests=None, pre_word=None, h16=False, restore=None, old_b=False):
     """A synthetic Run-B log of a perfect walk. stop=(walk index, ab, nsteps
     done): the walk stops in that ball (its step nsteps has the failure
     of step_over). step_over(i, k, [st_arm, st, pulses, follow, mis]) ->
     the same list; snap_over(i, k, snap) -> snap; init / fin / tests:
-    field overrides; drop: line keys."""
+    field overrides; drop: line keys; restore(i) -> (rs flags, 10 words)
+    for the b line (default: none needed); old_b: no rs / r fields."""
     tab = psmodel.parse_table_r4()
     img, walk = tab["img"], tab["walk"]
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
@@ -1654,8 +1655,9 @@ def log_r4(src=False, stop=None, step_over=None, snap_over=None, drop=(), init=N
             snaps.append(snap())
         if snap_over:
             snaps = [snap_over(i, k, list(x)) for k, x in enumerate(snaps)]
+        rs, rw = restore(i) if restore else (0, [0] * 10)
         L[f"b{i}"] = (f"PF r4 b i={i} ball={e['b']} ab={ab} ns={ns} st=[{j(sum(steps, []))}] "
-                      f"s=[{j(sum(snaps, []))}]")
+                      f"s=[{j(sum(snaps, []))}]" + ("" if old_b else f" rs={rs} r=[{j(rw)}]"))
         if ab:
             stop_ix = i + 1
             break
@@ -1771,6 +1773,28 @@ class Run4(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("FAIL ball 5 DATA4 (F15, G4): snapshot 5 (rest levels, no DC_RSTn fall, no mismatch): "
                       "not at rest: DATA7", out)
+
+    def test_restores(self):
+        # Every DATA ball kept the driven level after both opposite steps
+        # (Run B 2026-11-28) and was restored by one read.
+        ok = [0x01E1, 0x01E4, 1, 1, 0]
+        rc, out = self.run_r4(log_r4(restore=lambda i: (0x33, ok + ok) if 1 <= i <= 16 else (0, [0] * 10)))
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertIn("PASS ball 1 DATA0 (G10, G4): restore after the probe 0.25 us step (kept the driven level; "
+                      "one read at the rest level)", out)
+        self.assertIn("PASS ball 16 DATA15 (G11, G5): restore after the full step", out)
+        self.assertIn("INFO ball 0 IORDY (A6, G3): after the full step: back at rest by itself", out)
+        self.assertIn("INFO balls that kept the driven level (no pull back to rest: restored): DATA0, DATA1,", out)
+        # A refused restore (level mismatch) fails.
+        rc, out = self.run_r4(log_r4(restore=lambda i: (0x01, [0x51E0, 0x51E0, 0, 0, 0] + [0] * 5) if i == 1
+                                     else (0, [0] * 10)))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL ball 1 DATA0 (G10, G4): restore after the probe 0.25 us step", out)
+        self.assertIn("ARM refused", out)
+        # Logs of the 2026-11-28 firmware (no rs / r) still parse.
+        rc, out = self.run_r4(log_r4(old_b=True))
+        self.assertEqual(rc, 0, out[-800:])
+        self.assertIn("restores: not in this log", out)
 
     def test_init_pre_g0_faults(self):
         cases = [

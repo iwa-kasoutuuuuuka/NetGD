@@ -18,7 +18,9 @@
 //! [`t::ST_HELD`]; G0 (passive baseline, [`t::G0_MS`]); then every ball of
 //! [`t::WALK`] that this build walks (the sourcing INTRQ / DMARQ only with
 //! `ps-run4-source`): passive, level-match, 0.25 us probe, full opposite
-//! step, passive. Any failed check stops the whole walk.
+//! step, passive; after the probe and the full step a ball still at the
+//! driven level is driven back to rest by one restore pulse / read
+//! ([`t::restore_of`]). Any failed check stops the whole walk.
 //!
 //! Every wrapper read of 0x40..0xFF is a command: the only ones issued go
 //! through [`cmd`], which refuses anything outside [`t::cmd_allowed`] (no
@@ -58,11 +60,25 @@ struct BallRec {
     nsnap: u8,
     steps: [[u16; NSTEP_W]; t::NSTEP],
     snap: [[u16; t::NSNAP_W]; t::NSNAP],
+    /// Restore flags ([`t::RS_NEEDED`] / [`t::RS_PASSED`] << j) and the
+    /// restore steps' read-backs (j = 0 after the probe, 1 after the full
+    /// step).
+    rsn: u8,
+    rs: [[u16; NSTEP_W]; t::NRESTORE],
 }
 
 impl BallRec {
     const fn new() -> Self {
-        BallRec { ran: false, ab: 0, nstep: 0, nsnap: 0, steps: [[0; NSTEP_W]; t::NSTEP], snap: [[0; t::NSNAP_W]; t::NSNAP] }
+        BallRec {
+            ran: false,
+            ab: 0,
+            nstep: 0,
+            nsnap: 0,
+            steps: [[0; NSTEP_W]; t::NSTEP],
+            snap: [[0; t::NSNAP_W]; t::NSNAP],
+            rsn: 0,
+            rs: [[0; NSTEP_W]; t::NRESTORE],
+        }
     }
 }
 
@@ -414,6 +430,17 @@ fn ball(dwt: bool, e: &t::Ball, rec: &mut BallRec) -> Result<(), u8> {
         let out = step(dwt, e, k, &mut rec.steps[k]);
         rec.nstep = k as u8 + 1;
         out?;
+        // An opposite step leaves the DATA lines at the driven level (no
+        // pull-up on the Dreamcast side, Run B 2026-11-28): drive the rest
+        // level back at once (next AltStatus read), before the snapshot.
+        if k != t::STEP_LVL {
+            let j = k - 1;
+            if t::needs_restore(rdw(t::W_LV0)?, rdw(t::W_LV1)?, e) {
+                rec.rsn |= t::RS_NEEDED << j;
+                step(dwt, &t::restore_of(e), t::STEP_RESTORE, &mut rec.rs[j])?;
+                rec.rsn |= t::RS_PASSED << j;
+            }
+        }
         snap(&mut rec.snap[k + 2])?;
         rec.nsnap = k as u8 + 3;
         // Disarmed: nothing drives, every ball back at rest.
@@ -509,6 +536,14 @@ fn step(dwt: bool, e: &t::Ball, k: usize, out: &mut [u16; NSTEP_W]) -> Result<()
     }
 }
 
+fn r_flat(rs: &[[u16; NSTEP_W]; t::NRESTORE]) -> [u16; NSTEP_W * t::NRESTORE] {
+    let mut o = [0u16; NSTEP_W * t::NRESTORE];
+    for (j, w) in rs.iter().enumerate() {
+        o[j * NSTEP_W..(j + 1) * NSTEP_W].copy_from_slice(w);
+    }
+    o
+}
+
 /// `PF r4 pre`, `init`, `g0`, `b` (one per ball that ran), `fin`, `tests`
 /// (after nCONFIG low; a pause between lines for the host).
 pub fn log_results() {
@@ -551,13 +586,15 @@ pub fn log_results() {
             sn[k * t::NSNAP_W..(k + 1) * t::NSNAP_W].copy_from_slice(&b.snap[k]);
         }
         info!(
-            "PF r4 b i={=u8} ball={=u8} ab={=u8} ns={=u8} st={=[?]} s={=[?]}",
+            "PF r4 b i={=u8} ball={=u8} ab={=u8} ns={=u8} st={=[?]} s={=[?]} rs={=u8} r={=[?]}",
             i as u8,
             t::WALK[i].b,
             b.ab,
             b.nstep,
             &st[..b.nstep as usize * NSTEP_W],
-            &sn[..b.nsnap as usize * t::NSNAP_W]
+            &sn[..b.nsnap as usize * t::NSNAP_W],
+            b.rsn,
+            &r_flat(&b.rs)[..]
         );
         gap();
     }
