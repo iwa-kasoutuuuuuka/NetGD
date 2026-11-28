@@ -278,6 +278,14 @@ ps-run6 = ["ps-run4"]
 # the normal end. psmodel --run6 reads the PF r6d lines.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6d
 ps-run6d = ["ps-run6"]
+# Run E stage E0b (plan 8.3, pinfind_run6b.rs): ps-run6's set-up and E-pre,
+# then groups 4 + 1 (DATA[7:0], INTRQ) and every PACKET without a data
+# phase answered CHECK CONDITION / NOT READY (slot 5 0x03, slot 3 0x20,
+# slot 1 0x11 | INTRQ | CMD_SEQ, numbered ack), INTRQ down within 20 ms
+# (ab 49), up to psload::run6::NPKT_B; a data-phase packet or another
+# command is recorded and ends E0b. Never with ps-run6d.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6b
+ps-run6b = ["ps-run6"]
 
 # GDEMU 6.0 pin census (docs/research/gdemu60-bringup.md 2-4). NOT a NetGD
 # firmware: the first thing to flash on an erased 6.0 board. It drives no

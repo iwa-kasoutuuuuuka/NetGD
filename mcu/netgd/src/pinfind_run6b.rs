@@ -1,0 +1,318 @@
+//! `ps-run6b`: Run E stage E0b (`docs/research/ag16k-ps-plan-runE.md` 8.3),
+//! a child of `pinfind_run6` (its bus helpers, guard, refresh, `srst`, the
+//! SECNR check and `end_bsy`). After E-pre as in E0a:
+//!
+//! - groups 4 (DATA[7:0]) and 1 (INTRQ) on (0xBC, 0xB9; every refresh
+//!   reloads both, `GRP_CMDS6`);
+//! - the service loop of E0a (0.5 ms: slot 0, slot 1, dev1 slot 0x80,
+//!   RESET_SEEN -> `srst`, slot 6 SECNR 0x07 -> ab 56, refresh every
+//!   500 ms with DMACKn and the INTRQ rises bounded by the STATUS writes
+//!   made);
+//! - each new command on dev0 taken as `take_command` does. A PACKET whose
+//!   opcode has no data phase (`psload::run6::pkt_no_data`) is answered
+//!   CHECK CONDITION / NOT READY as `ide.rs` `finish_check`: slot 5 = 0x03,
+//!   slot 3 = 0x20, slot 1 = 0x11 | INTRQ | the command's number
+//!   (`check_word`: the core drops it if a newer command was written),
+//!   then the numbered ack on slot 0. INTRQ (slot 13) must drop within
+//!   20 ms (Holly's Status read), else slot 13 = 0 and ab 49.
+//! - a command that is not PACKET, or a packet that asks for a data phase
+//!   (REQUEST SENSE, ...), is recorded, not answered, and E0b ends there
+//!   (normal end). At most `NPKT_B` answers; the next command after them
+//!   ends it too. 2 s after the last command, or 8 s.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Pkt {
+    t: u32,
+    tok: u16,
+    tries: u8,
+    /// Slots 4 (command | features), 5, 6, 7, 2 at the take.
+    w: [u16; t::NPKW_B],
+    lvl: u16,
+    npk: u8,
+    pk: [u16; 6],
+    pu: u8,
+    lend: u16,
+    /// Slot 1 after the 6 pops (the core's BSY).
+    s1: u16,
+    /// `ANS_*`; slot 1 after the STATUS write; slot 0 after the ack.
+    ans: u8,
+    s1a: u16,
+    hwa: u16,
+    /// us from the STATUS write to slot 13 = 0 (0xFFFF: cleared by the
+    /// MCU after 20 ms); slot 24 (host Status | AltStatus reads) then.
+    irq_us: u16,
+    c24: u16,
+}
+
+impl Pkt {
+    const fn new() -> Self {
+        Pkt {
+            t: 0,
+            tok: 0,
+            tries: 0,
+            w: [0; t::NPKW_B],
+            lvl: 0,
+            npk: 0,
+            pk: [0; 6],
+            pu: 0,
+            lend: 0,
+            s1: 0,
+            ans: t::ANS_NONE,
+            s1a: 0,
+            hwa: 0,
+            irq_us: 0,
+            c24: 0,
+        }
+    }
+}
+
+/// One record more than the answers: the command that ended E0b.
+const NREC: usize = t::NPKT_B + 1;
+
+struct B {
+    n: u8,
+    /// STATUS writes with INTRQ made (the INTRQ rises a refresh tolerates).
+    nstat: u16,
+    /// Answers to a command that a newer one had replaced.
+    ndrop: u8,
+    stop: u8,
+    t0: u32,
+    t_last: u32,
+    p: [Pkt; NREC],
+}
+
+static mut BS: B = B {
+    n: 0,
+    nstat: 0,
+    ndrop: 0,
+    stop: t::BSTOP_TIME,
+    t0: 0,
+    t_last: 0,
+    p: [Pkt::new(); NREC],
+};
+
+fn get() -> &'static mut B {
+    unsafe { &mut *core::ptr::addr_of_mut!(BS) }
+}
+
+/// The INTRQ rises (g1gate 0x17) a refresh tolerates: one per STATUS
+/// write with INTRQ.
+pub(super) fn nans() -> u16 {
+    get().nstat
+}
+
+pub(super) fn run(r: &mut Res) -> Result<(), u8> {
+    refresh(r, true)?;
+    r.done |= t::DONE_GRP;
+    to_core()?;
+    get().t0 = ms(r);
+    let mut seq_last = 0xFFu8;
+    loop {
+        cortex_m::asm::delay(C_SERVICE);
+        check()?;
+        let hw = crd(t::SL_HW)?;
+        let s1 = crd(t::SL_STATUS)?;
+        r.core[0] = hw;
+        r.core[1] = s1;
+        if crd(t::DEV1)? & t::HW_CMD_PEND != 0 {
+            return fail(t::AB_DEV1);
+        }
+        if hw & t::HW_RESET_SEEN != 0 {
+            srst(r)?;
+        }
+        super::ev::e0a_secnr()?;
+        let seq = t::cmd_seq(hw);
+        if hw & t::HW_CMD_PEND != 0 && seq != seq_last {
+            seq_last = seq;
+            let k = get().n as usize;
+            take_b(r, hw, k)?;
+            r.done |= t::DONE_CMD;
+            let (cmd0, op) = {
+                let b = get();
+                b.n += 1;
+                b.t_last = b.p[k].t;
+                (b.p[k].w[0] & 0xFF, (b.p[k].pk[0] & 0xFF) as u8)
+            };
+            let stop = if k >= t::NPKT_B {
+                Some(t::BSTOP_MAX)
+            } else if cmd0 != t::PACKET as u16 {
+                Some(t::BSTOP_NONPKT)
+            } else if !t::pkt_no_data(op) {
+                Some(t::BSTOP_DATA)
+            } else {
+                None
+            };
+            if let Some(st) = stop {
+                get().stop = st;
+                break;
+            }
+            answer(r, k)?;
+        }
+        let now = ms(r);
+        if t::refresh_due(now, r.t_ref) {
+            r.core[2] = crd(t::SL_HOSTRD)?;
+            r.core[3] = crd(t::SL_DEVCTL)?;
+            to_wrap()?;
+            refresh(r, false)?;
+            to_core()?;
+        }
+        let now = ms(r);
+        let b = get();
+        if (b.n > 0 && now.wrapping_sub(b.t_last) >= t::OBS_MS) || now.wrapping_sub(b.t0) >= t::E0A_MS {
+            b.stop = t::BSTOP_TIME;
+            break;
+        }
+    }
+    r.done |= t::DONE_E0A;
+    end_bsy(r)
+}
+
+/// The command snapshot (`take_command`'s way) into record `k`; if PACKET,
+/// its 6 words from the FIFO (as `take`).
+fn take_b(r: &mut Res, hw: u16, k: usize) -> Result<(), u8> {
+    let tm = ms(r);
+    let mut tok = hw & t::HW_TOKEN;
+    let mut w = [0u16; t::NPKW_B];
+    let mut tries = 0u8;
+    loop {
+        for (i, &a) in [t::SL_CMD, t::SL_IRR, t::SL_SECNR, t::SL_LBAH, t::SL_DEVICE].iter().enumerate() {
+            w[i] = crd(a)?;
+        }
+        tries += 1;
+        let again = crd(t::SL_HW)? & t::HW_TOKEN;
+        if again == tok || tries >= 4 {
+            tok = again;
+            break;
+        }
+        tok = again;
+    }
+    let p = &mut get().p[k];
+    p.t = tm;
+    p.tok = tok;
+    p.tries = tries;
+    p.w = w;
+    if w[0] & 0xFF != t::PACKET as u16 {
+        return Ok(());
+    }
+    let c0 = ms(r);
+    loop {
+        let (lo, hi) = lvl2()?;
+        p.lvl = lo;
+        if hi > t::PKT_WORDS {
+            return fail(t::AB_PKT);
+        }
+        if lo == t::PKT_WORDS {
+            break;
+        }
+        if ms(r).wrapping_sub(c0) > t::PKT_WAIT_MS {
+            return fail(t::AB_PKT);
+        }
+        cortex_m::asm::delay(s11::cyc(100_000));
+        check()?;
+    }
+    for i in 0..t::PKT_WORDS {
+        let (lo, hi) = lvl2()?;
+        if !t::pop_ok(lo, hi, t::PKT_WORDS - i) {
+            return fail(t::AB_PKT);
+        }
+        let (v, st) = cpop()?;
+        p.pk[i as usize] = v;
+        p.npk = i as u8 + 1;
+        if !st {
+            p.pu |= 1 << i;
+        }
+    }
+    let (_, hi) = lvl2()?;
+    p.lend = hi;
+    p.s1 = crd(t::SL_STATUS)?;
+    if hi != 0 {
+        return fail(t::AB_PKT);
+    }
+    Ok(())
+}
+
+/// CHECK CONDITION / NOT READY for record `k` (`finish_check`), the
+/// numbered ack, then INTRQ down within 20 ms.
+fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
+    let b = get();
+    let tok = b.p[k].tok;
+    cwr(r, t::SL_IRR, t::IRR_CHECK, false)?;
+    cwr(r, t::SL_ERROR, t::ERR_NOT_READY, false)?;
+    let us_c = (MCK_MS / 1000).max(1);
+    let c0 = s11::now(r.tb);
+    b.nstat = b.nstat.saturating_add(1);
+    cwr(r, t::SL_STATUS, t::check_word(tok), false)?;
+    let s1a = crd(t::SL_STATUS)?;
+    cwr(r, t::SL_HW, t::ack_word(tok), false)?;
+    let hwa = crd(t::SL_HW)?;
+    // A newer command (its number in slot 0) replaced this one: the core
+    // dropped the STATUS write if it came first; either way the newer one
+    // is pending and the next pass takes it.
+    let newer = t::cmd_seq(hwa) != t::cmd_seq(tok);
+    {
+        let p = &mut b.p[k];
+        p.s1a = s1a;
+        p.hwa = hwa;
+        p.ans = if newer { t::ANS_DROPPED } else { t::ANS_OK };
+    }
+    if newer {
+        b.ndrop = b.ndrop.saturating_add(1);
+    }
+    loop {
+        let i = crd(t::SL_INTRQ)? & 1;
+        let us = s11::now(r.tb).wrapping_sub(c0) / us_c;
+        if i == 0 {
+            b.p[k].irq_us = us.min(0xFFFE) as u16;
+            break;
+        }
+        if us > t::INTRQ_MAX_MS * 1_000 {
+            b.p[k].irq_us = 0xFFFF;
+            cwr(r, t::SL_INTRQ, 0, false)?;
+            return fail(t::AB_INTRQ_LONG);
+        }
+        check()?;
+    }
+    b.p[k].c24 = crd(t::SL_HOSTRD)?;
+    Ok(())
+}
+
+/// `PF r6b pkt / end`.
+pub(super) fn log() {
+    let b = get();
+    let gap = || cortex_m::asm::delay(C_LOG_GAP);
+    for k in 0..(b.n as usize).min(NREC) {
+        let p = &b.p[k];
+        info!(
+            "PF r6b pkt k={=u8} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x} ans={=u8} s1a=0x{=u16:04x} hwa=0x{=u16:04x} irq_us={=u16} c24=0x{=u16:04x}",
+            k as u8,
+            p.t,
+            p.tok,
+            p.tries,
+            &p.w[..],
+            p.lvl,
+            &p.pk[..p.npk as usize],
+            p.pu,
+            p.lend,
+            p.s1,
+            p.ans,
+            p.s1a,
+            p.hwa,
+            p.irq_us,
+            p.c24
+        );
+        gap();
+    }
+    info!(
+        "PF r6b end stop={=u8} n={=u8} nstat={=u16} drop={=u8} t0={=u32} t_last={=u32} max={=u8}",
+        b.stop,
+        b.n,
+        b.nstat,
+        b.ndrop,
+        b.t0,
+        b.t_last,
+        t::NPKT_B as u8
+    );
+    gap();
+}

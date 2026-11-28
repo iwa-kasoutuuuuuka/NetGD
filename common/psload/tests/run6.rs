@@ -249,3 +249,26 @@ fn e0a_secnr_check_reads_are_core_reads() {
     assert_eq!(SECNR_WORD & 0xFF, DRIVE_NODISC as u16);
     assert_eq!(AB_CORE_RST, 56);
 }
+
+#[test]
+fn e0b_answer_words_and_guards() {
+    // The CHECK STATUS word carries INTRQ and the number (`status_word`).
+    assert_eq!(check_word(0x8100), 0x8000 | 0x0200 | 0x0100 | 0x11);
+    assert_eq!(check_word(0x8500) & 0x7E00, 5 << 9);
+    assert_eq!(ack_word(0x8500), 0x8500);
+    // Every E0b write passes the guard in core mode only, with E0b's stage.
+    for (a, v) in [(SL_IRR, IRR_CHECK), (SL_ERROR, ERR_NOT_READY), (SL_STATUS, check_word(0x8100)),
+                   (SL_HW, ack_word(0x8100)), (SL_INTRQ, 0), (SL_STATUS, END_BSY)] {
+        assert!(access_ok(MODE_CORE, ACC_CWR, a, STAGE_B) && write_value_ok(a, v, STAGE_B), "slot {a}");
+        assert!(!access_ok(MODE_WRAP, ACC_CWR, a, STAGE_B));
+    }
+    // E0a's build still refuses them (slot 3 / 5 / 13, STATUS with INTRQ).
+    assert!(!access_ok(MODE_CORE, ACC_CWR, SL_IRR, E0A) && !access_ok(MODE_CORE, ACC_CWR, SL_INTRQ, E0A));
+    assert!(!write_value_ok(SL_STATUS, check_word(0x8100), E0A));
+    for &c in GRP_CMDS_B.iter() {
+        assert!(access_ok(MODE_WRAP, ACC_CMD, c, STAGE_B) && !access_ok(MODE_CORE, ACC_CMD, c, STAGE_B));
+    }
+    assert!(!access_ok(MODE_WRAP, ACC_CMD, 0xB9, E0A));
+    assert!(pkt_no_data(0x00) && !pkt_no_data(0x13) && !pkt_no_data(0x10) && !pkt_no_data(0x30));
+    assert!(NPKT_B == 8 && BSTOP_DATA == 3);
+}

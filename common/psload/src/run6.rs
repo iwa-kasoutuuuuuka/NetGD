@@ -585,3 +585,55 @@ pub const EV_W: usize = EV_SLOTS.len() + 2;
 /// then reads 0x07). `PF r6 ev k=` keeps slots 6 / 7 / 14 / 0.
 pub const AB_CORE_RST: u8 = 56;
 const _: () = assert!(AB_CORE_RST > AB_ALTCNT && DRIVE_NODISC == 0x07);
+
+// ---- E0b (ps-run6b): DATA[7:0] + INTRQ, every PACKET answered CHECK CONDITION ---------------------
+
+/// The stage of a `ps-run6b` build (the firmware picks it; [`STAGE`] stays
+/// E0a for `ps-run6`).
+pub const STAGE_B: u8 = E0B;
+/// A refresh of E0b: group 4 (DATA[7:0]) and group 1 (INTRQ).
+pub const GRP_CMDS_B: [u8; 2] = [c_grp_on(GRP_DATA_LO), c_grp_on(GRP_INTRQ)];
+const _: () = {
+    assert!(GRP_CMDS_B[0] == 0xBC && GRP_CMDS_B[1] == 0xB9);
+    assert!(grp_want(STAGE_B) == (1 << 4 | 1 << 1));
+    assert!(cmd_allowed6(0xB9, STAGE_B) && !cmd_allowed6(0xB9, E0A) && !cmd_allowed6(0xBD, STAGE_B));
+};
+/// At most this many packets answered (plan 8.3: K = 8).
+pub const NPKT_B: usize = 8;
+/// The CHECK CONDITION answer (`ide.rs` `finish_check`, NOT READY, no
+/// disc): IRR C/D = 1, I/O = 1; ERROR = sense key 2 << 4; STATUS DSC | ERR
+/// with INTRQ (bit 8) and the command's number ([`status_word`]).
+pub const IRR_CHECK: u16 = 0x03;
+pub const SENSE_NOT_READY: u8 = 0x02;
+pub const ERR_NOT_READY: u16 = (SENSE_NOT_READY as u16) << 4;
+pub const ST_CHECK: u8 = ATA_DSC | ATA_ERR;
+const _: () = assert!(ERR_NOT_READY == 0x20 && ST_CHECK == 0x11);
+/// The STATUS word of the answer to the command whose token is `tok`.
+pub const fn check_word(tok: u16) -> u16 {
+    status_word(ST_CHECK, true, tok)
+}
+/// GD-ROM packets without a data phase: answered CHECK CONDITION. Any
+/// other opcode (REQ_SENSE 0x13, REQ_STAT 0x10, REQ_MODE 0x11, SET_MODE
+/// 0x12, GET_TOC 0x14, CD_READ 0x30, the security 0x70 / 0x71, ...) asks
+/// for a data phase E0b does not serve: it is recorded, not answered,
+/// and E0b ends there (normal end, [`BSTOP_DATA`]).
+pub const fn pkt_no_data(op: u8) -> bool {
+    matches!(op, 0x00 | 0x20 | 0x21 | 0x22)
+}
+/// Why E0b's service loop ended (`PF r6b end stop=`).
+pub const BSTOP_TIME: u8 = 0;
+pub const BSTOP_MAX: u8 = 1;
+pub const BSTOP_NONPKT: u8 = 2;
+pub const BSTOP_DATA: u8 = 3;
+/// E0b answers (`PF r6b pkt ans=`): taken (no newer command), or a newer
+/// command was written meanwhile (slot 0's CMD_SEQ moved: the core dropped
+/// the STATUS write if it came first; the newer one is taken next pass).
+pub const ANS_NONE: u8 = 0;
+pub const ANS_OK: u8 = 1;
+pub const ANS_DROPPED: u8 = 2;
+const _: () = assert!(INTRQ_MAX_MS == 20 && AB_INTRQ_LONG == 49);
+/// The words of one E0b packet record (`PF r6b pkt w=`): slots 4, 5, 6, 7, 2
+/// at the take, then the answer (kind, slot 1 after the STATUS write,
+/// slot 13 at the first read after it) and the INTRQ time (us from the
+/// answer to slot 13 = 0; 0xFFFF = cleared by the MCU after 20 ms).
+pub const NPKW_B: usize = 5;

@@ -333,7 +333,7 @@ fn check() -> Result<(), u8> {
 
 /// Every access: allowed for the mode held, else R14 released and ab 54.
 fn guard(acc: u8, a: u8) -> Result<(), u8> {
-    if t::access_ok(MODE.load(Relaxed), acc, a, t::STAGE) {
+    if t::access_ok(MODE.load(Relaxed), acc, a, STG) {
         Ok(())
     } else {
         fail(t::AB_GUARD)
@@ -382,7 +382,7 @@ fn cpop() -> Result<(u16, bool), u8> {
 /// A core register write (`epre`: the slot-4 test).
 fn cwr(r: &mut Res, a: u8, v: u16, epre: bool) -> Result<(), u8> {
     guard(if epre { t::ACC_CWR_EPRE } else { t::ACC_CWR }, a)?;
-    if !t::write_value_ok(a, v, t::STAGE) {
+    if !t::write_value_ok(a, v, STG) {
         return fail(t::AB_GUARD);
     }
     let (k, seen) = match s11::write(a, v) {
@@ -443,7 +443,7 @@ fn snap(w: &mut [u16; t::NSNAP_W]) -> Result<(), u8> {
 
 // ---- set-up and G0 (Run B / C) ------------------------------------------------------------------
 
-#[cfg_attr(feature = "ps-run6d", allow(unreachable_code))] fn run_e(r: &mut Res) -> Result<(), u8> {
+#[cfg_attr(any(feature = "ps-run6d", feature = "ps-run6b"), allow(unreachable_code))] fn run_e(r: &mut Res) -> Result<(), u8> {
     let dwt = r.tb;
     let c0 = s11::now(dwt);
     loop {
@@ -511,7 +511,7 @@ fn snap(w: &mut [u16; t::NSNAP_W]) -> Result<(), u8> {
     epre(r)?;
     r.epre_ok = true;
     r.done |= t::DONE_EPRE;
-    e0a(r)
+    #[cfg(feature = "ps-run6b")] return e0b::run(r); e0a(r)
 }
 
 /// No DC_RSTn fall, no INTRQ rise, no mismatch, DATA[7:0] and the non-DATA
@@ -720,7 +720,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         t::AB_RSTFALL
     } else if w[5] != 0 || !t::dmackn_high(w[15]) {
         t::AB_DMACK
-    } else if w[7] != 0 {
+    } else if w[7] > intrq_ok() {
         t::AB_INTRQ
     } else {
         t::AB_NONE
@@ -729,7 +729,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         push_ref(r, &w);
         return fail(bad);
     }
-    for &c in t::GRP_CMDS.iter() {
+    for &c in GRP_CMDS6.iter() {
         cmd(c)?;
     }
     let t_cmd = ms(r);
@@ -738,7 +738,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     w[0] = t_cmd as u16;
     w[10] = lv2;
     push_ref(r, &w);
-    if lv2 & t::LV2_GRP != t::grp_want(t::STAGE) {
+    if lv2 & t::LV2_GRP != t::grp_want(STG) {
         return fail(t::AB_REFRESH);
     }
     r.t_ref = t_cmd;
@@ -945,7 +945,7 @@ pub fn log_results() {
     let gap = || cortex_m::asm::delay(C_LOG_GAP);
     info!(
         "PF r6 cfg stage={=u8} run_ms={=u32} ref_ms={=u32} ref_max={=u32} e0a_ms={=u32} obs_ms={=u32} nwt={=u8} secnr=0x{=u16:04x} grp=0x{=u16:04x}",
-        t::STAGE,
+        STG,
         t::RUN6_MS,
         t::REFRESH_MS,
         t::REFRESH_MAX_MS,
@@ -953,7 +953,7 @@ pub fn log_results() {
         t::OBS_MS,
         t::NWT as u8,
         t::SECNR_WORD,
-        t::grp_want(t::STAGE)
+        t::grp_want(STG)
     );
     info!(
         "PF r4 pre n={=u8} bad={=u8} unst={=u8} h16={=bool} w={=[?]}",
@@ -1024,7 +1024,7 @@ pub fn log_results() {
             c.s1
         );
         gap();
-    } #[cfg(feature = "ps-run6d")] diag::log();
+    } #[cfg(feature = "ps-run6d")] diag::log(); #[cfg(feature = "ps-run6b")] e0b::log();
     info!(
         "PF r6 end endb={=u8} alt={=u16} srst={=u8} secnr=0x{=u16:04x} core={=[?]}",
         r.endb,
@@ -1038,7 +1038,7 @@ pub fn log_results() {
         "PF r6 tests ab={=u8} done={=u8} stage={=u8} ncmd={=u8} nref={=u8} werr={=u8} wslot={=u8} wval=0x{=u16:04x} wseen=0x{=u16:04x} mode={=u8} unst={=u32} tb={=bool} us={=u32} restored={=bool}",
         r.ab,
         r.done,
-        t::STAGE,
+        STG,
         r.ncmd,
         r.nref,
         r.werr,
@@ -1422,3 +1422,31 @@ fn cfree() -> Result<u16, u8> {
     guard(t::ACC_CRD, t::SL_FREE)?;
     Ok(s11::read_core(t::SL_FREE).ok_or(t::AB_TRIP)?.0)
 }
+
+// ---- the stage of this build: E0a (`ps-run6`) or E0b (`ps-run6b`) ---------------------------------
+
+#[cfg(not(feature = "ps-run6b"))]
+const STG: u8 = t::STAGE;
+#[cfg(feature = "ps-run6b")]
+const STG: u8 = t::STAGE_B;
+#[cfg(not(feature = "ps-run6b"))]
+const GRP_CMDS6: [u8; 1] = t::GRP_CMDS;
+#[cfg(feature = "ps-run6b")]
+const GRP_CMDS6: [u8; 2] = t::GRP_CMDS_B;
+/// The INTRQ rises (0x17) a refresh tolerates: none in E0a; in E0b one
+/// per STATUS write with INTRQ made.
+#[cfg(not(feature = "ps-run6b"))]
+#[inline(always)]
+fn intrq_ok() -> u16 {
+    0
+}
+#[cfg(feature = "ps-run6b")]
+#[inline(always)]
+fn intrq_ok() -> u16 {
+    e0b::nans()
+}
+#[cfg(all(feature = "ps-run6b", feature = "ps-run6d"))]
+compile_error!("ps-run6b (E0b) and ps-run6d (the write diagnostic) are separate builds: pick one");
+#[cfg(feature = "ps-run6b")]
+#[path = "pinfind_run6b.rs"]
+mod e0b;
