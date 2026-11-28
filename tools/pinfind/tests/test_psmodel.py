@@ -2614,5 +2614,91 @@ class Run6d(unittest.TestCase):
         self.assertIn("FAIL r6d end: passes", out)
 
 
+# ---- ps-run6b: E0b (INTRQ + CHECK CONDITION) -------------------------------------------------------
+
+TUR_B = [0x0000] * 6
+SENSE_B = [0x0013, 0x0000, 0x000A, 0x0000, 0x0000, 0x0000]
+
+
+def log_r6b(pkts, stop, ab=0, irq_us=150):
+    """A synthetic ps-run6b log. pkts: the 6-word packets in order (the ones
+    with a no-data opcode before `stop` answered); stop: BSTOP code."""
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    nodata = {0x00, 0x20, 0x21, 0x22}
+    recs, nstat = [], 0
+    for k, pk in enumerate(pkts):
+        op = pk[0] & 0xFF
+        ans = 1 if op in nodata and k < 8 and not (k == len(pkts) - 1 and stop in (1, 3)) else 0
+        if ans:
+            nstat += 1
+        seq = k + 1
+        recs.append({"t": 822 + 300 * k, "tok": 0x8000 | seq << 8, "pk": pk, "ans": ans,
+                     "s1a": 0x8011 | (seq << 9) if ans else 0, "hwa": 0x8000 | seq << 8,
+                     "irq_us": (irq_us if k == len(pkts) - 1 else 150) if ans else 0, "c24": 0x0301 if ans else 0})
+    nref = 5
+    text = log_r6(cmds="none", refs=nref,
+                  ref_over=lambda k, rec: {**rec, "intrq": nstat if k else 0, "lv2": 0x8012 | (rec["lv2"] & 0x1C00)},
+                  caps=[(0x6F, 0x00A0)] + [(0x61, w) for w in pkts[0][:3]] if pkts else [],
+                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10}, tests={"stage": 1, "ab": ab, "ncmd": 0,
+                                                                   "done": 255 if not ab else 127})
+    text = text.replace("PF r6 cfg stage=0", "PF r6 cfg stage=1").replace("grp=0x0010", "grp=0x0012")
+    L = []
+    for ln in text.splitlines():
+        if "PF r6 end " in ln:
+            for k, r in enumerate(recs):
+                L.append(f"[INFO ] PF r6b pkt k={k} t={r['t']} tok=0x{r['tok']:04x} tries=1 w=[160, 1, 5127, 235, 0] "
+                         f"lvl=6 pk=[{j(r['pk'])}] pu=0x00 lend=0 s1=0x00d0 ans={r['ans']} s1a=0x{r['s1a']:04x} "
+                         f"hwa=0x{r['hwa']:04x} irq_us={r['irq_us']} c24=0x{r['c24']:04x}")
+            L.append(f"[INFO ] PF r6b end stop={stop} n={len(recs)} nstat={nstat} drop=0 t0=800 "
+                     f"t_last={recs[-1]['t'] if recs else 0} max=8")
+        L.append(ln)
+    return "\n".join(L)
+
+
+class Run6b(unittest.TestCase):
+    run_r6 = Run6.run_r6
+
+    def test_check_then_request_sense(self):
+        rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B], stop=3))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("PASS r6 cfg (stage E0b", out)
+        self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): CHECK / NOT READY taken", out)
+        self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 20 ms: "
+                      "150 us", out)
+        self.assertIn("INFO E0b: after the CHECK for packet 0: REQUEST SENSE 300 ms later", out)
+        self.assertIn("INFO E0b: the data-phase packet (not answered): 0x13 REQ_SENSE", out)
+        self.assertIn("PASS E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ: 0x17 1, writes 1", out)
+        self.assertIn("PASS E0a: grp_en = group 4 + 1 (INTRQ) after every refresh", out)
+        self.assertIn("E0b 1 CHECK answer(s), stop: a packet with a data phase", out)
+
+    def test_repeated_test_unit_ready(self):
+        rc, out = self.run_r6(log_r6b([TUR_B] * 9, stop=1))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("WARN E0b: after the CHECK for packet 0: the same packet again", out)
+        self.assertIn("0x17 8, writes 8", out)
+        self.assertIn("stop: 8 packets answered", out)
+
+    def test_intrq_stuck(self):
+        rc, out = self.run_r6(log_r6b([TUR_B], stop=0, ab=49, irq_us=0xFFFF))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 20 ms: "
+                      "stuck", out)
+        self.assertIn("FAIL tests: no abort: ab=49", out)
+
+    def test_no_response(self):
+        rc, out = self.run_r6(log_r6b([TUR_B], stop=0))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("WARN E0b: after the CHECK for packet 0: no further command", out)
+        # Too many INTRQ rises for the answers: a fail.
+        rc, out = self.run_r6(log_r6b([TUR_B], stop=0).replace("nstat=1", "nstat=0"))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ", out)
+
+    def test_no_end_line(self):
+        rc, out = self.run_r6("\n".join(ln for ln in log_r6b([TUR_B], stop=0).splitlines() if "r6b end" not in ln))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0b: r6b end line", out)
+
+
 if __name__ == "__main__":
     unittest.main()

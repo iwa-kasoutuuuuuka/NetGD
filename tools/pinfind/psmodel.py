@@ -4277,6 +4277,9 @@ SR6 = {
     "wt": r6re("wt", f"w={_L}"),
     "ev": re.compile(rf"PF r6 ev rdy0_ms={_N} s1={_X} st={_N} w={_L} e={_L}(?: nk={_N} k={_L})?"),
     "ref": r6re("ref", f"k={_N}", f"w={_L}"),
+    "bpkt": re.compile(rf"PF r6b pkt k={_N} t={_N} tok={_X} tries={_N} w={_L} lvl={_N} pk={_L} pu={_X} lend={_N} "
+                       rf"s1={_X} ans={_N} s1a={_X} hwa={_X} irq_us={_N} c24={_X}"),
+    "bend": re.compile(rf"PF r6b end stop={_N} n={_N} nstat={_N} drop={_N} t0={_N} t_last={_N} max={_N}"),
     "cmd": r6re("cmd", f"k={_N}", f"t={_N}", f"tok={_X}", f"tries={_N}", f"w={_L}", f"lvl={_N}", f"pk={_L}",
                 f"pu={_X}", f"lend={_N}", f"s1={_X}"),
     "end": r6re("end", f"endb={_N}", f"alt={_N}", f"srst={_N}", f"secnr={_X}", f"core={_L}"),
@@ -4290,7 +4293,7 @@ SR6 = {
 def parse_log_r6(text):
     """parse_log_r4 (gate, load, pre, init, g0, end) and the run-6 lines."""
     out = parse_log_r4(text)
-    s = {"ref": {}, "cmd": {}}
+    s = {"ref": {}, "cmd": {}, "bpkt": {}}
     tf = lambda x: x == "true"  # noqa: E731
     hx = lambda x: int(x, 16)  # noqa: E731
     for line in text.splitlines():
@@ -4321,6 +4324,14 @@ def parse_log_r6(text):
                 if len(w) != len(REF_W_R6):
                     raise ValueError(f"PF r6 ref {k}: {len(w)} words")
                 s["ref"][k] = dict(zip(REF_W_R6, w))
+            elif key == "bpkt":
+                k = int(g[0])
+                s["bpkt"][k] = {"t": int(g[1]), "tok": hx(g[2]), "tries": int(g[3]), "w": ints(g[4]), "lvl": int(g[5]),
+                                "pk": ints(g[6]), "pu": hx(g[7]), "lend": int(g[8]), "s1": hx(g[9]), "ans": int(g[10]),
+                                "s1a": hx(g[11]), "hwa": hx(g[12]), "irq_us": int(g[13]), "c24": hx(g[14])}
+            elif key == "bend":
+                s["bend"] = {"stop": int(g[0]), "n": int(g[1]), "nstat": int(g[2]), "drop": int(g[3]), "t0": int(g[4]),
+                             "t_last": int(g[5]), "max": int(g[6])}
             elif key == "cmd":
                 k = int(g[0])
                 s["cmd"][k] = {"t": int(g[1]), "tok": hx(g[2]), "tries": int(g[3]), "w": ints(g[4]),
@@ -4378,6 +4389,83 @@ def ev_class_r6(w, host_wr=None, rst_fall=None, end=False):
     return "input", (f"{quiet}; {base}" if end else f"{quiet}: the D input path is the likelier cause; {base}")
 
 
+# ---- E0b (ps-run6b): INTRQ + CHECK CONDITION answers ------------------------------------------------
+
+STAGE_E0B = 1
+GRP1_R6 = 1 << 1
+ST_CHECK_R6B = 0x11
+INTRQ_MAX_US_R6B = 20_000
+NPKT_R6B = 8
+NODATA_R6B = {0x00, 0x20, 0x21, 0x22}
+BSTOP_R6B = {0: "time (2 s after the last command, or 8 s)", 1: "8 packets answered, the next one ended E0b",
+             2: "a command that is not PACKET (recorded, not answered)",
+             3: "a packet with a data phase (recorded, not answered: E1)"}
+ANS_R6B = {0: "not answered", 1: "CHECK taken", 2: "a newer command came (STATUS dropped or overtaken)"}
+
+
+def check_e0b(add, info, warn, s, ran, pkts, bend):
+    """E0b: every packet without a data phase answered CHECK / NOT READY,
+    INTRQ down in 20 ms, the BIOS's reaction, the stop reason, 0x17 = the
+    STATUS writes with INTRQ."""
+    if not ran:
+        return
+    if not bend:
+        add("E0b: r6b end line", False, "no PF r6b end line")
+        return
+    add("E0b: every command logged", len(pkts) == bend["n"] and sorted(s["bpkt"]) == list(range(bend["n"])),
+        f"{len(pkts)} of {bend['n']}")
+    if not pkts:
+        warn("E0b: no command from the BIOS", "groups 4 + 1 on, no PACKET came")
+    for k, p in enumerate(pkts):
+        op = p["pk"][0] & 0xFF if p["pk"] else None
+        if p["w"][0] & 0xFF == PACKET_R6 and op is not None and op in NODATA_R6B and k < NPKT_R6B:
+            add(f"E0b packet {k} ({opcode_name(op)}): answered", p["ans"] != 0, ANS_R6B.get(p["ans"], "?"))
+    answered = [(k, p) for k, p in enumerate(pkts) if p["ans"]]
+    for k, p in answered:
+        op = p["pk"][0] & 0xFF if p["pk"] else -1
+        tag = f"E0b packet {k} ({opcode_name(op)} at {p['t']} ms)"
+        if p["ans"] == 2:
+            warn(f"{tag}: a newer command came before / during the answer", f"slot 0 {p['hwa']:#06x}")
+        else:
+            add(f"{tag}: CHECK / NOT READY taken (slot 1 = 0x11 after the write)", p["s1a"] & 0xFF == ST_CHECK_R6B,
+                f"slot 1 {p['s1a']:#06x}, slot 0 {p['hwa']:#06x}")
+        add(f"{tag}: INTRQ down (Holly read Status) within 20 ms", p["irq_us"] <= INTRQ_MAX_US_R6B,
+            "stuck: cleared by the MCU after 20 ms (ab 49)" if p["irq_us"] == 0xFFFF else
+            f"{p['irq_us']} us; host Status reads {p['c24'] & 0xFF}, AltStatus {p['c24'] >> 8}")
+        if p["irq_us"] != 0xFFFF and not p["c24"] & 0xFF:
+            warn(f"{tag}: INTRQ dropped without a Status read in slot 24", f"slot 24 {p['c24']:#06x}")
+    # The BIOS's reaction after each answer.
+    for k, p in answered:
+        op = p["pk"][0] & 0xFF if p["pk"] else -1
+        if k + 1 < len(pkts):
+            q = pkts[k + 1]
+            qop = q["pk"][0] & 0xFF if q["w"][0] & 0xFF == PACKET_R6 and q["pk"] else None
+            dt = q["t"] - p["t"]
+            if qop is None:
+                info(f"E0b: after the CHECK for packet {k}",
+                     f"command {q['w'][0] & 0xFF:#04x} (not PACKET) {dt} ms later")
+            elif qop == 0x13:
+                info(f"E0b: after the CHECK for packet {k}", f"REQUEST SENSE {dt} ms later (asks for the sense "
+                     "data: a data phase, not served in E0b -> E1)")
+            elif qop == op:
+                warn(f"E0b: after the CHECK for packet {k}: the same packet again",
+                     f"{opcode_name(qop)} {dt} ms later")
+            else:
+                info(f"E0b: after the CHECK for packet {k}", f"{opcode_name(qop)} {dt} ms later")
+        else:
+            warn(f"E0b: after the CHECK for packet {k}: no further command",
+                 f"the BIOS sent nothing more (stop: {BSTOP_R6B.get(bend['stop'], '?')})")
+    info("E0b: stop", BSTOP_R6B.get(bend["stop"], "?") + f"; {bend['n']} command(s), {bend['nstat']} STATUS "
+         f"write(s) with INTRQ, {bend['drop']} overtaken")
+    if bend["stop"] == 3 and pkts and pkts[-1]["pk"]:
+        info("E0b: the data-phase packet (not answered)", opcode_name(pkts[-1]["pk"][0] & 0xFF))
+    fin = s.get("fin") or {}
+    if fin:
+        add("E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ", fin[0x17] == bend["nstat"],
+            f"0x17 {fin[0x17]}, writes {bend['nstat']}")
+
+
+
 def ab_name_r6(ab):
     return f"ab={ab} ({AB_R6.get(ab, '?')})"
 
@@ -4403,9 +4491,13 @@ def check_r6(attempts, tab, tab6, log):
     s = log["r6"]
     ts = s.get("tests") or {}
     c = s.get("cfg")
-    add("r6 cfg (stage E0a, 35 write words, SECNR 0x1407, group 4, refresh 500 / 1500 ms)",
-        c is not None and c["stage"] == tab6["stage"] and c["nwt"] == tab6["nwt"] and c["secnr"] == SECNR_R6
-        and c["grp"] == GRP4_R6 and c["ref_ms"] == tab6["ref_ms"] and c["ref_max"] == tab6["ref_max"],
+    e0b = c is not None and c["stage"] == STAGE_E0B
+    grp_want = GRP4_R6 | GRP1_R6 if e0b else GRP4_R6
+    stg = STAGE_E0B if e0b else tab6["stage"]
+    add(f"r6 cfg (stage {'E0b' if e0b else 'E0a'}, 35 write words, SECNR 0x1407, group "
+        f"{'4 + 1' if e0b else '4'}, refresh 500 / 1500 ms)",
+        c is not None and c["stage"] == stg and c["nwt"] == tab6["nwt"] and c["secnr"] == SECNR_R6
+        and c["grp"] == grp_want and c["ref_ms"] == tab6["ref_ms"] and c["ref_max"] == tab6["ref_max"],
         "no r6 cfg line" if c is None else
         f"stage={c['stage']} nwt={c['nwt']} secnr={c['secnr']:#06x} grp={c['grp']:#06x} ref={c['ref_ms']}/"
         f"{c['ref_max']} run_ms={c['run_ms']}")
@@ -4502,15 +4594,19 @@ def check_r6(attempts, tab, tab6, log):
         add("E0a: group 4 enabled (refresh records)", len(refs) >= 1, f"{len(refs)} record(s)")
     elif refs:
         add("E0a: no refresh without a passed E-pre", False, f"{len(refs)} record(s)")
+    bend = s.get("bend") or {}
+    nstat = bend.get("nstat", 0) if e0b else 0
     if refs:
         sick = [f"#{k} st={r['st']:#06x} rst={r['rst']} dmack={r['dmack']} intrq={r['intrq']} 0x19={r['lv1']:#06x}"
                 for k, r in enumerate(refs)
-                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"] or not r["lv1"] & DMACKN_R6]
-        add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK fall, DMACKn high, no INTRQ rise)",
+                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"] > nstat or not r["lv1"] & DMACKN_R6]
+        add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK fall, DMACKn high, "
+            + ("INTRQ rises <= the CHECK answers)" if e0b else "no INTRQ rise)"),
             not sick,
             "; ".join(sick[:3]) or f"{len(refs)} records")
-        grp = [f"#{k} 0x1A={r['lv2']:#06x}" for k, r in enumerate(refs) if r["lv2"] & LV2_GRP_R6 != GRP4_R6]
-        add("E0a: grp_en = group 4 only after every refresh", not grp, "; ".join(grp[:3]) or "bit 4 only")
+        grp = [f"#{k} 0x1A={r['lv2']:#06x}" for k, r in enumerate(refs) if r["lv2"] & LV2_GRP_R6 != grp_want]
+        add("E0a: grp_en = group 4 " + ("+ 1 (INTRQ)" if e0b else "only") + " after every refresh", not grp,
+            "; ".join(grp[:3]) or ("bits 4 and 1" if e0b else "bit 4 only"))
         gaps = [(refs[k]["t"] - refs[k - 1]["t"]) & 0xFFFF for k in range(1, len(refs))]
         add(f"E0a: refresh intervals <= {tab6['ref_max']} ms", all(g <= tab6["ref_max"] for g in gaps),
             f"max {max(gaps)} ms over {len(gaps)} interval(s)" if gaps else "one record")
@@ -4529,10 +4625,12 @@ def check_r6(attempts, tab, tab6, log):
         devctl = refs[-1]["c26"] >> 8
         info("E0a: Device Control writes (core slot 26)", f"{devctl} (last byte {refs[-1]['c26'] & 0xFF:#04x})")
 
-    # ---- the commands
-    cmds = [s["cmd"][k] for k in sorted(s["cmd"])]
+    # ---- the commands (E0b: its packet records)
+    cmds = [s["bpkt"][k] for k in sorted(s["bpkt"])] if e0b else [s["cmd"][k] for k in sorted(s["cmd"])]
     pk_words = None
-    if ran_e0a and not cmds:
+    if e0b:
+        check_e0b(add, info, warn, s, ran_e0a, cmds, bend)
+    elif ran_e0a and not cmds:
         warn("E0a: no command from the BIOS", "the core showed its status but no PACKET came")
     for k, cm in enumerate(cmds):
         w = cm["w"]
@@ -4633,8 +4731,9 @@ def check_r6(attempts, tab, tab6, log):
         if fin[0x05] & 0x8000:
             info("first fault", f"ball {fin[0x05] >> 8 & 31}; levels {fin[0x07]:#06x}{fin[0x06]:04x}")
         add("final: ID word", fin[0x00] == ID_R4, f"{fin[0x00]:#06x}")
-        add("final: no DC_RSTn fall, no DMACK, no INTRQ rise, no mismatch",
-            fin[0x16] == 0 and fin[0x15] == 0 and fin[0x17] == 0 and fin[0x0F] == 0,
+        add("final: no DC_RSTn fall, no DMACK, " + ("INTRQ rises <= the CHECK answers" if e0b else "no INTRQ rise")
+            + ", no mismatch",
+            fin[0x16] == 0 and fin[0x15] == 0 and fin[0x17] <= nstat and fin[0x0F] == 0,
             f"rst={fin[0x16]} dmack={fin[0x15]} intrq={fin[0x17]} mis={fin[0x0F]}")
         add("final: core_run off, no group (0xB2 after R14)", not fin[0x02] & ST_R4["core_run"]
             and fin[0x1A] & LV2_GRP_R6 == 0, f"status {fin[0x02]:#06x}, 0x1A {fin[0x1A]:#06x}")
@@ -4659,7 +4758,7 @@ def check_r6(attempts, tab, tab6, log):
             warn("tests: E0a ran to its end without a command", f"done={ts['done']}")
         else:
             add("tests: every stage ran (done = 255)", False, f"done={ts['done']}")
-        add("tests: stage E0a", ts["stage"] == 0, f"stage={ts['stage']}")
+        add(f"tests: stage {'E0b' if e0b else 'E0a'}", ts["stage"] == stg, f"stage={ts['stage']}")
         add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
         info("tests", f"commands {ts['ncmd']}, refreshes {ts['nref']}, unstable re-reads {ts['unst']}, "
              f"{ts['us'] / 1e6:.2f} s, tb={ts['tb']}")
@@ -4991,7 +5090,7 @@ def check_r6d(attempts, tab, tab6, log):
 
 
 def main_run6(attempts, tab, tab6, log, strict=False):
-    print(f"Run E (ps-run6): v55g sha256 {tab['img']['sha256'][:8]}; E-pre + E0a (group 4), refresh "
+    print(f"Run E (ps-run6): v55g sha256 {tab['img']['sha256'][:8]}; E-pre + E0a (group 4) / E0b (groups 4 + 1, ps-run6b), refresh "
           f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms")
     if log is None:
         return 0
@@ -5009,6 +5108,13 @@ def main_run6(attempts, tab, tab6, log, strict=False):
               f"{verdict_r6d(a, (s['d'].get('end') or {}).get('ctr'))}")
         return 1 if strict and nfail else 0
     e = s.get("epre") or {}
+    if s.get("bend"):
+        b = s["bend"]
+        ops = [opcode_name(c["pk"][0] & 0xFF) for _, c in sorted(s["bpkt"].items()) if c["pk"]]
+        print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; E-pre {'passed' if e.get('ok') else 'NOT passed'}, "
+              f"E0b {b['nstat']} CHECK answer(s), stop: {BSTOP_R6B.get(b['stop'], '?')}; packets: "
+              + (", ".join(ops) or "none"))
+        return 1 if strict and nfail else 0
     pk = next((c["pk"] for k, c in sorted(s["cmd"].items()) if c["w"] and c["w"][0] & 0xFF == PACKET_R6
                and len(c["pk"]) == 6), None)
     print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; E-pre {'passed' if e.get('ok') else 'NOT passed'}, "
