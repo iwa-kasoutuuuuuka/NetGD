@@ -87,8 +87,8 @@ psmodel (`--run5`) recomputes the Run B head checks (gate, load, pre words, init
 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run5   (mcu/netgd; target/openmenu.map backed up and restored, sha a905c2c0)
 ```
 
-- `tools\pinfind\out\run5.elf` (not committed), sha256 `b58d4f9158775abd93ee70ce4cf05dde9d39b12a7a0a4eea89997d4bbf05b300`, commit 7c9c8590, `run5.txt` beside it.
-- Flash **113,956 B** (vector 184 + text 36,312 + rodata 5,020 + data 96 + flash1 72,344, the same streams as run4): 8,924 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,764 + .uninit 4,096.
+- `tools\pinfind\out\run5.elf` (not committed), sha256 `ecd14ea07085679f8512a6bc0de5ff777112262ffddc98b0828b76bba0a35f3a`, commit 7dfe7f3a, `run5.txt` beside it.
+- Flash **114,528 B** (vector 184 + text 36,868 + rodata 5,036 + data 96 + flash1 72,344, the same streams as run4): 8,352 B free in the 122,880-byte application region. RAM .data 96 + .bss 2,900 + .uninit 4,096.
 - Timing: the hold cap (23.3 s) and deadline (45 s) are Run B's; `RUN5_MS` (7.5 s estimate) x 1.5 + 1 s must fit Run B's tests budget (const assert).
 - **ps-run4 unchanged:** rebuilt from this tree, its flash image (`objcopy -O binary`) is byte-identical to run4.elf 93f37778 (sha256 713c92c5…). `pinfind_run5.rs` is declared at the end of `pinfind.rs` and the shared code calls `super::rx` (same length as `r4`) because defmt's string order follows the source offsets of the log macros.
 
@@ -134,3 +134,35 @@ Fix (firmware only):
 - **Pattern verdict on DATA[7:0] only (ab 29):** after a multi-low step, DATA[15:8] is logged (psmodel INFO "drifted") and any low upper ball is restored like every other low DATA ball.
 - **New stop ab 34:** DATA[15:8] changing during a 1-low walk0 step without a Dreamcast write stops the run, since that would hint at a bridge to the walked ball.
 - Tests: psload `upper_byte_drift`, plus the staging-model test extended with the level-step commands. psmodel `test_upper_byte_drift` covers the run's 0xCC80, the walk0 bridge stop and a missing refresh.
+
+## 10. Third hardware run (2026-11-28): the upper byte drifts by itself, rest checks narrowed
+
+Log `H:\PicoSWD\census\run5c_20261128.log` (not committed), ELF b58d4f91. The TV showed the BIOS menu, unchanged, as in every Run C run so far.
+
+Steps 0..8 passed. Step 9 (bsy, 0x80, 7 low, 4 windows), timed by the AltStatus count (60 Hz, ~16.7 ms per read):
+
+| when (AltStatus count) | DATA | note |
+|---|---|---|
+| 140..148 | - | refresh of DATA8..15, one read each (`fr=0xff00`) |
+| 148 (snapshot 0) | 0xFFFF | |
+| 148..152 | DATA0..6 low | the 4 windows; follow 4, mis 0 |
+| 152 (snapshot 1) | 0xFF80 | upper byte 0xFF |
+| 152..159 | | 7 restores, DATA0 first, DATA6 last: DATA0..6 were low for ~5..11 reads (~85..185 ms) in all |
+| 159 (snapshot 2) | 0xFFFF | every ball at 1 |
+| 159..165 | | passive 100 ms; nothing driven (compared samples 333 before and after), no write |
+| 165 (snapshot 3) | 0xEEFF | DATA8, DATA12 low, so ab 16 |
+
+So DATA8 and DATA12 went low within the 100 ms after **every DATA[7:0] ball was back at 1**, ~330..400 ms after they were refreshed. In run 5b it was DATA8, 9, 12, 13 (0xCC), right after the same step.
+
+Analysis:
+- **Not a low-impedance bridge.** In walk0, each DATA[7:0] ball was driven low alone for 4 reads and the upper byte never moved (8 steps, three runs).
+- **A resistive path is unlikely.** The drop came after the lower balls were back at 1, so such a path would then pull the upper lines up, not down. Only a path with an RC lag of several hundred ms would fit.
+- **The bit positions match** (8/0, 9/1, 12/4, 13/5). That suggests adjacent traces, i.e. capacitive coupling or leakage between neighbours, rather than chance.
+- **Open question: leakage or coupling.** The upper byte held 1 for seconds during walk0 (floating since power-on) and dropped only after the 7-low bsy steps, even when refreshed right before them. Either the floating lines leak slowly (Holly input leakage, a keeper, or the board) and the multi-low edges move them closer to the threshold, or the coupling alone is enough. This run cannot separate the two.
+
+Changes (firmware 7dfe7f3a):
+- **Rest checks narrowed** (snapshots, restore result, post-passive check, ab 16 / 30): they judge DATA[7:0] and the eight non-DATA balls only (`psload::run5::at_rest5`). DATA[15:8] is logged; psmodel prints it as INFO with its timing.
+- **Upper byte refreshed** before every multi-low step, and before a walk0 step if it is not all 1. A walk0 step still needs DATA[15:8] = 0xFF right before its ARM, and still stops with ab 34 if the step changes it.
+- **Restores:** only DATA[7:0] normally. After a Dreamcast write, all 16 balls are restored, best effort, judged on DATA[7:0].
+- **End of run (success):** DATA8..15 driven back to 1 (`PF r5 end fr=`, `rn=` = balls found low).
+- **Diagnostic, every exit:** an end dwell after R14 is released and before PCK0 off, so nothing can drive but the live levels are still sampled. 6 samples of {AltStatus count, DATA}, 100 ms apart (`PF r5 end dn= dw=`). After a successful run DATA starts at 0xFFFF, so this measures the upper byte's drift with no DATA[7:0] edges at all. If it still drifts, the cause is leakage or a keeper; if it stays 0xFF for 500 ms, the drops come from the multi-low edges.
