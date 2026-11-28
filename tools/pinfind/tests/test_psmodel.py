@@ -2478,6 +2478,34 @@ class Run6(unittest.TestCase):
         self.assertIn("INFO E-pre: core 0x50 before the slot-4 test: not reached", out)
         self.assertNotIn("FAIL E-pre: core 0x50", out)
 
+    def test_slot4_retry(self):
+        ev7 = {"st": 3, "w": "[32718, 32768, 80, 2816, 0, 0, 47590]", "e": "[1000, 32768, 80, 4608, 0, 0, 9000]"}
+        # The write lost the bit, the rewrite at the long timing took: recovered, the run goes on.
+        rt = "[INFO ] PF r6 rt n=0 nw=1 a=[4, 0, 0, 30000, 0, 65535, 4, 4, 4, 4, 47000]"
+        text = log_r6(evd=ev7).replace("[INFO ] PF r6 ref k=0", rt + "\n[INFO ] PF r6 ref k=0")
+        rc, out = self.run_r6(text)
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("PASS E-pre: slot-4 write test (35 words written, each read back)", out)
+        self.assertIn("WARN E-pre: slot-4 retry 0 (word 4, 0x0004; first read 0x0000): slot 4 re-read 0x0000 "
+                      "(the write had latched it), the rewrite at 100 us / 10 us took: the WRITE path lost it", out)
+        # The re-read shows the word: the read path.
+        rc, out = self.run_r6(text.replace("a=[4, 0, 0, 30000, 0, 65535", "a=[4, 0, 4, 30000, 0, 0"))
+        self.assertIn("the READ path lost it", out)
+        # Not recovered: ab 46 stays, the retry is logged.
+        rt2 = "[INFO ] PF r6 rt n=0 nw=0 a=[4, 0, 0, 30000, 0, 65535, 4, 4, 4, 4, 47000]"
+        rt2 = rt2.replace("4, 4, 4, 4, 47000]", "4, 4, 4, 0, 47000]")
+        text = log_r6(evd={**ev7, "st": 1}, epre={"nwt": 5}, wt_over=lambda w: w[:4] + [0], stop_epre=46)
+        rc, out = self.run_r6(text.replace("[INFO ] PF r6 end ", rt2 + "\n[INFO ] PF r6 end "))
+        self.assertEqual(rc, 1)
+        self.assertIn("INFO E-pre: slot-4 retry 0 (word 4, 0x0004; first read 0x0000): the rewrite read back 0x0000 too",
+                      out)
+        self.assertIn("(input): no counter restart seen", out)
+        # Slot 1 not 0x50 at the mismatch: a core reset (no retry in the firmware).
+        text = log_r6(evd={**ev7, "st": 1, "w": "[32718, 32768, 128, 0, 0, 0, 47590]"}, epre={"nwt": 5},
+                      wt_over=lambda w: w[:4] + [0], stop_epre=46)
+        rc, out = self.run_r6(text)
+        self.assertIn("(core): core reset likely (slot 1 not 0x50", out)
+
     def test_e0a_secnr(self):
         rc, out = self.run_r6(log_r6())
         self.assertIn("PASS E0a: SECNR (slot 6 low byte 0x07) held in every service pass (no core reset seen): "
@@ -2667,7 +2695,8 @@ class Run6b(unittest.TestCase):
                       "150 us", out)
         self.assertIn("INFO E0b: after the CHECK for packet 0: REQUEST SENSE 300 ms later", out)
         self.assertIn("INFO E0b: the data-phase packet (not answered): 0x13 REQ_SENSE", out)
-        self.assertIn("PASS E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ: 0x17 1, writes 1", out)
+        self.assertIn("PASS E0b: INTRQ rises (0x17) between the answers taken and the STATUS / INTRQ writes made: "
+                      "0x17 1, taken 1, writes 1", out)
         self.assertIn("PASS E0a: grp_en = group 4 + 1 (INTRQ) after every refresh", out)
         self.assertIn("E0b 1 CHECK answer(s), stop: a packet with a data phase", out)
 
@@ -2675,7 +2704,7 @@ class Run6b(unittest.TestCase):
         rc, out = self.run_r6(log_r6b([TUR_B] * 9, stop=1))
         self.assertEqual(rc, 0, out[-3000:])
         self.assertIn("WARN E0b: after the CHECK for packet 0: the same packet again", out)
-        self.assertIn("0x17 8, writes 8", out)
+        self.assertIn("0x17 8, taken 8, writes 8", out)
         self.assertIn("stop: 8 packets answered", out)
 
     def test_intrq_stuck(self):
@@ -2692,7 +2721,18 @@ class Run6b(unittest.TestCase):
         # Too many INTRQ rises for the answers: a fail.
         rc, out = self.run_r6(log_r6b([TUR_B], stop=0).replace("nstat=1", "nstat=0"))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ", out)
+        self.assertIn("FAIL E0b: INTRQ rises (0x17) between the answers taken", out)
+
+    def test_answer_retries_and_intrq_pad(self):
+        text = log_r6b([TUR_B], stop=0).replace("c24=0x0301", "c24=0x0301 rt=0x0c")
+        rc, out = self.run_r6(text.replace("nstat=1", "nstat=3"))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("WARN E0b: answer writes retried (a read-back differed): packet 0: STATUS,INTRQ", out)
+        # INTRQ high (0x19 bit 0) at a refresh: unhealthy.
+        bad = "\n".join(ln.replace("65276]", "65277]") if "PF r6 ref k=3" in ln else ln for ln in text.splitlines())
+        rc, out = self.run_r6(bad)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: every refresh healthy", out)
 
     def test_no_end_line(self):
         rc, out = self.run_r6("\n".join(ln for ln in log_r6b([TUR_B], stop=0).splitlines() if "r6b end" not in ln))

@@ -4275,10 +4275,11 @@ SR6 = {
                  f"a={_L}", f"c={_L}", f"bus={_L}", f"nwt={_N}", f"hwwt={_X}", f"irq={_L}", f"hwirq={_X}",
                  f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
     "wt": r6re("wt", f"w={_L}"),
+    "rt": re.compile(rf"PF r6 rt n={_N} nw={_N} a={_L}"),
     "ev": re.compile(rf"PF r6 ev rdy0_ms={_N} s1={_X} st={_N} w={_L} e={_L}(?: nk={_N} k={_L})?"),
     "ref": r6re("ref", f"k={_N}", f"w={_L}"),
     "bpkt": re.compile(rf"PF r6b pkt k={_N} t={_N} tok={_X} tries={_N} w={_L} lvl={_N} pk={_L} pu={_X} lend={_N} "
-                       rf"s1={_X} ans={_N} s1a={_X} hwa={_X} irq_us={_N} c24={_X}"),
+                       rf"s1={_X} ans={_N} s1a={_X} hwa={_X} irq_us={_N} c24={_X}(?: rt={_X})?"),
     "bend": re.compile(rf"PF r6b end stop={_N} n={_N} nstat={_N} drop={_N} t0={_N} t_last={_N} max={_N}"),
     "cmd": r6re("cmd", f"k={_N}", f"t={_N}", f"tok={_X}", f"tries={_N}", f"w={_L}", f"lvl={_N}", f"pk={_L}",
                 f"pu={_X}", f"lend={_N}", f"s1={_X}"),
@@ -4311,6 +4312,8 @@ def parse_log_r6(text):
                              "s1": ints(g[5]), "rdy_ms": int(g[6]), "a": ints(g[7]), "c": ints(g[8]),
                              "bus": ints(g[9]), "nwt": int(g[10]), "hwwt": hx(g[11]), "irq": ints(g[12]),
                              "hwirq": hx(g[13]), "secnr": hx(g[14]), "err": hx(g[15]), "ctr": ints(g[16])}
+            elif key == "rt":
+                s.setdefault("rt", {})[int(g[0])] = {"nw": int(g[1]), "a": ints(g[2])}
             elif key == "ev":
                 s["ev"] = {"rdy0_ms": int(g[0]), "s1": hx(g[1]), "st": int(g[2]), "w": ints(g[3]), "e": ints(g[4]),
                            "nk": int(g[5]) if g[5] is not None else None, "k": ints(g[6]) if g[6] else []}
@@ -4328,7 +4331,8 @@ def parse_log_r6(text):
                 k = int(g[0])
                 s["bpkt"][k] = {"t": int(g[1]), "tok": hx(g[2]), "tries": int(g[3]), "w": ints(g[4]), "lvl": int(g[5]),
                                 "pk": ints(g[6]), "pu": hx(g[7]), "lend": int(g[8]), "s1": hx(g[9]), "ans": int(g[10]),
-                                "s1a": hx(g[11]), "hwa": hx(g[12]), "irq_us": int(g[13]), "c24": hx(g[14])}
+                                "s1a": hx(g[11]), "hwa": hx(g[12]), "irq_us": int(g[13]), "c24": hx(g[14]),
+                                "rt": hx(g[15]) if g[15] else 0}
             elif key == "bend":
                 s["bend"] = {"stop": int(g[0]), "n": int(g[1]), "nstat": int(g[2]), "drop": int(g[3]), "t0": int(g[4]),
                              "t_last": int(g[5]), "max": int(g[6])}
@@ -4356,14 +4360,18 @@ def parse_log_r6(text):
 
 # PF r6 ev evidence: free counter, slot 0, slots 24 / 25 / 26, free counter. The free counter
 # (48 MHz, 16 bit) steps ~3500..5500 ticks over the reads; outside this range it restarted.
-EV_STEP_R6 = (1000, 20000)
+EV_STEP_R6 = (1000, 30000)
 
 
 def ev_class_r6(w, host_wr=None, rst_fall=None, end=False):
     """(kind, text) of an evidence record: kind "core" (free counter
     restarted: core reset), "host" (host reset / host accesses beyond
     AltStatus polling), "input" (neither: the D input path)."""
-    fr0, hw, c24, c25, c26, fr1 = w
+    # 7 words from run6b1 on (slot 1 after slot 0), 6 before.
+    if len(w) == 7:
+        fr0, hw, s1, c24, c25, c26, fr1 = w
+    else:
+        (fr0, hw, c24, c25, c26, fr1), s1 = w, None
     step = (fr1 - fr0) & 0xFFFF
     host = []
     if hw & 0x10:
@@ -4380,6 +4388,10 @@ def ev_class_r6(w, host_wr=None, rst_fall=None, end=False):
         host.append(f"DC_RSTn falls 0x16={rst_fall}")
     base = (f"free counter {fr0}->{fr1} (+{step}), slot 0 {hw:#06x}, AltStatus {c24 >> 8}, Status {c24 & 0xFF}, "
             f"Data {c25}, DevCtl {c26 >> 8}")
+    if s1 is not None:
+        base = f"slot 1 {s1:#06x}, " + base
+        if s1 != 0x50:
+            return "core", f"core reset likely (slot 1 not 0x50: the post-reset BSY); {base}"
     if not EV_STEP_R6[0] <= step <= EV_STEP_R6[1]:
         return "core", f"core reset (free counter restarted); {base}"
     if host:
@@ -4461,8 +4473,16 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         info("E0b: the data-phase packet (not answered)", opcode_name(pkts[-1]["pk"][0] & 0xFF))
     fin = s.get("fin") or {}
     if fin:
-        add("E0b: INTRQ rises (0x17) = the STATUS writes with INTRQ", fin[0x17] == bend["nstat"],
-            f"0x17 {fin[0x17]}, writes {bend['nstat']}")
+        n_ok = sum(1 for p in pkts if p["ans"] == 1)
+        add("E0b: INTRQ rises (0x17) between the answers taken and the STATUS / INTRQ writes made",
+            n_ok <= fin[0x17] <= bend["nstat"],
+            f"0x17 {fin[0x17]}, taken {n_ok}, writes {bend['nstat']} ({bend['drop']} overtaken)")
+        rtp = [(k, p["rt"]) for k, p in enumerate(pkts) if p.get("rt")]
+        if rtp:
+            warn("E0b: answer writes retried (a read-back differed)",
+                 "; ".join(f"packet {k}: " + ",".join(n for b, n in ((1, "IRR"), (2, "ERROR"), (4, "STATUS"),
+                                                                    (8, "INTRQ"), (16, "ack")) if m & b)
+                           for k, m in rtp))
 
 
 
@@ -4526,6 +4546,28 @@ def check_r6(attempts, tab, tab6, log):
             nwt == len(WTEST_R6) and len(wt) == nwt and not bad,
             f"{nwt} written; " + ("; ".join(f"word {k}: wrote {a:#06x} read {b:#06x} (bits {a ^ b:#06x})"
                                             for k, a, b in bad[:3]) or "all read back"))
+        rts = [s["rt"][n] for n in sorted(s.get("rt") or {})]
+        for n, rt in enumerate(rts):
+            a = rt["a"]
+            if len(a) != 11:
+                continue
+            k, b0, rr, fr0, kind, d0, de, d1, dn, rb, fr1 = a
+            v = WTEST_R6[k] if k < len(WTEST_R6) else -1
+            if rr == v:
+                how = "the re-read shows the word: the READ path lost it (slot 4 held it)"
+            elif kind:
+                how = f"the rewrite did not strobe ({WERR_R6.get(kind, '?')})"
+            elif rb == v:
+                how = (f"slot 4 re-read {rr:#06x} (the write had latched it), the rewrite at 100 us / 10 us took: the "
+                       "WRITE path lost it")
+            else:
+                how = f"the rewrite read back {rb:#06x} too"
+            (warn if rb == v else info)(
+                f"E-pre: slot-4 retry {n} (word {k}, {v:#06x}; first read {b0:#06x})",
+                f"{how}; D released {d0:#06x} early {de:#06x} settled {d1:#06x} under NWE {dn:#06x}; "
+                f"free counter {fr0}->{fr1} (+{(fr1 - fr0) & 0xFFFF})")
+        if rts:
+            info("E-pre: slot-4 words recovered by a retry", f"{rts[-1]['nw']}")
         ev = s.get("ev")
         fin0 = s.get("fin") or {}
         # The wait runs right before the slot-4 test: judged only if E-pre got there (no double count of
@@ -4599,7 +4641,8 @@ def check_r6(attempts, tab, tab6, log):
     if refs:
         sick = [f"#{k} st={r['st']:#06x} rst={r['rst']} dmack={r['dmack']} intrq={r['intrq']} 0x19={r['lv1']:#06x}"
                 for k, r in enumerate(refs)
-                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"] > nstat or not r["lv1"] & DMACKN_R6]
+                if r["st"] != ST_RUN_R6 or r["rst"] or r["dmack"] or r["intrq"] > nstat or not r["lv1"] & DMACKN_R6
+                or e0b and r["lv1"] & 1]
         add("E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, no DMACK fall, DMACKn high, "
             + ("INTRQ rises <= the CHECK answers)" if e0b else "no INTRQ rise)"),
             not sick,
