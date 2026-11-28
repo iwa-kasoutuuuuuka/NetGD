@@ -177,3 +177,29 @@ Hardware (each one run, one power-on, user present, census restored afterwards):
 
 - 2026-11-28: Run B (sinking groups, 22 balls) DONE — 177 pass / 0 fail, run4 93f37778 (see ag16k-ps-runs-20261124.md §21). INTRQ/DMARQ (source) not yet walked.
 - 2026-11-28: Run C (Phase C, 3.4) firmware built: ps-run5 (`ag16k-ps-plan-run5-fw.md`), run5.elf eb4724a4, not yet run.
+
+## 6. Run C status (2026-11-28) and the next step
+
+Run C (ps-run5, 5 hardware runs 5a..5e, `ag16k-ps-runs-20261124.md` §22) is **done for its purpose**:
+- DATA7 = BSY and DATA3 = DRQ.
+- CS0 (A5), WRn (B6) and the A = 7 decode are seen in a captured write.
+- 14 of 16 DATA balls are driven by Holly in 16-bit writes.
+- The BIOS's ATAPI PACKET sequence: 0xA0 to COMMAND, wait for DRQ, 6 data words, wait for INTRQ.
+- No fault, no mismatch, TV unchanged in all runs.
+
+Still open: the INTRQ / DMARQ source side, DMACKn, RSTn, Holly reading a CS0 register, A1 / A2 at 0, DATA1 / DATA2 driven by Holly, and the packet's content.
+
+Options for Run D:
+
+1. **INTRQ / DMARQ source walk** (`ps-run4-source`, firmware already built and host-tested, no FPGA change). Run A showed B4 and D11 rest low against a pull-down, not against a driver (v1 / v2: solid 0, no edges). Driving high into a ~10 k pull-down is ~0.3 mA, far from the -25 mA source limit. It is the only G1 output not yet proven, and the BIOS waits for INTRQ after the packet, so every responder needs it.
+2. **A minimal ATAPI responder in g1gate** that answers the packet with CHECK CONDITION / "no disc" and INTRQ. It gives a defined BIOS state, but needs new FPGA logic (v55g is at 97 % LEs), duplicates what the v5.5 core already does in hardware, and would be thrown away.
+3. **The v5.5 core behind g1gate** (`core_run`, group enables, monitor still on; already in the image). This is the real path. It needs MCU firmware that serves the core's register interface on 6.0 (the NetGD main firmware, at least a "no disc" answer). The group enables also expire after ~2.8 s, so the firmware must re-enable them periodically (wrapper mode), or a later image drops the expiry.
+
+**Recommendation: option 1 as Run D, then option 3 as Run E. Skip option 2.**
+- Run D is one short power-on with existing, reviewed code, and it closes the last electrical unknown (sourcing) with a known-passive load.
+- Run E then enables the core group by group:
+  - first IORDY / DATA / INTRQ with the MCU answering the PACKET with an error (no disc), so the menu should show a defined "no disc" state;
+  - DMARQ / DMA only after that;
+  - the collision monitor and R14 stay the safety net.
+- A g1gate responder would cost FPGA room and review time for a throwaway result, and the v5.5 core already implements the bus protocol that Run C has now confirmed from the Dreamcast side.
+- Before Run E, check the core's G1 port timing against Run A's measured strobes (RDn low ~100 ns).
