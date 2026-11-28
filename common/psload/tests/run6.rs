@@ -193,9 +193,9 @@ fn helpers() {
     assert!(FIN6.iter().all(|&a| a < 0x40));
     let codes = [
         AB_INTRQ, AB_WSTATE, AB_FAULT6, AB_RSTFALL, AB_DMACK, AB_REFRESH, AB_WPATH, AB_WTEST, AB_IRQ, AB_CORE,
-        AB_INTRQ_LONG, AB_PKT, AB_DEV1, AB_MODE, AB_SECNR, AB_GUARD, AB_ALTCNT,
+        AB_INTRQ_LONG, AB_PKT, AB_DEV1, AB_MODE, AB_SECNR, AB_GUARD, AB_ALTCNT, AB_CORE_RST,
     ];
-    assert_eq!(codes, [31, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55]);
+    assert_eq!(codes, [31, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56]);
 }
 
 #[test]
@@ -239,4 +239,13 @@ fn every_epre_write_passes_the_guard() {
     }
     assert!(access_ok(MODE_CORE, ACC_CRD, SL_FREE, STAGE));
     assert_eq!(EV_W, 6);
+}
+
+#[test]
+fn e0a_secnr_check_reads_are_core_reads() {
+    for a in [SL_SECNR, SL_HW, SL_LBAH, SL_FREE] {
+        assert!(access_ok(MODE_CORE, ACC_CRD, a, STAGE) && !access_ok(MODE_WRAP, ACC_CRD, a, STAGE));
+    }
+    assert_eq!(SECNR_WORD & 0xFF, DRIVE_NODISC as u16);
+    assert_eq!(AB_CORE_RST, 56);
 }

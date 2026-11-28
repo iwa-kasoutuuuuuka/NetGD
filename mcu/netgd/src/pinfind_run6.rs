@@ -577,7 +577,7 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         r.ep.wt[k] = b;
         r.ep.nwt = k as u8 + 1;
         if b != v {
-            ev::mismatch(fr0)?; return fail(t::AB_WTEST);
+            let _ = ev::mismatch(fr0); return fail(t::AB_WTEST); // evidence best-effort: ab 46 stays
         }
     }
     r.ep.hw_wt = crd(t::SL_HW)?;
@@ -773,7 +773,7 @@ fn e0a(r: &mut Res) -> Result<(), u8> {
         if hw & t::HW_RESET_SEEN != 0 {
             srst(r)?;
         }
-        let seq = t::cmd_seq(hw);
+        let seq = t::cmd_seq(hw); ev::e0a_secnr()?; // SECNR lost without RESET_SEEN = core reset: ab 56
         if hw & t::HW_CMD_PEND != 0 && seq != seq_last && (r.ncmd as usize) < t::NCMD {
             seq_last = seq;
             if r.ncmd == 0 {
@@ -1323,8 +1323,12 @@ mod ev {
         st: u8,
         w: [u16; t::EV_W],
         e: [u16; t::EV_W],
+        /// E0a: SECNR checks made, and the words read when one failed
+        /// (slot 6, slot 7, slot 14, slot 0).
+        nk: u32,
+        k: [u16; 4],
     }
-    static mut EV: Ev = Ev { rdy0_ms: 0, s1: 0, st: 0, w: [0; t::EV_W], e: [0; t::EV_W] };
+    static mut EV: Ev = Ev { rdy0_ms: 0, s1: 0, st: 0, w: [0; t::EV_W], e: [0; t::EV_W], nk: 0, k: [0; 4] };
     fn get() -> &'static mut Ev {
         unsafe { &mut *core::ptr::addr_of_mut!(EV) }
     }
@@ -1364,6 +1368,29 @@ mod ev {
         Ok(())
     }
 
+    /// E0a, every service pass (core mode, after the RESET_SEEN handling):
+    /// slot 6's low byte must still be the SECNR written (0x07). A core
+    /// reset (MCU_RSTn glitch) reloads 0x81 and clears RESET_SEEN, so
+    /// `srst` would never rewrite it (and CMD_SEQ restarts at 0). If it
+    /// differs and RESET_SEEN is set, the host's reset is served next pass;
+    /// otherwise slots 6 / 7 (LBA_LOW_PREV in the high byte) / 14 / 0 are
+    /// kept and the run stops (ab 56). At most 4 reads.
+    pub(super) fn e0a_secnr() -> Result<(), u8> {
+        let v = get();
+        v.nk = v.nk.wrapping_add(1);
+        let s6 = crd(t::SL_SECNR)?;
+        if s6 & 0xFF == t::DRIVE_NODISC as u16 {
+            return Ok(());
+        }
+        let hw = crd(t::SL_HW)?;
+        if hw & t::HW_RESET_SEEN != 0 {
+            return Ok(());
+        }
+        v.k = [s6, crd(t::SL_LBAH)?, crd(t::SL_FREE)?, hw];
+        v.st |= 4;
+        fail(t::AB_CORE_RST)
+    }
+
     pub(super) fn end() -> Result<(), u8> {
         let fr0 = crd(t::SL_FREE)?;
         let v = get();
@@ -1376,12 +1403,14 @@ mod ev {
     pub(super) fn log() {
         let v = get();
         info!(
-            "PF r6 ev rdy0_ms={=u32} s1=0x{=u16:04x} st={=u8} w={=[?]} e={=[?]}",
+            "PF r6 ev rdy0_ms={=u32} s1=0x{=u16:04x} st={=u8} w={=[?]} e={=[?]} nk={=u32} k={=[?]}",
             v.rdy0_ms,
             v.s1,
             v.st,
             &v.w[..],
-            &v.e[..]
+            &v.e[..],
+            v.nk,
+            &v.k[..]
         );
     }
 }

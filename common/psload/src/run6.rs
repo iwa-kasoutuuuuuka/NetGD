@@ -577,3 +577,11 @@ pub const SL_HOSTDATA: u8 = 25;
 /// the free counter after.
 pub const EV_SLOTS: [u8; 4] = [SL_HW, SL_HOSTRD, SL_HOSTDATA, SL_DEVCTL];
 pub const EV_W: usize = EV_SLOTS.len() + 2;
+
+/// E0a: slot 6's low byte is not the SECNR written (0x07) and RESET_SEEN is
+/// clear: the core was reset under the run (MCU_RSTn glitch: LBA_LOW back
+/// to its 0x81 signature, RESET_SEEN and CMD_SEQ cleared), or the host
+/// wrote the Sector Number register (slot 7's high byte, LBA_LOW_PREV,
+/// then reads 0x07). `PF r6 ev k=` keeps slots 6 / 7 / 14 / 0.
+pub const AB_CORE_RST: u8 = 56;
+const _: () = assert!(AB_CORE_RST > AB_ALTCNT && DRIVE_NODISC == 0x07);
