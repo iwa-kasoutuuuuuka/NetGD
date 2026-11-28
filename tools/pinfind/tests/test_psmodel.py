@@ -2786,6 +2786,22 @@ class Run6b(unittest.TestCase):
         rc, out = self.run_r6(text)
         self.assertIn("FAIL tests: no abort: ab=57", out)
 
+    def test_v55s_image(self):
+        t4 = psmodel.parse_table_r4()
+        self.assertEqual(t4["imgs"]["v55s"]["sha256"][:8], "7a09df72")
+        self.assertEqual((t4["imgs"]["v55s"]["len"], t4["imgs"]["v55s"]["done_clk"]), (87019, 696135))
+        text = log_r6b([TUR_B, SENSE_B, TUR_B], stop=0, e1=True)
+        text = text.replace("len=86999 ck=3406778782 pred=695971", "len=87019 ck=3296333318 pred=696135")
+        text = text.replace("clk=695971 pred=695971", "clk=696135 pred=696135")
+        rc, out = self.run_r6(text)
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("Run E (ps-run6): v55s sha256 7a09df72", out)
+        self.assertIn("INFO FPGA image: v55s (sha256 7a09df72, 87019 bytes)", out)
+        self.assertIn("PASS load: CONF_DONE: r=1 clk=696135 pred=696135 (+0)", out)
+        # A v55g log stays v55g.
+        rc, out = self.run_r6(log_r6b([TUR_B], stop=0))
+        self.assertIn("Run E (ps-run6): v55g sha256 e1af92f4", out)
+
     def test_e1_drain_timeout_and_other_data(self):
         rc, out = self.run_r6(log_r6b([TUR_B, SENSE_B], stop=0, ab=57, e1=True,
                                       sns_over={"st": "0x0f", "lv": "[0, 5, 5]", "rds": 0, "drain_us": 100010}))

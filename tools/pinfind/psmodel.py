@@ -3248,7 +3248,7 @@ def main_sweep12(attempts, tab, tab11, log, strict=False, win_log2=G_WIN_LOG2_12
 # ---- Run B (ps-run4): the v55g load and the gated G1 walk --------------------------
 
 TABLE_R4 = os.path.join(REPO, "common", "psload", "src", "run4.rs")
-IMG_R4_RE = re.compile(r"pub const V55G: Image = Image \{\s*len: (\d+),\s*cksum: (\d+),\s*sha256: \"([0-9a-f]+)\","
+IMG_R4_RE = re.compile(r"pub const (V55[GS]): Image = Image \{\s*len: (\d+),\s*cksum: (\d+),\s*sha256: \"([0-9a-f]+)\","
                        r"\s*hdr_bits: (\d+),\s*ff_tail: (\d+),\s*done_clk: (\d+),")
 WALK_R4_RE = re.compile(r"Ball \{ b: (\d+), name: \"(\w+)\", f256: \"(\w+)\", group: (\d+), rest: (true|false), "
                         r"w: (\w+), n_lvl: (\d+), n_probe: (\d+), n_opp: (\d+), long: (true|false), "
@@ -3289,11 +3289,15 @@ def parse_table_r4(path=TABLE_R4):
     """run4.rs: V55G, WALK, PRE_ADDRS."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    m = IMG_R4_RE.search(text)
-    if not m:
+    imgs = {}
+    for m in IMG_R4_RE.finditer(text):
+        g = m.groups()
+        imgs[g[0].lower()] = dict(zip(("len", "cksum", "sha256", "hdr_bits", "ff_tail", "done_clk"),
+                                      [int(x) if i != 2 else x for i, x in enumerate(g[1:])]))
+        imgs[g[0].lower()]["name"] = g[0].lower()
+    if "v55g" not in imgs:
         raise ValueError(f"{path}: could not read V55G")
-    img = dict(zip(("len", "cksum", "sha256", "hdr_bits", "ff_tail", "done_clk"),
-                   [int(x) if i != 2 else x for i, x in enumerate(m.groups())]))
+    img = imgs["v55g"]
     walk = []
     for g in WALK_R4_RE.findall(text):
         walk.append({"b": int(g[0]), "name": g[1], "f256": g[2], "group": int(g[3]), "rest": g[4] == "true",
@@ -3308,7 +3312,17 @@ def parse_table_r4(path=TABLE_R4):
     for name, want in (("ST_HEALTH_MASK", "0x0FF0"), ("STAGE_RESET", "0x001F"), ("ID_WORD", "0x5C55")):
         if not re.search(rf"pub const {name}: u16 = {want};", text):
             raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
-    return {"img": img, "walk": walk, "pre": pre}
+    return {"img": img, "imgs": imgs, "walk": walk, "pre": pre}
+
+
+def img_of_log_r4(tab, log):
+    """The FPGA image a run loaded, from its PF r4 cfg line (len, cksum):
+    v55g, or v55s (ps-v55s); v55g if there is no such line."""
+    c = (log or {}).get("r4", {}).get("cfg") if log else None
+    for im in (tab.get("imgs") or {}).values():
+        if c and c["len"] == im["len"] and c["ck"] == im["cksum"]:
+            return im
+    return tab["img"]
 
 
 def pre_model_r4(a):
@@ -3495,7 +3509,9 @@ def check_r4_head(res, attempts, tab, log, nball=None):
         res.append((name, "INFO", detail))
 
     s = log["r4"]
-    img, walk = tab["img"], tab["walk"]
+    img, walk = img_of_log_r4(tab, log), tab["walk"]
+    if img.get("name", "v55g") != "v55g":
+        info("FPGA image", f"{img['name']} (sha256 {img['sha256'][:8]}, {img['len']} bytes)")
     fail = gate9(attempts, log["attempts"])
     g9 = log.get("gate")
     add("gate", fail == 0 and g9 is not None and g9.get("fail") == 0,
@@ -5206,7 +5222,8 @@ def check_r6d(attempts, tab, tab6, log):
 
 
 def main_run6(attempts, tab, tab6, log, strict=False):
-    print(f"Run E (ps-run6): v55g sha256 {tab['img']['sha256'][:8]}; E-pre + E0a (group 4) / E0b (groups 4 + 1, ps-run6b), refresh "
+    im = img_of_log_r4(tab, log)
+    print(f"Run E (ps-run6): {im.get('name', 'v55g')} sha256 {im['sha256'][:8]}; E-pre + E0a (group 4) / E0b (groups 4 + 1, ps-run6b), refresh "
           f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms")
     if log is None:
         return 0
