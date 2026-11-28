@@ -3455,9 +3455,9 @@ def ab_name_r4(ab):
     return f"ab={ab} ({AB_R4.get(ab, '?')})"
 
 
-def check_r4(attempts, tab, log):
-    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
-    res = []
+def check_r4_head(res, attempts, tab, log, nball=None):
+    """Run B / C common part: the gate, `PF r4 cfg`, load, pre-H16 words,
+    init words, G0 (appends to res). Returns the cfg's src flag."""
 
     def add(name, ok, detail=""):
         res.append((name, "PASS" if ok else "FAIL", detail))
@@ -3473,7 +3473,7 @@ def check_r4(attempts, tab, log):
         f"recomputed fail={fail}, line fail={None if g9 is None else g9.get('fail')}")
     c = s.get("cfg")
     add("cfg", c is not None and c["len"] == img["len"] and c["ck"] == img["cksum"] and c["pred"] == img["done_clk"]
-        and c["nball"] == len(walk) and c["npre"] == len(tab["pre"]),
+        and c["nball"] == (len(walk) if nball is None else nball) and c["npre"] == len(tab["pre"]),
         f"len={c['len']} ck={c['ck']} pred={c['pred']} lz={c['lz']} hold_ms={c['hold_ms']} walk_ms={c['walk_ms']} "
         f"limit_ms={c['limit_ms']}" if c else "no r4 cfg line")
     src = bool(c and c["src"])
@@ -3534,6 +3534,32 @@ def check_r4(attempts, tab, log):
         add("G0: no DC_RSTn fall, no mismatch, nothing compared",
             b[SN_R4["rst"]] == 0 and b[SN_R4["mis"]] == 0 and b[SN_R4["valid"]] == 0,
             f"rst={b[4]} mis={b[6]} valid={b[7]}")
+    return src
+
+
+def check_r4(attempts, tab, log):
+    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    s = log["r4"]
+    walk = tab["walk"]
+    src = check_r4_head(res, attempts, tab, log)
+    rest0, rest1 = rest_words_r4(walk)
+
+    def at_rest(sn):
+        return sn[SN_R4["lv0"]] == rest0 and sn[SN_R4["lv1"]] & 0xFF == rest1
+
+    def not_rest(sn):
+        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
+        want = rest1 << 16 | rest0
+        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+
     # The walk.
     walked = [i for i, e in enumerate(walk) if not e["source"] or src]
     kept = []
@@ -3669,6 +3695,373 @@ def main_run4(attempts, tab, log, strict=False):
     return 1 if strict and nfail else 0
 
 
+# ---- Run C (ps-run5): status answers on DATA[7:0] (g1gate mode 3) -------------------
+
+TABLE_R5 = os.path.join(REPO, "common", "psload", "src", "run5.rs")
+STEP_R5_RE = re.compile(r"Pat \{ kind: (K_\w+), j: (\d+), mask: 0x([0-9A-Fa-f]{2}), pat: 0x([0-9A-Fa-f]{2}), "
+                        r"n: (\d+) \}")
+KIND_R5 = {"K_WALK0": 0, "K_BSY": 1, "K_WALK1": 2, "K_READY": 3}
+KIND_NAME_R5 = {0: "walk0", 1: "bsy", 2: "walk1", 3: "ready"}
+# psload::run5 constants (checked against the file in parse_table_r5).
+ALT_SLACK_R5 = 2
+D7_FOUND, D7_NONE, D7_INCONSISTENT, D7_NOT_RUN = 0, 1, 2, 3
+D7_NAME_R5 = {0: "found", 1: "none (no pattern named a ball)", 2: "inconsistent", 3: "not reached"}
+D7_HYP_R5 = 7
+J_NONE_R5 = 8
+RESTORE_ORDER_R5 = [7, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+DONE_R5 = {"walk0": 16, "bsy": 32, "walk1": 64, "ready": 128}
+AB_R5 = dict(AB_R4)
+AB_R5.update({27: "AltStatus reads != windows (merged windows / poll changed)", 28: "step too slow (STOP sent)",
+              29: "DATA did not hold the pattern", 30: "DATA not back at 1 after the restores",
+              31: "INTRQ rose (never driven)", 32: "no AltStatus read for a restore (the BIOS left its poll)"})
+NST_R5, NSN_R5 = 6, 4
+# ATA status bits (what the BIOS reads in AltStatus).
+ATA_BITS = ["ERR", "IDX", "CORR", "DRQ", "DSC", "DF", "DRDY", "BSY"]
+# Task-file registers by A2..A0.
+REG_CS0_RD = ["DATA", "ERROR", "SECCNT/IREASON", "SECTOR", "BCNT_LO", "BCNT_HI", "DRVSEL", "STATUS"]
+REG_CS0_WR = ["DATA", "FEATURES", "SECCNT", "SECTOR", "BCNT_LO", "BCNT_HI", "DRVSEL", "COMMAND"]
+
+
+def parse_table_r5(path=TABLE_R5):
+    """run5.rs: STEPS (and the constants psmodel mirrors)."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    steps = [{"kind": KIND_R5[g[0]], "j": int(g[1]), "mask": int(g[2], 16), "pat": int(g[3], 16), "n": int(g[4])}
+             for g in STEP_R5_RE.findall(text)]
+    m = re.search(r"pub const STEPS: \[Pat; (\d+)\]", text)
+    if not m or int(m.group(1)) != len(steps) or not steps:
+        raise ValueError(f"{path}: could not read STEPS")
+    for name, want in (("ALT_SLACK", "u16 = 2"), ("D7_HYP", "u8 = 7"), ("AB_NOPOLL", "u8 = 32"),
+                       ("BSY_IX", "usize = 9")):
+        if not re.search(rf"pub const {name}: {re.escape(want)};", text):
+            raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
+    ready = [i for i, p in enumerate(steps) if p["kind"] == 3]
+    if ready != [len(steps) - 1]:
+        raise ValueError(f"{path}: the ready step must be the last one")
+    return {"steps": steps, "bsy_ix": 9, "ready_ix": len(steps) - 1}
+
+
+def lows_r5(p):
+    return bin(p["mask"] & ~p["pat"] & 0xFF).count("1")
+
+
+def pat_lv0_r5(p):
+    return 0xFF00 | (p["mask"] & p["pat"] | ~p["mask"] & 0xFF)
+
+
+def status_name(v):
+    bits = [ATA_BITS[k] for k in range(7, -1, -1) if v >> k & 1]
+    return f"{v:#04x} ({'|'.join(bits) or 'none'})"
+
+
+def d7_decide_r5(r0, rb, r1):
+    """psload::run5::d7_decide."""
+    a = [j for j in range(8) if r0[j]]
+    b = [j for j in range(8) if r1[j] == rb]
+    if len(a) >= 2:
+        return D7_INCONSISTENT, J_NONE_R5
+    if len(a) == 1:
+        return (D7_FOUND, a[0]) if r1[a[0]] == rb else (D7_INCONSISTENT, J_NONE_R5)
+    if len(b) == 1:
+        return D7_FOUND, b[0]
+    return D7_NONE, J_NONE_R5
+
+
+def judge5_r5(st, p, lv0, wrote):
+    """psload::run5::judge5 on [st_arm, st, pulses, follow, mis, alt_d]."""
+    st_arm, st_end, pulses, follow, mis, alt_d = st
+    j = judge_r4(st_arm, st_end, pulses, follow, mis, p["n"])
+    if j:
+        return j
+    if alt_d < pulses or alt_d > pulses + ALT_SLACK_R5:
+        return 27
+    if not wrote and lv0 != pat_lv0_r5(p):
+        return 29
+    return 0
+
+
+def cap_text(meta, data):
+    """One g1gate capture: meta {WR, CSn1, CSn0, A2..A0, 1}, DATA."""
+    if not meta & 1:
+        return "-"
+    wr, csn1, csn0, a = meta >> 6 & 1, meta >> 5 & 1, meta >> 4 & 1, meta >> 1 & 7
+    if not csn0 and csn1:
+        cs, reg = "CS0", (REG_CS0_WR if wr else REG_CS0_RD)[a]
+    elif not csn1 and csn0:
+        cs, reg = "CS1", ("DEVCTL" if wr else "ALTSTATUS") if a == 6 else f"reg{a}"
+    else:
+        cs, reg = f"CSn1={csn1} CSn0={csn0}", f"reg{a}"
+    return f"{'WR' if wr else 'RD'} {cs} A={a} {reg}" + (f" = {data:#06x}" if wr else f" (bus {data:#06x})")
+
+
+def r5re(name, *fields):
+    return re.compile(rf"PF r5 {name} " + " ".join(fields))
+
+
+SR5 = {
+    "cfg": r5re("cfg", f"nsteps={_N}", f"run_ms={_N}", f"max_lows={_N}", f"slack={_N}", f"ready_ix={_N}",
+                f"bsy_ix={_N}", f"hyp={_N}"),
+    "s": r5re("s", f"i={_N}", f"kind={_N}", f"j={_N}", f"mask={_X}", f"pat={_X}", f"ab={_N}", f"st={_L}",
+              f"s={_L}", f"rn={_X}", f"rk={_X}", f"rc={_N}", f"rl={_L}", f"re={_B}"),
+    "d7": r5re("d7", f"code={_N}", f"j={_N}", f"r0={_X}", f"rb={_B}", f"r1={_X}", f"ready={_B}", f"st_clr={_X}"),
+    "cap": r5re("cap", f"a={_L}", f"b={_L}"),
+    "tests": r5re("tests", f"ab={_N}", f"done={_N}", f"nstep={_N}", f"stop={_N}", f"d7={_N}", f"ready={_B}",
+                  f"unst={_N}", f"tb={_B}", f"us={_N}", f"restored={_B}"),
+}
+
+
+def parse_log_r5(text):
+    """parse_log_r4 (gate, load, pre, init, g0, fin, end) and the run-5 lines."""
+    out = parse_log_r4(text)
+    s = {"s": {}}
+    tf = lambda x: x == "true"  # noqa: E731
+    for line in text.splitlines():
+        for key, rx in SR5.items():
+            m = rx.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            if key == "cfg":
+                s["cfg"] = dict(zip(("nsteps", "run_ms", "max_lows", "slack", "ready_ix", "bsy_ix", "hyp"),
+                                    map(int, g)))
+            elif key == "s":
+                i = int(g[0])
+                if i in s["s"]:
+                    raise ValueError(f"two PF r5 s lines for step {i}")
+                s["s"][i] = {"kind": int(g[1]), "j": int(g[2]), "mask": int(g[3], 16), "pat": int(g[4], 16),
+                             "ab": int(g[5]), "st": ints(g[6]), "s": ints(g[7]), "rn": int(g[8], 16),
+                             "rk": int(g[9], 16), "rc": int(g[10]), "rl": ints(g[11]), "re": tf(g[12])}
+            elif key == "d7":
+                s["d7"] = {"code": int(g[0]), "j": int(g[1]), "r0": int(g[2], 16), "rb": tf(g[3]),
+                           "r1": int(g[4], 16), "ready": tf(g[5]), "st_clr": int(g[6], 16)}
+            elif key == "cap":
+                s["cap"] = (ints(g[0]), ints(g[1]))
+            elif key == "tests":
+                s["tests"] = {"ab": int(g[0]), "done": int(g[1]), "nstep": int(g[2]), "stop": int(g[3]),
+                              "d7": int(g[4]), "ready": tf(g[5]), "unst": int(g[6]), "tb": tf(g[7]),
+                              "us": int(g[8]), "restored": tf(g[9])}
+            break
+    out["r5"] = s
+    return out
+
+
+def ab_name_r5(ab):
+    return f"ab={ab} ({AB_R5.get(ab, '?')})"
+
+
+def check_r5(attempts, tab, tab5, log):
+    """[(name, verdict, detail)]; verdict PASS / FAIL / INFO / WARN."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail):
+        res.append((name, "INFO", detail))
+
+    def warn(name, detail):
+        res.append((name, "WARN", detail))
+
+    walk, steps = tab["walk"], tab5["steps"]
+    src = check_r4_head(res, attempts, tab, log)
+    add("Run C never drives INTRQ / DMARQ (src=false)", not src, f"src={src}")
+    s5 = log["r5"]
+    c = s5.get("cfg")
+    add("r5 cfg (steps, ready / bsy index, D7 hypothesis, slack, max lows)",
+        c is not None and c["nsteps"] == len(steps) and c["ready_ix"] == tab5["ready_ix"]
+        and c["bsy_ix"] == tab5["bsy_ix"] and c["hyp"] == D7_HYP_R5 and c["slack"] == ALT_SLACK_R5
+        and c["max_lows"] == max(lows_r5(p) for p in steps),
+        "no r5 cfg line" if c is None else f"nsteps={c['nsteps']} run_ms={c['run_ms']} max_lows={c['max_lows']}")
+    rest0, rest1 = rest_words_r4(walk)
+
+    def not_rest(sn):
+        lv = sn[SN_R4["lv1"]] << 16 | sn[SN_R4["lv0"]]
+        want = rest1 << 16 | rest0
+        return [e["name"] for e in walk if (lv >> lvl_bit_r4(e["b"]) & 1) != (want >> lvl_bit_r4(e["b"]) & 1)]
+
+    ts = s5.get("tests") or {}
+    d7 = s5.get("d7")
+    ended_by_bios = None
+    stopped = None
+    reacts = {}
+    for i, p in enumerate(steps):
+        kind = KIND_NAME_R5[p["kind"]]
+        jn = f" DATA{p['j']}" if p["j"] < 8 else ""
+        tag = f"step {i} {kind}{jn} (bus reads {status_name(pat_lv0_r5(p) & 0xFF)}, {lows_r5(p)} low)"
+        sl = s5["s"].get(i)
+        if sl is None:
+            if stopped is not None or ended_by_bios is not None:
+                info(tag, f"not run: the run stopped at {stopped or ended_by_bios}")
+            elif i == tab5["ready_ix"]:
+                if d7 and d7["ready"]:
+                    add(tag, False, "ready=true but no step line")
+                else:
+                    info(tag, "not run (gated: needs one consistent D7 = DATA7)")
+            else:
+                add(tag, False, "not run (no r5 s line)")
+            continue
+        add(f"{tag}: table entry",
+            (sl["kind"], sl["j"], sl["mask"], sl["pat"]) == (p["kind"], p["j"], p["mask"], p["pat"]),
+            f"kind={sl['kind']} j={sl['j']} mask={sl['mask']:#04x} pat={sl['pat']:#04x}")
+        snaps = [sl["s"][k:k + NSNAP_W_R4] for k in range(0, len(sl["s"]), NSNAP_W_R4)]
+        st = sl["st"]
+        wrote = len(snaps) >= 2 and snaps[1][SN_R4["wr"]] != snaps[0][SN_R4["wr"]]
+        if len(st) == NST_R5 and len(snaps) >= 2:
+            jj = judge5_r5(st, p, snaps[1][SN_R4["lv0"]], wrote)
+            add(f"{tag}: engine ({p['n'] + 1} window(s))", jj == 0,
+                f"arm={st[0]:#06x} ({REF_R4.get(st[0] >> 12, '?')}) end={st[1]:#06x} windows={st[2]} follow={st[3]} "
+                f"mis={st[4]} AltStatus reads={st[5]}" + ("" if jj == 0 else f": {ab_name_r5(jj)}"))
+            add(f"{tag}: DATA held the pattern right after the step",
+                wrote or snaps[1][SN_R4["lv0"]] == pat_lv0_r5(p),
+                f"DATA={snaps[1][SN_R4['lv0']]:#06x} want {pat_lv0_r5(p):#06x}"
+                + (" (Holly wrote: not checked)" if wrote else ""))
+        elif sl["ab"] == 0:
+            add(f"{tag}: engine", False, f"short st / snapshots ({len(st)} / {len(snaps)})")
+        if sl["rn"]:
+            order = [d for d in RESTORE_ORDER_R5 if sl["rn"] >> d & 1]
+            add(f"{tag}: restores (DATA driven back to 1, DATA{RESTORE_ORDER_R5[0]} first)",
+                sl["rk"] == sl["rn"] or sl["ab"] != 0,
+                f"needed {' '.join(f'DATA{d}' for d in order)}; restored {sl['rk']:#06x}, {sl['rc']} step(s)")
+            if sl["rk"] != sl["rn"]:
+                rl = sl["rl"]
+                info(f"{tag}: last restore", f"ball {rl[0]} arm={rl[1]:#06x} end={rl[2]:#06x} pulses={rl[3]} "
+                     f"follow={rl[4]} mis={rl[5]}")
+        for k, x in enumerate(snaps):
+            if k == 1:
+                continue  # right after the step: DATA holds the pattern
+            ok = not not_rest(x) and x[SN_R4["rst"]] == 0 and x[SN_R4["mis"]] == snaps[0][SN_R4["mis"]]
+            if not ok:
+                add(f"{tag}: snapshot {k} (rest levels, no DC_RSTn fall, no mismatch)", False,
+                    f"not at rest: {', '.join(not_rest(x)) or '-'} rst={x[SN_R4['rst']]} mis={x[SN_R4['mis']]}")
+        if len(snaps) >= 2:
+            a, b = snaps[0], snaps[-1]
+            d = {k: (b[SN_R4[k]] - a[SN_R4[k]]) & 0xFFFF for k in ("alt", "rdo", "wr", "dmack", "intrq")}
+            r = bool(d["rdo"] or d["wr"] or d["dmack"])
+            reacts[i] = r
+            text = (f"AltStatus +{d['alt']}, other CS reads +{d['rdo']}, writes +{d['wr']}, DMACK +{d['dmack']}, "
+                    f"INTRQ +{d['intrq']}")
+            if r:
+                warn(f"{tag}: the BIOS REACTED", text + "; ask what the TV shows")
+            else:
+                info(f"{tag}: bus", text)
+            if len(snaps) == NSN_R5 and sl["ab"] == 0 and r != sl["re"]:
+                add(f"{tag}: reaction flag", False, f"re={sl['re']} recomputed {r}")
+        if sl["ab"]:
+            if sl["ab"] in (28, 32) and reacts.get(i, False):
+                ended_by_bios = f"{kind}{jn} ({ab_name_r5(sl['ab'])})"
+                warn(f"{tag}: the run ended after a BIOS reaction", ab_name_r5(sl["ab"])
+                     + "; R14 released; DATA may keep the pattern / Holly's levels until the power-off")
+            else:
+                stopped = f"{kind}{jn} ({ab_name_r5(sl['ab'])})"
+                add(f"{tag}: passed", False, ab_name_r5(sl["ab"]))
+        elif len(snaps) == NSN_R5:
+            add(f"{tag}: passed", True, "step, restores, passive window")
+    if stopped:
+        res.append(("RUN STOPPED", "FAIL", stopped))
+    # The D7 decision.
+    w0 = [i for i, p in enumerate(steps) if p["kind"] == 0]
+    w1 = [i for i, p in enumerate(steps) if p["kind"] == 2]
+    if d7 is None:
+        add("D7 decision", False, "no r5 d7 line")
+    else:
+        if all(i in reacts and s5["s"][i]["ab"] == 0 for i in w0 + w1 + [tab5["bsy_ix"]]):
+            r0, r1, rb = [reacts[i] for i in w0], [reacts[i] for i in w1], reacts[tab5["bsy_ix"]]
+            code, j = d7_decide_r5(r0, rb, r1)
+            add("D7 decision recomputed = log", (code, j) == (d7["code"], d7["j"]),
+                f"log code={d7['code']} j={d7['j']}, recomputed {code} {j}")
+            add("D7 reaction masks = steps", sum(x << k for k, x in enumerate(r0)) == d7["r0"]
+                and sum(x << k for k, x in enumerate(r1)) == d7["r1"] and rb == d7["rb"],
+                f"r0={d7['r0']:#04x} rb={d7['rb']} r1={d7['r1']:#04x}")
+        else:
+            add("D7 decision not reached (a step did not complete)", d7["code"] == D7_NOT_RUN, f"code={d7['code']}")
+        code, j = d7["code"], d7["j"]
+        if code == D7_FOUND and j < 8:
+            ball = walk[1 + j]
+            res.append(("D7 (BSY) ball", "INFO" if j == D7_HYP_R5 else "WARN",
+                        f"DATA{j} ({ball['f256']})" + (": the v5.5 DATA7, as hypothesised" if j == D7_HYP_R5 else
+                                                       ": NOT the v5.5 DATA7: the DATA map differs, ready skipped")))
+        else:
+            info("D7 (BSY) ball", D7_NAME_R5.get(code, "?"))
+        allowed = code == D7_FOUND and j == D7_HYP_R5
+        add("ready step ran iff a single consistent D7 = DATA7", d7["ready"] == allowed,
+            f"ready={d7['ready']} allowed={allowed}")
+        for i in w1:
+            if reacts.get(i):
+                p = steps[i]
+                info(f"walk1 DATA{p['j']} reaction", f"the BIOS acted on {status_name(pat_lv0_r5(p) & 0xFF)} "
+                     f"(names as in the v5.5 map): DATA{p['j']} carries a status bit the BIOS checks")
+    cp = s5.get("cap")
+    if cp:
+        for tagc, w in (("before the ready step", cp[0]), ("at the end", cp[1])):
+            if len(w) != 9:
+                continue
+            n = w[0] >> 10 & 7
+            if n:
+                items = [cap_text(w[1 + 2 * k], w[2 + 2 * k]) for k in range(min(n, 4))]
+                warn(f"captured bus cycles {tagc} ({n})", "; ".join(items))
+            else:
+                info(f"captured bus cycles {tagc}", "none")
+    fin = log["r4"].get("fin")
+    if not fin:
+        add("final words", False, "no / short r4 fin line")
+    else:
+        faults = fin["f_hi"] << 16 | fin["f_lo"]
+        names = [e["name"] for e in sorted(walk, key=lambda e: e["b"]) if faults >> e["b"] & 1]
+        add("final: no fault latched", faults == 0 and not fin["f0"] & 0x8000, ", ".join(names) or "fault words 0")
+        add("final: ID word", fin["id"] == ID_R4, f"{fin['id']:#06x}")
+        add("final: no DC_RSTn fall", fin["rst"] == 0, f"rst={fin['rst']}")
+        add("final: no mismatching sample", fin["mis"] == 0, f"mis={fin['mis']}")
+        info("final counters (since the last clear)", f"AltStatus {fin['alt']}, other CS reads {fin['rdo']}, "
+             f"writes {fin['wr']}, DMACK {fin['dmack']}, INTRQ rises {fin['intrq']}, ARM seq {fin['seq'] >> 8}, "
+             f"status {fin['st']:#06x}")
+    if not ts:
+        add("tests", False, "no r5 tests line")
+    else:
+        add("tests: no abort (or ended by a BIOS reaction)",
+            ts["ab"] == 0 or (ended_by_bios is not None and ts["ab"] in (28, 32)), ab_name_r5(ts["ab"]))
+        want = 1 | 2 | 4 | 8 | DONE_R5["walk0"] | DONE_R5["bsy"] | DONE_R5["walk1"]
+        want |= DONE_R5["ready"] if ts["ready"] else 0
+        if ended_by_bios is None:
+            add("tests: every stage ran", ts["done"] == want, f"done={ts['done']} want {want}")
+            add("tests: stop = 0", ts["stop"] == 0, f"stop={ts['stop']} nstep={ts['nstep']}")
+        else:
+            info("tests: stages", f"done={ts['done']} stop={ts['stop']} nstep={ts['nstep']} (ended by the BIOS)")
+        add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
+        info("tests", f"unstable re-reads {ts['unst']}, {ts['us'] / 1e6:.2f} s, tb={ts['tb']}")
+    e9 = log.get("end")
+    add("s9 end: nCONFIG low, not tripped, restored",
+        e9 is not None and e9.get("ncfg_low") and not e9.get("tripped") and e9.get("restored"),
+        "no PF s9 end line" if e9 is None else
+        f"ncfg_low={e9.get('ncfg_low')} tripped={e9.get('tripped')} restored={e9.get('restored')}")
+    add("end: drive lines restored", log["r4"].get("end", {}).get("restored") is True,
+        "no r4 end line" if "end" not in log["r4"] else f"restored={log['r4']['end']['restored']}")
+    return res
+
+
+def step_label_r5(p):
+    """kind[j]=pattern/mask xN."""
+    j = f"[{p['j']}]" if p["j"] < 8 else ""
+    return f"{KIND_NAME_R5[p['kind']]}{j}={p['pat']:02x}/{p['mask']:02x}x{p['n'] + 1}"
+
+
+def main_run5(attempts, tab, tab5, log, strict=False):
+    print(f"Run C (ps-run5): v55g sha256 {tab['img']['sha256'][:8]}; steps "
+          + " ".join(step_label_r5(p) for p in tab5["steps"]))
+    if log is None:
+        return 0
+    res = check_r5(attempts, tab, tab5, log)
+    for name, v, detail in res:
+        print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    d = log["r5"].get("d7") or {}
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; D7 {D7_NAME_R5.get(d.get('code'), '?')}"
+          + (f" DATA{d['j']}" if d.get("code") == D7_FOUND else "")
+          + f", ready {'ran' if d.get('ready') else 'not run'}")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -3700,10 +4093,14 @@ def main(argv=None):
     ap.add_argument("--code", default=CODE_CSV, help="sweep 10: ep2c5_pullcode.csv (ball of each codeword)")
     ap.add_argument("--model", action="store_true",
                     help="sweep 10: recompute each variant's CONF_DONE with the frame model (~1.5 s a file)")
-    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12 / run4: exit 1 on any failed expectation")
+    ap.add_argument("--strict", action="store_true", help="sweep 11 / 12 / run4 / run5: exit 1 on any failed expectation")
     ap.add_argument("--run4", action="store_true",
                     help="Run B (ps-run4): the v55g load and the gated G1 walk of run4.rs WALK, pass / fail per "
                          "check and step (exit 1 with --strict on any fail; the --sweep value is ignored)")
+    ap.add_argument("--run5", action="store_true",
+                    help="Run C (ps-run5): the v55g load and the mode-3 status answers of run5.rs STEPS, pass / fail "
+                         "per check, the BIOS reactions, the D7 decision and the captured cycles (exit 1 with --strict "
+                         "on any fail)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
                     help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
@@ -3717,6 +4114,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.run5:
+        log = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                log = parse_log_r5(select_run(f.read()))
+        return main_run5(parse_table8(args.table or TABLE9), parse_table_r4(), parse_table_r5(), log, args.strict)
     if args.run4:
         log = None
         if args.log:
