@@ -2320,6 +2320,36 @@ class Run6(unittest.TestCase):
         self.assertIn("summary:", out)
         self.assertIn("E-pre passed, packet 0x11 REQ_MODE", out)
 
+    def test_variant(self):
+        t6 = psmodel.parse_table_r6()
+        self.assertEqual((t6["obs_short_ms"], t6["var_obs_mask"], t6["var_obs_short"], t6["var_addr"]),
+                         (2000, 3, 1, 0x400E1298))
+        self.assertTrue(psmodel.variant_ok_r6(t6, 0) and psmodel.variant_ok_r6(t6, 1))
+        for v in (2, 3, 4, 0x80000000, 0x4F474650):
+            self.assertFalse(psmodel.variant_ok_r6(t6, v), hex(v))
+        self.assertEqual((psmodel.obs_ms_r6(t6, 0), psmodel.obs_ms_r6(t6, 1)), (11500, 2000))
+        old = "e0a_ms=8000 obs_ms=2000 nwt=35 secnr=0x1407 grp=0x0010"
+
+        def with_var(v, obs, e0a=12000, pf=True):
+            text = log_r6().replace(old, f"e0a_ms={e0a} obs_ms={obs} nwt=35 secnr=0x1407 grp=0x0010 var=0x{v:08x}")
+            return (f"[INFO ] PF var=0x{v:08x}\n" if pf else "") + text
+        # No var field (an older firmware): INFO only, the run passes.
+        rc, out = self.run_r6(log_r6())
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("INFO r6 variant: no var field", out)
+        rc, out = self.run_r6(with_var(0, 11500))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("PASS r6 variant 0x00000000 (E0a/E0b observe 11500 ms, default)", out)
+        self.assertIn("This run: variant 0x00000000", out)
+        rc, out = self.run_r6(with_var(1, 2000))
+        self.assertEqual(rc, 0, out[-2500:])
+        self.assertIn("PASS r6 variant 0x00000001 (E0a/E0b observe 2000 ms)", out)
+        for text in (with_var(1, 11500), with_var(0, 2000), with_var(0, 11500, e0a=8000), with_var(2, 11500),
+                     with_var(1, 2000).replace("PF var=0x00000001", "PF var=0x00000000")):
+            rc, out = self.run_r6(text)
+            self.assertEqual(rc, 1, out[-2500:])
+            self.assertIn("FAIL r6 variant", out)
+
     def test_fault_in_a_refresh(self):
         def ro(k, r):
             if k == 5:

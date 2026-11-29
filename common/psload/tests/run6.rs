@@ -317,3 +317,17 @@ fn e1_tables_and_guard() {
     assert!(access_ok_e1(MODE_CORE, ACC_CRD, SL_RLVL) && access_ok_e1(MODE_CORE, ACC_CRD, SL_HOSTRD_PREV));
     assert_eq!(AB_E1, 57);
 }
+
+#[test]
+fn variant_word() {
+    assert_eq!(VARIANT_ADDR, 0x400E_1298, "GPBR2 (GPBR3 is the arm word, GPBR0/1 the resident's)");
+    assert!(variant_ok(0) && variant_ok(1));
+    for v in [2u32, 3, 4, 0x10, 0x8000_0000, 0x4F47_4650, u32::MAX] {
+        assert!(!variant_ok(v), "{v:#x}");
+    }
+    assert_eq!(obs_ms(0), OBS_MS);
+    assert_eq!((obs_ms(0), obs_ms(1)), (11_500, 2_000));
+    for v in 0..4 {
+        assert!(obs_ms(v) < E0A_MS, "the cap stays E0A_MS");
+    }
+}

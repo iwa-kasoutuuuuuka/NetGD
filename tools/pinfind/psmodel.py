@@ -4250,6 +4250,13 @@ def parse_table_r6(path=TABLE_R6):
         if not m:
             raise ValueError(f"{path}: no {name}")
         got[name] = m.group(1)
+    for name in ("OBS_SHORT_MS", "VAR_OBS_MASK", "VAR_OBS_SHORT", "VARIANT_ADDR"):
+        m = re.search(rf"pub const {name}: u32 = (0x[0-9A-Fa-f_]+|[0-9_]+);", text)
+        if not m:
+            raise ValueError(f"{path}: no {name}")
+        got[name] = m.group(1)
+    if not re.search(r"pub const VAR_KNOWN: u32 = VAR_OBS_MASK;", text):
+        raise ValueError(f"{path}: VAR_KNOWN is not VAR_OBS_MASK (update psmodel)")
     for name, want in (("ALT_TOL", "2"), ("NWT", "35"), ("PKT_WORDS", "6"), ("STAGE", "E0A"), ("E0A", "0")):
         if got[name] != want:
             raise ValueError(f"{path}: {name} is not {want} (update psmodel)")
@@ -4258,9 +4265,29 @@ def parse_table_r6(path=TABLE_R6):
                 r"pub const BUS_IDLE: u16 = 0x07;", r"pub const GRP_CMDS: \[u8; 1\] = \[c_grp_on\(GRP_DATA_LO\)\];"):
         if not re.search(pat, text):
             raise ValueError(f"{path}: '{pat}' not found (update psmodel)")
-    num = lambda k: int(got[k].replace("_", ""))  # noqa: E731
+    num = lambda k: int(got[k].replace("_", ""), 0)  # noqa: E731
     return {"ref_ms": num("REFRESH_MS"), "ref_max": num("REFRESH_MAX_MS"), "e0a_ms": num("E0A_MS"),
-            "obs_ms": num("OBS_MS"), "ready_ms": num("READY_WAIT_MS"), "nwt": 35, "stage": 0}
+            "obs_ms": num("OBS_MS"), "ready_ms": num("READY_WAIT_MS"), "nwt": 35, "stage": 0,
+            "obs_short_ms": num("OBS_SHORT_MS"), "var_obs_mask": num("VAR_OBS_MASK"),
+            "var_obs_short": num("VAR_OBS_SHORT"), "var_addr": num("VARIANT_ADDR")}
+
+
+def variant_ok_r6(tab6, v):
+    """psload::run6::variant_ok: only bits 1:0, value 0 or 1."""
+    m = tab6["var_obs_mask"]
+    return v & ~m & 0xFFFFFFFF == 0 and v & m <= tab6["var_obs_short"]
+
+
+def obs_ms_r6(tab6, v):
+    """psload::run6::obs_ms: the observation after a command for variant v."""
+    return tab6["obs_short_ms"] if v & tab6["var_obs_mask"] == tab6["var_obs_short"] else tab6["obs_ms"]
+
+
+def variant_desc_r6(tab6, v):
+    """The variant word, decoded (bit layout of psload::run6)."""
+    if not variant_ok_r6(tab6, v):
+        return f"{v:#010x} (unknown bits: the firmware refuses it)"
+    return f"{v:#010x} (E0a/E0b observe {obs_ms_r6(tab6, v)} ms{', default' if v == 0 else ''})"
 
 
 def bus_from_g1_r6(lv1, lv2):
@@ -4286,8 +4313,10 @@ def r6re(name, *fields):
 
 
 SR6 = {
-    "cfg": r6re("cfg", f"stage={_N}", f"run_ms={_N}", f"ref_ms={_N}", f"ref_max={_N}", f"e0a_ms={_N}",
-                f"obs_ms={_N}", f"nwt={_N}", f"secnr={_X}", f"grp={_X}"),
+    # var= (the run-time variant word, GPBR2) since build/pinfind-variant; older logs have none.
+    "cfg": re.compile(r6re("cfg", f"stage={_N}", f"run_ms={_N}", f"ref_ms={_N}", f"ref_max={_N}", f"e0a_ms={_N}",
+                           f"obs_ms={_N}", f"nwt={_N}", f"secnr={_X}", f"grp={_X}").pattern + f"(?: var={_X})?"),
+    "var": re.compile(rf"PF var={_X}"),
     "epre": r6re("epre", f"ok={_B}", f"st={_X}", f"hw={_X}", f"hw1={_X}", f"id1={_X}", f"s1={_L}", f"rdy_ms={_N}",
                  f"a={_L}", f"c={_L}", f"bus={_L}", f"nwt={_N}", f"hwwt={_X}", f"irq={_L}", f"hwirq={_X}",
                  f"secnr={_X}", f"err={_X}", f"ctr={_L}"),
@@ -4326,7 +4355,9 @@ def parse_log_r6(text):
             if key == "cfg":
                 s["cfg"] = {"stage": int(g[0]), "run_ms": int(g[1]), "ref_ms": int(g[2]), "ref_max": int(g[3]),
                             "e0a_ms": int(g[4]), "obs_ms": int(g[5]), "nwt": int(g[6]), "secnr": hx(g[7]),
-                            "grp": hx(g[8])}
+                            "grp": hx(g[8]), "var": None if g[9] is None else hx(g[9])}
+            elif key == "var":
+                s["var"] = hx(g[0])
             elif key == "epre":
                 s["epre"] = {"ok": tf(g[0]), "st": hx(g[1]), "hw": hx(g[2]), "hw1": hx(g[3]), "id1": hx(g[4]),
                              "s1": ints(g[5]), "rdy_ms": int(g[6]), "a": ints(g[7]), "c": ints(g[8]),
@@ -4593,6 +4624,19 @@ def check_r6(attempts, tab, tab6, log):
         "no r6 cfg line" if c is None else
         f"stage={c['stage']} nwt={c['nwt']} secnr={c['secnr']:#06x} grp={c['grp']:#06x} ref={c['ref_ms']}/"
         f"{c['ref_max']} run_ms={c['run_ms']}")
+    # The run-time variant (GPBR2): latched with the arm (PF var=), echoed in
+    # r6 cfg var= with the observation it chose (obs_ms) and the cap (e0a_ms).
+    if c is not None and c.get("var") is not None:
+        v = c["var"]
+        add(f"r6 variant {variant_desc_r6(tab6, v)}",
+            variant_ok_r6(tab6, v) and c["obs_ms"] == obs_ms_r6(tab6, v) and c["e0a_ms"] == tab6["e0a_ms"]
+            and s.get("var", v) == v,
+            f"cfg obs_ms={c['obs_ms']} (want {obs_ms_r6(tab6, v)}) e0a_ms={c['e0a_ms']} (want {tab6['e0a_ms']})"
+            + ("" if s.get("var", v) == v else f"; PF var={s['var']:#010x} differs"))
+    elif s.get("var") is not None:
+        info("r6 variant", f"PF var={variant_desc_r6(tab6, s['var'])}; no r6 cfg var= field")
+    else:
+        info("r6 variant", "no var field (firmware before the variant word): the compiled-in run")
 
     # ---- E-pre
     e = s.get("epre")
@@ -5224,9 +5268,14 @@ def check_r6d(attempts, tab, tab6, log):
 def main_run6(attempts, tab, tab6, log, strict=False):
     im = img_of_log_r4(tab, log)
     print(f"Run E (ps-run6): {im.get('name', 'v55g')} sha256 {im['sha256'][:8]}; E-pre + E0a (group 4) / E0b (groups 4 + 1, ps-run6b), refresh "
-          f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms")
+          f"{tab6['ref_ms']} ms (stop at {tab6['ref_max']} ms), E0a {tab6['e0a_ms']} ms, observe {tab6['obs_ms']} ms "
+          f"(variant bits 1:0 = {tab6['var_obs_short']}: {tab6['obs_short_ms']} ms)")
     if log is None:
         return 0
+    c6 = log["r6"].get("cfg") or {}
+    v = c6.get("var", log["r6"].get("var"))
+    if v is not None:
+        print(f"This run: variant {variant_desc_r6(tab6, v)}")
     res = check_r6(attempts, tab, tab6, log)
     for name, v, detail in res:
         print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
