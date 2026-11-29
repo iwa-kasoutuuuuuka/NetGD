@@ -3442,6 +3442,28 @@ class B1(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("FAIL track 1: first 2 sector CRC(s) = the local copy's: differ at [1]", out)
 
+    def test_no_gdi_in_01_is_a_warning(self):
+        """The user's card: 01 holds only GDmenu's CDI."""
+        import tempfile
+        head = bytes((i * 13) & 0xFF for i in range(64 * 512))
+        crc = zlib.crc32(head)
+        log = b1_log()
+        old = log[log.index("[INFO ] PF b1 gdi"):log.index("[INFO ] PF b1 ps k=0")]
+        new = ("[INFO ] PF b1 gdi r=2 (no .GDI in 01)" + chr(10)
+               + f"[INFO ] PF b1 cdi r=0 name=GDMENU~1.CDI size=1234567 blocks=64 crc=0x{crc:08x}" + chr(10))
+        log = log.replace(old, new)
+        rc, out = self.run_b1(log)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("WARN GDI in 01: no .GDI in 01 (GDI sector CRCs skipped)", out)
+        self.assertIn("INFO CDI in 01: GDMENU~1.CDI 1234567 B, first 64 blocks", out)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "GDMENU~1.CDI"), "wb") as f:
+                f.write(head + bytes(1000))
+            rc, out = self.run_b1(log, ["--gdi", d])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("PASS CDI GDMENU~1.CDI: first 64 blocks = the local copy's", out)
+
     def test_refused_arm(self):
         text = ("[INFO ] CPU Booted!!!\n[ERROR] PF not armed (GPBR3=0x00000000): write PFGO over SWD and reset\n"
                 "[INFO ] PF b1 end why=1 tripped=false ncfg_low=false cd=false ns=true restored=true\n")

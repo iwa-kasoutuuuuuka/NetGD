@@ -6164,7 +6164,7 @@ B1_LINE_RE = re.compile(r"PF b1 (\w+) (.*?)\s*$")
 B1_VAR_RE = re.compile(r"PF var=0x([0-9A-Fa-f]+)")
 B1_ARMED_RE = re.compile(r"PF armed: GPBR3 was PFGO")
 B1_STOP_RE = re.compile(r"PF stop: (.*?)\. ")
-B1_ONE = ("cfg", "var", "cd", "sd", "fat", "bit", "rate", "gdi", "stages", "bus", "end")
+B1_ONE = ("cfg", "var", "cd", "sd", "fat", "bit", "rate", "gdi", "cdi", "stages", "bus", "end")
 
 
 def parse_log_b1(text):
@@ -6321,7 +6321,27 @@ def check_b1(t, lg, rbf=None, gdi_dir=None):
             info("GDI in 01", f"{g.get('name')} {g.get('size')} B, {g.get('ntrk')} track(s), "
                  f"CRC-32 0x{g.get('crc', 0):08x}")
         else:
-            warn("GDI in 01", {1: "no folder 01", 2: "no .GDI in 01", 3: "unreadable / did not parse"}.get(g.get("r"), "?"))
+            warn("GDI in 01", {1: "no folder 01", 2: "no .GDI in 01 (GDI sector CRCs skipped)",
+                               3: "unreadable / did not parse"}.get(g.get("r"), "?"))
+    cd = lg["cdi"]
+    if cd is not None:
+        if cd.get("r") != 0:
+            warn("CDI in 01", f"{cd.get('name')}: could not be read")
+        else:
+            info("CDI in 01", f"{cd.get('name')} {cd.get('size')} B, first {cd.get('blocks')} blocks CRC-32 "
+                 f"0x{cd.get('crc', 0):08x}")
+            local = None
+            if gdi_dir and os.path.isdir(gdi_dir):
+                lower = {f.lower(): f for f in os.listdir(gdi_dir)}
+                if str(cd.get("name")).lower() in lower:
+                    local = os.path.join(gdi_dir, lower[str(cd.get("name")).lower()])
+            if local:
+                with open(local, "rb") as f:
+                    want = zlib.crc32(f.read(cd.get("blocks", 0) * 512)) & 0xFFFFFFFF
+                add(f"CDI {cd.get('name')}: first {cd.get('blocks')} blocks = the local copy's", want == cd.get("crc"),
+                    f"local 0x{want:08x}")
+            elif gdi_dir:
+                warn(f"CDI {cd.get('name')} against {gdi_dir}", "file not in the local copy (8.3 name)")
     for tr in lg["trk"]:
         secs = lg["sec"].get(tr.get("n"), {})
         nok = sum(1 for s in secs.values() if s.get("r") == 0)

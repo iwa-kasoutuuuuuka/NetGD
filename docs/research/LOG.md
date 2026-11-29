@@ -2793,7 +2793,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 根拠: v55s.v:44-47, 116-123（D を出す条件）、g1gate.v:173-183, 470-479（v55g-ep2c5 の g1gate.v、v55s が使うもの）（コマンドは wrapper の読み、グループは R14 Low が要る）、ide_device.py:248, 662, 697（FIFO の消去）。ps-run6g,ps-v55s のビルドは変更前と同じ 122,740 B。
 - テスト: psload `tests/b1.rs` 10 件、`test_psmodel.py` `B1` 14 件。既存のテストもすべて成功。
 - ELF: `tools/pinfind/out/b1v0.elf`（SHA-256 1ce8628b…650a、フラッシュ 38,744 B、ビットストリームなし）。
-- 追記（同日）：Sonnet の書き込み前レビューで安全上の阻害なし。指摘 5 件を直した（D のマルチドライブを SMC の間は外す、SMC を外す前に DMAC 停止・DSB・読み戻し、止める順番を nCONFIG Low の後に線を戻す形に、DMAC の待ちに上限、sd-* との組み合わせを compile_error、終わりに SD の線を入力に）。新しい ELF の SHA-256 a4552a15…be1d、フラッシュ 38,700 B。詳細は ag16k-b1-plan.md §5.1。実機では未実行。信頼度：推測（実機未確認）。Opus の検証：ホストテストとビルドだけ。
+- 追記（同日）：Sonnet の書き込み前レビューで安全上の阻害なし。指摘 5 件を直した（D のマルチドライブを SMC の間は外す、SMC を外す前に DMAC 停止・DSB・読み戻し、止める順番を nCONFIG Low の後に線を戻す形に、DMAC の待ちに上限、sd-* との組み合わせを compile_error、終わりに SD の線を入力に）。さらに、ユーザーの実際のカード（01 は GDmenu の CDI だけ）に合わせ、01 に .gdi が無ければ GDI を飛ばして WARN、代わりに .cdi の先頭 64 ブロックの CRC を出す（psmodel INFO、--gdi で照合）。新しい ELF の SHA-256 4cdeeaf3…15d3、フラッシュ 39,304 B。詳細は ag16k-b1-plan.md §5.1。実機では未実行。信頼度：推測（実機未確認）。Opus の検証：ホストテストとビルドだけ。
 - 関連: `docs/research/ag16k-b1-plan.md`（N10 の測り方、手順、psmodel の判定、未確認の点）、`mcu/netgd/src/b1.rs`、`common/psload/src/b1.rs`。
 
 ## 判断の記録（Decisions）

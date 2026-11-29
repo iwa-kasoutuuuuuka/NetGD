@@ -703,15 +703,22 @@ fn gdi_part(g: &fat::Geometry) {
     };
     let dcl = d.first_cluster;
     let mut gdi: Option<fat::Entry> = None;
+    let mut cdi: Option<fat::Entry> = None;
     walk_dir(g, dcl, |e| {
         if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
             gdi = Some(entry_of(e));
             return false;
         }
+        if cdi.is_none() && e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") {
+            cdi = Some(entry_of(e));
+        }
         true
     });
     let Some(ge) = gdi else {
         info!("PF b1 gdi r=2 (no .GDI in 01)");
+        if let Some(ce) = cdi {
+            cdi_head(g, &ce);
+        }
         return;
     };
     let mut nm = [0u8; 12];
@@ -747,6 +754,34 @@ fn gdi_part(g: &fat::Geometry) {
     for d in sink.t.iter() {
         track(g, dcl, d);
     }
+}
+
+/// No GDI in 01: the first `CDI_BLOCKS` blocks of the folder's CDI (one
+/// CRC-32 over them; the CDI's own layout is not parsed). Read only.
+fn cdi_head(g: &fat::Geometry, e: &fat::Entry) {
+    let mut buf = [0u8; 512];
+    let mut nm = [0u8; 12];
+    let k = name83(&e.short, &mut nm);
+    let mut ext: Vec<Extent, 16> = Vec::new();
+    let n = (e.size / 512).min(t::CDI_BLOCKS);
+    let mut ok = map(g, e, &mut ext);
+    let mut c = t::CRC_INIT;
+    let mut i = 0;
+    while ok && i < n {
+        match fat::locate(&ext, i * 512) {
+            Some((lba, _, _)) if read_block(lba, &mut buf) => c = t::crc32_update(c, &buf),
+            _ => ok = false,
+        }
+        i += 1;
+    }
+    info!(
+        "PF b1 cdi r={=u8} name={=str} size={=u32} blocks={=u32} crc=0x{=u32:08x}",
+        if ok { 0 } else { 1 },
+        core::str::from_utf8(&nm[..k]).unwrap_or("?"),
+        e.size,
+        n,
+        if ok { t::crc32_finish(c) } else { 0 }
+    );
 }
 
 /// One track: its file, then the CRC-32 of each of its first raw sectors.

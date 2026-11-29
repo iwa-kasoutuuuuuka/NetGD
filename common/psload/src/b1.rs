@@ -137,6 +137,9 @@ pub const NTRK: usize = 3;
 /// Raw sectors CRC'd at the start of each logged track (track 3 of a GD:
 /// IP.BIN is its first 16 sectors).
 pub const TRK_SECTORS: u32 = 16;
+/// No GDI in 01 (a CDI only, e.g. GDmenu): one CRC-32 over this many first
+/// 512-byte blocks of the folder's first `.CDI` (16 sectors of 2048).
+pub const CDI_BLOCKS: u32 = 64;
 /// The read-rate test: this many blocks in a row from the first track file
 /// (one CMD17 each, as the PS source reads).
 pub const RATE_BLOCKS: u32 = 2048;
