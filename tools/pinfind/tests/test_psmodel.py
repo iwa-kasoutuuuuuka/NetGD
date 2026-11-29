@@ -3785,13 +3785,13 @@ class B4Prev(unittest.TestCase):
 
     def test_decode(self):
         t = psmodel.parse_table_b4()
-        self.assertEqual(t["PREV_ADDR"], 0x20083F80)
+        self.assertEqual(t["PREV_ADDR"], 0x20083F00)
         w = [0] * t["P_NW"]
         w[0] = int.from_bytes(b"B4PV", "little")
         w[1] = 1 | t["P_NW"] << 16
         w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]], w[t["P_PHASE"]] = 1, 0x400, t["MARK_RUN"], 1
         w[-1] = 0x4F39536B
-        txt = "0x20083f80: " + " ".join(f"{x:08x}" for x in w)
+        txt = "0x20083f00: " + " ".join(f"{x:08x}" for x in w)
         r = dict(psmodel.decode_b4_prev(t, psmodel.prev_words_b4(txt)))
         self.assertTrue(r["crc"].startswith("ok"))
         self.assertIn("user (NRST)", r["reset cause (RSTC_SR)"])

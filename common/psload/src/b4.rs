@@ -443,18 +443,23 @@ pub fn load_ok(r: &s10::Report10) -> bool {
 
 // ---- the persistent boot summary (`PF b4 prev`) -----------------------------------------------------
 
-/// The summary record: [`P_NW`] words at [`PREV_ADDR`], the last 128 bytes of
-/// SRAM1 (`link/sam3u4e.x` section `.b4keep`, NOLOAD: nothing zeroes it, so
-/// it survives an MCU reset that keeps power -- NRST, a watchdog, a
-/// software reset, a probe's reset; a power loss leaves garbage, which the
-/// magic and the CRC reject). The firmware updates it live (after each
-/// command, each DMA read, each health check, at every stop) and logs the
-/// previous one as `PF b4 prev` first thing at boot. Over SWD without RTT:
-/// `probe-rs read --chip ATSAM3U4E b32 0x20083F80 32`, decoded by
-/// `psmodel.py --b4-prev`.
-pub const PREV_ADDR: u32 = 0x2008_3F80;
+/// The summary record: [`P_NW`] words at [`PREV_ADDR`], in the last 256
+/// bytes of SRAM1 (`link/sam3u2e.x` section `.b4keep`, NOLOAD: nothing
+/// zeroes it, so it survives an MCU reset that keeps power -- NRST, a
+/// watchdog, a software reset, a probe's reset; a power loss leaves
+/// garbage, which the magic and the CRC reject). The firmware updates it
+/// live (after each command, each DMA read, each health check, at every
+/// stop) and logs the previous one as `PF b4 prev` first thing at boot.
+///
+/// [`PREV_RUN_ADDR`] keeps a copy of the last record that got past the card
+/// mount ([`prev_keep`]): a reset during a run makes the next boot escape
+/// (GPBR4 = `B4RN`), and that escape's own record must not push the run's
+/// out. Over SWD without RTT, both: `probe-rs read @P b32 0x20083F00 64`,
+/// decoded by `psmodel.py --b4-prev`.
+pub const PREV_ADDR: u32 = 0x2008_3F00;
+pub const PREV_RUN_ADDR: u32 = PREV_ADDR + P_NW as u32 * 4;
 pub const P_NW: usize = 32;
-const _: () = assert!(PREV_ADDR as usize + P_NW * 4 == 0x2008_4000, "the last 128 bytes of SRAM1");
+const _: () = assert!(PREV_ADDR as usize + 2 * P_NW * 4 == 0x2008_4000, "the last 256 bytes of SRAM1");
 /// Word 0: `B4PV`.
 pub const PREV_MAGIC: u32 = u32::from_le_bytes(*b"B4PV");
 /// Word 1: the layout (version | words << 16).
@@ -570,6 +575,11 @@ pub fn prev_end(w: &mut [u32; P_NW], how: u32, esc: u8, ab: u8, trip: u8) {
     if w[P_END] >> 24 == 0 {
         w[P_END] = esc as u32 | (ab as u32) << 8 | (trip as u32) << 16 | (how & 0xFF) << 24;
     }
+}
+/// Keep `old` (a boot's previous record) as the last run: valid and past
+/// the card mount.
+pub fn prev_keep(old: &[u32; P_NW]) -> bool {
+    prev_check(old).1 && old[P_PHASE] & 0xFF >= PH_CARD
 }
 /// A "big" read: the 1ST_READ candidate. Not the boot area's IP.BIN (its
 /// first 16 sectors), not a one-sector read (the PVD, a directory).

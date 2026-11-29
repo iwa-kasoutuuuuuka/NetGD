@@ -201,7 +201,14 @@ fn prev_record() {
     assert_eq!(prev_new(&t, 0, 0, 0)[P_BOOT], 1);
     // The same CRC as zlib (psmodel.py --b4-prev, tests/test_psmodel.py B4Prev).
     assert_eq!(prev_new(&junk, 0x0000_0400, MARK_RUN, 0)[P_CRC], 0x4F39_536B);
-    assert_eq!(PREV_ADDR, 0x2008_3F80);
+    assert_eq!((PREV_ADDR, PREV_RUN_ADDR), (0x2008_3F00, 0x2008_3F80));
+    // The last run is kept only past the card mount.
+    assert!(!prev_keep(&w2));
+    let mut r = w2;
+    prev_phase(&mut r, PH_CARD, 0);
+    assert!(!prev_keep(&r));
+    prev_seal(&mut r);
+    assert!(prev_keep(&r));
     assert_eq!(PREV_MAGIC, 0x5650_3442);
 }
 

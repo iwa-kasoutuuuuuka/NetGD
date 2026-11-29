@@ -6835,7 +6835,7 @@ PF_B4 = {8: "big read ok", 9: "big read ended by the host (NOP abort)", 10: "GET
 
 
 def prev_words_b4(text):
-    """The record's words from probe-rs output ('0x20083f80: 5650.. ..' or bare hex), or a 'PF b4 prev w=[..]'
+    """The record's words from probe-rs output ('0x20083f00: 5650.. ..' or bare hex), or a 'PF b4 prev w=[..]'
     log line."""
     m = re.search(r"PF b4 prev w=\[([^\]]*)\]", text)
     if m:
@@ -6907,9 +6907,16 @@ def decode_b4_prev(t, w):
 
 
 def main_b4_prev(t, words):
-    print(f"B4 persistent summary (psload::b4::PREV_ADDR 0x{t['PREV_ADDR']:08x}, {t['P_NW']} words)")
-    for k, v in decode_b4_prev(t, words):
-        print(f"  {k:24s} {v}")
+    nw = t["P_NW"]
+    print(f"B4 persistent summary (psload::b4::PREV_ADDR 0x{t['PREV_ADDR']:08x}, {nw} words; "
+          f"the last run kept at 0x{t['PREV_ADDR'] + 4 * nw:08x})")
+    parts = [("this boot's record (PREV_ADDR)", words[:nw])]
+    if len(words) >= 2 * nw:
+        parts.append(("the last run kept (PREV_RUN_ADDR: the last record past the card mount)", words[nw:2 * nw]))
+    for title, w in parts:
+        print(title)
+        for k, v in decode_b4_prev(t, w):
+            print(f"  {k:24s} {v}")
     return 0
 
 
@@ -7134,8 +7141,8 @@ def main(argv=None):
                          "the PS load, g1gate_p up, every command and DMA read (--gdi: CRC-32 of each read and GET_TOC "
                          "against the local copy of the folder), the counters, a stop (exit 1 with --strict on any fail)")
     ap.add_argument("--b4-prev", nargs="*", metavar="WORD",
-                    help="B4's persistent boot summary: the 32 words read over SWD (probe-rs read --chip ATSAM3U4E "
-                         "b32 0x20083F80 32), as hex words on the command line, or none with --log FILE holding the "
+                    help="B4's persistent boot summary: the 64 words read over SWD (probe-rs read @P b32 0x20083F00 64: "
+                         "this boot's record, then the last run kept; 32 words for the first only), as hex words on the command line, or none with --log FILE holding the "
                          "probe-rs output or a 'PF b4 prev w=[..]' line")
     ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1); "
                                   "--b4: the same against psload::b4 (v55p)")

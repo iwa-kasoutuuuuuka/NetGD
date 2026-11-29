@@ -34,7 +34,7 @@ SECTIONS
 
   /* `b4` only: the persistent boot summary at a fixed address (see
    * link/sam3u4e.x and psload::b4::PREV_ADDR). Empty in other builds. */
-  .b4keep 0x20083F80 (NOLOAD) : ALIGN(4)
+  .b4keep 0x20083F00 (NOLOAD) : ALIGN(4)
   {
     KEEP(*(.b4keep .b4keep.*));
   } > sram1

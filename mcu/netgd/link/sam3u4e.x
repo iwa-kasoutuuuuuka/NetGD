@@ -43,11 +43,11 @@ SECTIONS
   } > sram1
 
   /* `b4` only: the persistent boot summary (psload::b4::PREV_ADDR), the
-   * last 128 bytes of SRAM1 at a fixed address so the host can read it over
+   * last 256 bytes of SRAM1 (two records) at a fixed address so the host can read it over
    * SWD without the ELF. NOLOAD and never zeroed: it survives an MCU reset
    * without power loss. Empty (discarded) in every other build. If .sram1
    * ever grows into it, the link fails with an overlap. */
-  .b4keep 0x20083F80 (NOLOAD) : ALIGN(4)
+  .b4keep 0x20083F00 (NOLOAD) : ALIGN(4)
   {
     KEEP(*(.b4keep .b4keep.*));
   } > sram1
