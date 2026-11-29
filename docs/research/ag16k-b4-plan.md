@@ -218,3 +218,23 @@ SRAM1：.sram1 12,548 B + .b4keep 256 B。カードの書き込みの関数は�
 | `b4v2-d01.elf` | 同（フォルダ 01、GDmenu） | `99273e18b6304732b1bb5bfab2772d1f0e925c87408916e2ad9e59fe9e31c45f` | 1,100,376 B（text 53,600 B） |
 
 実機で見ること：電源を切らずにリセット（NRST / プローブ）したあと、`PF b4 prev` が前の起動の記録を出す（b4v1a までは毎回「記録なし」だったはず）。
+
+### 12.7 b4v4（2026-11-29）：静止・フラッシュの記録・ウォームブートの nCONFIG・LED（`ag16k-b4-alternatives.md` の B-1・A-1・A-3・C-1・A-8）
+
+- **B-1（ホストテスト、`run6h_cdi.rs` の `real_cdi_when_present`）**：手元の `dcload-ip.cdi`・`GDmenu_v0.6.cdi` で、`locate` + `file_offset`（`b4_card::read_sector` と同じ位置）から読むと、REQ_SES 2 の FAD（11852 / 12025）の先頭が `SEGA SEGAKATANA`、+16 が PVD `CD001`、ルートは FAD 178（セッション 1）、`1ST_READ.BIN` は **セッション 1 のトラック 1**（Mode 2）の FAD 181〜192（12）/ 181〜472（292）。どちらも 1 回の CD_READ 0x28 の DMA で読める。**答え（TOC / REQ_SES / SECNR / locate / +8）に誤りは見つからなかった**（直しなし）。
+- **A-1 静止**：応答中にボタン（PA20、起動時の「押していない」レベルと逆が 10 ms × 5 回）→ ab=17 で普通の止め方（R14 を最初に放す → バス・FPGA・SD を止める → GPBR4 = `B4FL`）→ WFI。RTT と記録 0x20083F00 はそのまま。`PF b4 quiesce btn`。ビルドの `NETGD_B4_AUTOQ_S=N` で「N 秒 CD_READ がない」→ ab=18（既定なし）。極性は `PF b4 boot ... btn_idle=`。GPBR4 = B4FL なので、Pico をつないだときにリセットされても次の起動は逃げる（記録は残る）。
+- **A-3 フラッシュの記録（ユーザーの OK 2026-11-29）**：最後のページ **0x0009FF00〜0x0009FFFF（ページ 511）**。語 0〜31 = この起動の記録（`P_*`）、32 `B4FS`、33 版、34 seq（書いた回数の通し）、35 理由（1 逃げ・2 止まり・3 静止・4 自動の静止 | esc << 8 | ab << 16 | この起動の何回目 << 24）、36 ms、37〜40 C-1 の PIOA / PIOB（前・後）、41 ボタン、42 GPBR4、63 CRC-32。EEFC0 の EWP（ページの消去 + 書き込み）だけ、SRAM の関数から割り込みを止めて。書くのは試行の終わり（止まり・静止・カードの段より後の逃げ）だけ、1 回の起動で 3 回まで。印・ボタンの逃げでは書かない（読み出しの道）。panic / HardFault / SysTick の trip では書かない。像（59.4 KB、終わり 0x8E82C）がページに届く・ページが空でも B4 の記録でもないときは書かない。
+  - 読み方：**ボタンを押したまま電源を入れる**（逃げ (b)、何も駆動しない・書かない）→ `probe-rs read @P b32 0x9FF00 64` → `python tools/pinfind/psmodel.py --b4-prev <出力>`（`B4FS` を見て記録 + 後ろの語を解読）。
+- **C-1**：起動時に CONF_DONE が High なら、逃げの判定のあと SD より先に nCONFIG を Low、100 ms 待つ。前後の PA1・PA3〜8・CONF_DONE・nSTATUS を `PF b4 c1` とフラッシュの記録に。
+- **A-8 LED**：PB18（v5.5 の赤 LED。sweep 11 T1 で FPGA のどのボールにもつながらない、SD の線でもない）。起動で 3 回、逃げで esc の数を 3 s ごと、静止で 1 Hz、止まりで 5 Hz（SysTick で駆動、パターンの間だけプッシュプル）。6.0 の LED が PB18 かは未確認（光らなければ別のピン）。
+- NOP：`NETGD_B4_NOP=good|abrt`（なし = GOOD、今まで通り）。flycast の結果待ち。
+- A-7（SD のログファイル）はこの回は入れていない。
+
+| ELF | 中身 | sha256 | 大きさ |
+|---|---|---|---|
+| `b4v4-d01.elf` | フォルダ 01（GDmenu の CDI）、`NETGD_B4_AUTOQ_S=20`、NOP GOOD | `a8675d3fd86f08650d6026fddb58f1f691034fcb18c1a44774a91b2b739412ea` | 1,174,644 B（フラッシュ 59,436 B） |
+| `b4v4.elf` | フォルダ 12（gd_b0hello）、自動の静止なし、NOP GOOD | `9734a6d5ca93f33ddacbff1c86a61556649dec5b2502dcd16706d3b63779eff5` | 1,174,060 B（フラッシュ 59,396 B） |
+
+ソース 811d54ec。`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=20 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`。
+
+次の実機（b4v4-d01、Sonnet のレビューのあと）：Pico の USB を抜いたまま電源投入 → テレビと LED（3 回点滅）を見る → ボタンで静止（LED 1 Hz、または最後の CD_READ から 20 s で自動）→ Pico の USB をつなぐ → `probe-rs attach`（RTT）と `probe-rs read @P b32 0x20083F00 64`、`probe-rs read @P b32 0x9FF00 64` → `psmodel.py --b4-prev`。Pico がつながらない・リセットされたら、電源を切ってボタンを押したまま入れ直し、フラッシュの記録を読む。
