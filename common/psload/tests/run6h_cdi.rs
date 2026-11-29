@@ -227,7 +227,9 @@ fn real_cdi_when_present() {
         )
         .expect("parse");
         let mut hd = hdisc_cdi(info.sessions, info.boot_track);
+        let mut offs: Vec<u32> = Vec::new();
         for t in sink.0.iter() {
+            offs.push(t.file_offset);
             let end = t.file_offset as u64 + t.sector_count as u64 * t.sector_size as u64;
             eprintln!(
                 "{path}: trk {} ses {} lba {} count {} ss {} mode {} ctrl {} off {} end {} (file {})",
@@ -245,5 +247,82 @@ fn real_cdi_when_present() {
             hd.fmt(),
             hd.leadout_lba()
         );
+        check_content(path, &mut fh, &hd, &offs);
     }
+}
+
+/// B-1: what the firmware would send for the boot reads, from the same
+/// positions (`locate` + the track's `file_offset`, as `b4_card::read_sector`).
+/// Prints markers and FADs only (never the image's bytes).
+fn check_content(path: &str, fh: &mut std::fs::File, hd: &HDisc, offs: &[u32]) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut sector = |fad: u32| -> [u8; 2048] {
+        let (ti, off) = locate(hd, fad).unwrap_or_else(|| panic!("{path}: FAD {fad} not on the disc"));
+        let mut b = [0u8; 2048];
+        fh.seek(SeekFrom::Start(offs[ti] as u64 + off as u64)).unwrap();
+        fh.read_exact(&mut b).unwrap();
+        b
+    };
+    let boot = hd.boot_lba() + 150;
+    // The BIOS reads IP.BIN at the REQ_SES 2 FAD (the boot FAD).
+    let ses2 = ses_h(hd, if hd.nses >= 2 { 2 } else { 1 }, 2).unwrap();
+    let ses2_fad = (ses2[3] as u32) << 16 | (ses2[4] as u32) << 8 | ses2[5] as u32;
+    assert_eq!(ses2_fad, boot, "{path}: REQ_SES FAD is the boot FAD");
+    let ip = sector(boot);
+    assert_eq!(&ip[..16], b"SEGA SEGAKATANA ", "{path}: IP.BIN marker at FAD {boot}");
+    let boot_name: String = ip[0x60..0x70].iter().map(|&c| c as char).collect();
+    // IP.BIN's 16 sectors: all on the boot track, all CD_READ 0x28 by DMA.
+    let mut d = drv_new(eff_variant_hd(0, hd));
+    for (f, n) in [(boot, 7u32), (boot + 7, 9)] {
+        let a = plan_h(&mut d, hd, 0, 0, PACKET, 1, 0, &rd_cdb(0x28, f, n), 1_000);
+        assert_eq!(a, HAct::Dma { fad: f, cnt: n }, "{path}: IP.BIN read {f}+{n}");
+    }
+    // The PVD at boot + 16 (the session's ISO9660, absolute LBAs).
+    let pvd = sector(boot + 16);
+    assert_eq!((pvd[0], &pvd[1..6]), (1, &b"CD001"[..]), "{path}: PVD at FAD {}", boot + 16);
+    let rec = &pvd[156..190];
+    let root_lba = u32::from_le_bytes(rec[2..6].try_into().unwrap());
+    let root_len = u32::from_le_bytes(rec[10..14].try_into().unwrap());
+    // The root directory: find 1ST_READ.BIN (the IP.BIN's boot file name).
+    let want = boot_name.trim_end().to_ascii_uppercase();
+    let mut found = None;
+    for k in 0..root_len.div_ceil(2048) {
+        let s = sector(root_lba + 150 + k);
+        let mut i = 0usize;
+        while i < 2048 && s[i] != 0 {
+            let l = s[i] as usize;
+            let nl = s[i + 32] as usize;
+            let name: String = s[i + 33..i + 33 + nl].iter().map(|&c| c as char).collect();
+            let name = name.split(';').next().unwrap().to_ascii_uppercase();
+            if name == want {
+                let lba = u32::from_le_bytes(s[i + 2..i + 6].try_into().unwrap());
+                let len = u32::from_le_bytes(s[i + 10..i + 14].try_into().unwrap());
+                found = Some((lba, len));
+            }
+            i += l;
+        }
+    }
+    let (lba, len) = found.unwrap_or_else(|| panic!("{path}: {want} not in the root"));
+    let (f0, n) = (lba + 150, len.div_ceil(2048));
+    let (t0, t1) = (hd.track_at(f0).copied(), hd.track_at(f0 + n - 1).copied());
+    let (t0, t1) = (t0.expect("1ST_READ start on a track"), t1.expect("1ST_READ end on a track"));
+    assert_eq!(t0.no, t1.no, "{path}: 1ST_READ on one track");
+    assert!(t0.data() && t0.tmode() == psload::run6e::TM_MODE2, "{path}: 1ST_READ on a Mode 2 data track");
+    // The BIOS's big read (one CD_READ 0x28 by DMA over the extent).
+    let a = plan_h(&mut d, hd, 0, 0, PACKET, 1, 0, &rd_cdb(0x28, f0, n), 1_000);
+    assert_eq!(a, HAct::Dma { fad: f0, cnt: n }, "{path}: 1ST_READ read");
+    // The first and last sectors read (the positions exist in the file).
+    let _ = sector(f0);
+    let _ = sector(f0 + n - 1);
+    eprintln!(
+        "{path}: B-1 ok: IP.BIN 'SEGA SEGAKATANA' at FAD {boot} (REQ_SES {}), PVD CD001 at FAD {}, root FAD {} ({} B), boot file {want} FAD {f0}..{} ({n} sectors) on track {} session {} (boot track {})",
+        if hd.nses >= 2 { 2 } else { 1 },
+        boot + 16,
+        root_lba + 150,
+        root_len,
+        f0 + n - 1,
+        t0.no,
+        t0.ses,
+        hd.boot_no
+    );
 }
