@@ -160,8 +160,12 @@ const LOAD_LIMIT_MS: u32 = 30_000;
 #[cfg(feature = "ps-sweep12")]
 const LOAD_LIMIT_MS: u32 = psload::sweep12::LOAD_LIMIT_MS;
 /// `ps-run4`: one load and the gated G1 walk (psload::run4).
-#[cfg(feature = "ps-run4")]
+#[cfg(all(feature = "ps-run4", not(feature = "ps-run6h")))]
 const LOAD_LIMIT_MS: u32 = psload::run4::LOAD_LIMIT_MS;
+/// `ps-run6h`: the mount, the gate, the load from the card and B3's long
+/// run (psload::run6h).
+#[cfg(feature = "ps-run6h")]
+const LOAD_LIMIT_MS: u32 = psload::run6h::LOAD_LIMIT_H_MS;
 /// Stop scanning after this long whatever happens.
 const RUN_LIMIT_S: u64 = 120;
 /// Stop this long after the last frame on any pin.
@@ -246,13 +250,24 @@ fn latch_variant() {
     #[cfg(all(feature = "ps-run6e", not(feature = "ps-run6g")))]
     let ok = psload::run6::variant_ok_e2(v);
     // ps-run6g: E2's fields plus bits 18 / 19 and stop stage 6.
-    #[cfg(feature = "ps-run6g")]
+    #[cfg(all(feature = "ps-run6g", not(feature = "ps-run6h")))]
     let ok = psload::run6g::variant_ok_g(v);
+    // ps-run6h: B3's own word (psload::run6h); the shared E2 / E3 code sees
+    // the E3 variant it maps to.
+    #[cfg(feature = "ps-run6h")]
+    let ok = psload::run6h::variant_ok_h(v);
     #[cfg(not(feature = "ps-run6e"))]
     let ok = psload::run6::variant_ok(v);
     if !ok {
         halt(why!("variant: GPBR2 (0x400E1298) holds unknown bits; write a known variant (0 = default) and reset"));
     }
+    #[cfg(feature = "ps-run6h")]
+    let v = {
+        b3::set_var(v);
+        let e = psload::run6h::eff_variant(v);
+        info!("PF b3 var raw=0x{=u32:08x} eff=0x{=u32:08x} dir={=u8} ps={=u8} smc={=bool}", v, e, psload::run6h::vh_dir(v), psload::run6h::vh_ps_stage(v) as u8, psload::run6h::vh_smc(v));
+        e
+    };
     VARIANT.store(v, Ordering::Relaxed);
     unsafe { core::ptr::write_volatile(GPBR2, 0) };
     cortex_m::asm::dsb();
@@ -2363,15 +2378,26 @@ mod sweep3 {
     fn full_r4(clk: &mut cyclone::McuClock) -> u8 {
         use super::r4sel as t4;
         let t0 = Instant::now();
+        // `ps-run6h`: v55s from NETGD.BIT at B1's stage (variant bits
+        // 22:20; default stage 4), the image B1 checked (`psload::b1::IMAGE`
+        // = run4's V55S).
+        #[cfg(feature = "ps-run6h")]
+        let prof = psload::b1::profile(psload::run6h::vh_ps_stage(super::b3::var()));
+        #[cfg(not(feature = "ps-run6h"))]
+        let prof = PROFILE;
+        #[cfg(feature = "ps-run6h")]
+        let src = || super::b3::BitSource::new();
+        #[cfg(not(feature = "ps-run6h"))]
+        let src = || Src3 { inner: super::v4::source(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false };
         let r = psload::sweep10::load_measure(
-            &PROFILE,
+            &prof,
             &mut RegPins,
             clk,
             t4::TAG,
             t4::V55G.len,
             t4::V55G.done_clk,
             t4::SLOT,
-            || Src3 { inner: super::v4::source(), cut: false, len: 0, i: 0, last: 0, flips: &[], stg: false },
+            src,
             || super::m9::hold_start_ms(t4::HOLD_HARD_MS),
             &mut |_slot, l| super::rx::tests(l),
         );
@@ -2971,7 +2997,7 @@ pub fn main_sweep3<S: PsSource>(
     }
     // `ps-run4`: the v55g image decodes whole, to its length and cksum,
     // before anything is driven.
-    #[cfg(feature = "ps-run4")]
+    #[cfg(all(feature = "ps-run4", not(feature = "ps-run6h")))]
     if let Err(e) = guarded::precheck(false, true, v4::V55G_LEN, v4::V55G_CKSUM, &mut || v4::source()) {
         error!("PF r4: the v55g stream failed its check");
         report_precheck(e);
@@ -2994,6 +3020,20 @@ pub fn main_sweep3<S: PsSource>(
 
     embassy_atsam3::systick::set_tick_hook(on_tick);
     set_deadline_ms(LOAD_LIMIT_MS);
+    // `ps-run6h`: the card, NETGD.BIT and the GDI before the gate (nothing
+    // of the FPGA is driven yet; v55s comes from the card).
+    #[cfg(feature = "ps-run6h")]
+    if let Err(r) = b3::mount() {
+        info!("PF b3 mnt r={=u8}", r);
+        b3::sd_off();
+        halt(why!("B3: the SD card, NETGD.BIT or the GDI could not be used (PF b3 mnt r=)"));
+    }
+    // `ps-run6h`: the SMC's CS3 timing and the DMAC (registers only; the
+    // bus pins stay the harness's PIO until a push attaches them). Without
+    // this `smc_ok` stayed false and every read was bit-banged (HW
+    // 2026-11-29 b3-12e: 99 sectors in 26.6 s, `smc=0`).
+    #[cfg(feature = "ps-run6h")]
+    b3::smc_init();
     #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     sweep3::run(raw_len, make_real, make_comp);
     #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
@@ -3019,6 +3059,8 @@ fn fpga_off_inline() {
     s11::release_all();
     #[cfg(feature = "ps-sweep9")]
     m9::release_all();
+    #[cfg(feature = "ps-run6h")]
+    b3::sd_off();
     guarded::fault_release(&mut RegPins, NCONFIG_ARMED.load(Ordering::Relaxed));
 }
 
@@ -3072,6 +3114,10 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 fn on_tick() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if t >= DEADLINE.load(Ordering::Relaxed) {
+        // ps-run6h: TRIPPED first, so a DMAC / SMC chunk the hook cuts
+        // (smc_kill in fpga_off) is seen as tripped by the code it returns to.
+        #[cfg(feature = "ps-run6h")]
+        TRIPPED.store(true, Ordering::Relaxed);
         fpga_off();
         TRIPPED.store(true, Ordering::Relaxed);
     }
@@ -3361,12 +3407,17 @@ mod v4 {
         assert!(V55G_FF_TAIL == t::V55G.ff_tail);
     };
 
+    #[cfg(not(feature = "ps-run6h"))]
     #[link_section = ".flash1"]
     static V55G: [u8; include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_v55g.lzma")).len()] =
         *include_bytes!(concat!(env!("OUT_DIR"), "/bitstream_v55g.lzma"));
+    /// `ps-run6h`: nothing embedded (the `lz=` of `PF r4 cfg` is 0).
+    #[cfg(feature = "ps-run6h")]
+    static V55G: [u8; 0] = [];
 
     /// The v55g stream (re-borrows the one LZMA scratch buffer: the source
     /// before must be dropped).
+    #[cfg(not(feature = "ps-run6h"))]
     pub fn source() -> crate::cyclone::LzSource<'static> {
         let scratch = lzma::Scratch::from_buf(crate::ide::loader_scratch())
             .expect("CD_READ_BUF too small for the LZMA scratch");
@@ -3637,6 +3688,8 @@ mod m9 {
     #[inline(always)]
     pub fn on_tick(now: u32) {
         if now >= HOLD_DEADLINE.load(Relaxed) {
+            #[cfg(feature = "ps-run6h")]
+            TRIPPED.store(true, Relaxed);
             fpga_off();
             TRIPPED.store(true, Relaxed);
             HOLD_TRIPPED.store(true, Relaxed);
@@ -4450,6 +4503,15 @@ mod r4sel {
     pub use psload::run4::*;
     #[cfg(feature = "ps-v55s")]
     pub const V55G: Image = V55S;
+    /// `ps-run6h`: B3's long run in the hold.
+    #[cfg(feature = "ps-run6h")]
+    pub const HOLD_HARD_MS: u32 = psload::run6h::HOLD_H_MS;
+    #[cfg(feature = "ps-run6h")]
+    pub const TESTS_MS: u64 = psload::run6h::TESTS_H_MS as u64;
 }
+/// `ps-run6h`: the card, the GDI, the sector window, the SMC / DMAC.
+#[cfg(feature = "ps-run6h")]
+#[path = "pinfind_run6h.rs"]
+pub mod b3;
 #[cfg(all(feature = "ps-v55s", not(feature = "ps-run4")))]
 compile_error!("ps-v55s selects the image of the ps-run4 family: build it with ps-run4 / ps-run6*");

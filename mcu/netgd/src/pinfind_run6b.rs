@@ -75,8 +75,11 @@ impl Pkt {
 /// Commands answered at most (E0b / E1: `NPKT_B`; E2: `run6e::NPKT_E2`).
 #[cfg(not(feature = "ps-run6e"))]
 const NPKT: usize = t::NPKT_B;
-#[cfg(feature = "ps-run6e")]
+#[cfg(all(feature = "ps-run6e", not(feature = "ps-run6h")))]
 const NPKT: usize = psload::run6e::NPKT_E2;
+/// ps-run6h: a ring of the last `run6h::NRING` commands (record `k % NPKT`).
+#[cfg(feature = "ps-run6h")]
+const NPKT: usize = psload::run6h::NRING;
 /// One record more than the answers: the command that ended E0b.
 const NREC: usize = NPKT + 1;
 
@@ -112,6 +115,7 @@ pub(super) fn nans() -> u16 {
     get().nstat
 }
 
+#[cfg(not(feature = "ps-run6h"))]
 pub(super) fn run(r: &mut Res) -> Result<(), u8> {
     refresh(r, true)?;
     r.done |= t::DONE_GRP;
@@ -196,6 +200,100 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
             break;
         }
     }
+    r.done |= t::DONE_E0A;
+    end_bsy(r)
+}
+
+/// ps-run6h: commands taken in all (the ring holds the last `NPKT`).
+#[cfg(feature = "ps-run6h")]
+static NTOT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "ps-run6h")]
+pub(super) fn ntot() -> u32 {
+    NTOT.load(Relaxed)
+}
+
+/// ps-run6h (B3): E2's loop without its 12 s / 64-command limits. Every
+/// command is taken (record `n % NPKT`) and served from E2 / E3's table
+/// and the GDI; a reset (SRST, DC_RSTn) is followed by `srst` and the loop
+/// goes on. The end: a stop and `E2_STOP_OBS_MS`; `run6h::quiet_ms` with no
+/// command after at least one; or `run6h::run_ms`.
+#[cfg(feature = "ps-run6h")]
+pub(super) fn run(r: &mut Res) -> Result<(), u8> {
+    use psload::run6h as h;
+    refresh(r, true)?;
+    r.done |= t::DONE_GRP;
+    to_core()?;
+    let v = super::super::b3::var();
+    let (run_ms, quiet_ms) = (h::run_ms(v), h::quiet_ms(v));
+    get().t0 = ms(r);
+    // A DMA read in progress ends at the run's end too.
+    super::super::b3::set_run_end(get().t0.wrapping_add(run_ms));
+    let mut seq_last = 0xFFu8;
+    let mut t_stop: Option<u32> = None;
+    let why = loop {
+        cortex_m::asm::delay(C_SERVICE);
+        check()?;
+        let hw = crd(t::SL_HW)?;
+        let s1 = crd(t::SL_STATUS)?;
+        r.core[0] = hw;
+        r.core[1] = s1;
+        if crd(t::DEV1)? & t::HW_CMD_PEND != 0 {
+            return fail(t::AB_DEV1);
+        }
+        if hw & t::HW_RESET_SEEN != 0 {
+            srst(r)?;
+            super::super::b3::count_add(psload::run6h::C_NSRST, 1);
+            // A reset clears the core's command state: the next command
+            // may carry any number.
+            seq_last = 0xFF;
+        }
+        super::ev::e0a_secnr()?;
+        let seq = t::cmd_seq(hw);
+        if hw & t::HW_CMD_PEND != 0 && seq != seq_last && t_stop.is_none() {
+            seq_last = seq;
+            let n = NTOT.fetch_add(1, Relaxed);
+            let k = n as usize % NPKT;
+            get().p[k] = Pkt::new();
+            take_b(r, hw, k)?;
+            r.done |= t::DONE_CMD;
+            let op = {
+                let b = get();
+                b.n = (n + 1).min(NPKT as u32) as u8;
+                b.t_last = b.p[k].t;
+                (b.p[k].pk[0] & 0xFF) as u8
+            };
+            if serve(r, k, op)? {
+                get().stop = t::BSTOP_E2;
+                t_stop = Some(ms(r));
+            }
+            get().t_last = ms(r);
+        }
+        let now = ms(r);
+        if t::refresh_due(now, r.t_ref) {
+            r.core[2] = crd(t::SL_HOSTRD)?;
+            r.core[3] = crd(t::SL_DEVCTL)?;
+            to_wrap()?;
+            refresh(r, false)?;
+            to_core()?;
+        }
+        let now = ms(r);
+        let b = get();
+        if let Some(ts) = t_stop {
+            if now.wrapping_sub(ts) >= E2_STOP_OBS {
+                break h::END_STOP;
+            }
+        } else if NTOT.load(Relaxed) > 0 && now.wrapping_sub(b.t_last) >= quiet_ms {
+            break h::END_QUIET;
+        }
+        if now.wrapping_sub(b.t0) >= run_ms {
+            break h::END_TIME;
+        }
+    };
+    if why != h::END_STOP {
+        get().stop = t::BSTOP_TIME;
+    }
+    super::super::b3::count_set(h::C_WHY, why as u32);
+    super::super::b3::count_set(h::C_NRSTN, super::rstn::count());
     r.done |= t::DONE_E0A;
     end_bsy(r)
 }
@@ -370,8 +468,41 @@ fn answer(r: &mut Res, k: usize) -> Result<(), u8> {
 pub(super) fn log() {
     let b = get();
     let gap = || cortex_m::asm::delay(C_LOG_GAP);
-    for k in 0..(b.n as usize).min(NREC) {
+    #[cfg(feature = "ps-run6h")]
+    let (tot, nk) = (NTOT.load(Relaxed) as usize, b.n as usize);
+    #[cfg(not(feature = "ps-run6h"))]
+    let (tot, nk) = (b.n as usize, (b.n as usize).min(NREC));
+    for i in 0..nk {
+        // ps-run6h: oldest first, `k` = the command's own number.
+        let kk = tot - nk + i;
+        #[cfg(feature = "ps-run6h")]
+        let k = kk % NPKT;
+        #[cfg(not(feature = "ps-run6h"))]
+        let k = i;
         let p = &b.p[k];
+        #[cfg(not(feature = "ps-run6h"))]
+        let _ = kk;
+        #[cfg(feature = "ps-run6h")]
+        info!(
+            "PF r6b pkt k={=u32} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x} ans={=u8} s1a=0x{=u16:04x} hwa=0x{=u16:04x} irq_us={=u16} c24=0x{=u16:04x} rt=0x{=u8:02x}",
+            kk as u32,
+            p.t,
+            p.tok,
+            p.tries,
+            &p.w[..],
+            p.lvl,
+            &p.pk[..p.npk as usize],
+            p.pu,
+            p.lend,
+            p.s1,
+            p.ans,
+            p.s1a,
+            p.hwa,
+            p.irq_us,
+            p.c24,
+            p.rt
+        );
+        #[cfg(not(feature = "ps-run6h"))]
         info!(
             "PF r6b pkt k={=u8} t={=u32} tok=0x{=u16:04x} tries={=u8} w={=[?]} lvl={=u16} pk={=[?]} pu=0x{=u8:02x} lend={=u16} s1=0x{=u16:04x} ans={=u8} s1a=0x{=u16:04x} hwa=0x{=u16:04x} irq_us={=u16} c24=0x{=u16:04x} rt=0x{=u8:02x}",
             k as u8,
@@ -521,9 +652,21 @@ fn irq_wait(r: &mut Res, c0: u32) -> Result<u16, u8> {
             return Ok(us.min(0xFFFE) as u16);
         }
         if us > t::INTRQ_MAX_MS * 1_000 {
-            s11::master_release();
-            let _ = cwr(r, t::SL_INTRQ, 0, false);
-            return fail(t::AB_INTRQ_LONG);
+            // ps-run6h: the BIOS may read Status seconds later (F0 §9.2:
+            // ~2.1 s after the 1ST_READ transfer, the licence screen).
+            // INTRQ stays up (driven by the core, group 1 refreshed) and
+            // the loop goes on; counted.
+            #[cfg(feature = "ps-run6h")]
+            {
+                super::super::b3::count_add(psload::run6h::C_NINTRQ_LATE, 1);
+                return Ok(0xFFFF);
+            }
+            #[cfg(not(feature = "ps-run6h"))]
+            {
+                s11::master_release();
+                let _ = cwr(r, t::SL_INTRQ, 0, false);
+                return fail(t::AB_INTRQ_LONG);
+            }
         }
         check()?;
     }

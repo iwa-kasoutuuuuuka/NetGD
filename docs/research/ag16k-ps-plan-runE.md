@@ -523,3 +523,7 @@ python tools/pinfind/psmodel.py --run6 --log run6g-1.log --strict
 - バイト数（PACKET の上限）は DMA では見ない（run6f2: 408 が残っていた）。
 - **フラッシュを空けるため（ps-run6g だけ）**: `halt` の理由の文字列を defmt の intern に（約 1 KB）、AG16K の頭 1 KB の表との照合（`check_head`。`precheck_armed` が全体の長さと cksum を見ている）をやめた、E-pre の不一致の証拠（`PF r6 ev` の w / e は 0）と E0a の `PF r6 cmd`、`PF r6 rt` をなくした、E3 の記録は 1 行の語の並び。ps-run6e の像は同じ大きさ（122,324 B）で、違いは 47 バイト（panic の位置の行番号と並び、defmt の文字列番号の入れ替え、refresh の中の独立した 2 命令の順）。
 - 空きは 140 B しかない。これ以上足すなら、ゲートの AG16K / stage-0 の流れを切り詰めるか、リンカの領域（このビルドは 0x80000 から 128 KB）を使うかを決める必要がある。
+
+## 19. B3 の実行（ps-run6h、SD の GDI を E2 / E3 の答え方で返す、2026-11-29）
+
+手順と表は `ag16k-b3-plan.md`。ps-run6g の流れのまま、v55s を SD の `NETGD.BIT` から（B1 の段階 4）、ディスクをフォルダ NN（バリアント bits 30:24、既定 01）の GDI から返す。CD_READ の DMA は SD → SRAM1 の窓 → SMC + DMAC で FIFO（4080 語の塊、食い違えばビットバン）、長さの制限なし。E0a の 12 s / 64 コマンド、E3 の 4 回 / 16 セクタ / 6.6 s は外し、最長 120 s（または 20 s 静か）。ATA NOP / DEVICE RESET / SRST / DC_RSTn の途中のやり直しに耐える。ELF `tools/pinfind/out/b3v0.elf`（コミットしない）、フラッシュ 74,992 B。`python tools/pinfind/psmodel.py --run6 --strict --gdi <ローカルのフォルダ> --log b3-1.log`。ハーネスはメニューのあとに現れるので、ドライブが見えたらパッドの Start を押す。**実機では未実行。**

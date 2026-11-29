@@ -53,6 +53,7 @@ fn gs() -> &'static mut G {
 
 /// The plan of one command (`psload::run6g::plan_g`): the DMA act comes
 /// back as E2's read with [`is_dma`] set for this command.
+#[cfg(not(feature = "ps-run6h"))]
 pub(super) fn plan(d: &mut e::Drv, v: u32, cmd: u8, feat: u8, bc: u16, pk: &[u8; 12], now: u32) -> e::Act {
     let s = gs();
     match g::plan_g(d, v, s.ndone, s.nserved, cmd, feat, bc, pk, now) {
@@ -99,6 +100,12 @@ fn host(seq: u8) -> Result<bool, u8> {
     gone(seq)
 }
 
+
+#[cfg(feature = "ps-run6h")]
+#[path = "pinfind_run6h_dma.rs"]
+mod hb;
+#[cfg(feature = "ps-run6h")]
+pub(super) use hb::{count, dev_reset, dma_h, dma_sent, is_devrst, plan};
 
 /// R14 first, then DMA off (best effort): the abort code to return.
 #[inline(never)]
@@ -334,8 +341,11 @@ fn host_end(r: &mut Res, q: &mut [u32; g::NQ], dphase: bool) -> Result<bool, u8>
     Ok(false)
 }
 
+#[cfg(feature = "ps-run6h")]
+pub(super) fn posted(_r: &Res) {}
 /// The completion STATUS was written (E2's `post`): the time from the
 /// FIFO found empty (`Q_DONE_US` held its cycle stamp).
+#[cfg(not(feature = "ps-run6h"))]
 pub(super) fn posted(r: &Res) {
     let s = gs();
     if s.now {
@@ -345,6 +355,11 @@ pub(super) fn posted(r: &Res) {
 }
 
 /// `PF e3 d` (one per DMA read), `PF e3 sum`.
+#[cfg(feature = "ps-run6h")]
+pub(super) fn log() {
+    hb::log();
+}
+#[cfg(not(feature = "ps-run6h"))]
 pub(super) fn log() {
     let s = gs();
     for i in 0..s.nserved as usize {

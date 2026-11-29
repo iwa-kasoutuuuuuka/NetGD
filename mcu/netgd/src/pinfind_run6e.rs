@@ -138,9 +138,17 @@ pub(super) fn serve(r: &mut Res, k: usize) -> Result<bool, u8> {
     // E3: a DMA CD_READ comes back as a read with `e3::is_dma()` set.
     #[cfg(feature = "ps-run6g")]
     let a = e3::plan(&mut s2().d, v, cmd, feat, bc, &pk, now);
-    if !e::act_ok(&a) {
+    // ps-run6h: a DMA read may be longer than E2's 16 sectors
+    // (`run6h::act_ok_h` checked it in `e3::plan`).
+    #[cfg(feature = "ps-run6h")]
+    let tab_ok = e3::is_dma() || e::act_ok(&a);
+    #[cfg(not(feature = "ps-run6h"))]
+    let tab_ok = e::act_ok(&a);
+    if !tab_ok {
         return fail(e::AB_E2_TAB);
     }
+    #[cfg(feature = "ps-run6h")]
+    e3::count(cmd, &pk, &a);
     let mut x = X0;
     x.a = e::act_code(&a);
     #[cfg(feature = "ps-run6g")]
@@ -165,7 +173,14 @@ pub(super) fn serve(r: &mut Res, k: usize) -> Result<bool, u8> {
         s.kstop = k as u8;
     }
     s.x[k] = x;
-    s.nx = k as u8 + 1;
+    #[cfg(not(feature = "ps-run6h"))]
+    {
+        s.nx = k as u8 + 1;
+    }
+    #[cfg(feature = "ps-run6h")]
+    {
+        s.nx = super::ntot().min(NPKT as u32) as u8;
+    }
     res
 }
 
@@ -214,11 +229,14 @@ fn xchg(r: &mut Res, k: usize, tok: u16, v: u32, a: &e::Act, pk: &[u8; 12], x: &
     let ok = match *a {
         e::Act::In { gen, off, n } => {
             let s = s2();
+            #[cfg(not(feature = "ps-run6h"))]
             e::reply(&s.d, gen, pk, &mut s.buf);
+            #[cfg(feature = "ps-run6h")]
+            psload::run6h::reply_h(&s.d, crate::pinfind::b3::disc(), gen, pk, &mut s.buf);
             data_in(r, tok, v, Src::Buf(off, n), n as u32, x)?
         }
         e::Act::Read { fad, cnt } => {
-            #[cfg(feature = "ps-run6g")]
+            #[cfg(all(feature = "ps-run6g", not(feature = "ps-run6h")))]
             let o = if e3::is_dma() {
                 e3::dma(r, k, tok, fad, cnt, x)?
             } else {
@@ -226,7 +244,22 @@ fn xchg(r: &mut Res, k: usize, tok: u16, v: u32, a: &e::Act, pk: &[u8; 12], x: &
             };
             #[cfg(not(feature = "ps-run6g"))]
             let o = data_in(r, tok, v, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?;
-            sent = x.blk as u32;
+            #[cfg(not(feature = "ps-run6h"))]
+            {
+                sent = x.blk as u32;
+            }
+            // ps-run6h: the DMA read from the card (any length), or E2's PIO
+            // read with the sectors from the card.
+            #[cfg(feature = "ps-run6h")]
+            let o = if e3::is_dma() {
+                let o = e3::dma_h(r, k, tok, fad, x)?;
+                sent = e3::dma_sent();
+                o
+            } else {
+                let o = data_in(r, tok, v, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?;
+                sent = x.blk as u32;
+                o
+            };
             o
         }
         e::Act::Out { off, n } => data_out(r, tok, off, n, x)?,
@@ -252,6 +285,12 @@ fn xchg(r: &mut Res, k: usize, tok: u16, v: u32, a: &e::Act, pk: &[u8; 12], x: &
         }
     }
     x.sec = crd(t::SL_SECNR)?;
+    // ps-run6h: ATA DEVICE RESET's own end (signature, no INTRQ).
+    #[cfg(feature = "ps-run6h")]
+    if e3::is_devrst() {
+        e3::dev_reset(r, tok, x)?;
+        return Ok(false);
+    }
     // The completion.
     let (err, st, ata) = match *a {
         e::Act::Done { err, st, ata } => (err, st, ata),
@@ -292,7 +331,11 @@ enum Src {
 fn word(src: &Src, i: u32) -> u16 {
     match *src {
         Src::Buf(off, n) => e::in_word(&s2().buf, off, n, i as u16),
+        #[cfg(not(feature = "ps-run6h"))]
         Src::Sec(fad) => e::sector_word(fad + i / 1024, i % 1024),
+        // ps-run6h: the block's sector, read into the window first.
+        #[cfg(feature = "ps-run6h")]
+        Src::Sec(_) => crate::pinfind::b3::words()[(i % 1024) as usize],
     }
 }
 
@@ -314,9 +357,26 @@ fn data_in(r: &mut Res, tok: u16, v: u32, src: Src, n: u32, x: &mut X) -> Result
             break false;
         }
         let bw = (nw - w0).min(1024);
+        // ps-run6h: the block's sector from the card (a failed read ends
+        // the exchange without a completion).
+        #[cfg(feature = "ps-run6h")]
+        if let Src::Sec(fad) = src {
+            crate::pinfind::b3::win_reset();
+            if !crate::pinfind::b3::win_load(fad + w0 / 1024, 1, &mut || maybe_ref(r))? {
+                crate::pinfind::b3::count_add(psload::run6h::C_NSDERR, 1);
+                break false;
+            }
+        }
         bsy(r, tok)?;
+        #[cfg(not(feature = "ps-run6h"))]
         if crd(t::SL_RLVL)? != 0 {
             return fail(t::AB_E1);
+        }
+        // ps-run6h: as a DMA read's RES_FIFO: no completion, the host asks
+        // again (a command write clears the FIFO).
+        #[cfg(feature = "ps-run6h")]
+        if crd(t::SL_RLVL)? != 0 {
+            break false;
         }
         // Each push counted (slot 10); one that did not land is made once
         // more, one that landed twice stops (as E1).
@@ -434,8 +494,34 @@ fn data_out(r: &mut Res, tok: u16, off: u8, n: u8, x: &mut X) -> Result<bool, u8
 /// `PF e2 x` (one per command taken), `PF e2 sum`.
 pub(super) fn log() {
     let s = s2();
-    for k in 0..s.nx as usize {
+    #[cfg(feature = "ps-run6h")]
+    let tot = super::ntot() as usize;
+    #[cfg(not(feature = "ps-run6h"))]
+    let tot = s.nx as usize;
+    for i in 0..s.nx as usize {
+        let kk = tot - s.nx as usize + i;
+        let k = kk % NPKT;
         let x = &s.x[k];
+        #[cfg(feature = "ps-run6h")]
+        info!(
+            "PF e2 x k={=u32} a={=u8} why={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} blk={=u8} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} hd={=[?]} irq={=u16} sec=0x{=u16:04x} push_us={=u32} drain_us={=u32} rds={=u16}",
+            kk as u32,
+            x.a,
+            x.why,
+            x.st,
+            x.rt,
+            x.blk,
+            x.n,
+            x.ck,
+            x.crc,
+            &x.hd[..],
+            x.irq,
+            x.sec,
+            x.push_us,
+            x.drain_us,
+            x.rds
+        );
+        #[cfg(not(feature = "ps-run6h"))]
         info!(
             "PF e2 x k={=u8} a={=u8} why={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} blk={=u8} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} hd={=[?]} irq={=u16} sec=0x{=u16:04x} push_us={=u32} drain_us={=u32} rds={=u16}",
             k as u8,

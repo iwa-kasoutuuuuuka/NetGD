@@ -724,7 +724,16 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     }
     check()?;
     let st = wrd(t::W_ST)?;
-    if let Some(ab) = t::health6(st, t::ST_RUN) {
+    // ps-run6h: the DC_RSTn fall count (0x16) first, then the status with
+    // B3's reset rule (run6h::health_h: the sticky fall bit and RSTn low
+    // excused within the fall limit / grace).
+    #[cfg(feature = "ps-run6h")]
+    let rst = rstn::seen(wlive(t::W_RST, 0)?, now);
+    #[cfg(feature = "ps-run6h")]
+    let hl = psload::run6h::health_h(st, t::ST_RUN, rst != rstn::TOO_MANY, rstn::grace(now));
+    #[cfg(not(feature = "ps-run6h"))]
+    let hl = t::health6(st, t::ST_RUN);
+    if let Some(ab) = hl {
         return fail(ab);
     }
     let flt = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)?;
@@ -746,7 +755,14 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     w[15] = wlive(t::W_LV1, lv1_mask())?;
     // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
     // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
-    let bad = if w[6] != 0 {
+    #[cfg(feature = "ps-run6h")]
+    #[cfg(feature = "ps-run6h")]
+    let rst2 = rstn::seen(w[6], now);
+    #[cfg(feature = "ps-run6h")]
+    let rst_bad = rst == rstn::TOO_MANY || rst2 == rstn::TOO_MANY;
+    #[cfg(not(feature = "ps-run6h"))]
+    let rst_bad = w[6] != 0;
+    let bad = if rst_bad {
         t::AB_RSTFALL
     } else if dmack_bad(w[5], w[15]) {
         t::AB_DMACK
@@ -763,8 +779,14 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         cmd(c)?;
     }
     // E3: group 2 (DMARQ) only in the data phase.
+    // ps-run6h: not right after a DC_RSTn fall (the read in progress ends
+    // at once, RES_HOST, with DMA mode off).
+    #[cfg(feature = "ps-run6h")]
+    let dmarq = dphase() && rst == rstn::OK && rst2 == rstn::OK;
+    #[cfg(all(feature = "ps-run6g", not(feature = "ps-run6h")))]
+    let dmarq = dphase();
     #[cfg(feature = "ps-run6g")]
-    if dphase() {
+    if dmarq {
         cmd(psload::run6g::C_DMARQ_ON)?;
     }
     let t_cmd = ms(r);
@@ -773,18 +795,77 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     w[0] = t_cmd as u16;
     w[10] = lv2;
     push_ref(r, &w);
-    if !grp_ok(lv2) {
+    // ps-run6h: right after a DC_RSTn fall the groups may be off until the
+    // Dreamcast lets RSTn go (g1gate drops them; this refresh re-armed
+    // them): not a stop within `RSTN_GRACE_MS`.
+    #[cfg(feature = "ps-run6h")]
+    let grp_bad = !grp_ok(lv2) && !rstn::grace(now);
+    #[cfg(not(feature = "ps-run6h"))]
+    let grp_bad = !grp_ok(lv2);
+    if grp_bad {
         return fail(t::AB_REFRESH);
     }
     r.t_ref = t_cmd;
     Ok(())
 }
 
+#[cfg(not(feature = "ps-run6h"))]
 fn push_ref(r: &mut Res, w: &[u16; t::NREF_W]) {
     let k = r.nref as usize;
     if k < t::NREF {
         r.refs[k] = *w;
         r.nref += 1;
+    }
+}
+/// ps-run6h: the refresh records are a ring (the last `NREF`; a 120 s run
+/// makes ~240); `rstn::NREF_TOT` counts them all.
+#[cfg(feature = "ps-run6h")]
+fn push_ref(r: &mut Res, w: &[u16; t::NREF_W]) {
+    let n = rstn::NREF_TOT.fetch_add(1, Relaxed);
+    r.refs[n as usize % t::NREF] = *w;
+    r.nref = (n + 1).min(t::NREF as u32) as u8;
+}
+/// ps-run6h: the record `back` refreshes ago (0 = the last) in the ring.
+#[cfg(feature = "ps-run6h")]
+fn ref_back(r: &Res, back: usize) -> &[u16; t::NREF_W] {
+    let n = rstn::NREF_TOT.load(Relaxed) as usize;
+    &r.refs[(n - 1 - back) % t::NREF]
+}
+
+/// ps-run6h: DC_RSTn falls (g1gate 0x16, since E-pre's clear) the run rides
+/// through: up to `run6h::NRSTN_MAX`, each re-armed by the refresh that
+/// sees it (the core's own reset shows as RESET_SEEN: `srst`).
+#[cfg(feature = "ps-run6h")]
+pub(super) mod rstn {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use psload::run6h as h;
+    pub static NREF_TOT: AtomicU32 = AtomicU32::new(0);
+    static OK_N: AtomicU32 = AtomicU32::new(0);
+    static T_FALL: AtomicU32 = AtomicU32::new(u32::MAX);
+    pub const OK: u8 = 0;
+    pub const NEW: u8 = 1;
+    pub const TOO_MANY: u8 = 2;
+    /// The fall count `n` at a refresh at `now` (ms): OK (no new fall), NEW
+    /// (counted, the grace starts), TOO_MANY (past `NRSTN_MAX`).
+    pub fn seen(n: u16, now: u32) -> u8 {
+        let ok = OK_N.load(Relaxed);
+        if n as u32 > ok {
+            if n > h::NRSTN_MAX {
+                return TOO_MANY;
+            }
+            OK_N.store(n as u32, Relaxed);
+            T_FALL.store(now, Relaxed);
+            return NEW;
+        }
+        OK
+    }
+    /// Within the grace after the last fall.
+    pub fn grace(now: u32) -> bool {
+        let t = T_FALL.load(Relaxed);
+        t != u32::MAX && now.wrapping_sub(t) < h::RSTN_GRACE_MS
+    }
+    pub fn count() -> u32 {
+        OK_N.load(Relaxed)
     }
 }
 
@@ -841,12 +922,26 @@ fn srst(r: &mut Res) -> Result<(), u8> {
     r.nsrst = r.nsrst.saturating_add(1);
     let c0 = ms(r);
     let mut hw = crd(t::SL_HW)?;
+    // ps-run6h: the Dreamcast may hold its reset for longer (a DC_RSTn
+    // fall): up to SRST_WAIT_H_MS, refreshing when due.
+    #[cfg(feature = "ps-run6h")]
+    let lim = psload::run6h::SRST_WAIT_H_MS;
+    #[cfg(not(feature = "ps-run6h"))]
+    let lim = t::SRST_WAIT_MS;
     while hw & t::HW_IN_RESET != 0 {
-        if ms(r).wrapping_sub(c0) > t::SRST_WAIT_MS {
+        if ms(r).wrapping_sub(c0) > lim {
             return fail(t::AB_SECNR);
         }
         cortex_m::asm::delay(C_SERVICE);
         check()?;
+        #[cfg(feature = "ps-run6h")]
+        if t::refresh_due(ms(r), r.t_ref) {
+            r.core[2] = crd(t::SL_HOSTRD)?;
+            r.core[3] = crd(t::SL_DEVCTL)?;
+            to_wrap()?;
+            refresh(r, false)?;
+            to_core()?;
+        }
         hw = crd(t::SL_HW)?;
     }
     cwr(r, t::SL_SECNR, secnr6(), false)?;
@@ -942,7 +1037,10 @@ fn take(r: &mut Res, hw: u16) -> Result<(), u8> {
 /// AltStatus reads, so DATA[7:0] keeps BSY after the group is gone.
 fn end_bsy(r: &mut Res) -> Result<(), u8> {
     let n = r.nref as usize;
+    #[cfg(not(feature = "ps-run6h"))]
     let polling = n >= 2 && r.refs[n - 1][2] != r.refs[n - 2][2];
+    #[cfg(feature = "ps-run6h")]
+    let polling = n >= 2 && ref_back(r, 0)[2] != ref_back(r, 1)[2];
     if !polling {
         r.endb = 1;
         return Ok(());
@@ -1041,9 +1139,22 @@ pub fn log_results() {
         info!("PF r6 wt w={=[?]}", &e.wt[..e.nwt as usize]); #[cfg(not(feature = "ps-run6d"))] ev::log();
         gap();
     }
+    #[cfg(not(feature = "ps-run6h"))]
     for k in 0..r.nref as usize {
         info!("PF r6 ref k={=u8} w={=[?]}", k as u8, &r.refs[k][..]);
         gap();
+    }
+    // ps-run6h: the ring, oldest first, `k` = the refresh's own number.
+    #[cfg(feature = "ps-run6h")]
+    {
+        let tot = rstn::NREF_TOT.load(Relaxed) as usize;
+        let n = r.nref as usize;
+        for i in 0..n {
+            let k = tot - n + i;
+            info!("PF r6 ref k={=u32} w={=[?]}", k as u32, &r.refs[k % t::NREF][..]);
+            gap();
+        }
+        info!("PF b3 refs tot={=u32} kept={=u8} rstn={=u32}", tot as u32, n as u8, rstn::count());
     }
     // E0a's records (ps-run6g, flash: E0b's loop takes every command, so
     // there are none).
@@ -1627,10 +1738,18 @@ mod e0b;
 fn intrq_pad_high(_lv1: u16) -> bool {
     false
 }
-#[cfg(feature = "ps-run6b")]
+#[cfg(all(feature = "ps-run6b", not(feature = "ps-run6h")))]
 #[inline(always)]
 fn intrq_pad_high(lv1: u16) -> bool {
     lv1 & 1 != 0
+}
+/// ps-run6h: a completion's INTRQ may wait seconds for the host's Status
+/// read (the licence screen): the pad is not judged (its rises still are,
+/// against the STATUS writes made).
+#[cfg(feature = "ps-run6h")]
+#[inline(always)]
+fn intrq_pad_high(_lv1: u16) -> bool {
+    false
 }
 
 /// The access guard of this build's stage (E1 adds slot 7, the byte count
