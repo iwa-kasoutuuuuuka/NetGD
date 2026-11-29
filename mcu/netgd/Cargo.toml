@@ -312,6 +312,16 @@ ps-run6e = ["ps-run6c"]
 # pushes after E3-pre's test; stop stage 6. With ps-v55s:
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6g,ps-v55s
 ps-run6g = ["ps-run6e"]
+# Boot stage B3 (docs/research/ag16k-b3-plan.md, pinfind_run6h.rs,
+# psload::run6h): ps-run6g's harness (gate, v55s, E-pre, g1gate refresh,
+# E2's table, E3's DMA data phase) serving a real GDI from the SD card:
+# NETGD.BIT (v55s, not embedded) PS-loaded at B1's stage 4, the GDI of
+# folder NN (variant bits 30:24), TOC / REQ_SES / CD_READ from it, the
+# FIFO chunks pushed by the SMC + DMAC (bit-banged fallback), reads of any
+# length, ATA NOP / DEVICE RESET / SRST mid-run, up to 120 s. Not run on
+# hardware:
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6h
+ps-run6h = ["ps-run6g", "ps-v55s"]
 # The ps-run4 family with the v55s image instead of v55g (ep2c5 a7975427:
 # synchronised, glitch-filtered MCU port; same pins and g1gate). An image
 # selector only: combine with ps-run4 / ps-run6*, e.g. the E1 build

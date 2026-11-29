@@ -3473,5 +3473,169 @@ class B1(unittest.TestCase):
         self.assertIn("FAIL end: the run's own verdict: not armed", out)
 
 
+# ---- ps-run6h (B3): a GDI served from the SD card ----------------------------------------------
+
+B3_FW = [os.path.join(HERE, "..", "..", "..", "mcu", "netgd", "src", n) for n in ("pinfind_run6h.rs", "pinfind_run6h_dma.rs")]
+
+
+def b3_make_gdi(d):
+    """A tiny GDI with the B0 layout (made here: patterns only, no disc data): T1 data 2048 at 0, T2 audio
+    at 450, T3 data 2352 raw at 45000 (Mode 1 header + data), T4 audio, T5 data 2048 ending at LBA 549150."""
+    t5 = 549150 - 5
+    trk = [(1, 0, 4, 2048, "track01.iso", 4), (2, 450, 0, 2352, "track02.raw", 2), (3, 45000, 4, 2352, "track 03.bin", 20),
+           (4, t5 - 151, 0, 2352, "track04.raw", 1), (5, t5, 4, 2048, "TRACK05.ISO", 5)]
+    with open(os.path.join(d, "disc.gdi"), "w", encoding="latin-1", newline="\r\n") as f:
+        f.write(f"{len(trk)}\n")
+        for no, lba, ctrl, ss, name, n in trk:
+            q = f'"{name}"' if " " in name else name
+            f.write(f"{no} {lba} {ctrl} {ss} {q} 0\n")
+    for no, lba, ctrl, ss, name, n in trk:
+        with open(os.path.join(d, name), "wb") as f:
+            for k in range(n):
+                body = bytes(((no * 7 + k * 13 + i) & 0xFF) for i in range(2048))
+                if ss == 2352:
+                    f.write(b"\x00" + b"\xff" * 10 + b"\x00" + bytes([0, 2, k & 0xFF, 1]) + body + b"\x55" * 288)
+                else:
+                    f.write(body)
+    return trk
+
+
+def b3_log(gdi_dir, bad_crc=False, res=0, smc_bad=0):
+    t = psmodel.parse_table_b3()
+    R, C = t["R"], t["C"]
+    trk = psmodel.gdi_local_b3(gdi_dir)
+    lines = ["[INFO ] CPU Booted!!!", "[INFO ] PF var=0x00000000", "[INFO ] PF armed: GPBR3 was PFGO, now PFRN (0x4e524650); one run",
+             "[INFO ] PF b3 var raw=0x00000000 eff=0x00305000 dir=1 ps=4 smc=true",
+             "[INFO ] PF b3 sd r=0 cd=false hc=true blocks=249737216 bus4=true hz=12000000 ms=420",
+             "[INFO ] PF b3 fat r=0 spc=64 root=2",
+             "[INFO ] PF b3 bit found=true size=87019 ext=1 mapped=true ck=1 crc=0xafef43f9 ok=true"]
+    for x in trk:
+        lines.append(f"[INFO ] PF b3 trk n={x['no']} lba={x['lba']} ctrl={x['ctrl']} ss={x['ss']} found=true size={x['size']} "
+                     f"count={x['count']} file={x['file']}")
+    lines.append(f"[INFO ] PF b3 gdi r=0 dir=1 size=150 ntrk=5 nt=5 boot=45000 lead=549150")
+    lines.append("[INFO ] PF r4 load r=1 clk=696135 pred=696135 dok=true bytes=87019 pad=0 stop=0 rest=0 rc=1 extra=512 "
+                 "xc=1 hold_us=1 tripped=false htrip=false ms=760 meas=true line=3 post=[0]")
+    lines.append("[INFO ] PF r6 tests ab=0 done=255 stage=4 ncmd=0 nref=24 werr=0 wslot=0 wval=0x0000 wseen=0x0000 mode=1 "
+                 "unst=0 tb=true us=1")
+    # GET_TOC area 1 as command 7, its reply's CRC.
+    toc = psmodel.gdi_toc_b3(trk, 1)
+    lines.append("[INFO ] PF r6b pkt k=7 t=100 tok=0x0700 tries=1 w=[160, 0, 0, 0, 0] lvl=6 pk=[276, 408, 0, 0, 0, 0] pu=0x00 "
+                 "lend=0 s1=0x0080 ans=2 s1a=0x0058 hwa=0x0700 irq_us=14000 c24=0x0010 rt=0x00")
+    lines.append(f"[INFO ] PF e2 x k=7 a=3 why=0 st=0x0f rt=0x00 blk=1 n=408 ck=0x00000000 crc=0x{zlib.crc32(toc):08x} "
+                 "hd=[0, 0, 0, 0, 0] irq=14000 sec=0x0082 push_us=1 drain_us=1 rds=204")
+    reads = [(45150, 7), (45157, 9), (45166, 1), (549150 - 5 + 150, 5)]
+    for i, (fad, cnt) in enumerate(reads):
+        w = [0] * t["NR"]
+        w[R["K"]], w[R["FAD"]], w[R["CNT"]], w[R["PUSHED"]] = 10 + i, fad, cnt, cnt * 1024
+        w[R["NCHUNK"]] = (cnt * 1024 + 4079) // 4080
+        w[R["NSMC"]] = w[R["NCHUNK"]]
+        data = psmodel.gdi_sectors_b3(trk, fad, cnt)
+        w[R["CRC"]] = zlib.crc32(data) ^ (1 if bad_crc and i == 3 else 0)
+        w[R["W0"]] = data[0] | data[1] << 8
+        w[R["RES"]] = res if i == 3 else 0
+        lines.append(f"[INFO ] PF b3 rd k={10 + i} fad={fad} cnt={cnt} res={w[R['RES']]} t=1 ms=2 smc=1 bb=0")
+        lines.append(f"[INFO ] PF b3 r i={i} w=[{', '.join(map(str, w))}]")
+    c = [0] * t["NC"]
+    c[C["NCMD"]], c[C["NREAD"]], c[C["NREAD_OK"]], c[C["WHY"]], c[C["NPUSHBAD"]] = 40, 4, 4, 2, smc_bad
+    lines.append(f"[INFO ] PF b3 sum var=0x00000000 c=[{', '.join(map(str, c))}]")
+    return "\n".join(lines) + "\n"
+
+
+class B3(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        b3_make_gdi(self.dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_b3(self, text, strict=True, gdi=True):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.dir, "run.log")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = psmodel.main(["--run6", "--log", path] + (["--gdi", self.dir] if gdi else []) + (["--strict"] if strict else []))
+        return rc, buf.getvalue()
+
+    def test_table_and_variant(self):
+        t = psmodel.parse_table_b3()
+        self.assertEqual(t["VH_KNOWN"], 0x7F7FDF33)
+        self.assertEqual(t["NR"], 23)
+        self.assertEqual(psmodel.variant_b3(t, 0), (True, 1, 4, True, 0x00305000))
+        ok, d, ps, smc, e = psmodel.variant_b3(t, 42 << 24 | 2 << 20 | 1 << 17 | 1 << 12)
+        self.assertEqual((ok, d, ps, smc, e & (1 << 12)), (True, 42, 2, False, 0))
+        for v in (2, 100 << 24, 5 << 20, 1 << 13, 1 << 31):
+            self.assertFalse(psmodel.variant_b3(t, v)[0], hex(v))
+
+    def test_gdi_model(self):
+        trk = psmodel.gdi_local_b3(self.dir)
+        self.assertEqual([x["count"] for x in trk], [4, 2, 20, 1, 5])
+        # T3 (2352): the data after the 16-byte header; T5 at FAD >= 450000.
+        d = psmodel.gdi_sectors_b3(trk, 45151, 1)
+        self.assertEqual(d[:3], bytes(((3 * 7 + 13 + i) & 0xFF) for i in range(3)))
+        self.assertIsNone(psmodel.gdi_sectors_b3(trk, 45170, 1))
+        self.assertIsNone(psmodel.gdi_sectors_b3(trk, 45168, 3))
+        self.assertEqual(len(psmodel.gdi_sectors_b3(trk, 549295, 5)), 5 * 2048)
+        toc = psmodel.gdi_toc_b3(trk, 1)
+        self.assertEqual(toc[8:12], bytes([0x41, 0x00, 0xB0, 0x5E]))
+        self.assertEqual(toc[404:408], bytes([0x41, 0x08, 0x61, 0xB4]))
+        self.assertEqual(psmodel.gdi_toc_b3(trk, 0)[396:402], bytes([0x41, 1, 0, 0, 0x01, 2]))
+
+    def test_run_passes(self):
+        rc, out = self.run_b3(b3_log(self.dir))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS B3 M4: a read at FAD >= 450000 (1ST_READ) served: yes", out)
+        self.assertIn("PASS tracks = the local copy (--gdi)", out)
+        self.assertIn("PASS cmd 7 GET_TOC area 1: CRC-32 = the GDI's TOC", out)
+        self.assertIn("CRC-32 = the local GDI's sectors", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_bad_crc_fails(self):
+        rc, out = self.run_b3(b3_log(self.dir, bad_crc=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL read 3", out)
+
+    def test_ended_read_and_smc_fallback(self):
+        rc, out = self.run_b3(b3_log(self.dir, res=1, smc_bad=1))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN read 3", out)
+        self.assertIn("WARN SMC push mismatch", out)
+        self.assertIn("INFO B3 M4", out)
+        rc, out = self.run_b3(b3_log(self.dir, res=2))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("SD read failed", out)
+
+    def test_without_gdi(self):
+        rc, out = self.run_b3(b3_log(self.dir), gdi=False)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("CRC-32 = the local", out)
+
+    def test_firmware_lines_carry_the_keys(self):
+        src = ""
+        for p in B3_FW:
+            with open(p, encoding="utf-8") as f:
+                src += f.read()
+        fmts = {}
+        for tag, f in re.findall(r'"PF b3 (\w+) ([^"]*)"', src):
+            fmts[tag] = fmts.get(tag, "") + " " + f
+        need = {"var": ("raw", "eff", "dir", "ps", "smc"), "sd": ("r", "hc", "bus4", "hz"), "fat": ("r",),
+                "bit": ("ok", "size", "crc"), "trk": ("n", "lba", "ctrl", "ss", "found", "count", "file"),
+                "gdi": ("r", "dir", "nt", "boot", "lead"), "rd": ("fad", "cnt", "res"), "r": ("i", "w"),
+                "sum": ("c",)}
+        pin = os.path.join(HERE, "..", "..", "..", "mcu", "netgd", "src", "pinfind.rs")
+        with open(pin, encoding="utf-8") as f:
+            for tag, fm in re.findall(r'"PF b3 (\w+) ([^"]*)"', f.read()):
+                fmts[tag] = fmts.get(tag, "") + " " + fm
+        for tag, keys in need.items():
+            self.assertIn(tag, fmts, tag)
+            for k in keys:
+                self.assertRegex(fmts[tag], rf"(^|\s){k}=", f"{tag}: {k}")
+
+
 if __name__ == "__main__":
     unittest.main()

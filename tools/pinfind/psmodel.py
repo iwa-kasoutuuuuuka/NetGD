@@ -6494,6 +6494,267 @@ def main_b1(t, lg, rbf=None, gdi_dir=None, strict=False):
     return 1 if strict and nfail else 0
 
 
+# ---- ps-run6h: boot stage B3 (docs/research/ag16k-b3-plan.md, psload/src/run6h.rs) -------------
+
+TABLE_B3 = os.path.join(REPO, "common", "psload", "src", "run6h.rs")
+B3_LINE_RE = re.compile(r"PF (b3 \w+|r4 load|r6 tests|r6b pkt|r6b end|e2 x|e2 sum) (.*?)\s*$")
+RES_B3 = {0: "ok", 1: "ended by the host (new command / reset / NOP)", 2: "SD read failed", 3: "SMC push mismatch",
+          4: "no word left within the start limit", 5: "stalled", 6: "past the read's time limit"}
+END_B3 = {1: "run time", 2: "quiet", 3: "stopped (variant stop stage)"}
+MNT_B3 = {1: "SD init / not SDHC", 2: "no FAT32", 3: "NETGD.BIT missing or not v55s", 4: "no folder",
+          5: "no .GDI / GDI not usable", 6: "a track file is missing"}
+
+
+def parse_table_b3(path=TABLE_B3):
+    """run6h.rs: the variant bits, the record and counter layouts, the limits."""
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    t = {}
+    for name, val in re.findall(r"pub const (\w+): (?:u8|u16|u32|usize) = ((?:0x)?[0-9A-Fa-f_]+);", src):
+        t[name] = int(val.replace("_", ""), 0)
+    for name, sh in re.findall(r"pub const (\w+): u32 = 1 << (\d+);", src):
+        t[name] = 1 << int(sh)
+    m = re.search(r"VH_KNOWN == (0x[0-9A-Fa-f_]+)", src)
+    t["VH_KNOWN"] = int(m.group(1).replace("_", ""), 16)
+    t["R"] = {k[2:]: v for k, v in t.items() if re.fullmatch(r"R_[A-Z0-9_]+", k)}
+    t["C"] = {k[2:]: v for k, v in t.items() if re.fullmatch(r"C_[A-Z0-9_]+", k)}
+    if t["NR"] != len(t["R"]) or t["NC"] != len(t["C"]):
+        raise ValueError("run6h.rs: the R_ / C_ layouts do not match NR / NC")
+    return t
+
+
+def variant_b3(t, v):
+    """The B3 variant word: (ok, folder, PS stage, smc, the E3 variant it maps to)."""
+    ok = (v & ~t["VH_KNOWN"] & 0xFFFFFFFF) == 0 and v & 3 <= 1 and (v >> 8) & 0xF <= 6 and (v >> 20) & 7 <= 4 \
+        and (v >> 24) & 0x7F <= 99
+    d = (v >> 24) & 0x7F or 1
+    e = v & (0x3 | 0x30 | 0xF00 | (1 << 15) | (1 << 18) | (1 << 19))
+    if not v & (1 << 12):
+        e |= 1 << 12
+    if not v & (1 << 14):
+        e |= 1 << 14
+    e |= 3 << 20
+    return ok, d, 4 - ((v >> 20) & 7), not v & (1 << 17), e
+
+
+def gdi_local_b3(gdi_dir):
+    """The local copy of folder NN: [{no, lba, ctrl, ss, file, path, size, count}] from its .gdi."""
+    names = [f for f in os.listdir(gdi_dir) if f.lower().endswith(".gdi")]
+    if not names:
+        raise ValueError(f"--gdi {gdi_dir}: no .gdi there")
+    with open(os.path.join(gdi_dir, sorted(names)[0]), encoding="latin-1") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+    lower = {f.lower(): f for f in os.listdir(gdi_dir)}
+    trk = []
+    for ln in lines[1:int(lines[0]) + 1]:
+        m = re.match(r'(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+("[^"]*"|\S+)\s+(-?\d+)', ln)
+        if not m:
+            raise ValueError(f"--gdi: cannot read the line {ln!r}")
+        name = m.group(5).strip('"')
+        path = os.path.join(gdi_dir, lower.get(name.lower(), name))
+        ss = int(m.group(4))
+        size = os.path.getsize(path) if os.path.exists(path) else None
+        trk.append({"no": int(m.group(1)), "lba": int(m.group(2)), "ctrl": int(m.group(3)), "ss": ss, "file": name,
+                    "path": path, "size": size, "count": (size // ss) if size is not None else 0})
+    return trk
+
+
+def gdi_track_at_b3(trk, fad):
+    for t in reversed(trk):
+        if fad >= t["lba"] + 150:
+            return t if fad < t["lba"] + t["count"] + 150 else None
+    return None
+
+
+def gdi_sectors_b3(trk, fad, cnt):
+    """The user data the firmware sends for a read: 2048 bytes a sector (a 2352 file: after the 16-byte
+    header). None if outside one track's file."""
+    t = gdi_track_at_b3(trk, fad)
+    if t is None or fad + cnt > t["lba"] + t["count"] + 150 or not t["size"]:
+        return None
+    out = bytearray()
+    with open(t["path"], "rb") as f:
+        for k in range(cnt):
+            f.seek((fad + k - t["lba"] - 150) * t["ss"] + (16 if t["ss"] == 2352 else 0))
+            out += f.read(2048)
+    return bytes(out)
+
+
+def gdi_toc_b3(trk, area):
+    """GET_TOC (408 bytes) as psload::run6h::toc_h / discimg::atapi::build_toc for a GDI."""
+    o = bytearray([0xFF] * 408)
+    boot = next((t["lba"] for t in trk if t["no"] >= 3), 45000)
+    sel = [t for t in trk if (t["lba"] >= boot) == (area & 1 == 1)]
+    for t in sel:
+        f = t["lba"] + 150
+        o[(t["no"] - 1) * 4:(t["no"] - 1) * 4 + 4] = bytes([t["ctrl"] << 4 | 1, f >> 16 & 0xFF, f >> 8 & 0xFF, f & 0xFF])
+    if sel:
+        a, b = sel[0], sel[-1]
+        lo = b["lba"] + b["count"] + 150
+        o[396:408] = bytes([a["ctrl"] << 4 | 1, a["no"], 0, 0, b["ctrl"] << 4 | 1, b["no"], 0, 0, b["ctrl"] << 4 | 1,
+                            lo >> 16 & 0xFF, lo >> 8 & 0xFF, lo & 0xFF])
+    return bytes(o)
+
+
+def parse_log_b3(text):
+    lg = {"var": None, "armed": "PF armed: GPBR3 was PFGO" in text, "trk": [], "rd": [], "r": [], "pkt": {}, "x": {},
+          "stop": None}
+    m = re.search(r"PF stop: (.*?)\. ", text)
+    if m:
+        lg["stop"] = m.group(1)
+    for line in text.splitlines():
+        m = B3_LINE_RE.search(line)
+        if not m:
+            continue
+        tag, rest = m.groups()
+        kv = _kv_b1(rest)
+        if tag == "b3 trk":
+            lg["trk"].append(kv)
+        elif tag == "b3 rd":
+            lg["rd"].append(kv)
+        elif tag == "b3 r":
+            lg["r"].append(kv)
+        elif tag == "r6b pkt":
+            lg["pkt"][kv["k"]] = kv
+        elif tag == "e2 x":
+            lg["x"][kv["k"]] = kv
+        else:
+            lg[tag.replace(" ", "_")] = kv
+    return lg
+
+
+def check_b3(t, lg, gdi_dir=None):
+    """[(name, PASS / FAIL / WARN / INFO, detail)] of one B3 run."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail=""):
+        res.append((name, "INFO", detail))
+
+    def warn(name, detail=""):
+        res.append((name, "WARN", detail))
+
+    R, C = t["R"], t["C"]
+    add("armed (GPBR3 PFGO -> PFRN)", lg["armed"])
+    var = lg.get("b3_var")
+    if var is None:
+        add("b3 var line", False, "none" + (f" (stop: {lg['stop']})" if lg["stop"] else ""))
+        return res
+    ok, d, ps, smc, eff = variant_b3(t, var["raw"])
+    add("variant known (psload::run6h::variant_ok_h)", ok, f"0x{var['raw']:08x}: folder {d:02d}, PS stage {ps}, "
+        + ("SMC + DMAC" if smc else "bit-banged pushes"))
+    add("E3 variant as the model maps it", var.get("eff") == eff, f"0x{var.get('eff', 0):08x}")
+    add("firmware's folder / stage / smc", (var.get("dir"), var.get("ps"), var.get("smc")) == (d, ps, smc))
+    if lg.get("b3_mnt"):
+        r = lg["b3_mnt"].get("r")
+        add("mount", False, f"r={r} ({MNT_B3.get(r, '?')})")
+    sd = lg.get("b3_sd") or {}
+    add("SD: init, SDHC / SDXC, 4-bit", sd.get("r") == 0 and sd.get("hc") is True and sd.get("bus4") is True,
+        f"{sd.get('blocks', 0)} blocks, {sd.get('hz', 0)} Hz, {sd.get('ms', '?')} ms")
+    add("FAT32", (lg.get("b3_fat") or {}).get("r") == 0)
+    bit = lg.get("b3_bit") or {}
+    add("NETGD.BIT = v55s (length, cksum, CRC-32)", bit.get("ok") is True,
+        f"size {bit.get('size')}, crc 0x{bit.get('crc', 0):08x}")
+    g = lg.get("b3_gdi") or {}
+    add("GDI parsed, every track file found", g.get("r") == 0, f"folder {g.get('dir')}, {g.get('nt')} tracks, boot LBA "
+        f"{g.get('boot')}, lead-out LBA {g.get('lead')}")
+    for k in lg["trk"]:
+        if not k.get("found"):
+            add(f"track {k.get('n')} file", False, k.get("file", "?"))
+    trk = gdi_local_b3(gdi_dir) if gdi_dir else None
+    if trk is not None:
+        same = [(x["no"], x["lba"], x["ctrl"], x["ss"], x["count"]) for x in trk] == \
+               [(k.get("n"), k.get("lba"), k.get("ctrl"), k.get("ss"), k.get("count")) for k in lg["trk"]]
+        add("tracks = the local copy (--gdi)", same, ", ".join(f"T{x['no']} {x['lba']}+{x['count']}x{x['ss']}" for x in trk))
+        if not [x for x in trk if x["ctrl"] & 4 and x["lba"] + 150 >= 450000]:
+            warn("1ST_READ track", "no data track at FAD >= 450000: the BIOS reads a GD 1ST_READ only there (F0 9.1)")
+    ld = lg.get("r4_load") or {}
+    add("v55s from NETGD.BIT: CONF_DONE at the predicted clock", ld.get("r") == 1 and ld.get("dok") is True,
+        f"r={ld.get('r')} clk={ld.get('clk')} ms={ld.get('ms')}")
+    tst = lg.get("r6_tests") or {}
+    ab = tst.get("ab")
+    add("tests ended without an abort", ab == 0, ab_name_r6(ab) if ab else f"done={tst.get('done')}")
+    sm = lg.get("b3_sum") or {}
+    c = sm.get("c") or []
+
+    def cv(n):
+        return c[C[n]] if len(c) > C[n] else 0
+    if c:
+        info("counters", ", ".join(f"{n.lower()}={cv(n)}" for n in sorted(C, key=C.get)))
+        info("end", END_B3.get(cv("WHY"), f"why={cv('WHY')}"))
+        add("no SD read error", cv("NSDERR") == 0, f"{cv('NSDERR')}")
+        if cv("NPUSHBAD"):
+            warn("SMC push mismatch (bit-banged pushes after it)", f"{cv('NPUSHBAD')}")
+        else:
+            add("every SMC chunk landed whole", True)
+        if cv("NINTRQ_LATE"):
+            info("completions whose INTRQ waited > 50 ms (host Status read late)", str(cv("NINTRQ_LATE")))
+        if cv("NRSTN"):
+            warn("DC_RSTn falls ridden through", str(cv("NRSTN")))
+    else:
+        add("b3 sum line", False)
+    served_1st = False
+    for q in lg["r"]:
+        w = q.get("w") or []
+        if len(w) != t["NR"]:
+            add(f"read {q.get('i')} record", False, f"{len(w)} words")
+            continue
+        fad, cnt, rs = w[R["FAD"]], w[R["CNT"]], w[R["RES"]]
+        tag = f"read {q.get('i')} (cmd {w[R['K']]}, FAD {fad} x{cnt})"
+        if rs == 0:
+            add(tag + ": every word taken by G1 DMA", w[R["PUSHED"]] == cnt * 1024,
+                f"{w[R['NCHUNK']]} chunk(s) ({w[R['NSMC']]} SMC, {w[R['NBB']]} bit-banged), SD {w[R['SD_US']]} us, "
+                f"push {w[R['PUSH_US']]} us, first word {w[R['FIRST_US']]} us, empty {w[R['EMPTY_US']]} us")
+            if fad >= 450000:
+                served_1st = True
+            if trk is not None:
+                data = gdi_sectors_b3(trk, fad, cnt)
+                if data is None:
+                    add(tag + ": in the local GDI", False)
+                else:
+                    want = zlib.crc32(data) & 0xFFFFFFFF
+                    add(tag + ": CRC-32 = the local GDI's sectors", w[R["CRC"]] == want,
+                        f"0x{w[R['CRC']]:08x} / 0x{want:08x}")
+        elif rs == 1:
+            warn(tag + f": res={rs} ({RES_B3[rs]})")
+        else:
+            add(tag + f": res={rs} ({RES_B3.get(rs, '?')})", False)
+    info("DMA reads", f"{len(lg['rd'])} live line(s): " + ", ".join(
+        f"{x.get('fad')}x{x.get('cnt')}:{x.get('res')}" for x in lg["rd"]))
+    res.append(("B3 M4: a read at FAD >= 450000 (1ST_READ) served", "PASS" if served_1st else "INFO",
+                "yes" if served_1st else "no"))
+    if trk is not None:
+        for k, x in sorted(lg["x"].items()):
+            p = lg["pkt"].get(k)
+            if not p or x.get("a") != 3 or not p.get("pk") or p["pk"][0] & 0xFF != 0x14 or not x.get("n"):
+                continue
+            area = p["pk"][0] >> 8 & 1
+            want = zlib.crc32(gdi_toc_b3(trk, area)[:x["n"]]) & 0xFFFFFFFF
+            add(f"cmd {k} GET_TOC area {area}: CRC-32 = the GDI's TOC", x.get("crc") == want,
+                f"0x{x.get('crc', 0):08x} / 0x{want:08x}")
+    ops = []
+    for k, p in sorted(lg["pkt"].items()):
+        w0 = (p.get("w") or [0])[0] & 0xFF
+        ops.append(opcode_name(p["pk"][0] & 0xFF) if w0 == PACKET_R6 and p.get("pk") else f"ATA 0x{w0:02x}")
+    info("last commands", f"{len(ops)} kept: " + ", ".join(ops))
+    return res
+
+
+def main_b3(t, lg, gdi_dir=None, strict=False):
+    print(f"B3 (ps-run6h): a GDI from the SD card; run {t['RUN_MS']} ms / quiet {t['QUIET_MS']} ms "
+          f"(variant bit 0: {t['RUN_SHORT_MS']} / {t['QUIET_SHORT_MS']}), {t['NRING']} commands and {t['NRD']} reads kept")
+    res = check_b3(t, lg, gdi_dir)
+    for name, verdict, detail in res:
+        print(f"{verdict:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -6542,7 +6803,9 @@ def main(argv=None):
                          "SMC), pass / fail per check (exit 1 with --strict on any fail); --rbf: the file copied to "
                          "the card as NETGD.BIT, --gdi: the local copy of the card's folder 01")
     ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1)")
-    ap.add_argument("--gdi", help="--b1: the local copy of folder 01 (each logged track's first sector CRCs)")
+    ap.add_argument("--gdi", help="--b1: the local copy of folder 01 (each logged track's first sector CRCs); "
+                                   "--run6 with a ps-run6h (B3) log: the local copy of folder NN (tracks, every "
+                                   "read's CRC-32, the GET_TOC replies)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
                     help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
@@ -6566,7 +6829,11 @@ def main_run(args):
         log = None
         if args.log:
             with open(args.log, encoding="utf-8", errors="replace") as f:
-                log = parse_log_r6(select_run(f.read()))
+                text = select_run(f.read())
+            # ps-run6h (B3): its own checks (the GDI, the reads, the counters).
+            if "PF b3 " in text:
+                return main_b3(parse_table_b3(), parse_log_b3(text), args.gdi, args.strict)
+            log = parse_log_r6(text)
         return main_run6(parse_table8(args.table or TABLE9), parse_table_r4(), parse_table_r6(), log, args.strict)
     if args.run5:
         log = None

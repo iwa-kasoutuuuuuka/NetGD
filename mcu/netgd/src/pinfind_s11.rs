@@ -165,6 +165,10 @@ pub fn release_all() {
     // FPGA) before any other line moves or nCONFIG falls.
     #[cfg(feature = "ps-run4")]
     master_release(); pp_off();
+    // `ps-run6h`: the DMAC stopped and the SMC pins back to PIO before
+    // anything else moves.
+    #[cfg(feature = "ps-run6h")]
+    super::b3::smc_kill();
     // `ps-run6`: the D lines released and back to their boot state (a
     // write cycle cut here leaves NWE / NCS3 to the loop below).
     #[cfg(feature = "ps-run6")]
