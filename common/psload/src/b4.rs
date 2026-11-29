@@ -444,9 +444,12 @@ pub fn load_ok(r: &s10::Report10) -> bool {
 // ---- the persistent boot summary (`PF b4 prev`) -----------------------------------------------------
 
 /// The summary record: [`P_NW`] words at [`PREV_ADDR`], in the last 256
-/// bytes of SRAM1 (`link/sam3u2e.x` section `.b4keep`, NOLOAD: nothing
-/// zeroes it, so it survives an MCU reset that keeps power -- NRST, a
-/// watchdog, a software reset, a probe's reset; a power loss leaves
+/// bytes of SRAM1 (`link/sam3u2e.x` section `.b4keep`, NOLOAD and outside
+/// cortex-m-rt's `__sbss..__ebss` -- true only since b4v2: before, the
+/// sections inserted after .bss pushed `__ebss` to 0x20100000 and Reset
+/// zeroed it, docs/research/ag16k-b4-plan.md §12.6), so it survives an
+/// MCU reset that keeps power (NRST, a watchdog, a software reset, a
+/// probe's reset); a power loss leaves
 /// garbage, which the magic and the CRC reject). The firmware updates it
 /// live (after each command, each DMA read, each health check, at every
 /// stop) and logs the previous one as `PF b4 prev` first thing at boot.

@@ -44,8 +44,9 @@ SECTIONS
 
   /* `b4` only: the persistent boot summary (psload::b4::PREV_ADDR), the
    * last 256 bytes of SRAM1 (two records) at a fixed address so the host can read it over
-   * SWD without the ELF. NOLOAD and never zeroed: it survives an MCU reset
-   * without power loss. Empty (discarded) in every other build. If .sram1
+   * SWD without the ELF. NOLOAD, and outside `__sbss..__ebss` (see the
+   * INSERT note below; before b4v2 Reset did zero it): it survives an MCU
+   * reset without power loss. Empty (discarded) in every other build. If .sram1
    * ever grows into it, the link fails with an overlap. */
   .b4keep 0x20083F00 (NOLOAD) : ALIGN(4)
   {
@@ -60,4 +61,17 @@ SECTIONS
     *(.nfc .nfc.*);
     . = ALIGN(4);
   } > nfc
-} INSERT AFTER .bss;
+} INSERT AFTER .uninit;
+
+/* Why AFTER .uninit and not AFTER .bss (fixed 2026-11-29, b4v2): cortex-m-rt
+ * 0.7.3 sets `__ebss = .` right behind .bss, and `Reset` zeroes
+ * `__sbss..__ebss` word by word. Inserted AFTER .bss, these sections moved
+ * the location counter first, so `__ebss` became the end of the last one
+ * (.nfc, 0x20100000): Reset zeroed everything from .bss up to the NFC SRAM --
+ * the rest of SRAM0, the unmapped gap and its mirrors, all of SRAM1 (the
+ * `.b4keep` record included) -- about 262,000 stores at the 4 MHz reset
+ * clock (~0.4 s of boot). Behind .uninit (whose end only feeds
+ * `__sheap = __euninit`), `__ebss` is the real end of .bss again. Nothing in
+ * .sram1/.nfc is zeroed by the runtime any more (it never was on purpose:
+ * every user writes before it reads, cdda::init zeroes RING). */
+ASSERT(__ebss <= ORIGIN(RAM) + LENGTH(RAM), "__ebss is outside SRAM0: a section inserted after .bss moved it (Reset would zero up to it)");

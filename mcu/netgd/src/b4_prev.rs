@@ -1,6 +1,7 @@
 //! `b4`: the persistent boot summary (`psload::b4::P_*`). Two records of 32
 //! words from `psload::b4::PREV_ADDR` (the last 256 bytes of SRAM1, section
-//! `.b4keep`, NOLOAD): the current boot's, sealed with a CRC after every
+//! `.b4keep`, NOLOAD, outside `__sbss..__ebss` since b4v2 -- see the
+//! INSERT note in link/sam3u4e.x): the current boot's, sealed with a CRC after every
 //! update, and at `PREV_RUN_ADDR` a copy of the last record that got past
 //! the card mount (`prev_keep`). They survive an MCU reset that keeps power
 //! (the HW run of 2026-11-29 §42 lost its RTT log when a probe replug
