@@ -8,7 +8,7 @@ name: Build FPGA v55p (production g1gate, SMC-ready MCU port, EP2C5F256)
 # tools/pinfind/ep2c5gate.py --v55g with tools/pinfind/ep2c5_v55s.csv.
 # Icarus: tb_v55p at the recommended SMC timing and at a tighter one,
 # tb_v55s and tb_v55g's top checks run against v55p (gate the build); the
-# 3 s group-survival run (tb_v55p -DLONG, core stub, ~1.7 h) in its own job.
+# 3 s group-survival run (tb_v55p -DLONG, core stub, ~35 min) in its own job.
 #
 # ARTIFACTS ONLY: the .rbf is never committed. Not hardware-verified.
 
@@ -74,8 +74,8 @@ jobs:
 
   long-sim:
     # tb_v55p -DLONG: 3.0 s of simulated time with the groups on (the
-    # removed expiry was 2^27 H16 ticks = 2.80 s). Icarus needs ~1.7 h for
-    # it (~2 s per simulated ms), so it runs beside the build, not before it.
+    # removed expiry was 2^27 H16 ticks = 2.80 s). Icarus needs ~35 min on CI for
+    # it (~0.7 s per simulated ms), so it runs beside the build, not before it.
     name: v55p 3 s group-survival simulation
     runs-on: ubuntu-latest
     timeout-minutes: 330
