@@ -57,7 +57,7 @@ fn variant() {
     for s in 0..=4u32 {
         assert_eq!(vh_ps_stage(s << VH_PS_SHIFT), 4 - s as usize);
     }
-    for v in [2u32, 3, 5 << VH_PS_SHIFT, 7 << 8, 1 << 13, 1 << 23, 1 << 31] {
+    for v in [2u32, 3, 5 << VH_PS_SHIFT, 7 << 8, 1 << 7, 1 << 23, 1 << 31] {
         assert!(!variant_ok_h(v), "{v:#x}");
     }
     // Every known field maps to an E3 variant the shared code accepts.
@@ -255,4 +255,64 @@ fn gdi_fad_range() {
     assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: u32::MAX - 10, count: 1, ..HTRK0 }), Err(GDI_RANGE));
     assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: u32::MAX, ..HTRK0 }), Err(GDI_RANGE));
     assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: FAD_MAX - 151, count: 1, ..HTRK0 }), Ok(()));
+}
+
+/// B5: the GDEMU-compatible `0x52` (only with VH_GDEMU; B3 / B4 keep CHECK).
+#[test]
+fn gdemu_menu_command() {
+    let (hd, _) = disc(99, 2048);
+    let mut d = drv_new(eff_variant(0));
+    let a = |d: &mut Drv, v: u32, bc: u16, p: [u8; 12]| plan_h(d, &hd, v, 0, PACKET, 0, bc, &p, 0);
+    // Off: an unknown opcode (CHECK 5/20/00), as B4 answered on HW.
+    assert!(matches!(a(&mut d, 0, 0x198, pkt(&[0x52])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [SENSE_ILLEGAL, ASC_BAD_OP, 0]);
+    // On: 52 00 = 8 bytes (GDmenu's CDB: allocation 0 = all of it).
+    assert_eq!(a(&mut d, VH_GDEMU, 0x198, pkt(&[0x52])), HAct::E2(Act::In { gen: GEN_GDVER, off: 0, n: 8 }));
+    assert_eq!(a(&mut d, VH_GDEMU, 0x198, pkt(&[0x52, 0, 0, 0, 4])), HAct::E2(Act::In { gen: GEN_GDVER, off: 0, n: 4 }));
+    let mut o = [0u8; REPLY_MAX];
+    assert_eq!(reply_h(&d, &hd, GEN_GDVER, &pkt(&[0x52]), &mut o), 8);
+    // Bootloader 0.0.0, firmware 5.20.0 (>= 5.13.0, GDmenu v0.6's minimum).
+    assert_eq!(&o[..8], &[0, 0, 0, 0, 0x00, 0x00, 0x20, 0x05]);
+    assert!(u32::from_le_bytes([o[4], o[5], o[6], o[7]]) >= gdemu_word((5, 13, 0)));
+    // Mount / step (GDmenu: 52 81 55 to scan, 52 82 NN to select).
+    assert_eq!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x82, 3, 0])), HAct::Gdemu(Gd::Mount(3)));
+    assert_eq!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x82, 0x2C, 1])), HAct::Gdemu(Gd::Mount(300)));
+    assert_eq!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x81, 0x55])), HAct::Gdemu(Gd::Next));
+    assert_eq!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x81, 0x44])), HAct::Gdemu(Gd::Prev));
+    assert!(matches!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x81, 0x01])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [SENSE_ILLEGAL, ASC_BAD_FIELD, 0]);
+    assert!(matches!(a(&mut d, VH_GDEMU, 0, pkt(&[0x52, 0x10])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert!(act_ok_h(&HAct::Gdemu(Gd::Next)));
+    // Other commands do not change with the bit.
+    assert_eq!(a(&mut d, VH_GDEMU, 0, pkt(&[0x15, 0, 0, 0, 6])), HAct::E2(Act::In { gen: GEN_SES, off: 0, n: 6 }));
+    assert!(variant_ok_h(VH_GDEMU | VH_NOP_ABRT) && variant_ok_g(eff_variant(VH_GDEMU)));
+    assert_eq!(eff_variant(VH_GDEMU), eff_variant(0));
+}
+
+#[test]
+fn gdemu_targets() {
+    let set = [1u8, 2, 5, 12];
+    let has = |n: u8| set.contains(&n);
+    assert_eq!(gd_target(Gd::Mount(5), 1, 1, has), Some(5));
+    assert_eq!(gd_target(Gd::Mount(0), 5, 1, has), Some(1));
+    assert_eq!(gd_target(Gd::Mount(3), 1, 1, has), None);
+    assert_eq!(gd_target(Gd::Mount(100), 1, 1, |_| true), None);
+    assert_eq!(gd_target(Gd::Next, 1, 1, has), Some(2));
+    assert_eq!(gd_target(Gd::Next, 2, 1, has), Some(5));
+    assert_eq!(gd_target(Gd::Next, 12, 1, has), Some(1));
+    assert_eq!(gd_target(Gd::Prev, 1, 1, has), Some(12));
+    assert_eq!(gd_target(Gd::Prev, 5, 1, has), Some(2));
+    assert_eq!(gd_target(Gd::Next, 7, 1, |n| n == 7), Some(7));
+    assert_eq!(gd_target(Gd::Next, 7, 1, |_| false), None);
+    // GDmenu's scan from the menu (01): 02, 05, 12, then back to 01.
+    let mut cur = 1;
+    let mut seen = vec![];
+    loop {
+        cur = gd_target(Gd::Next, cur, 1, has).unwrap();
+        if cur == 1 {
+            break;
+        }
+        seen.push(cur);
+    }
+    assert_eq!(seen, [2, 5, 12]);
 }

@@ -32,6 +32,10 @@ pub const VH_TUR_MASK: u32 = VAR_E2_TUR_MASK;
 pub const VH_STAGE_MASK: u32 = VAR_E2_STAGE_MASK;
 /// Bit 12: 0x71 stops (default: CHECK 5/20/00 and go on).
 pub const VH_SEC_STOP: u32 = 1 << 12;
+/// Bit 13 (B5): answer the GDEMU-compatible menu command `0x52`
+/// ([`OP_GDEMU`]: version, mount by number, next / previous) that GDmenu
+/// and openMenu send. Off (B3, B4 before B5): `0x52` is an unknown opcode.
+pub const VH_GDEMU: u32 = 1 << 13;
 /// Bit 14: an unknown opcode stops (default: CHECK 5/20/00 and go on).
 pub const VH_UNK_STOP: u32 = 1 << 14;
 /// Bit 15: SET_MODE stops (E2's bit 15).
@@ -59,6 +63,7 @@ pub const VH_KNOWN: u32 = VH_OBS_MASK
     | VH_STAGE_MASK
     | VH_SEC_STOP
     | VH_UNK_STOP
+    | VH_GDEMU
     | VH_SETMODE_STOP
     | VH_NOP_ABRT
     | VH_NO_SMC
@@ -66,7 +71,7 @@ pub const VH_KNOWN: u32 = VH_OBS_MASK
     | VH_FAST
     | VH_PS_MASK
     | VH_DIR_MASK;
-const _: () = assert!(VH_KNOWN == 0x7F7F_DF33);
+const _: () = assert!(VH_KNOWN == 0x7F7F_FF33);
 
 pub const fn vh_dir(v: u32) -> u8 {
     let d = ((v & VH_DIR_MASK) >> VH_DIR_SHIFT) as u8;
@@ -463,6 +468,104 @@ pub enum HAct {
     /// ATA DEVICE RESET: the ATAPI signature, ERROR 0x01, STATUS 0x00, no
     /// INTRQ (`ide.rs` `CMD_DEVICE_RESET`, without its re-detect).
     DevReset,
+    /// `0x52` mount / step ([`VH_GDEMU`]): the firmware changes the served
+    /// folder, then completes GOOD (or CHECK 5/24/00 when there is no such
+    /// folder with an image; the disc stays).
+    Gdemu(Gd),
+}
+/// A GDEMU-compatible disc switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gd {
+    /// `52 82 lo hi`: folder number `lo | hi << 8` (0 = the boot folder).
+    Mount(u16),
+    /// `52 81 55` / `52 81 44`: the next / previous numbered folder with an
+    /// image, wrapping.
+    Next,
+    Prev,
+}
+
+// ---- the GDEMU-compatible menu command (B5) -------------------------------------------------------------
+
+/// The menu command GDmenu / openMenu send to the drive (public: openMenu's
+/// `gdemu_sdk.c`; traced with GDmenu v0.6 in flycast, 2026-11-30): CDB
+/// byte 1 the sub-command.
+pub const OP_GDEMU: u8 = 0x52;
+/// `52 00`: data-in, 8 bytes: two little-endian words, the bootloader's and
+/// the firmware's version, each `BCD(major) << 24 | BCD(minor) << 16 |
+/// BCD(patch) << 8`. GDmenu v0.6 needs a firmware word of 5.13.0 or more
+/// (flycast: 5.12.0 and an error both give its "firmware update required"
+/// screen and a return to the system menu; 5.13.0 lists the folders).
+pub const GD_SUB_VER: u8 = 0x00;
+pub const GD_SUB_MOUNT: u8 = 0x82;
+pub const GD_SUB_STEP: u8 = 0x81;
+pub const GD_STEP_NEXT: u8 = 0x55;
+pub const GD_STEP_PREV: u8 = 0x44;
+/// The reply generator of `52 00` (`reply_h`).
+pub const GEN_GDVER: u8 = 16;
+pub const GDVER_LEN: u16 = 8;
+/// The GDEMU protocol level answered (the main firmware's `ide.rs`
+/// `GDEMU_COMPAT_VERSION`): it claims a GDEMU firmware version, a number
+/// the menus compare, nothing else (user decision U-B5-1).
+pub const GDEMU_FW: (u8, u8, u8) = (5, 20, 0);
+pub const GDEMU_BL: (u8, u8, u8) = (0, 0, 0);
+const fn bcd(v: u8) -> u32 {
+    ((v / 10 % 10) << 4 | v % 10) as u32
+}
+/// A version word as `52 00` carries it.
+pub const fn gdemu_word(v: (u8, u8, u8)) -> u32 {
+    bcd(v.0) << 24 | bcd(v.1) << 16 | bcd(v.2) << 8
+}
+const _: () = assert!(gdemu_word((5, 13, 0)) == 0x0513_0000 && gdemu_word((5, 20, 0)) == 0x0520_0000);
+/// The 8 bytes of `52 00`.
+pub const fn gdver_reply() -> [u8; 8] {
+    let b = gdemu_word(GDEMU_BL).to_le_bytes();
+    let f = gdemu_word(GDEMU_FW).to_le_bytes();
+    [b[0], b[1], b[2], b[3], f[0], f[1], f[2], f[3]]
+}
+fn gdemu(d: &mut Drv, bc: u16, p: &[u8; 12]) -> HAct {
+    match (p[1], p[2]) {
+        (GD_SUB_VER, _) => {
+            // Allocation length 0 = the whole reply (GDmenu sends 0; the
+            // main firmware's `send_alloc` does the same).
+            let al = (p[3] as u16) << 8 | p[4] as u16;
+            HAct::E2(cut_fixed(GEN_GDVER, GDVER_LEN, if al == 0 { GDVER_LEN } else { al }, bc))
+        }
+        (GD_SUB_MOUNT, _) => HAct::Gdemu(Gd::Mount(p[2] as u16 | (p[3] as u16) << 8)),
+        (GD_SUB_STEP, GD_STEP_NEXT) => HAct::Gdemu(Gd::Next),
+        (GD_SUB_STEP, GD_STEP_PREV) => HAct::Gdemu(Gd::Prev),
+        _ => HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_FIELD, 0)),
+    }
+}
+/// Folders a B5 build can serve (`psload::b4::folder_ok`).
+pub const GD_DIR_MAX: u8 = 99;
+/// The folder `0x52` switches to, from the folders with an image
+/// (`has(n)`, asked lazily: each answer reads the card), the one served
+/// (`cur`) and the boot folder (`dir0`). `Mount(n)`: `n` if it has an image
+/// (0 = `dir0`), else None (the command is refused, the disc stays). `Next`
+/// / `Prev`: the nearest numbered folder with an image after / before `cur`,
+/// wrapping; `cur` itself when it is the only one; None when none has.
+pub fn gd_target(g: Gd, cur: u8, dir0: u8, mut has: impl FnMut(u8) -> bool) -> Option<u8> {
+    match g {
+        Gd::Mount(n) => {
+            let n = if n == 0 { dir0 as u16 } else { n };
+            if n >= 1 && n <= GD_DIR_MAX as u16 && has(n as u8) {
+                Some(n as u8)
+            } else {
+                None
+            }
+        }
+        Gd::Next | Gd::Prev => {
+            let m = GD_DIR_MAX as u32;
+            let c = if cur >= 1 && cur <= GD_DIR_MAX { cur as u32 } else { 1 };
+            for k in 1..=m {
+                let n = if g == Gd::Next { (c - 1 + k) % m + 1 } else { (c - 1 + m - k % m) % m + 1 };
+                if has(n as u8) {
+                    return Some(n as u8);
+                }
+            }
+            None
+        }
+    }
 }
 
 fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct {
@@ -544,6 +647,7 @@ pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc
             }
             OP_CD_READ => rd(d, hd, v, feat, bc, p),
             OP_CD_READ2 => HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_OP, 0)),
+            OP_GDEMU if v & VH_GDEMU != 0 => gdemu(d, bc, p),
             _ => HAct::E2(plan(d, e, cmd, feat, bc, p, now)),
         }
     };
@@ -582,6 +686,10 @@ pub fn reply_h(d: &Drv, hd: &HDisc, gen: u8, p: &[u8; 12], o: &mut [u8; REPLY_MA
             stat_h(hd, d, o);
             10
         }
+        GEN_GDVER => {
+            o[..8].copy_from_slice(&gdver_reply());
+            8
+        }
         _ => reply(d, gen, p, o),
     }
 }
@@ -591,7 +699,7 @@ pub fn act_ok_h(a: &HAct) -> bool {
     match a {
         HAct::E2(a) => act_ok(a),
         HAct::Dma { cnt, .. } => *cnt >= 1 && *cnt <= MAX_SECTORS_DMA,
-        HAct::DevReset => true,
+        HAct::DevReset | HAct::Gdemu(_) => true,
     }
 }
 

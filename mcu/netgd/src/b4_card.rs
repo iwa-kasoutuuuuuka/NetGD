@@ -144,7 +144,60 @@ pub async fn mount(dir: u8) -> Result<(), u8> {
     card().geom = Some(g);
     bit(&g)?;
     gdi(&g, dir)?;
+    CUR_DIR.store(dir, Relaxed);
     Ok(())
+}
+
+// ---- B5: the GDEMU-compatible menu's disc switch ---------------------------------------------
+
+/// The folder served now (set by `mount` / `remount`).
+static CUR_DIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn cur_dir() -> u8 {
+    CUR_DIR.load(Relaxed)
+}
+
+/// Folder `dir` (`NN` in the root) holds a `.GDI` or a `.CDI` (what `gdi`
+/// would serve; not parsed here). False when the card cannot be read.
+pub fn has_image(dir: u8) -> bool {
+    let Some(g) = card().geom else { return false };
+    if !(1..=h::GD_DIR_MAX).contains(&dir) {
+        return false;
+    }
+    let nm = [b'0' + dir / 10, b'0' + dir % 10];
+    let Ok(fname) = core::str::from_utf8(&nm[..]) else { return false };
+    let Ok(folder) = ShortFileName::create_from_str(fname) else { return false };
+    let mut buf = [0u8; 512];
+    let Some(d) = fat::find_in_dir(&g, g.root_cluster, &folder, &mut buf).filter(|e| e.is_dir) else {
+        return false;
+    };
+    let mut found = false;
+    walk_dir(&g, d.first_cluster, |e| {
+        if e[11] & 0x10 == 0 && (e[8..11].eq_ignore_ascii_case(b"GDI") || e[8..11].eq_ignore_ascii_case(b"CDI")) {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Serve folder `dir` instead (between commands, not in a data phase): the
+/// window and the mapped extents forgotten, the disc parsed again (`gdi`,
+/// read only). Err: `gdi`'s escape code; the disc is then whatever `gdi`
+/// left (the caller mounts the previous folder again).
+pub fn remount(dir: u8) -> Result<(), u8> {
+    let Some(g) = card().geom else { return Err(t::ESC_SD) };
+    win_reset();
+    EXT_CL.store(u32::MAX, Relaxed);
+    unsafe {
+        HD = h::HDISC0;
+        FILES = [(0, 0, 0); h::NTRK_H];
+    }
+    let r = gdi(&g, dir);
+    if r.is_ok() {
+        CUR_DIR.store(dir, Relaxed);
+    }
+    r
 }
 
 /// NETGD.BIT: found in the root, mapped whole, length / cksum / CRC-32 of

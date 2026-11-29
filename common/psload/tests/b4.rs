@@ -303,3 +303,20 @@ fn led_patterns() {
     assert_eq!(blinks(LED_STOP, 0, 1_000), 4);
     assert!(!(0..10_000).any(|t| led_lit(LED_OFF, 0, t)));
 }
+
+/// B5: NOP per disc type, the GDEMU command on, the auto-quiesce floor.
+#[test]
+fn b5_variant_and_autoq() {
+    let c0 = cfg(0, 1);
+    let ch = cfg(HOST_MAGIC | HOST_NOP_ABRT, 1);
+    assert_eq!(plan_var_disc(&c0, NOP_AUTO, true), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&c0, NOP_AUTO, false), run6h::VH_GDEMU);
+    assert_eq!(plan_var_disc(&c0, NOP_GOOD, true), run6h::VH_GDEMU);
+    assert_eq!(plan_var_disc(&c0, NOP_ABRT, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&ch, NOP_GOOD, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    for v in [plan_var_disc(&c0, NOP_AUTO, true), plan_var_disc(&c0, NOP_AUTO, false)] {
+        assert!(run6h::variant_ok_h(v));
+    }
+    assert!(autoq_ok(0) && autoq_ok(90) && autoq_ok(180));
+    assert!(!autoq_ok(20) && !autoq_ok(89));
+}

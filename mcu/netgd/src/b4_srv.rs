@@ -97,6 +97,11 @@ struct Srv {
     t_sum: u32,
     dev1_seq: u8,
     c: [u32; t::NC],
+    /// B5: the boot configuration (the variant is rebuilt for each disc).
+    cfg: t::Cfg,
+    /// B5: `0x52` switches done / refused.
+    ngd: u16,
+    ngd_bad: u16,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -115,6 +120,9 @@ static mut SRV: Srv = Srv {
     t_sum: 0,
     dev1_seq: 0xFF,
     c: [0; t::NC],
+    cfg: t::cfg(0, 1),
+    ngd: 0,
+    ngd_bad: 0,
 };
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
@@ -159,7 +167,8 @@ fn secnr() -> u16 {
 /// code in the log); after: a stop.
 pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let sv = s();
-    sv.var = t::plan_var(cfg);
+    sv.cfg = *cfg;
+    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP, card::disc().cdi);
     sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     let pre = |ab: u8| (false, ab);
     let t0 = ms();
@@ -556,6 +565,13 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if cmd == e::PACKET && pk[0] == e::OP_GET_TOC {
         count(t::C_NTOC, 1);
     }
+    // B5: a disc switch is done before the completion (the host waits on
+    // BSY meanwhile, as the main firmware's `0x52`), then completed as E2's
+    // GOOD / CHECK with the new disc's SECNR.
+    if let h::HAct::Gdemu(g) = ha {
+        ha = h::HAct::E2(gdemu_switch(g));
+        LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+    }
     let rd = match ha {
         h::HAct::Dma { fad, cnt } => Some((fad, cnt)),
         h::HAct::E2(e::Act::Read { fad, cnt }) => Some((fad, cnt as u32)),
@@ -608,6 +624,8 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             x.ck = 1;
             devrst(p.tok, &mut x)
         }
+        // Replaced above.
+        h::HAct::Gdemu(_) => Err(t::AB_GUARD),
     };
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
@@ -629,6 +647,75 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         x.sec
     );
     res
+}
+
+/// B5: `0x52` mount / step. The target from the card (`gd_target`: a
+/// numbered folder with a `.GDI` / `.CDI`); the same folder: nothing to do;
+/// else `remount`, the variant (NOP per disc type) and the drive state
+/// (`drv_new`: the new disc's format, standby, sense cleared) rebuilt, SECNR
+/// written by the completion. A folder that does not parse: the previous one
+/// mounted again and CHECK 5/24/00 (that failing too leaves an empty disc,
+/// logged). Read only; the heartbeat beats around the card reads.
+fn gdemu_switch(g: h::Gd) -> e::Act {
+    let sv = s();
+    let cur = card::cur_dir();
+    beat();
+    let tgt = h::gd_target(g, cur, sv.cfg.dir, |n| {
+        beat();
+        card::has_image(n)
+    });
+    beat();
+    let Some(n) = tgt else {
+        sv.ngd_bad = sv.ngd_bad.saturating_add(1);
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=none", gd_code(g), cur);
+        return e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0);
+    };
+    if n == cur {
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=same", gd_code(g), cur);
+        return e::GOOD;
+    }
+    let t0 = ms();
+    let r = card::remount(n);
+    beat();
+    let ok = r.is_ok();
+    if !ok {
+        let back = card::remount(cur);
+        beat();
+        if back.is_err() {
+            error!("PF b4 gd remount {=u8} failed and {=u8} too: no disc", n, cur);
+        }
+    }
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
+    sv.ndone = 0;
+    sv.ngd = sv.ngd.saturating_add(1);
+    info!(
+        "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
+        gd_code(g),
+        cur,
+        n,
+        ok,
+        ms().wrapping_sub(t0),
+        card::disc().cdi,
+        card::disc().nt,
+        sv.var,
+        secnr()
+    );
+    prev::with(|w| w[t::P_GD] = card::cur_dir() as u32 | (sv.ngd as u32) << 8 | (sv.ngd_bad as u32) << 20);
+    if ok {
+        e::GOOD
+    } else {
+        e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0)
+    }
+}
+
+/// `PF b4 gd cmd=`: 0x82 << 12 | the number, 0x81 << 12 | 0x55 / 0x44.
+fn gd_code(g: h::Gd) -> u32 {
+    match g {
+        h::Gd::Mount(n) => (h::GD_SUB_MOUNT as u32) << 12 | n as u32 & 0xFFF,
+        h::Gd::Next => (h::GD_SUB_STEP as u32) << 12 | h::GD_STEP_NEXT as u32,
+        h::Gd::Prev => (h::GD_SUB_STEP as u32) << 12 | h::GD_STEP_PREV as u32,
+    }
 }
 
 /// The numbered ack: false = a newer command replaced this one.

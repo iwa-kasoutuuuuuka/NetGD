@@ -6905,6 +6905,16 @@ def decode_b4_prev(t, w):
               f"FAD {g('BIG_FAD')} x {g('BIG_CNT')}, res {br & 0xFF}, {br >> 8} sectors pushed, ended t={g('T_BIG')} ms"))
     r.append(("times (ms since boot)", f"up {g('T_UP')}, first CD_READ {g('T_RD0')}, big read end {g('T_BIG')}, "
                                        f"last write {g('T_LAST')}"))
+    if "GD" in P:
+        gd = g("GD")
+        r.append(("B5 0x52 (menu)", "no switch" if gd == 0 else
+                  f"folder now {gd & 0xFF:02d}, switches {gd >> 8 & 0xFFF}, refused {gd >> 20}"))
+    if "MODEERR" in P:
+        me = g("MODEERR")
+        site = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
+                6: "core read"}
+        r.append(("B5 ab 5 cause", "none" if me == 0 else
+                  f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
     return r
 
 
@@ -7035,7 +7045,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "c1", "flash", "quiesce"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce"):
             info(f"PF b4 {tag}", rest)
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))

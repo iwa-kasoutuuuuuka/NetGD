@@ -96,22 +96,32 @@ const DEFAULT_T2: bool = match option_env!("NETGD_B4_SMC") {
     },
     None => false,
 };
-/// `NETGD_B4_NOP=good|abrt` at build time: the answer to the MIL-CD's final
-/// ATA NOP (GPBR5's `HOST_NOP_ABRT` asks for ABRT too). Unset: GOOD (v5.5).
-const DEFAULT_NOP_ABRT: bool = match option_env!("NETGD_B4_NOP") {
+/// `NETGD_B4_NOP=auto|good|abrt` at build time: the answer to the BIOS's
+/// ATA NOP (GPBR5's `HOST_NOP_ABRT` asks for ABRT too). Unset / auto (B5):
+/// per disc, ABRT for a CDI (MIL-CD), GOOD for a GDI (`t::nop_abrt_for`).
+pub(crate) const DEFAULT_NOP: u8 = match option_env!("NETGD_B4_NOP") {
     Some(s) => match s.as_bytes() {
-        b"abrt" => true,
-        b"good" | b"" => false,
-        _ => panic!("NETGD_B4_NOP: good or abrt"),
+        b"abrt" => t::NOP_ABRT,
+        b"good" => t::NOP_GOOD,
+        b"auto" | b"" => t::NOP_AUTO,
+        _ => panic!("NETGD_B4_NOP: auto, good or abrt"),
     },
-    None => false,
+    None => t::NOP_AUTO,
 };
+const fn nop_name(n: u8) -> &'static str {
+    match n {
+        t::NOP_ABRT => "abrt",
+        t::NOP_GOOD => "good",
+        _ => "auto",
+    }
+}
 /// `NETGD_B4_AUTOQ_S=N` at build time (diagnostic builds): quiesce after N
 /// seconds without a CD_READ (0 / unset: never).
 pub(crate) const AUTOQ_S: u32 = match option_env!("NETGD_B4_AUTOQ_S") {
     Some(s) => parse_u32(s.as_bytes()),
     None => 0,
 };
+const _: () = assert!(t::autoq_ok(AUTOQ_S), "NETGD_B4_AUTOQ_S: 0 (off) or >= 90 (the BIOS waits ~44 s before a MIL-CD's first read)");
 const fn parse_u32(b: &[u8]) -> u32 {
     let mut v = 0u32;
     let mut i = 0;
@@ -548,10 +558,9 @@ pub async fn run() -> ! {
     flash::log_boot();
     let mut cfg = t::cfg(host, DEFAULT_DIR);
     cfg.t2 |= DEFAULT_T2;
-    cfg.nop_abrt |= DEFAULT_NOP_ABRT;
     info!(
-        "PF b4 v4 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18",
-        if DEFAULT_NOP_ABRT { "abrt" } else { "good" },
+        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18 gdemu=0x52",
+        nop_name(DEFAULT_NOP),
         AUTOQ_S,
         t::FLASH_REC_ADDR
     );

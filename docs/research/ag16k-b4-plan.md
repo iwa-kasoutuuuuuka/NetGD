@@ -238,3 +238,42 @@ SRAM1：.sram1 12,548 B + .b4keep 256 B。カードの書き込みの関数は�
 ソース 811d54ec。`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=20 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`。
 
 次の実機（b4v4-d01、Sonnet のレビューのあと）：Pico の USB を抜いたまま電源投入 → テレビと LED（3 回点滅）を見る → ボタンで静止（LED 1 Hz、または最後の CD_READ から 20 s で自動）→ Pico の USB をつなぐ → `probe-rs attach`（RTT）と `probe-rs read @P b32 0x20083F00 64`、`probe-rs read @P b32 0x9FF00 64` → `psmodel.py --b4-prev`。Pico がつながらない・リセットされたら、電源を切ってボタンを押したまま入れ直し、フラッシュの記録を読む。
+
+## 13. B5：GDmenu のメニュー（`0x52`）、NOP は円盤の種類ごと、自動静止（2026-11-30）
+
+### 13.1 GDmenu が送るもの（flycast で追跡、`H:\DC\netgd-flycast` の fctrace9 = `GDEMU52=1 GDEMU_DIR=<NN フォルダ>`）
+
+- 1ST_READ のあと KOS の初期化の組（00 / 11 / 70 / 71 / 13 / 14）、**`52 00`**（データ 8 バイト：ブートローダーの語・ファームの語、各 `BCD(主) << 24 | BCD(副) << 16 | BCD(修正) << 8` のリトルエンディアン）。
+  - 答えない（CHECK 5/20/00）・**5.12.0**：「GDEMU FIRMWARE UPDATE 5.13.0 OR HIGHER IS REQUIRED」→ 本体メニューへ（実機 64 のテレビと同じ）。**5.13.0 で通る**（flycast で 3 通り確認）。REQ_MODE の "Rev 5.00" は関係なかった（変えていない）。
+- `/cd/list.ini` を自分の円盤で探す（ユーザーの GDmenu_v0.6.cdi には無い）→ 無ければ **`52 81 55`（次）を繰り返して各フォルダの IP.BIN（GD は FAD 45150 / CD は最後のセッション）を読み、01 に戻ったら止める** → `52 82 01`。毎回 KOS の cdrom_reinit（00 / 11 / 70 / 71 / 13 / 14）が続く。
+- カーソルを動かすと **`52 82 NN`**（その円盤の IP.BIN 周りを読む）。A で同じ `52 82 NN` と再初期化。**そのあと flycast では BIOS の再起動が起きなかった**（GDmenu の中で回り続ける。原因不明、実機で見る）。
+
+### 13.2 b4 の実装（`VH_GDEMU` = 変数語の bit 13、B5 だけ）
+
+- `psload::run6h`：`52 00` = 8 バイト（ブート 0.0.0、ファーム **5.20.0** = 主ファーム ide.rs の `GDEMU_COMPAT_VERSION` と同じ、長さ 0 = 全部）。`52 82 n` / `52 81 55|44` = `HAct::Gdemu`。他の副コマンドは CHECK 5/24/00。`gd_target`：番号のフォルダに `.GDI` / `.CDI` があればそれ（0 = 起動のフォルダ）、無ければ拒否（ディスクはそのまま；ide.rs の「無い番号は 01」は真似ていない）。次 / 前は 1〜99 で巡回、画像のあるフォルダだけ。
+- `b4_card::remount`：窓とエクステントを捨て、`gdi()` で読み直す（SD は読むだけ）。失敗したら元のフォルダを読み直して CHECK 5/24/00。`b4_srv::gdemu_switch`：同じフォルダなら何もせず GOOD、違えば読み直し → 変数語（NOP）と `drv_new`（新しい円盤の形式・STANDBY・センス無し）→ GOOD（SECNR は完了の書き込みで新しい円盤のもの）。ホストは BSY のまま待つ（ide.rs と同じ順）。トレイの窓（0x06 → BUSY）・UNIT ATTENTION は入れていない。
+- そのあとの SRST / DC_RSTn / BIOS の再初期化は今まで通り（選んだ円盤のまま。DC のリセットで 01 に戻すのは未実装）。
+- 記録：`PF b4 gd cmd= cur= to= ok= ms= cdi= nt= var= secnr=`、`P_GD`（語 28：今のフォルダ | 切替回数 << 8 | 拒否 << 20）。
+
+### 13.3 NOP・自動静止・ab=5
+
+- `NETGD_B4_NOP=auto|good|abrt`（**既定 auto**）：CDI は ABRT、GDI は GOOD（`psload::b4::nop_abrt_for`；GPBR5 の `HOST_NOP_ABRT` は常に ABRT）。切替のたびに円盤に合わせ直す。
+- `NETGD_B4_AUTOQ_S`：0（なし、製品）か **90 以上**（ビルドで拒否）。`0x52` も「読み」と同じく時計を戻す。
+- 実機 64 の ab=5（90.4 s）：静止の道ではない（静止は ab 17 / 18 をそのまま返し、記録も先に書く）。1ST_READ の終わり（49.6 s）から 41 s 後で、自動静止の 90 s（最後の読みから）とも合わない。ab=5 はモード切替の読み返しだけでなく **`crd` / `wrd` / `wlive` の「2 回続けて一致しない」も同じ番号**だったので場所は分からない。B5：一致の試行を 5 → 17 回、モード切替を 3 回までやり直し、止まったら `P_MODEERR`（語 29：場所 | スロット << 8 | 最後の値 << 16）に残す。psmodel `--b4-prev` が読む。
+
+### 13.4 ELF（tools/pinfind/out/、コミットしない）
+
+| ELF | 中身 | sha256 | 大きさ |
+|---|---|---|---|
+| `b5v0-d01.elf` | フォルダ 01、自動静止なし、NOP auto、`0x52` | `29063160435593653d0d60197470a46abc301be60b60202713eb9b390d185aca` | 1,194,112 B（text 61,328 B） |
+| `b5v0-d01q.elf` | 同、自動静止 180 s（診断用） | `cd7ff29c1ae3d47a056339edf9565430f1e701b95bc46d38514badab3e8398ba` | 1,194,816 B |
+
+`NETGD_B4_DIR=01 DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`（q は `NETGD_B4_AUTOQ_S=180` を足す）。同じ入力で同じバイト列（確認済み）。
+
+### 13.5 ユーザーに決めてほしいこと
+
+| # | 内容 | 案 |
+|---|---|---|
+| U-B5-1 | `52 00` が GDEMU のファーム版（5.20.0）を名乗る（GDmenu は 5.13.0 以上を要求、名前の欄は無い） | 5.20.0（主ファームと同じ）/ 5.13.0（最低） |
+| U-B5-2 | DC のリセットボタンで 01（メニュー）に戻すか、選んだ円盤のままか | 今はそのまま |
+| U-B5-3 | 切替のときトレイの窓（OPEN → BUSY、UNIT ATTENTION）を真似るか（flycast の GDmenu は無しで動いた） | 実機で起動しなければ入れる |

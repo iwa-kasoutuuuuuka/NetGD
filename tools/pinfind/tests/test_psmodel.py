@@ -3564,12 +3564,12 @@ class B3(unittest.TestCase):
 
     def test_table_and_variant(self):
         t = psmodel.parse_table_b3()
-        self.assertEqual(t["VH_KNOWN"], 0x7F7FDF33)
+        self.assertEqual(t["VH_KNOWN"], 0x7F7FFF33)  # B5: bit 13 VH_GDEMU
         self.assertEqual(t["NR"], 23)
         self.assertEqual(psmodel.variant_b3(t, 0), (True, 1, 4, True, 0x00305000))
         ok, d, ps, smc, e = psmodel.variant_b3(t, 42 << 24 | 2 << 20 | 1 << 17 | 1 << 12)
         self.assertEqual((ok, d, ps, smc, e & (1 << 12)), (True, 42, 2, False, 0))
-        for v in (2, 100 << 24, 5 << 20, 1 << 13, 1 << 31):
+        for v in (2, 100 << 24, 5 << 20, 1 << 7, 1 << 31):
             self.assertFalse(psmodel.variant_b3(t, v)[0], hex(v))
 
     def test_gdi_model(self):

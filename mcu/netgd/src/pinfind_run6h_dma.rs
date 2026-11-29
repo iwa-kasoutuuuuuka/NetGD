@@ -65,6 +65,8 @@ pub(in super::super) fn plan(d: &mut e::Drv, _v: u32, cmd: u8, feat: u8, bc: u16
             e::Act::Done { err: 1, st: 0, ata: true }
         }
         h::HAct::E2(a) => a,
+        // B3's variants never set VH_GDEMU (B5 only): never planned here.
+        h::HAct::Gdemu(_) => e::check(d, e::SENSE_ILLEGAL, e::ASC_BAD_OP, 0),
     }
 }
 pub(in super::super) fn is_devrst() -> bool {

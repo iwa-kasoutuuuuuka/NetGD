@@ -175,6 +175,30 @@ pub const fn plan_var(c: &Cfg) -> u32 {
         0
     }
 }
+/// B5: the build's ATA NOP answer (`NETGD_B4_NOP`): per disc type
+/// (default), or GOOD / ABRT for every disc.
+pub const NOP_AUTO: u8 = 0;
+pub const NOP_GOOD: u8 = 1;
+pub const NOP_ABRT: u8 = 2;
+/// B5's NOP rule: ABRT for a CDI (MIL-CD: HW run 64 and flycast boot with
+/// ABRT, hang with GOOD), GOOD for a GDI (HW B3 / B4 boots with GOOD; the
+/// BIOS sends no NOP on the GD path in flycast), unless the build says
+/// otherwise; GPBR5's `HOST_NOP_ABRT` always asks for ABRT.
+pub const fn nop_abrt_for(c: &Cfg, nop_def: u8, cdi: bool) -> bool {
+    c.nop_abrt || nop_def == NOP_ABRT || (nop_def == NOP_AUTO && cdi)
+}
+/// B5's variant word for the disc served (`cdi`): [`plan_var`]'s with the
+/// NOP rule of [`nop_abrt_for`] and the GDEMU menu command on.
+pub const fn plan_var_disc(c: &Cfg, nop_def: u8, cdi: bool) -> u32 {
+    run6h::VH_GDEMU | if nop_abrt_for(c, nop_def, cdi) { run6h::VH_NOP_ABRT } else { 0 }
+}
+/// Diagnostic builds' auto-quiesce (`NETGD_B4_AUTOQ_S`): 0 (off, the product)
+/// or at least this many seconds (the BIOS waits ~44 s before a MIL-CD's
+/// first CD_READ, HW run 64; a menu may sit without reads far longer).
+pub const AUTOQ_MIN_S: u32 = 90;
+pub const fn autoq_ok(s: u32) -> bool {
+    s == 0 || s >= AUTOQ_MIN_S
+}
 const _: () = {
     assert!(run6h::variant_ok_h(0) && run6h::variant_ok_h(run6h::VH_NOP_ABRT));
     assert!(run6h::eff_variant(0) == 0x0030_5000);
@@ -514,6 +538,17 @@ pub const P_LAST: usize = 25;
 pub const P_NCHECK: usize = 26;
 /// SD init attempts (`sdcard::init_recover`) | the boot's SD result << 8.
 pub const P_SD: usize = 27;
+/// B5: the folder served | `0x52` switches << 8 (12 bits) | refused << 20.
+pub const P_GD: usize = 28;
+/// B5: the last register read that never agreed (`AB_MODE`'s cause): the
+/// site (`MS_*`) | the slot << 8 | the last value << 16.
+pub const P_MODEERR: usize = 29;
+pub const MS_WRAP_ID: u32 = 1;
+pub const MS_WRAP_VER: u32 = 2;
+pub const MS_CORE_ID: u32 = 3;
+pub const MS_WRD: u32 = 4;
+pub const MS_WLIVE: u32 = 5;
+pub const MS_CRD: u32 = 6;
 /// CRC-32 (`b1::crc32`) of words 0 .. P_CRC, little-endian bytes.
 pub const P_CRC: usize = P_NW - 1;
 /// Phases (`P_PHASE` bits 7:0): how far the run got.
