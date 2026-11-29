@@ -1,0 +1,441 @@
+//! `b4`: boot stage B4 (`docs/research/ag16k-b4-plan.md`), the pure part of
+//! the first production-style NetGD build for the GDEMU 6.0 (`board-v60` +
+//! feature `b4` in `mcu/netgd`): at power-on, with no SWD arm, the MCU reads
+//! the SD card, loads the v55p image from `NETGD.BIT` by PS, enables
+//! g1gate_p once and serves the GDI of one folder to the Dreamcast BIOS the
+//! way the B3 harness did on hardware (`run6h::plan_h`, E2's table).
+//!
+//! Here: the image the card must hold (numbers only, never its bytes), the
+//! SMC timings, the backup-register words (the run marker and the host's
+//! override), the boot escapes (user decision U3), g1gate_p's health rule,
+//! the counters of `PF b4 sum`. Host tests: `tests/b4.rs`; `psmodel.py
+//! --b4` reads this file.
+
+use crate::b1::{self, SmcTiming};
+use crate::run4::{Image, ST_ALIVE, ST_CORE_RUN, ST_FAULT, ST_MASTER, ST_MDROP, ST_WRAP};
+use crate::run6h;
+use crate::sweep10 as s10;
+
+// ---- the image (fpga/v55p, CI run 46223541657) ---------------------------------------------------
+
+/// `v55p.rbf` as built by CI run 46223541657 (branch fpga/v55p, 4,070 LE,
+/// `ep2c5gate --v55g` PASS; fpga/v55p-ep2c5/README.md §4). The card's
+/// `NETGD.BIT` must be this file, byte for byte (length, POSIX cksum,
+/// CRC-32). `hdr_bits`: the u32 at 0x15 of the file; `ff_tail`: the length
+/// without the trailing 0xFF run; `done_clk`: `hdr_bits` - 17, as for every
+/// EP2C5 image so far (sweep 10, v55g, v55s).
+pub const IMAGE: Image = Image {
+    len: 82_373,
+    cksum: 143_098_937,
+    sha256: "88c19ea6d738aeeccb825d486c1c23f8440675a1ce0d2255974a4570a9025eea",
+    hdr_bits: 658_984,
+    ff_tail: 82_326,
+    done_clk: 658_967,
+};
+/// zlib CRC-32 of the whole file (`b1::crc32`).
+pub const IMAGE_CRC32: u32 = 0xDA7C_3F9C;
+/// 512-byte sectors of the file (one CRC each is kept at the check).
+pub const SECTORS: usize = (IMAGE.len + 511) / 512;
+const _: () = {
+    assert!(IMAGE.hdr_bits as usize <= IMAGE.len * 8 && IMAGE.hdr_bits as usize + 8 > IMAGE.len * 8);
+    assert!(IMAGE.done_clk + s10::DONE_BEFORE_END == IMAGE.hdr_bits);
+    assert!(IMAGE.ff_tail < IMAGE.len && IMAGE.done_clk as usize > IMAGE.ff_tail * 8, "CONF_DONE in the ff tail");
+    assert!(IMAGE.sha256.len() == 64);
+    assert!(SECTORS == 161);
+};
+/// g1gate_p's VERSION (wrapper word 0x01): v55p. v55g / v55s read 0x0001.
+pub const VERSION_P: u16 = 0x0002;
+/// The PS stage of `b1::profile` (no no-ops: 683 ns a bit on HW, B1 run 47
+/// and B3 runs 48-57 with v55s).
+pub const PS_STAGE: usize = 4;
+const _: () = assert!(PS_STAGE < b1::NSTAGE);
+/// The load from the first handshake to CONF_DONE, ms (the SysTick hook
+/// sinks nCONFIG past it). 0.73 s on HW for v55s at stage 4.
+pub const LOAD_LIMIT_MS: u32 = 10_000;
+
+// ---- the SMC (NCS3) ---------------------------------------------------------------------------
+
+/// One NCS3 set-up as the four SMC registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmcRegs {
+    pub setup: u32,
+    pub pulse: u32,
+    pub cycle: u32,
+    pub mode: u32,
+}
+/// fpga/v55p-ep2c5/README.md §2.1, the recommended values (tb_v55p with
+/// 0..4 ns of skew and every MCK / H16 phase): write NWE setup 2, pulse 8,
+/// cycle 16; read NRD setup 2, pulse 16, cycle 24 (MCK); NCS the same as
+/// the strobe. MODE3 NRD / NWE controlled, 16-bit, TDF 2 (a read's data
+/// float before the next access; v55p releases D combinationally on the
+/// raw NRD rise, so it only adds margin).
+pub const P_W_SETUP: u32 = 2;
+pub const P_W_PULSE: u32 = 8;
+pub const P_W_CYCLE: u32 = 16;
+pub const P_R_SETUP: u32 = 2;
+pub const P_R_PULSE: u32 = 16;
+pub const P_R_CYCLE: u32 = 24;
+pub const P_TDF: u32 = 2;
+pub const SMC_P: SmcRegs = SmcRegs {
+    setup: P_W_SETUP | P_W_SETUP << 8 | P_R_SETUP << 16 | P_R_SETUP << 24,
+    pulse: P_W_PULSE | P_W_PULSE << 8 | P_R_PULSE << 16 | P_R_PULSE << 24,
+    cycle: P_W_CYCLE | P_R_CYCLE << 16,
+    mode: b1::MODE_READ_NRD | b1::MODE_WRITE_NWE | b1::MODE_DBW16 | P_TDF << 16,
+};
+/// The lower bounds tb_v55p found (README §2.1): write NWE low >= 5, the
+/// gap between strobes >= 5, D held >= 9 MCK from the NWE fall; read NRD low
+/// >= 12, the gap >= 6.
+pub const fn p_timing_ok(ws: u32, wp: u32, wc: u32, rs: u32, rp: u32, rc: u32) -> bool {
+    wp >= 5 && wc >= ws + wp && wc - wp >= 5 && wc - ws >= 9 && rp >= 12 && rc >= rs + rp && rc - rp >= 6
+        && ws < 32 && rs < 32 && wp < 64 && rp < 64 && wc < 512 && rc < 512
+}
+const _: () = assert!(p_timing_ok(P_W_SETUP, P_W_PULSE, P_W_CYCLE, P_R_SETUP, P_R_PULSE, P_R_CYCLE));
+/// B1's T2 (`b1::SMC[2]`: setup 10, strobe 16, NCS 28, cycle 32, both
+/// directions), the timing B1 and B3 ran on HW against v55s: the host's
+/// fallback (`HOST_T2`). Inside every v55p bound too.
+pub const T2: SmcTiming = b1::SMC[b1::NSMC - 1];
+pub const SMC_T2: SmcRegs =
+    SmcRegs { setup: b1::setup_reg(&T2), pulse: b1::pulse_reg(&T2), cycle: b1::cycle_reg(&T2), mode: b1::mode_reg(&T2) };
+const _: () = {
+    let (s, p, c) = (T2.setup as u32, T2.pulse as u32, T2.cycle as u32);
+    assert!(p_timing_ok(s, p, c, s, p, c));
+};
+
+// ---- the backup registers -------------------------------------------------------------------------
+
+/// GPBR0 / GPBR1: the resident's request / report words; GPBR2 / GPBR3: the
+/// harness's variant and arm. B4 takes GPBR4 and GPBR5 (nothing else in
+/// the tree uses them).
+pub const GPBR_STATE: u32 = 0x400E_12A0;
+pub const GPBR_HOST: u32 = 0x400E_12A4;
+const _: () = assert!(GPBR_STATE == 0x400E_1290 + 4 * 4 && GPBR_HOST == 0x400E_1290 + 5 * 4);
+
+/// GPBR4, the run marker. `MARK_RUN` is written before anything can drive
+/// G1 (before the PS load); `MARK_FAULT` by the panic / HardFault / fault
+/// stop paths after the bus is released; `MARK_STOP` by a stop that never
+/// drove (an escape on the card, the image, the PS). A boot that finds
+/// `MARK_RUN` (the last run was cut by a reset while it may have been
+/// driving) or `MARK_FAULT` drives nothing (escape c) and leaves the word as
+/// it is: only a power-off (if the backup domain loses power with the
+/// board, unverified) or the host writing 0 clears it.
+pub const MARK_RUN: u32 = u32::from_le_bytes(*b"B4RN");
+pub const MARK_FAULT: u32 = u32::from_le_bytes(*b"B4FL");
+pub const MARK_STOP: u32 = u32::from_le_bytes(*b"B4SP");
+const _: () = assert!(MARK_RUN == 0x4E52_3442 && MARK_FAULT == 0x4C46_3442 && MARK_STOP == 0x5053_3442);
+
+/// GPBR5, the host's override (written over SWD before a reset; never
+/// written by the firmware): `0xB4` in bits 31:24, the folder in 6:0
+/// (1..99; 0 = the build's default), `HOST_T2`, `HOST_NOP_ABRT`. Any other
+/// word (0 after a power-on, a stale or unknown one) is ignored: the
+/// build's defaults apply.
+pub const HOST_MAGIC: u32 = 0xB4 << 24;
+pub const HOST_MAGIC_MASK: u32 = 0xFF << 24;
+pub const HOST_DIR_MASK: u32 = 0x7F;
+/// SMC at B1's T2 instead of v55p's recommended timing.
+pub const HOST_T2: u32 = 1 << 8;
+/// ATA NOP answered ABRT 0x04 / 0x51 (`run6h::VH_NOP_ABRT`) instead of GOOD.
+pub const HOST_NOP_ABRT: u32 = 1 << 9;
+pub const HOST_KNOWN: u32 = HOST_MAGIC_MASK | HOST_DIR_MASK | HOST_T2 | HOST_NOP_ABRT;
+
+/// What a boot runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cfg {
+    /// The override word was valid.
+    pub host: bool,
+    pub dir: u8,
+    pub t2: bool,
+    pub nop_abrt: bool,
+}
+pub const fn folder_ok(d: u8) -> bool {
+    d >= 1 && d <= 99
+}
+/// The configuration from GPBR5 and the build's default folder.
+pub const fn cfg(host_word: u32, default_dir: u8) -> Cfg {
+    let d0 = if folder_ok(default_dir) { default_dir } else { 1 };
+    let ok = host_word & HOST_MAGIC_MASK == HOST_MAGIC && host_word & !HOST_KNOWN == 0;
+    let hd = (host_word & HOST_DIR_MASK) as u8;
+    if !ok || (hd != 0 && !folder_ok(hd)) {
+        return Cfg { host: false, dir: d0, t2: false, nop_abrt: false };
+    }
+    Cfg {
+        host: true,
+        dir: if hd == 0 { d0 } else { hd },
+        t2: host_word & HOST_T2 != 0,
+        nop_abrt: host_word & HOST_NOP_ABRT != 0,
+    }
+}
+/// The B3 variant word `run6h::plan_h` gets: B3's default (0: the GD drive,
+/// 0x71 CHECK 5/20/00, unknown packets CHECK 5/20/00, SET_MODE taken, DMA
+/// reads served, no stop stage), NOP ABRT on request. The folder bits stay
+/// 0 (the plan does not use them).
+pub const fn plan_var(c: &Cfg) -> u32 {
+    if c.nop_abrt {
+        run6h::VH_NOP_ABRT
+    } else {
+        0
+    }
+}
+const _: () = {
+    assert!(run6h::variant_ok_h(0) && run6h::variant_ok_h(run6h::VH_NOP_ABRT));
+    assert!(run6h::eff_variant(0) == 0x0030_5000);
+};
+
+// ---- the escapes (U3) -------------------------------------------------------------------------------
+
+/// `PF b4 esc why=`: why the boot drives nothing on G1. 0 = it went on.
+pub const ESC_NONE: u8 = 0;
+/// (c) GPBR4 held `MARK_RUN` / `MARK_FAULT`.
+pub const ESC_MARK_RUN: u8 = 1;
+pub const ESC_MARK_FAULT: u8 = 2;
+/// (b) the board button (PA20, low = pressed) held at power-on.
+pub const ESC_BUTTON: u8 = 3;
+/// (a) the card or the image: SD init / not SDHC, no FAT32, NETGD.BIT
+/// missing or not v55p, the PS load did not end at the predicted clock.
+pub const ESC_SD: u8 = 4;
+pub const ESC_FAT: u8 = 5;
+pub const ESC_BIT: u8 = 6;
+pub const ESC_PS: u8 = 7;
+/// No disc to serve: no folder, no usable `.gdi` (a CDI-only folder too:
+/// MIL-CD is not in B4 v0), a track file missing.
+pub const ESC_DIR: u8 = 8;
+pub const ESC_GDI: u8 = 9;
+pub const ESC_TRK: u8 = 10;
+/// The bus set-up before any group was enabled (g1gate_p's ID / VERSION,
+/// H16, core_run, the core's ID and ready, R14 seen, the groups).
+pub const ESC_UP: u8 = 11;
+
+/// The escapes decided before the card is touched: the marker first, then
+/// the button.
+pub const fn escape_at_boot(state: u32, button_held: bool) -> u8 {
+    if state == MARK_RUN {
+        ESC_MARK_RUN
+    } else if state == MARK_FAULT {
+        ESC_MARK_FAULT
+    } else if button_held {
+        ESC_BUTTON
+    } else {
+        ESC_NONE
+    }
+}
+/// PA20 samples at boot: held = every one of `BTN_SAMPLES` reads, `BTN_GAP_MS`
+/// apart, low.
+pub const BTN_SAMPLES: u32 = 5;
+pub const BTN_GAP_MS: u32 = 10;
+pub const fn button_held(lows: u32) -> bool {
+    lows >= BTN_SAMPLES
+}
+
+// ---- g1gate_p's health ------------------------------------------------------------------------------
+
+/// `PF b4 stop ab=`: why a running service stopped (R14 released first).
+pub const AB_NONE: u8 = 0;
+/// A ball's collision fault (g1gate_p keeps it off until reconfiguration).
+pub const AB_FAULT: u8 = 1;
+/// R14 not seen low, or g1gate_p saw it drop (`seen_mdrop`).
+pub const AB_MASTER: u8 = 2;
+/// H16 (PCK0) not alive.
+pub const AB_H16: u8 = 3;
+/// core_run gone.
+pub const AB_CORE_RUN: u8 = 4;
+/// The wrapper's ID / VERSION or the core's 0xC0DE did not read back after
+/// a mode switch.
+pub const AB_MODE: u8 = 5;
+/// A bus access outside the guard (the wrong mode, a slot or command not
+/// on the lists).
+pub const AB_GUARD: u8 = 6;
+/// A core register write did not read back after a retry (SECNR, slot 19).
+pub const AB_WRITE: u8 = 7;
+/// The heartbeat (SysTick): the service loop did not pass a check for
+/// `HB_MS`.
+pub const AB_HANG: u8 = 8;
+/// The core's IN_RESET did not end within `SRST_WAIT_MS` after RESET_SEEN.
+pub const AB_SRST: u8 = 9;
+/// SECNR lost without a RESET_SEEN (a core reset the MCU did not ask for).
+pub const AB_CORE_RST: u8 = 10;
+/// DMACKn low, or the DMARQ pad high, outside a DMA data phase.
+pub const AB_DMACK: u8 = 11;
+/// The read FIFO level rose twice in a row during a DMA drain.
+pub const AB_LEVEL: u8 = 12;
+/// A tripped bus (the SysTick hook or a fault path released it).
+pub const AB_TRIP: u8 = 13;
+/// A packet whose 6 words did not arrive / pop as counted.
+pub const AB_PKT: u8 = 14;
+/// A SET_MODE data-out that did not arrive as counted.
+pub const AB_OUT: u8 = 15;
+/// A PIO data-in push that did not land / a drain past its limit.
+pub const AB_PIO: u8 = 16;
+
+/// The wrapper status (0x02, read in wrapper mode) of a healthy running
+/// service: R14 seen low, H16 alive, core_run, no fault, no R14 drop.
+/// DC_RSTn low or its sticky fall bit are fine (g1gate_p keeps the groups
+/// and gives them back when DC_RSTn rises; the core resets itself and the
+/// MCU sees RESET_SEEN).
+pub const fn health_p(st: u16) -> Option<u8> {
+    if st & ST_FAULT != 0 {
+        Some(AB_FAULT)
+    } else if st & ST_MASTER == 0 || st & ST_MDROP != 0 {
+        Some(AB_MASTER)
+    } else if st & ST_ALIVE == 0 {
+        Some(AB_H16)
+    } else if st & ST_CORE_RUN == 0 {
+        Some(AB_CORE_RUN)
+    } else if st & ST_WRAP == 0 {
+        Some(AB_MODE)
+    } else {
+        None
+    }
+}
+/// Wrapper 0x1A bits 6..1 (grp_en) and 0x1B (bit 7 allow, bits 6..1 the
+/// live groups).
+pub const LV2_GRP: u16 = 0x007E;
+pub const ACT_ALLOW: u16 = 0x0080;
+/// Groups 1 (INTRQ), 4 (DATA[7:0]), 5 (DATA[15:8]) from the start; group 2
+/// (DMARQ) from the first DMA data phase on (B3 enabled it at each data
+/// phase and it expired ~2.8 s later; in g1gate_p it stays). Never 3
+/// (IORDY) or 6 (audio).
+pub const GRP_BASE: u16 = 1 << 1 | 1 << 4 | 1 << 5;
+pub const GRP_DMARQ: u16 = 1 << 2;
+pub const fn grp_ok_p(lv2: u16, dmarq: bool) -> bool {
+    lv2 & LV2_GRP == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 }
+}
+
+// ---- timing -------------------------------------------------------------------------------------------
+
+/// The service loop's pass (core mode, polling slot 0).
+pub const SERVICE_US: u32 = 100;
+/// A health check in wrapper mode at most this often (B3 refreshed every
+/// 500 ms; g1gate_p needs no refresh, the check is for the stop rules).
+pub const HEALTH_MS: u32 = 500;
+/// The SysTick heartbeat: past this without a `check`, the hook releases R14
+/// and the bus (AB_HANG). Longer than any bounded wait below.
+pub const HB_MS: u32 = 10_000;
+/// RESET_SEEN: IN_RESET must end within this (B3's `SRST_WAIT_H_MS`).
+pub const SRST_WAIT_MS: u32 = run6h::SRST_WAIT_H_MS;
+/// The core's post-reset BSY (2^23 ticks of 48 MHz = 175 ms) must end
+/// within this after PA30 is released.
+pub const READY_WAIT_MS: u32 = 500;
+/// `PF b4 sum` every this many ms while the service runs (and at a stop).
+pub const SUM_MS: u32 = 10_000;
+
+// ---- the counters (`PF b4 sum c=`) -------------------------------------------------------------------
+
+pub const C_NCMD: usize = 0;
+pub const C_NREAD: usize = 1;
+pub const C_NREAD_OK: usize = 2;
+pub const C_NSEC: usize = 3;
+pub const C_NHOST: usize = 4;
+pub const C_NNOP: usize = 5;
+pub const C_NDEVRST: usize = 6;
+pub const C_NSRST: usize = 7;
+pub const C_NRSTN: usize = 8;
+pub const C_NSDERR: usize = 9;
+pub const C_NPUSHBAD: usize = 10;
+pub const C_NCHECK: usize = 11;
+pub const C_NPIO: usize = 12;
+pub const C_NEF: usize = 13;
+pub const C_NTOC: usize = 14;
+pub const C_NINTRQ_LATE: usize = 15;
+pub const C_NDROP: usize = 16;
+pub const C_NDEV1: usize = 17;
+pub const C_NHEALTH: usize = 18;
+pub const C_NSECNR: usize = 19;
+pub const C_NDMACK: usize = 20;
+pub const C_NSTOP: usize = 21;
+pub const C_T_MS: usize = 22;
+pub const NC: usize = 23;
+
+/// `PF b4 x st=` bits (one per command).
+pub const XS_ACK: u8 = 1;
+pub const XS_DATA: u8 = 2;
+pub const XS_DONE: u8 = 4;
+pub const XS_IRQ: u8 = 8;
+pub const XS_DROP: u8 = 16;
+/// The plan stopped it (a stop act: never in B4's variant; answered
+/// nothing).
+pub const XS_STOP: u8 = 32;
+
+// ---- the PS load that keeps the FPGA configured -----------------------------------------------------
+
+/// `sweep10::load_measure`'s steps 1 and 2 (the HW-proven B1 / B3 load:
+/// sweep 8's start and guarded handshake, the stream to the DCLK sample that
+/// sees CONF_DONE, `on_done` there, the rest of the file, the 512 DATA = 1
+/// clocks), then DCLK / DATA0 inputs, and **nCONFIG left released** when
+/// [`load_ok`]: the FPGA stays configured for the service. Any other end
+/// sinks nCONFIG (load_measure's step 3 without the post samples). The same
+/// pin calls in the same order as load_measure up to its measurement
+/// (`tests/sweep10.rs` compares the two).
+pub fn load_keep<P, C, S, F, D>(
+    p: &crate::PsProfile,
+    pins: &mut P,
+    clk: &mut C,
+    raw_len: usize,
+    done_clk: u32,
+    make_source: F,
+    on_done: D,
+) -> s10::Report10
+where
+    P: crate::sweep8::LinePins,
+    C: crate::PsClock,
+    S: crate::PsSource,
+    F: FnOnce() -> S,
+    D: FnOnce(),
+{
+    use crate::sweep8 as s8;
+    use crate::sweep9 as s9;
+    let mut r = s10::Report10::new(0);
+    r.a.code = s8::start(p, pins, clk, &mut r.a);
+    let mut src = None;
+    let mut cur = None;
+    if r.a.code == 0 {
+        let mut s = make_source();
+        let (code, c) = s9::to_conf_done(p, pins, clk, raw_len, &mut s, &mut r.a);
+        r.a.code = code;
+        cur = c;
+        src = Some(s);
+    }
+    pins.release_data_outputs(false);
+    r.a.tripped = pins.tripped();
+    if r.a.code == s10::FR_DONE {
+        r.done_ok = r.a.clk + s10::DONE_TOL >= done_clk && r.a.clk <= done_clk + s10::DONE_TOL;
+        on_done();
+        r.rest_code = if pins.tripped() {
+            s10::RS_TRIPPED
+        } else if pins.lines() & s10::L_NSTATUS == 0 {
+            s10::RS_DROP
+        } else if !pins.enable_data_outputs() {
+            s10::RS_REFUSED
+        } else {
+            match src.as_mut() {
+                Some(s) => s9::rest_of_file(p, pins, clk, raw_len, s, cur, &r.a, &mut r.rest),
+                None => s10::RS_SHORT,
+            }
+        };
+        drop(src.take());
+        if r.rest_code == s10::RS_OK {
+            r.extra_code = if pins.tripped() {
+                s10::RS_TRIPPED
+            } else if pins.lines() & s10::L_NSTATUS == 0 {
+                s10::RS_DROP
+            } else {
+                s9::extra_clocks(p, pins, clk, &mut r.extra)
+            };
+        }
+        pins.release_data_outputs(false);
+        r.line = pins.lines();
+    }
+    drop(src);
+    pins.release_data_outputs(false);
+    r.a.tripped |= pins.tripped();
+    if !load_ok(&r) {
+        pins.assert_nconfig();
+    }
+    r
+}
+
+/// The load configured the FPGA as B3's did: CONF_DONE at the predicted
+/// clock, the whole file and the extra clocks with nSTATUS high, both
+/// status lines high after, not tripped.
+pub fn load_ok(r: &s10::Report10) -> bool {
+    b1::stage_ok(r.a.code, r.done_ok, r.rest_code, r.extra_code, r.a.tripped)
+        && r.line == s10::L_NSTATUS | s10::L_CONF_DONE
+}

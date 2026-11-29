@@ -443,3 +443,64 @@ fn a_trip_ends_the_run() {
     let o = go(M { done_at: predicted(), trip_in_slot: Some(SLOT_U), ..M::default() }, |_| true);
     assert_eq!((o.run.nvar, o.run.stop, o.run.ran), (0, STOP_TRIP, 1));
 }
+
+// ---- psload::b4::load_keep: load_measure's pin calls, then nCONFIG released ----------------
+
+/// One load of variant 0's file with `load_measure` (a measurement that
+/// returns at once) or `b4::load_keep`: the events, nCONFIG low at the end,
+/// the report.
+fn one_load(m: M, keep: bool) -> (Vec<E>, bool, Report10) {
+    let h = H(Rc::new(RefCell::new(M { ncfg_low: true, bits: vec![Vec::new(); 2], load: 1, ..m })));
+    let (mut pins, mut clk) = (h.clone(), h.clone());
+    let (hd, hm) = (h.clone(), h.clone());
+    let v = &VARIANTS[0];
+    let src = || Src { k: 0, at: 0 };
+    let done = || hd.0.borrow_mut().ev.push(E::Done(1));
+    let r = if keep {
+        psload::b4::load_keep(&AG16K, &mut pins, &mut clk, v.len, v.done_clk, src, done)
+    } else {
+        load_measure(&AG16K, &mut pins, &mut clk, 0, v.len, v.done_clk, 0, src, done, &mut |slot, _| {
+            let mut m = hm.0.borrow_mut();
+            let e = E::Measure { slot, ncfg_low: m.ncfg_low, outputs: m.outputs, clocks: m.clocks };
+            m.ev.push(e);
+            0
+        })
+    };
+    let m = h.0.borrow();
+    assert!(!m.outputs, "DCLK / DATA0 inputs on return");
+    (m.ev.clone(), m.ncfg_low, r)
+}
+
+#[test]
+fn b4_load_keep_is_load_measure_up_to_its_measurement() {
+    let m = || M { done_at: vec![Some(VARIANTS[0].done_clk)], ..M::default() };
+    let (em, low_m, rm) = one_load(m(), false);
+    let (ek, low_k, rk) = one_load(m(), true);
+    let at = em.iter().position(|e| matches!(e, E::Measure { .. })).expect("measured");
+    assert_eq!(&ek[..at], &em[..at], "the same pin calls up to the measurement");
+    // After it only DCLK / DATA0 released once more (idempotent; load_measure
+    // does the same in its step 3), and nCONFIG left alone.
+    assert_eq!(&ek[at..], &[E::ReleaseData]);
+    assert!(low_m, "load_measure sinks nCONFIG");
+    assert!(!low_k, "load_keep leaves the FPGA configured");
+    assert!(psload::b4::load_ok(&rk));
+    assert_eq!((rk.a.code, rk.a.clk, rk.rest, rk.extra), (rm.a.code, rm.a.clk, rm.rest, rm.extra));
+    assert_eq!((rk.done_ok, rk.rest_code, rk.extra_code), (true, RS_OK, RS_OK));
+}
+
+#[test]
+fn b4_load_keep_sinks_nconfig_when_not_ok() {
+    // CONF_DONE off the prediction: configured, but not the image (nCONFIG low).
+    let (_, low, r) = one_load(M { done_at: vec![Some(VARIANTS[0].done_clk + 500)], ..M::default() }, true);
+    assert!(!r.done_ok && !psload::b4::load_ok(&r) && low);
+    // No CONF_DONE at all.
+    let (_, low, r) = one_load(M { done_at: vec![None], ..M::default() }, true);
+    assert!(!psload::b4::load_ok(&r) && low);
+    // nSTATUS drops in the rest of the file.
+    let (_, low, r) = one_load(
+        M { done_at: vec![Some(VARIANTS[0].done_clk)], drop_at: vec![Some(VARIANTS[0].done_clk + 3)], ..M::default() },
+        true,
+    );
+    assert_eq!(r.rest_code, RS_DROP);
+    assert!(!psload::b4::load_ok(&r) && low);
+}
