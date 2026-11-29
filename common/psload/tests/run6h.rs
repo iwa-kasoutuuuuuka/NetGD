@@ -1,0 +1,234 @@
+//! `psload::run6h` (B3): the variant, the GDI disc against `discimg`'s
+//! GDI answers (TOC areas 0 / 1, REQ_SES), the sector map (2048 / 2352
+//! files), the plan of the BIOS's boot reads (F0 §9: IP 7 + 9, PVD, root,
+//! 1ST_READ in one CD_READ of 99..207 sectors at FAD >= 450000), ATA NOP /
+//! DEVICE RESET, the chunk window. The GDI is generated here (a layout like
+//! the B0 images: no disc data).
+
+use discimg::atapi;
+use psload::run6h::*;
+
+/// A compact GD layout as the B0 images (`mkgd_compact.py`): T1 data 0,
+/// T2 audio 450, T3 data 45000 (32 sectors), T4 audio T5 - 151, T5 data =
+/// 1ST_READ of `n5` sectors ending at LBA 549150. `ss3`: T3's file sector
+/// size (2048 or 2352).
+fn gdi_text(n5: u32, ss3: u32) -> (String, [u32; 5]) {
+    let t5 = 549_150 - n5;
+    let t4 = t5 - 151;
+    let s = format!(
+        "5\r\n1 0 4 2048 track01.iso 0\r\n2 450 0 2352 track02.raw 0\r\n3 45000 4 {ss3} \"track 03.bin\" 0\r\n4 {t4} 0 2352 track04.raw 0\r\n5 {t5} 4 2048 track05.iso 0\r\n"
+    );
+    (s, [33, 300, 32, 151, n5])
+}
+
+fn disc(n5: u32, ss3: u32) -> (HDisc, heapless::Vec<discimg::TrackDesc, { discimg::MAX_TRACKS }>) {
+    let (txt, counts) = gdi_text(n5, ss3);
+    let mut v = discimg::gdi::parse_vec(txt.as_bytes()).expect("gdi parses");
+    let mut hd = HDISC0;
+    for (i, t) in v.iter_mut().enumerate() {
+        t.sector_count = counts[i];
+        hd.push(HTrk { no: t.number, ctrl: t.ctrl, ss: t.sector_size, lba: t.start_lba, count: counts[i] }).unwrap();
+    }
+    assert_eq!(v[2].filename.as_str(), "track 03.bin");
+    (hd, v)
+}
+
+fn pkt(b: &[u8]) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[..b.len()].copy_from_slice(b);
+    p
+}
+fn rd_cdb(fl: u8, fad: u32, cnt: u32) -> [u8; 12] {
+    pkt(&[0x30, fl, (fad >> 16) as u8, (fad >> 8) as u8, fad as u8, 0, 0, 0, (cnt >> 16) as u8, (cnt >> 8) as u8, cnt as u8, 0])
+}
+
+#[test]
+fn variant() {
+    assert!(variant_ok_h(0));
+    assert_eq!(eff_variant(0), 0x0030_5000);
+    assert!(variant_ok_g(eff_variant(0)));
+    // 0x71 / unknown stop on request.
+    assert_eq!(var_sec(eff_variant(VH_SEC_STOP)), 0);
+    assert_eq!(eff_variant(VH_UNK_STOP) & VAR_E2_UNK_CHECK, 0);
+    // Folder, PS stage.
+    assert_eq!(vh_dir(0), 1);
+    assert_eq!(vh_dir(42 << VH_DIR_SHIFT), 42);
+    assert!(variant_ok_h(99 << VH_DIR_SHIFT) && !variant_ok_h(100 << VH_DIR_SHIFT));
+    for s in 0..=4u32 {
+        assert_eq!(vh_ps_stage(s << VH_PS_SHIFT), 4 - s as usize);
+    }
+    for v in [2u32, 3, 5 << VH_PS_SHIFT, 7 << 8, 1 << 13, 1 << 23, 1 << 31] {
+        assert!(!variant_ok_h(v), "{v:#x}");
+    }
+    // Every known field maps to an E3 variant the shared code accepts.
+    for v in [VH_KNOWN & !VH_STAGE_MASK & !VH_OBS_MASK & !VH_DIR_MASK & !VH_PS_MASK, 6 << 8, 1, 3 << 4] {
+        assert!(variant_ok_h(v) && variant_ok_g(eff_variant(v)), "{v:#x}");
+    }
+    assert!(vh_smc(0) && !vh_smc(VH_NO_SMC));
+    assert_eq!((run_ms(0), quiet_ms(0), run_ms(1), quiet_ms(1)), (RUN_MS, QUIET_MS, RUN_SHORT_MS, QUIET_SHORT_MS));
+}
+
+#[test]
+fn toc_and_sessions_match_discimg() {
+    for (n5, ss3) in [(99, 2048), (207, 2352), (1, 2048)] {
+        let (hd, v) = disc(n5, ss3);
+        let boot = atapi::gdi_boot_area_lba(&v[..]);
+        assert_eq!(hd.boot_lba(), boot);
+        assert_eq!(boot, 45_000);
+        assert_eq!(hd.leadout_lba(), atapi::leadout_lba(&v[..], false));
+        assert_eq!(hd.leadout_lba(), 549_150);
+        for area in 0..2u8 {
+            let mut want = [0u8; 408];
+            atapi::build_toc(&v[..], false, boot, area, &mut want);
+            let mut got = [0u8; 408];
+            toc_h(&hd, area, &mut got);
+            assert_eq!(got[..], want[..], "area {area}");
+        }
+        for s in 0..4u8 {
+            assert_eq!(ses_h(&hd, s, 0x02), atapi::req_ses_reply(&v[..], false, boot, NSES_GD, s, 0x02), "ses {s}");
+        }
+        // The HD area: tracks 3..5, lead-out FAD 549300.
+        let mut o = [0u8; 408];
+        toc_h(&hd, 1, &mut o);
+        assert_eq!(&o[8..12], &[0x41, 0x00, 0xB0, 0x5E]);
+        assert_eq!(&o[396..408], &[0x41, 3, 0, 0, 0x41, 5, 0, 0, 0x41, 0x08, 0x61, 0xB4]);
+    }
+}
+
+#[test]
+fn sectors() {
+    let (hd, _) = disc(99, 2352);
+    // T3 (2352 raw): the data after the 16-byte header.
+    assert_eq!(locate(&hd, 45_150), Some((2, 16)));
+    assert_eq!(locate(&hd, 45_151), Some((2, 2352 + 16)));
+    // T5 (2048): 1ST_READ at FAD 549201.
+    let t5 = 549_150 - 99 + 150;
+    assert_eq!(locate(&hd, t5), Some((4, 0)));
+    assert_eq!(locate(&hd, t5 + 98), Some((4, 98 * 2048)));
+    assert_eq!(locate(&hd, t5 + 99), None);
+    // The gap between T3 and T4 (sparse layout, high LBAs) holds nothing.
+    assert_eq!(locate(&hd, 45_182), None);
+    assert_eq!(locate(&hd, 300_000), None);
+    assert!(hd.track_at(t5).unwrap().fad() >= 450_000);
+}
+
+#[test]
+fn boot_reads() {
+    let (hd, _) = disc(207, 2048);
+    let mut d = drv_new(eff_variant(0));
+    assert_eq!(secnr_word(&d), 0x1482);
+    let p = |d: &mut Drv, feat: u8, cdb: [u8; 12]| plan_h(d, &hd, 0, 0, PACKET, feat, 408, &cdb, 1_000);
+    // The BIOS's GD boot (F0 §9.2): 0x24 = data only, Mode 1, DMA.
+    assert_eq!(p(&mut d, 1, rd_cdb(0x24, 45_150, 7)), HAct::Dma { fad: 45_150, cnt: 7 });
+    assert_eq!(p(&mut d, 1, rd_cdb(0x24, 45_157, 9)), HAct::Dma { fad: 45_157, cnt: 9 });
+    assert_eq!(p(&mut d, 1, rd_cdb(0x24, 45_166, 1)), HAct::Dma { fad: 45_166, cnt: 1 });
+    let t5 = 549_150 - 207 + 150;
+    assert_eq!(p(&mut d, 1, rd_cdb(0x24, t5, 207)), HAct::Dma { fad: t5, cnt: 207 });
+    // Any type (0x20) is fine; Mode 2 Form 1 (0x28) on a GDI is CHECK 5/64.
+    assert_eq!(p(&mut d, 1, rd_cdb(0x20, t5, 1)), HAct::Dma { fad: t5, cnt: 1 });
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x28, t5, 1)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [5, 0x64, 0]);
+    // Past the track, in the gap, on audio, MSF, raw: CHECK.
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x24, t5, 208)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [5, ASC_RANGE, 0]);
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x24, 300_000, 1)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x24, 600, 1)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [5, ASC_BAD_MODE, 0]);
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x25, t5, 1)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert!(matches!(p(&mut d, 1, rd_cdb(0x34, t5, 1)), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    // cnt 0: GOOD; PIO: E2's read up to 16 sectors (byte count >= a sector).
+    assert_eq!(p(&mut d, 1, rd_cdb(0x24, t5, 0)), HAct::E2(GOOD));
+    assert_eq!(plan_h(&mut d, &hd, 0, 0, PACKET, 0, 0, &rd_cdb(0x24, t5, 16), 0), HAct::E2(Act::Read { fad: t5, cnt: 16 }));
+    assert!(matches!(plan_h(&mut d, &hd, 0, 0, PACKET, 0, 0, &rd_cdb(0x24, t5, 17), 0), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    // 0x31: CHECK 5/20/00.
+    assert!(matches!(p(&mut d, 1, pkt(&[0x31, 0x24])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(d.sense, [5, ASC_BAD_OP, 0]);
+    // DMA off (bit 18): E2's stop.
+    assert_eq!(plan_h(&mut d, &hd, VH_DMA_OFF, 0, PACKET, 1, 0, &rd_cdb(0x24, 45_150, 7), 0), HAct::E2(Act::Stop(WHY_DMA)));
+    // Stop stage 6 after a drained DMA read; stage 4 at a read.
+    assert_eq!(plan_h(&mut d, &hd, 6 << 8, 1, PACKET, 0, 0, &pkt(&[0]), 0), HAct::E2(Act::Stop(WHY_STAGE)));
+    assert_eq!(plan_h(&mut d, &hd, 4 << 8, 0, PACKET, 1, 0, &rd_cdb(0x24, 45_150, 7), 0), HAct::E2(Act::Stop(WHY_STAGE)));
+}
+
+#[test]
+fn other_commands() {
+    let (hd, _) = disc(99, 2048);
+    let mut d = drv_new(eff_variant(0));
+    let a = |d: &mut Drv, v: u32, cmd: u8, p: [u8; 12]| plan_h(d, &hd, v, 0, cmd, 0, 0, &p, 0);
+    // ATA: SET FEATURES GOOD, NOP GOOD (bit 16: ABRT), DEVICE RESET,
+    // anything else ABRT.
+    assert_eq!(a(&mut d, 0, 0xEF, [0; 12]), HAct::E2(Act::Done { err: 0, st: 0x50, ata: true }));
+    assert_eq!(a(&mut d, 0, ATA_NOP, [0; 12]), HAct::E2(Act::Done { err: 0, st: 0x50, ata: true }));
+    assert_eq!(a(&mut d, VH_NOP_ABRT, ATA_NOP, [0; 12]), HAct::E2(Act::Done { err: 4, st: 0x51, ata: true }));
+    assert_eq!(a(&mut d, 0, ATA_DEVICE_RESET, [0; 12]), HAct::DevReset);
+    assert_eq!(a(&mut d, 0, 0xA1, [0; 12]), HAct::E2(Act::Done { err: 4, st: 0x51, ata: true }));
+    // 0x71: CHECK by default, stop with bit 12; unknown likewise.
+    assert!(matches!(a(&mut d, 0, PACKET, pkt(&[0x71, 0x1F])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(a(&mut d, VH_SEC_STOP, PACKET, pkt(&[0x71, 0x1F])), HAct::E2(Act::Stop(WHY_SEC)));
+    assert!(matches!(a(&mut d, 0, PACKET, pkt(&[0x16])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    assert_eq!(a(&mut d, VH_UNK_STOP, PACKET, pkt(&[0x16])), HAct::E2(Act::Stop(WHY_UNKNOWN)));
+    // GET_TOC: 408 bytes (cut to the byte count), REQ_SES 0/1, 2 CHECK.
+    assert_eq!(
+        plan_h(&mut d, &hd, 0, 0, PACKET, 0, 0x198, &pkt(&[0x14, 1, 0, 1, 0x98]), 0),
+        HAct::E2(Act::In { gen: GEN_TOC, off: 0, n: 408 })
+    );
+    assert_eq!(a(&mut d, 0, PACKET, pkt(&[0x15, 0, 0, 0, 6])), HAct::E2(Act::In { gen: GEN_SES, off: 0, n: 6 }));
+    assert!(matches!(a(&mut d, 0, PACKET, pkt(&[0x15, 0, 2, 0, 6])), HAct::E2(Act::Done { st: ST_CHECK, .. })));
+    // REQ_MODE "Rev 5.00" (E2's table), TUR GOOD.
+    assert_eq!(a(&mut d, 0, PACKET, pkt(&[0x11, 0, 0x12, 0, 8])), HAct::E2(Act::In { gen: GEN_MODE, off: 0x12, n: 8 }));
+    let mut o = [0u8; REPLY_MAX];
+    reply_h(&d, &hd, GEN_MODE, &pkt(&[0x11]), &mut o);
+    assert_eq!(&o[0x12..0x1A], b"Rev 5.00");
+    assert_eq!(a(&mut d, 0, PACKET, [0; 12]), HAct::E2(GOOD));
+    // Replies from the GDI.
+    let n = reply_h(&d, &hd, GEN_SES, &pkt(&[0x15, 0, 0]), &mut o);
+    assert_eq!(&o[..n], &[0x02, 0, 2, 0x08, 0x61, 0xB4]);
+    reply_h(&d, &hd, GEN_STAT, &pkt(&[0x10]), &mut o);
+    assert_eq!(&o[..4], &[0x02, 0x8F, 0x41, 1]);
+}
+
+#[test]
+fn disc_rules() {
+    let mut hd = HDISC0;
+    assert_eq!(hd.check(), GDI_EMPTY);
+    hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 100 }).unwrap();
+    hd.t[0].lba = 100;
+    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 50, count: 10 }), Err(GDI_ORDER));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 0, ss: 2352, lba: 450, count: 10 }), Err(GDI_ORDER));
+    hd.t[0].lba = 0;
+    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2336, lba: 450, count: 10 }), Err(GDI_SIZE));
+    assert_eq!(hd.push(HTrk { no: 0, ctrl: 0, ss: 2352, lba: 450, count: 10 }), Err(GDI_NUMBER));
+    for i in 2..=NTRK_H as u32 {
+        hd.push(HTrk { no: i as u8, ctrl: 0, ss: 2352, lba: 1000 * i, count: 10 }).unwrap();
+    }
+    assert_eq!(hd.push(HTrk { no: 99, ctrl: 0, ss: 2352, lba: 900_000, count: 10 }), Err(GDI_MANY));
+    assert_eq!(hd.check(), GDI_OK);
+    // A file running into the next track: the later track holds the overlap.
+    let mut o = HDISC0;
+    o.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 600 }).unwrap();
+    o.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300 }).unwrap();
+    assert_eq!(o.index_at(150 + 449), Some(0));
+    assert_eq!(o.index_at(150 + 450), Some(1));
+    assert_eq!(o.index_at(150 + 750), None);
+}
+
+#[test]
+fn chunks() {
+    // 207 sectors = 211968 words: 51 chunks of 4080 and a tail of 3888.
+    let nw = 207 * 1024u32;
+    let mut done = 0;
+    let mut n = 0;
+    while done < nw {
+        let c = chunk_words(nw - done);
+        assert!(c % BURST_WORDS == 0 && c <= PREFILL_WORDS);
+        let (s, off, ns) = window(done, c);
+        assert_eq!(s, done / 1024);
+        assert!(ns <= WIN_SECTORS && off + c <= ns * 1024);
+        done += c;
+        n += 1;
+    }
+    assert_eq!((done, n), (nw, 52));
+    assert_eq!(window(4080, 4080), (3, 1008, 5));
+    assert_eq!(window(0, 3 * 1024), (0, 0, 3));
+    assert!(h_max_ms(207) > 207 * 258 / 1000 * 4);
+}

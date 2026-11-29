@@ -31,6 +31,7 @@ pub mod run5;
 pub mod run6;
 pub mod run6e;
 pub mod run6g;
+pub mod run6h;
 pub mod b1;
 
 /// The five lines the loader drives or watches. Levels are logical: `true` is

@@ -1,0 +1,606 @@
+//! `ps-run6h`: boot stage B3 (`docs/research/ag16k-b3-plan.md`), the
+//! harness that serves a real GDI from the SD card to the Dreamcast BIOS.
+//! E2's table (`run6e`) and E3's DMA data phase (`run6g`) answer the
+//! protocol; this file is the pure part B3 adds:
+//!
+//! - its own variant word (folder 01..99, PS stage, SMC on / off, the
+//!   policies) and the E2 / E3 variant it maps to ([`eff_variant`]);
+//! - the disc built from the parsed GDI ([`HDisc`]): TOC areas 0 / 1,
+//!   REQ_SES, REQ_STAT, the lead-out, the boot area (as
+//!   `discimg::atapi` answers a GDI; host tests compare byte for byte);
+//! - the plan of a command ([`plan_h`]): CD_READ (DMA or PIO) against the
+//!   real tracks (data-only Mode 1 2048 from 2048 / 2352 tracks), ATA NOP /
+//!   DEVICE RESET, everything else E2's table with the GD format;
+//! - where a sector's 2048 bytes are in its track file ([`locate`]);
+//! - the window of whole sectors one FIFO chunk needs ([`window`]);
+//! - the limits (no 16-sector / 4-read / 6.6 s cap: a read of any length
+//!   inside one track, bounded by time) and the per-read records.
+//!
+//! Sector contents come from the user's card at run time; nothing here
+//! holds disc data.
+
+pub use crate::run6g::*;
+
+// ---- the variant (GPBR2) ---------------------------------------------------------------------------
+
+/// Bits 1:0: the run's length. 0 = [`RUN_MS`] / [`QUIET_MS`], 1 =
+/// [`RUN_SHORT_MS`] / [`QUIET_SHORT_MS`]; 2, 3 reserved.
+pub const VH_OBS_MASK: u32 = 0x3;
+/// Bits 5:4: the first TEST UNIT READY (E2's bits 5:4, same values).
+pub const VH_TUR_MASK: u32 = VAR_E2_TUR_MASK;
+/// Bits 11:8: E2 / E3's stop stage (0 none .. 6 after the first DMA read).
+pub const VH_STAGE_MASK: u32 = VAR_E2_STAGE_MASK;
+/// Bit 12: 0x71 stops (default: CHECK 5/20/00 and go on).
+pub const VH_SEC_STOP: u32 = 1 << 12;
+/// Bit 14: an unknown opcode stops (default: CHECK 5/20/00 and go on).
+pub const VH_UNK_STOP: u32 = 1 << 14;
+/// Bit 15: SET_MODE stops (E2's bit 15).
+pub const VH_SETMODE_STOP: u32 = VAR_E2_SETMODE_STOP;
+/// Bit 16: ATA NOP (0x00) is answered ABORTED (ERROR 0x04, STATUS 0x51,
+/// as ATA and flycast do). Default: GOOD 0x50 (`ide.rs`: the v5.5 firmware
+/// on hardware; the BIOS retried forever on ABRT there).
+pub const VH_NOP_ABRT: u32 = 1 << 16;
+/// Bit 17: never use the SMC: every FIFO push bit-banged (E3's way).
+pub const VH_NO_SMC: u32 = 1 << 17;
+/// Bit 18: a DMA CD_READ gets E2's answer (run6g's bit 18).
+pub const VH_DMA_OFF: u32 = VAR_G_DMA_OFF;
+/// Bit 19: the bit-banged pushes at E3's fast timing (run6g's bit 19).
+pub const VH_FAST: u32 = VAR_G_FAST;
+/// Bits 22:20: the v55s load's PS stage = 4 - value (`psload::b1`
+/// stages; 0 = stage 4, the fastest B1 passed; 4 = stage 0, the harness
+/// speed). 5..7 reserved.
+pub const VH_PS_SHIFT: u32 = 20;
+pub const VH_PS_MASK: u32 = 0x7 << VH_PS_SHIFT;
+/// Bits 30:24: the folder of the GDI (1..99; 0 = 01).
+pub const VH_DIR_SHIFT: u32 = 24;
+pub const VH_DIR_MASK: u32 = 0x7F << VH_DIR_SHIFT;
+pub const VH_KNOWN: u32 = VH_OBS_MASK
+    | VH_TUR_MASK
+    | VH_STAGE_MASK
+    | VH_SEC_STOP
+    | VH_UNK_STOP
+    | VH_SETMODE_STOP
+    | VH_NOP_ABRT
+    | VH_NO_SMC
+    | VH_DMA_OFF
+    | VH_FAST
+    | VH_PS_MASK
+    | VH_DIR_MASK;
+const _: () = assert!(VH_KNOWN == 0x7F7F_DF33);
+
+pub const fn vh_dir(v: u32) -> u8 {
+    let d = ((v & VH_DIR_MASK) >> VH_DIR_SHIFT) as u8;
+    if d == 0 {
+        1
+    } else {
+        d
+    }
+}
+pub const fn vh_ps_stage(v: u32) -> usize {
+    4 - ((v & VH_PS_MASK) >> VH_PS_SHIFT) as usize
+}
+pub const fn vh_smc(v: u32) -> bool {
+    v & VH_NO_SMC == 0
+}
+/// Is `v` a variant a `ps-run6h` build knows?
+pub const fn variant_ok_h(v: u32) -> bool {
+    v & !VH_KNOWN == 0
+        && v & VH_OBS_MASK <= 1
+        && var_stage(v) <= STAGE_AFTER_DMA
+        && (v & VH_PS_MASK) >> VH_PS_SHIFT <= 4
+        && (v & VH_DIR_MASK) >> VH_DIR_SHIFT <= 99
+}
+/// The E2 / E3 variant the shared code sees: the observation, the TUR
+/// mode, the stop stage, SET_MODE, DMA off and fast as given; 0x71 and
+/// unknown opcodes CHECK unless bits 12 / 14 ask to stop; the disc D3
+/// (GD format 0x80; its fake tracks are never used: TOC, REQ_SES,
+/// REQ_STAT and every CD_READ are [`plan_h`]'s).
+pub const fn eff_variant(v: u32) -> u32 {
+    let mut e = v & (VH_OBS_MASK | VH_TUR_MASK | VH_STAGE_MASK | VH_SETMODE_STOP | VH_DMA_OFF | VH_FAST);
+    if v & VH_SEC_STOP == 0 {
+        e |= 1 << VAR_E2_SEC_SHIFT;
+    }
+    if v & VH_UNK_STOP == 0 {
+        e |= VAR_E2_UNK_CHECK;
+    }
+    e | 3 << VAR_E2_DISC_SHIFT
+}
+const _: () = {
+    assert!(variant_ok_h(0) && variant_ok_g(eff_variant(0)) && eff_variant(0) == 0x0030_5000);
+    assert!(vh_dir(0) == 1 && vh_dir(7 << VH_DIR_SHIFT) == 7 && vh_ps_stage(0) == 4 && vh_ps_stage(4 << VH_PS_SHIFT) == 0);
+    assert!(!variant_ok_h(100 << VH_DIR_SHIFT) && !variant_ok_h(5 << VH_PS_SHIFT) && !variant_ok_h(1 << 31) && !variant_ok_h(2));
+    assert!(variant_ok_g(eff_variant(VH_KNOWN & !VH_STAGE_MASK & !VH_OBS_MASK)));
+};
+/// The run's length and the quiet end (no command for this long after at
+/// least one) of variant `v`.
+pub const RUN_MS: u32 = 120_000;
+pub const QUIET_MS: u32 = 20_000;
+pub const RUN_SHORT_MS: u32 = 60_000;
+pub const QUIET_SHORT_MS: u32 = 10_000;
+pub const fn run_ms(v: u32) -> u32 {
+    if v & VH_OBS_MASK == 0 {
+        RUN_MS
+    } else {
+        RUN_SHORT_MS
+    }
+}
+pub const fn quiet_ms(v: u32) -> u32 {
+    if v & VH_OBS_MASK == 0 {
+        QUIET_MS
+    } else {
+        QUIET_SHORT_MS
+    }
+}
+/// The tests' budget (CONF_DONE to nCONFIG low, run4's `HOLD_HARD_MS` for
+/// this build), and the whole run after the 10 s wait (the SD part, the
+/// gate, the load, the tests).
+pub const TESTS_H_MS: u32 = RUN_MS + 30_000;
+pub const HOLD_H_MS: u32 = TESTS_H_MS + 5_000;
+pub const LOAD_LIMIT_H_MS: u32 = HOLD_H_MS + 60_000;
+const _: () = assert!(
+    (crate::run4::BUDGET_MS - crate::run4::TESTS_MS) + HOLD_H_MS as u64 + 20_000 <= LOAD_LIMIT_H_MS as u64,
+    "B3: the gate, the load and the tests fit the deadline"
+);
+
+// ---- the disc (the GDI) ----------------------------------------------------------------------------
+
+/// Tracks of a GDI at most (a GD has 3 or more; games with CD-DA ~30).
+pub const NTRK_H: usize = 64;
+/// One GDI track: number, first LBA, sectors (file size / sector size),
+/// CTRL (4 data, 0 audio), the sector size of its file (2048 / 2352).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct HTrk {
+    pub no: u8,
+    pub ctrl: u8,
+    pub ss: u16,
+    pub lba: u32,
+    pub count: u32,
+}
+impl HTrk {
+    pub const fn data(&self) -> bool {
+        self.ctrl & 4 != 0
+    }
+    pub const fn fad(&self) -> u32 {
+        self.lba + 150
+    }
+    pub const fn end_fad(&self) -> u32 {
+        self.lba + self.count + 150
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct HDisc {
+    pub nt: u8,
+    pub t: [HTrk; NTRK_H],
+}
+pub const HDISC0: HDisc = HDisc { nt: 0, t: [HTrk { no: 0, ctrl: 0, ss: 0, lba: 0, count: 0 }; NTRK_H] };
+/// Why a GDI cannot be served (`PF b3 gdi r=`).
+pub const GDI_OK: u8 = 0;
+pub const GDI_EMPTY: u8 = 1;
+pub const GDI_MANY: u8 = 2;
+pub const GDI_ORDER: u8 = 3;
+pub const GDI_SIZE: u8 = 4;
+pub const GDI_NUMBER: u8 = 5;
+/// A track's file is not in the folder (the firmware's own check).
+pub const GDI_MISSING: u8 = 6;
+impl HDisc {
+    pub fn tracks(&self) -> &[HTrk] {
+        &self.t[..self.nt as usize]
+    }
+    /// Add a track (in the .gdi's order). Errors: too many tracks, a
+    /// number not 1..99 or not above the last, a start below the last
+    /// track's, a sector size other than 2048 / 2352. (A file longer than
+    /// the gap to the next track is allowed: the later track wins there.)
+    pub fn push(&mut self, t: HTrk) -> Result<(), u8> {
+        if self.nt as usize >= NTRK_H {
+            return Err(GDI_MANY);
+        }
+        if t.no == 0 || t.no > 99 {
+            return Err(GDI_NUMBER);
+        }
+        if t.ss != 2048 && t.ss != 2352 {
+            return Err(GDI_SIZE);
+        }
+        if let Some(l) = self.tracks().last() {
+            if t.no <= l.no || t.lba < l.lba {
+                return Err(GDI_ORDER);
+            }
+        }
+        self.t[self.nt as usize] = t;
+        self.nt += 1;
+        Ok(())
+    }
+    /// A GD: 3 tracks or more, track 3 data (the HD area's first).
+    pub fn check(&self) -> u8 {
+        if self.nt < 3 {
+            GDI_EMPTY
+        } else {
+            GDI_OK
+        }
+    }
+    /// `discimg::atapi::gdi_boot_area_lba`: the first track numbered 3 or
+    /// more, else 45000.
+    pub fn boot_lba(&self) -> u32 {
+        self.tracks().iter().find(|t| t.no >= 3).map_or(45_000, |t| t.lba)
+    }
+    /// `discimg::atapi::leadout_lba`: the last track's end.
+    pub fn leadout_lba(&self) -> u32 {
+        self.tracks().last().map_or(549_150, |t| t.lba + t.count)
+    }
+    /// The track holding `fad` (the last that starts at or before it).
+    pub fn track_at(&self, fad: u32) -> Option<&HTrk> {
+        self.index_at(fad).map(|i| &self.t[i])
+    }
+    pub fn index_at(&self, fad: u32) -> Option<usize> {
+        self.tracks().iter().rposition(|t| fad >= t.fad()).filter(|&i| fad < self.t[i].end_fad())
+    }
+}
+
+/// GET_TOC (408 bytes) of `area` (0 low density, 1 high density) as
+/// `discimg::atapi::build_toc(.., is_cdi = false, boot_lba, area, ..)`.
+pub fn toc_h(hd: &HDisc, area: u8, o: &mut [u8]) {
+    o[..REPLY_MAX].fill(0xFF);
+    let boot = hd.boot_lba();
+    let ca = |c: u8| c << 4 | 1;
+    let mut first: Option<&HTrk> = None;
+    let mut last: Option<&HTrk> = None;
+    for t in hd.tracks() {
+        let hdz = t.lba >= boot;
+        if (area == 0) == hdz {
+            continue;
+        }
+        let i = (t.no as usize - 1) * 4;
+        o[i] = ca(t.ctrl);
+        let f = t.fad();
+        o[i + 1] = (f >> 16) as u8;
+        o[i + 2] = (f >> 8) as u8;
+        o[i + 3] = f as u8;
+        if first.is_none() {
+            first = Some(t);
+        }
+        last = Some(t);
+    }
+    if let (Some(f), Some(l)) = (first, last) {
+        let lo = l.end_fad();
+        o[396..408].copy_from_slice(&[
+            ca(f.ctrl),
+            f.no,
+            0,
+            0,
+            ca(l.ctrl),
+            l.no,
+            0,
+            0,
+            ca(l.ctrl),
+            (lo >> 16) as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ]);
+    }
+}
+/// A GD's sessions (REQ_SES 0).
+pub const NSES_GD: u8 = 2;
+/// REQ_SES (6 bytes) of session `s` as `discimg::atapi::req_ses_reply(..,
+/// is_cdi = false, boot_lba, 2, s, status)`: 0 the count and the lead-out,
+/// 1 the first low-density track; anything else None (CHECK 5/24/00).
+pub fn ses_h(hd: &HDisc, s: u8, status: u8) -> Option<[u8; 6]> {
+    let (no, fad) = match s {
+        0 => (NSES_GD, hd.leadout_lba() + 150),
+        1 => {
+            let t = hd.tracks().iter().find(|t| t.lba < hd.boot_lba())?;
+            (t.no, t.fad())
+        }
+        _ => return None,
+    };
+    Some([status, 0, no, (fad >> 16) as u8, (fad >> 8) as u8, fad as u8])
+}
+/// REQ_STAT (10 bytes) at the head: E2's form with the GDI's tracks.
+pub fn stat_h(hd: &HDisc, d: &Drv, o: &mut [u8]) {
+    let (ca, no) = match hd.track_at(d.head) {
+        Some(t) => (t.ctrl << 4 | 1, t.no),
+        None => (0x41, hd.tracks().iter().rev().find(|t| t.fad() <= d.head).map_or(1, |t| t.no)),
+    };
+    o[..10].copy_from_slice(&[
+        d.drv,
+        0x80 | 0x0F,
+        ca,
+        no,
+        1,
+        (d.head >> 16) as u8,
+        (d.head >> 8) as u8,
+        d.head as u8,
+        0,
+        0,
+    ]);
+}
+
+/// Where the 2048 user-data bytes of the sector at `fad` are: (track
+/// index, byte offset in its file). A 2352 file holds Mode 1 raw sectors
+/// (12 sync + 4 header, then the data).
+pub fn locate(hd: &HDisc, fad: u32) -> Option<(usize, u32)> {
+    let i = hd.index_at(fad)?;
+    let t = &hd.t[i];
+    let k = fad - t.fad();
+    let off = k * t.ss as u32 + if t.ss == 2352 { 16 } else { 0 };
+    Some((i, off))
+}
+
+// ---- the plan ----------------------------------------------------------------------------------------
+
+pub const ATA_NOP: u8 = 0x00;
+pub const ATA_DEVICE_RESET: u8 = 0x08;
+/// ATA's aborted command: ERROR ABRT, STATUS DRDY | DSC | ERR.
+pub const ERR_ABRT: u8 = 0x04;
+pub const ST_ABRT: u8 = 0x51;
+/// ASC 0x21: logical block address out of range.
+pub const ASC_RANGE: u8 = 0x21;
+/// A DMA read of at most this many sectors (one track's worth of a big
+/// file; the time limits bound it anyway), a PIO read of at most E2's 16.
+pub const MAX_SECTORS_DMA: u32 = 0x1_0000;
+pub const MAX_SECTORS_PIO: u32 = MAX_SECTORS;
+
+/// What a `ps-run6h` build does with one command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HAct {
+    /// E2's act (a `Read` is a PIO read from the card).
+    E2(Act),
+    /// The DMA data phase of `cnt` sectors from `fad`, from the card.
+    Dma { fad: u32, cnt: u32 },
+    /// ATA DEVICE RESET: the ATAPI signature, ERROR 0x01, STATUS 0x00, no
+    /// INTRQ (`ide.rs` `CMD_DEVICE_RESET`, without its re-detect).
+    DevReset,
+}
+
+fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct {
+    let ck = |d: &mut Drv, asc: u8| HAct::E2(check(d, SENSE_ILLEGAL, asc, 0));
+    let fl = p[1];
+    let fad = (p[2] as u32) << 16 | (p[3] as u32) << 8 | p[4] as u32;
+    let cnt = (p[8] as u32) << 16 | (p[9] as u32) << 8 | p[10] as u32;
+    if cnt == 0 {
+        return HAct::E2(GOOD);
+    }
+    // FAD addressing, user data only, any / Mode 1 / Mode 2 Form 1.
+    if fl & 1 != 0 || fl & 0xF0 != 0x20 {
+        return ck(d, ASC_BAD_FIELD);
+    }
+    let want = match (fl >> 1) & 7 {
+        0 => None,
+        2 => Some(TM_MODE1),
+        4 => Some(TM_MODE2),
+        _ => return ck(d, ASC_BAD_FIELD),
+    };
+    let t = match hd.track_at(fad) {
+        Some(t) if fad + cnt <= t.end_fad() => *t,
+        _ => return ck(d, ASC_RANGE),
+    };
+    // A GDI's data tracks are Mode 1.
+    if !t.data() || want == Some(TM_MODE2) {
+        return ck(d, ASC_BAD_MODE);
+    }
+    if feat & 1 != 0 {
+        if v & VH_DMA_OFF != 0 {
+            return HAct::E2(Act::Stop(WHY_DMA));
+        }
+        if cnt > MAX_SECTORS_DMA {
+            return ck(d, ASC_BAD_FIELD);
+        }
+        return HAct::Dma { fad, cnt };
+    }
+    if cnt > MAX_SECTORS_PIO || (bc != 0 && (bc as u32) < SECTOR_BYTES) {
+        return ck(d, ASC_BAD_FIELD);
+    }
+    HAct::E2(Act::Read { fad, cnt: cnt as u16 })
+}
+
+/// The plan of one command (`v` the raw B3 variant, `e` its
+/// [`eff_variant`], `ndone` DMA reads drained so far): the stop stages
+/// first (E2's 2 / 3 / 4, E3's 6); ATA NOP / DEVICE RESET / IDENTIFY /
+/// unknown ATA; GET_TOC, REQ_SES, REQ_STAT, CD_READ (0x30) from the GDI;
+/// 0x31 CHECK 5/20/00; everything else E2's table; then stage 1.
+pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc: u16, p: &[u8; 12], now: u32) -> HAct {
+    let e = eff_variant(v);
+    let stg = var_stage(e);
+    let pkt = cmd == PACKET;
+    let op = p[0];
+    let rdop = pkt && (op == OP_CD_READ || op == OP_CD_READ2);
+    if (stg == STAGE_AFTER_DMA && ndone >= 1)
+        || (stg == 2 && d.seen & SEEN_TOC != 0)
+        || (stg == 3 && d.seen & SEEN_70 != 0)
+        || (stg == 4 && rdop)
+    {
+        return HAct::E2(Act::Stop(WHY_STAGE));
+    }
+    let a = if !pkt {
+        match cmd {
+            ATA_SET_FEATURES => HAct::E2(Act::Done { err: 0, st: ST_ATA_IDLE, ata: true }),
+            ATA_NOP if v & VH_NOP_ABRT == 0 => HAct::E2(Act::Done { err: 0, st: ST_ATA_IDLE, ata: true }),
+            ATA_DEVICE_RESET => HAct::DevReset,
+            _ => HAct::E2(Act::Done { err: ERR_ABRT, st: ST_ABRT, ata: true }),
+        }
+    } else {
+        match op {
+            OP_GET_TOC => HAct::E2(cut_fixed(GEN_TOC, REPLY_MAX as u16, (p[3] as u16) << 8 | p[4] as u16, bc)),
+            OP_REQ_SES => {
+                if ses_h(hd, p[2], 0).is_none() {
+                    HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_FIELD, 0))
+                } else {
+                    HAct::E2(cut_fixed(GEN_SES, 6, p[4] as u16, bc))
+                }
+            }
+            OP_CD_READ => rd(d, hd, v, feat, bc, p),
+            OP_CD_READ2 => HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_OP, 0)),
+            _ => HAct::E2(plan(d, e, cmd, feat, bc, p, now)),
+        }
+    };
+    if stg == 1 && matches!(a, HAct::Dma { .. } | HAct::E2(Act::In { .. } | Act::Read { .. } | Act::Out { .. })) {
+        return HAct::E2(Act::Stop(WHY_STAGE));
+    }
+    a
+}
+/// E2's fixed-reply rule (`run6e::fixed`): `size` cut to the allocation
+/// length and the PACKET byte count; 0 bytes = GOOD.
+fn cut_fixed(gen: u8, size: u16, alloc: u16, bc: u16) -> Act {
+    let mut n = if alloc < size { alloc } else { size };
+    if bc != 0 && n > bc {
+        n = bc;
+    }
+    if n == 0 {
+        GOOD
+    } else {
+        Act::In { gen, off: 0, n }
+    }
+}
+
+/// Reply `gen` for packet `p`: TOC / REQ_SES / REQ_STAT from the GDI,
+/// the rest E2's.
+pub fn reply_h(d: &Drv, hd: &HDisc, gen: u8, p: &[u8; 12], o: &mut [u8; REPLY_MAX]) -> usize {
+    match gen {
+        GEN_TOC => {
+            toc_h(hd, p[1] & 1, o);
+            REPLY_MAX
+        }
+        GEN_SES => {
+            o[..6].copy_from_slice(&ses_h(hd, p[2], d.drv).unwrap_or([0; 6]));
+            6
+        }
+        GEN_STAT => {
+            stat_h(hd, d, o);
+            10
+        }
+        _ => reply(d, gen, p, o),
+    }
+}
+/// A PIO read act within the firmware's limits (E2's `act_ok` caps a read
+/// at 16 sectors, which a B3 PIO read keeps).
+pub fn act_ok_h(a: &HAct) -> bool {
+    match a {
+        HAct::E2(a) => act_ok(a),
+        HAct::Dma { cnt, .. } => *cnt >= 1 && *cnt <= MAX_SECTORS_DMA,
+        HAct::DevReset => true,
+    }
+}
+
+// ---- the FIFO chunks of a DMA read -------------------------------------------------------------------
+
+/// The sector window in RAM: whole sectors, enough for any chunk
+/// ([`PREFILL_WORDS`] words starting anywhere in a sector).
+pub const WIN_SECTORS: u32 = 5;
+pub const SECTOR_WORDS: u32 = SECTOR_BYTES / 2;
+const _: () = assert!(SECTOR_WORDS - 1 + PREFILL_WORDS <= WIN_SECTORS * SECTOR_WORDS);
+/// The chunk of `n` words at word `done` of a read: (its first sector
+/// (relative to the read), the word offset in that sector, the sectors it
+/// touches).
+pub const fn window(done: u32, n: u32) -> (u32, u32, u32) {
+    let s = done / SECTOR_WORDS;
+    let off = done % SECTOR_WORDS;
+    let ns = (off + n + SECTOR_WORDS - 1) / SECTOR_WORDS;
+    (s, off, ns)
+}
+/// The DMAC moves a chunk in pieces of this many halfwords (B1's proven
+/// transfer size).
+pub const DMAC_PIECE: u32 = 510;
+
+/// How one DMA read ended (`PF b3 r res=`).
+pub const RES_OK: u8 = 0;
+/// A new command, a reset or a NOP ended the data phase (no completion).
+pub const RES_HOST: u8 = 1;
+/// An SD read failed (DMA off, no completion: the BIOS times out and
+/// resets, ~10 s).
+pub const RES_SD: u8 = 2;
+/// A chunk's level after the SMC / DMAC pushes was not the words pushed
+/// (the SMC is off for the rest of the run; the read ends without a
+/// completion).
+pub const RES_PUSH: u8 = 3;
+/// No word left within [`H_START_MS`] of the arming / a chunk stood still
+/// [`H_STALL_MS`] / the whole read past [`h_max_ms`].
+pub const RES_START: u8 = 4;
+pub const RES_STALL: u8 = 5;
+pub const RES_LONG: u8 = 6;
+/// Timing of a B3 DMA read. None of these aborts the run: the read ends
+/// without a completion and the BIOS resets the drive (~10 s after the
+/// command, F0 §9.3).
+pub const H_START_MS: u32 = 5_000;
+pub const H_STALL_MS: u32 = 5_000;
+/// The whole read: 50 ms a sector (the bit-banged fallback is ~0.26 s a
+/// chunk of four) plus 10 s.
+pub const fn h_max_ms(cnt: u32) -> u32 {
+    let c = if cnt > 20_000 { 20_000 } else { cnt };
+    c * 300 + 10_000
+}
+/// A read is pushed chunk by chunk; between two chunks the refresh and the
+/// host check run, so no refresh can be late.
+const _: () = assert!(E2_REF_MS + 2 * 50 < REFRESH_MAX_MS);
+
+// ---- records --------------------------------------------------------------------------------------
+
+/// Commands kept (a ring: the last `NRING`), DMA reads kept (the last
+/// `NRD`).
+pub const NRING: usize = 24;
+pub const NRD: usize = 8;
+/// `PF b3 r w=`: one DMA read, these u32 words.
+pub const R_K: usize = 0;
+pub const R_RES: usize = 1;
+pub const R_FAD: usize = 2;
+pub const R_CNT: usize = 3;
+/// Words pushed; chunks; chunks pushed by the SMC / bit-banged.
+pub const R_PUSHED: usize = 4;
+pub const R_NCHUNK: usize = 5;
+pub const R_NSMC: usize = 6;
+pub const R_NBB: usize = 7;
+/// ms (the tests' clock): the take, the first arming, DMA off.
+pub const R_T: usize = 8;
+pub const R_TARM: usize = 9;
+pub const R_TEND: usize = 10;
+/// us: arming -> first word out; arming -> empty; SD reads in all; pushes
+/// in all; the longest wait for one chunk to drain.
+pub const R_FIRST_US: usize = 11;
+pub const R_EMPTY_US: usize = 12;
+pub const R_SD_US: usize = 13;
+pub const R_PUSH_US: usize = 14;
+pub const R_DRAIN_MAX_US: usize = 15;
+/// CRC-32 of the words pushed (`run6e::crc_word`), the first data word.
+pub const R_CRC: usize = 16;
+pub const R_W0: usize = 17;
+/// DMACK falls (0x15) at the end; slot 24 / 25 at the end.
+pub const R_D15: usize = 18;
+pub const R_H24: usize = 19;
+pub const R_H25: usize = 20;
+/// Level reads skipped (two samples never agreed); the level the failed
+/// chunk showed / wanted (RES_PUSH).
+pub const R_NSKIP: usize = 21;
+pub const R_LVBAD: usize = 22;
+pub const NR: usize = 23;
+
+/// `PF b3 sum c=`: the run's counters, these u32 words.
+pub const C_NCMD: usize = 0;
+pub const C_NREAD: usize = 1;
+pub const C_NREAD_OK: usize = 2;
+pub const C_NSEC: usize = 3;
+pub const C_NHOST: usize = 4;
+pub const C_NNOP: usize = 5;
+pub const C_NDEVRST: usize = 6;
+pub const C_NSRST: usize = 7;
+pub const C_NRSTN: usize = 8;
+pub const C_NSDERR: usize = 9;
+pub const C_NPUSHBAD: usize = 10;
+pub const C_NCHECK: usize = 11;
+pub const C_NPIO: usize = 12;
+pub const C_NEF: usize = 13;
+pub const C_NTOC: usize = 14;
+pub const C_NINTRQ_LATE: usize = 15;
+pub const C_SMC_ON: usize = 16;
+pub const C_T_LAST: usize = 17;
+pub const C_WHY: usize = 18;
+pub const NC: usize = 19;
+
+/// `PF b3 sum why=`: how the service loop ended.
+pub const END_TIME: u8 = 1;
+pub const END_QUIET: u8 = 2;
+pub const END_STOP: u8 = 3;
+
+/// DC_RSTn falls the run rides through (the groups re-armed by the next
+/// refresh); one more stops (ab 42).
+pub const NRSTN_MAX: u16 = 8;
+/// After a DC_RSTn fall the groups may stay off (the core in reset while
+/// the Dreamcast holds RSTn low) this long before the refresh check
+/// stops the run.
+pub const RSTN_GRACE_MS: u32 = 3_000;
