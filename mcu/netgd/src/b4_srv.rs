@@ -267,13 +267,18 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     Ok(())
 }
 
-/// A core write, read back (`mask`), written once more; still wrong: stop.
+/// A core write, read back (`mask`), written once more; still wrong: stop,
+/// unless the core is in (or came out of) a host reset meanwhile (its
+/// registers reload; `srst` writes them again).
 fn wr_check(a: u8, v: u16, mask: u16) -> R<()> {
     for _ in 0..2 {
         cwr(a, v)?;
         if crd(a)? & mask == v & mask {
             return Ok(());
         }
+    }
+    if crd(r6::SL_HW)? & (r6::HW_RESET_SEEN | r6::HW_IN_RESET) != 0 {
+        return Ok(());
     }
     Err(t::AB_WRITE)
 }
@@ -314,8 +319,9 @@ fn run_inner() -> R<()> {
             seq_last = seq;
             let k = s().ntot;
             s().ntot += 1;
-            let p = take(hw)?;
-            serve(k, &p)?;
+            if let Some(p) = take(hw)? {
+                serve(k, &p)?;
+            }
         }
         let now = ms();
         if now.wrapping_sub(s().t_health) >= t::HEALTH_MS {
@@ -332,13 +338,20 @@ fn run_inner() -> R<()> {
 /// (the reset reloads LBA_LOW 0x81), RESET_SEEN cleared.
 fn srst() -> R<()> {
     let c0 = ms();
+    let mut long = false;
     let mut hw = crd(r6::SL_HW)?;
     while hw & r6::HW_IN_RESET != 0 {
-        if ms().wrapping_sub(c0) > t::SRST_WAIT_MS {
-            return Err(t::AB_SRST);
+        // The host (or DC_RSTn) may hold the reset: wait as long as it
+        // does (B3 stopped after 3 s; never seen), checking the wrapper.
+        if !long && ms().wrapping_sub(c0) > t::SRST_WAIT_MS {
+            long = true;
+            info!("PF b4 srst long t={=u32}", ms());
         }
         cortex_m::asm::delay(cyc(t::SERVICE_US));
         check()?;
+        if ms().wrapping_sub(s().t_health) >= t::HEALTH_MS {
+            health()?;
+        }
         hw = crd(r6::SL_HW)?;
     }
     wr_check(r6::SL_SECNR, secnr(), 0xFFFF)?;
@@ -362,7 +375,9 @@ fn secnr_check() -> R<()> {
         return Ok(());
     }
     count(t::C_NSECNR, 1);
-    info!("PF b4 secnr lost s6=0x{=u16:04x} want=0x{=u16:04x}", s6, secnr());
+    if s().c[t::C_NSECNR] <= 8 {
+        info!("PF b4 secnr lost s6=0x{=u16:04x} want=0x{=u16:04x}", s6, secnr());
+    }
     wr_check(r6::SL_SECNR, (s6 & 0xFF00) | (secnr() & 0x00FF), 0x00FF)
 }
 
@@ -425,8 +440,10 @@ fn lvl2() -> R<(u16, u16)> {
 }
 
 /// The command's registers with the number read on both sides
-/// (`take_command`'s way); if PACKET, its 6 words from the FIFO.
-fn take(hw: u16) -> R<Pkt> {
+/// (`take_command`'s way); if PACKET, its 6 words from the FIFO. None: a
+/// newer command or a reset came on the way, or the 6 words did not
+/// (counted; B3 stopped there, ab 47, never seen on HW).
+fn take(hw: u16) -> R<Option<Pkt>> {
     let mut p = PKT0;
     p.t = ms();
     let mut tok = hw & r6::HW_TOKEN;
@@ -445,34 +462,46 @@ fn take(hw: u16) -> R<Pkt> {
     }
     p.tok = tok;
     if p.w[0] & 0xFF != r6::PACKET as u16 {
-        return Ok(p);
+        return Ok(Some(p));
     }
+    let seq = r6::cmd_seq(tok);
     let c0 = ms();
     loop {
         let (lo, hi) = lvl2()?;
         if hi > r6::PKT_WORDS {
-            return Err(t::AB_PKT);
+            return pkt_bad(seq);
         }
         if lo == r6::PKT_WORDS {
             break;
         }
         if ms().wrapping_sub(c0) > r6::PKT_WAIT_MS {
-            return Err(t::AB_PKT);
+            count(t::C_NDROP, 1);
+            return Ok(None);
         }
         check()?;
     }
     for i in 0..r6::PKT_WORDS {
         let (lo, hi) = lvl2()?;
         if !r6::pop_ok(lo, hi, r6::PKT_WORDS - i) {
-            return Err(t::AB_PKT);
+            return pkt_bad(seq);
         }
         p.pk[i as usize] = cpop()?;
     }
     let (_, hi) = lvl2()?;
     if hi != 0 {
-        return Err(t::AB_PKT);
+        return pkt_bad(seq);
     }
-    Ok(p)
+    Ok(Some(p))
+}
+/// The packet's words did not count: dropped if the host moved on, else a
+/// stop (the FIFO path is not what the core says).
+fn pkt_bad(seq: u8) -> R<Option<Pkt>> {
+    if gone(seq)? {
+        count(t::C_NDROP, 1);
+        Ok(None)
+    } else {
+        Err(t::AB_PKT)
+    }
 }
 
 /// The plan of command `k` and its exchange; the `PF b4 x` line.
@@ -798,6 +827,9 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
                 lv = crd(r6::SL_RLVL)? as u32;
             }
             if lv != i + 1 {
+                if gone(seq)? {
+                    break 'blk false;
+                }
                 return Err(t::AB_PIO);
             }
             crc = e::crc_word(crc, w);

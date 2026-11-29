@@ -17,6 +17,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 11 [--strict] [--log s11.txt]  # sweep 11 (scan core tests T0..T3)
     python tools/pinfind/psmodel.py --sweep 12 [--strict] [--log s12.txt]  # sweep 12 (Run A: scan2 v0..v2, B4 verdict)
     python tools/pinfind/psmodel.py --b1 [--strict] [--rbf v55s.rbf] [--gdi 01-copy] [--log b1.txt]  # boot phase B1
+    python tools/pinfind/psmodel.py --b4 [--strict] [--rbf v55p.rbf] [--gdi NN-copy] [--log b4.txt]  # boot stage B4
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -6756,6 +6757,244 @@ def main_b3(t, lg, gdi_dir=None, strict=False):
     return 1 if strict and nfail else 0
 
 
+# ---- boot stage B4 (feature b4: the production-style power-on firmware) ---------------------------------
+
+TABLE_B4 = os.path.join(REPO, "common", "psload", "src", "b4.rs")
+B4_LINE_RE = re.compile(r"PF b4 (\w+) (.*?)\s*$")
+B4_ONE = ("cfg", "boot", "sd", "fat", "bit", "gdi", "ps", "up", "stop", "end")
+B4_MANY = ("trk", "x", "r", "rstn", "sum", "hl")
+ESC_B4 = {1: "GPBR4 = B4RN (the last run was reset while it may have been driving)",
+          2: "GPBR4 = B4FL (the last run stopped on a fault)", 3: "the button (PA20) held at power-on",
+          4: "SD init / not SDHC", 5: "no FAT32", 6: "NETGD.BIT missing or not v55p",
+          7: "the PS load did not configure v55p", 8: "no folder",
+          9: "no usable .GDI in the folder (a CDI is not served by B4 v0)", 10: "a track file is missing",
+          11: "the bus / g1gate_p set-up before any group"}
+AB_B4 = {1: "g1gate_p fault (a ball's collision)", 2: "R14 / the groups lost", 3: "H16 not alive",
+         4: "core_run gone", 5: "a mode switch did not read back (wrapper ID / VERSION or 0xC0DE)", 6: "bus guard",
+         7: "a core write did not take", 8: "the heartbeat (the service hung)", 9: "SRST",
+         10: "a core reset without RESET_SEEN", 11: "DMACKn low / DMARQ high outside a data phase",
+         12: "the FIFO level rose in a DMA drain", 13: "tripped", 14: "a packet's words did not count",
+         15: "a SET_MODE data-out did not count", 16: "a PIO data-in push did not land"}
+
+
+def parse_table_b4(path=TABLE_B4):
+    """b4.rs: the image, the counters, the escape / stop codes, the x-record bits, the markers."""
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    t = {}
+    for name, val in re.findall(r"pub const (\w+): (?:u8|u16|u32|usize) = ((?:0x)?[0-9A-Fa-f_]+);", src):
+        t[name] = int(val.replace("_", ""), 0)
+    m = re.search(r"pub const IMAGE: Image = Image \{\s*len: ([\d_]+),\s*cksum: ([\d_]+),\s*sha256: \"([0-9a-f]+)\",\s*"
+                  r"hdr_bits: ([\d_]+),\s*ff_tail: ([\d_]+),\s*done_clk: ([\d_]+),", src)
+    if not m:
+        raise ValueError("b4.rs: IMAGE not found")
+    g = m.groups()
+    t["IMAGE"] = {"len": int(g[0].replace("_", "")), "cksum": int(g[1].replace("_", "")), "sha256": g[2],
+                  "hdr_bits": int(g[3].replace("_", "")), "ff_tail": int(g[4].replace("_", "")),
+                  "done_clk": int(g[5].replace("_", ""))}
+    for name in ("MARK_RUN", "MARK_FAULT", "MARK_STOP"):
+        mm = re.search(r"pub const " + name + r": u32 = u32::from_le_bytes\(\*b\"(....)\"\);", src)
+        t[name] = int.from_bytes(mm.group(1).encode(), "little")
+    t["C"] = {k[2:]: v for k, v in t.items() if re.fullmatch(r"C_[A-Z0-9_]+", k)}
+    if t["NC"] != len(t["C"]):
+        raise ValueError("b4.rs: the C_ layout does not match NC")
+    return t
+
+
+def parse_log_b4(text):
+    """The PF b4 lines of one boot."""
+    lg = {k: None for k in B4_ONE}
+    lg.update({k: [] for k in B4_MANY})
+    lg.update({"other": [], "panic": None})
+    m = re.search(r"PF b4 panic at (\S+)", text)
+    if m:
+        lg["panic"] = m.group(1)
+    for line in text.splitlines():
+        m = B4_LINE_RE.search(line)
+        if not m:
+            continue
+        tag, rest = m.groups()
+        kv = _kv_b1(rest)
+        if tag == "up" and "ms" not in kv:
+            lg["other"].append((tag, rest))
+        elif tag in B4_ONE:
+            lg[tag] = kv
+        elif tag in B4_MANY:
+            lg[tag].append(kv)
+        else:
+            lg["other"].append((tag, rest))
+    return lg
+
+
+def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
+    """[(name, PASS / FAIL / WARN / INFO, detail)] of one B4 boot."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def info(name, detail=""):
+        res.append((name, "INFO", detail))
+
+    def warn(name, detail=""):
+        res.append((name, "WARN", detail))
+
+    R, C, img = t3["R"], t["C"], t["IMAGE"]
+    cfg = lg["cfg"]
+    if cfg is None:
+        add("b4 cfg line", False, "none (not a b4 log?)")
+        return res
+    add("image numbers = psload::b4::IMAGE",
+        (cfg.get("len"), cfg.get("ck"), cfg.get("crc"), cfg.get("done")) ==
+        (img["len"], img["cksum"], t["IMAGE_CRC32"], img["done_clk"]),
+        f"len {cfg.get('len')}, crc 0x{cfg.get('crc', 0):08x}")
+    src = "GPBR5 override" if cfg.get("host") else f"build default {cfg.get('def')}"
+    info("folder", f"{cfg.get('dir', 0):02d} ({src}), SMC {'T2 (B1)' if cfg.get('t2') else 'v55p'}, "
+         f"NOP {'ABRT' if cfg.get('nop_abrt') else 'GOOD'}")
+    g4 = cfg.get("gpbr4", 0)
+    names = {t["MARK_RUN"]: "B4RN", t["MARK_FAULT"]: "B4FL", t["MARK_STOP"]: "B4SP", 0: "0"}
+    info("GPBR4 at boot", f"0x{g4:08x} ({names.get(g4, 'other')})")
+    if rbf:
+        with open(rbf, "rb") as f:
+            d = f.read()
+        crc = zlib.crc32(d) & 0xFFFFFFFF
+        add("--rbf = psload::b4::IMAGE (length, CRC-32)", len(d) == img["len"] and crc == t["IMAGE_CRC32"],
+            f"{len(d)} bytes, crc 0x{crc:08x}")
+    boot = lg["boot"] or {}
+    end = lg["end"] or {}
+    esc = end.get("esc", boot.get("esc", 0)) or 0
+    if esc:
+        add("no escape", False, f"esc={esc} ({ESC_B4.get(esc, '?')}); nothing was driven on G1")
+    else:
+        add("no escape at boot (marker, button)", boot.get("esc") == 0, f"button lows {boot.get('btn_lows')}")
+    sd = lg["sd"] or {}
+    add("SD: init, SDHC / SDXC, 4-bit", sd.get("r") == 0 and sd.get("hc") is True and sd.get("bus4") is True,
+        f"{sd.get('blocks', 0)} blocks, {sd.get('hz', 0)} Hz, {sd.get('ms', '?')} ms")
+    add("FAT32", (lg["fat"] or {}).get("r") == 0)
+    bit = lg["bit"] or {}
+    add("NETGD.BIT = v55p (length, cksum, CRC-32)",
+        bit.get("ok") is True and bit.get("size") == img["len"] and bit.get("crc") == t["IMAGE_CRC32"],
+        f"size {bit.get('size')}, crc 0x{bit.get('crc', 0):08x}")
+    g = lg["gdi"] or {}
+    add("GDI parsed, every track file found", g.get("r") == 0,
+        f"folder {g.get('dir')}, {g.get('nt')} tracks, boot LBA {g.get('boot')}, lead-out LBA {g.get('lead')}")
+    for k in lg["trk"]:
+        if not k.get("found"):
+            add(f"track {k.get('n')} file", False, k.get("file", "?"))
+    trk = gdi_local_b3(gdi_dir) if gdi_dir else None
+    if trk is not None:
+        same = [(x["no"], x["lba"], x["ctrl"], x["ss"], x["count"]) for x in trk] == \
+               [(k.get("n"), k.get("lba"), k.get("ctrl"), k.get("ss"), k.get("count")) for k in lg["trk"]]
+        add("tracks = the local copy (--gdi)", same,
+            ", ".join(f"T{x['no']} {x['lba']}+{x['count']}x{x['ss']}" for x in trk))
+        if not [x for x in trk if x["ctrl"] & 4 and x["lba"] + 150 >= 450000]:
+            warn("1ST_READ track", "no data track at FAD >= 450000: the BIOS reads a GD 1ST_READ only there (F0 9.1)")
+    ps = lg["ps"] or {}
+    if not esc or esc == 7 or ps:
+        add("v55p from NETGD.BIT: CONF_DONE at the predicted clock, whole file",
+            ps.get("ok") is True and ps.get("dok") is True,
+            f"r={ps.get('r')} clk={ps.get('clk')} / {img['done_clk']} ms={ps.get('ms')}")
+    up = lg["up"]
+    if not esc or esc == 11:
+        add("g1gate_p up: core ready, R14, groups 1 / 4 / 5", up is not None and (up.get("lv2", 0) & 0x7E) == 0x32,
+            "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
+            f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
+    for tag, rest in lg["other"]:
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps"):
+            info(f"PF b4 {tag}", rest)
+    for h in lg["hl"]:
+        info("health line", " ".join(f"{k}={v}" for k, v in h.items()))
+    # The commands.
+    ops = []
+    for x in lg["x"]:
+        w0 = x.get("w0", 0) & 0xFF
+        pk = x.get("pk") or [0]
+        ops.append(opcode_name(pk[0] & 0xFF) if w0 == PACKET_R6 else f"ATA 0x{w0:02x}")
+        if trk is not None and w0 == PACKET_R6 and pk[0] & 0xFF == 0x14 and x.get("n") and x.get("st", 0) & t["XS_DATA"]:
+            area = pk[0] >> 8 & 1
+            want = zlib.crc32(gdi_toc_b3(trk, area)[:x["n"]]) & 0xFFFFFFFF
+            add(f"cmd {x.get('k')} GET_TOC area {area}: CRC-32 = the GDI's TOC", x.get("crc") == want,
+                f"0x{x.get('crc', 0):08x} / 0x{want:08x}")
+    info("commands", f"{len(ops)}: " + ", ".join(ops[:80]) + (" ..." if len(ops) > 80 else ""))
+    dropped = [x.get("k") for x in lg["x"] if x.get("st", 0) & t["XS_DROP"]]
+    if dropped:
+        info("commands replaced / reset / timed out on the host side (no completion)", str(dropped))
+    late = [x.get("k") for x in lg["x"] if x.get("irq") == 0xFFFF]
+    if late:
+        info("completions whose INTRQ waited > 50 ms (host Status read late)", str(late))
+    # The DMA reads.
+    served_1st = False
+    for q in lg["r"]:
+        w = q.get("w") or []
+        if len(w) != t3["NR"]:
+            add(f"read {q.get('i')} record", False, f"{len(w)} words")
+            continue
+        fad, cnt, rs = w[R["FAD"]], w[R["CNT"]], w[R["RES"]]
+        tag = f"read {q.get('i')} (cmd {w[R['K']]}, FAD {fad} x{cnt})"
+        if rs == 0:
+            add(tag + ": every word taken by G1 DMA", w[R["PUSHED"]] == cnt * 1024,
+                f"{w[R['NCHUNK']]} chunk(s), SD {w[R['SD_US']]} us, push {w[R['PUSH_US']]} us, "
+                f"first word {w[R['FIRST_US']]} us, empty {w[R['EMPTY_US']]} us, {w[R['TEND']] - w[R['T']]} ms")
+            if fad >= 450000:
+                served_1st = True
+            if trk is not None:
+                data = gdi_sectors_b3(trk, fad, cnt)
+                if data is None:
+                    add(tag + ": in the local GDI", False)
+                else:
+                    want = zlib.crc32(data) & 0xFFFFFFFF
+                    add(tag + ": CRC-32 = the local GDI's sectors", w[R["CRC"]] == want,
+                        f"0x{w[R['CRC']]:08x} / 0x{want:08x}")
+        elif rs in (1, 4, 5, 6, 7):
+            warn(tag + f": res={rs} ({RES_B3.get(rs, '?')}; no completion, the BIOS asks again)")
+        else:
+            add(tag + f": res={rs} ({RES_B3.get(rs, '?')})", False)
+    res.append(("B4: a read at FAD >= 450000 (1ST_READ) served", "PASS" if served_1st else "INFO",
+                "yes" if served_1st else "no"))
+    for r_ in lg["rstn"]:
+        info("DC_RSTn falls", f"{r_.get('n')} at {r_.get('t')} ms")
+    if lg["sum"]:
+        c = lg["sum"][-1].get("c") or []
+
+        def cv(n):
+            return c[C[n]] if len(c) > C[n] else 0
+        info("counters (last PF b4 sum)", ", ".join(f"{n.lower()}={cv(n)}" for n in sorted(C, key=C.get)))
+        add("no SD read error", cv("NSDERR") == 0, str(cv("NSDERR")))
+        add("every SMC chunk landed whole", cv("NPUSHBAD") == 0, str(cv("NPUSHBAD")))
+        for n, what in (("NSTOP", "plan stops answered CHECK 5/24/00"), ("NDEV1", "commands to device 1 (not answered)"),
+                        ("NSECNR", "SECNR lost without RESET_SEEN (rewritten)"),
+                        ("NDMACK", "DMACK falls outside a data phase")):
+            if cv(n):
+                warn(what, str(cv(n)))
+    elif not esc:
+        info("PF b4 sum", "none yet (one every 10 s while serving)")
+    if lg["panic"]:
+        add("no panic", False, lg["panic"])
+    st = lg["stop"]
+    if st:
+        add("the service did not stop", False,
+            f"ab={st.get('ab')} ({AB_B4.get(st.get('ab'), '?')}), trip={st.get('trip')}, t={st.get('t')} ms")
+    elif not esc:
+        info("the service", "still serving at the end of the log" if not end else f"ended: {end}")
+    return res
+
+
+def main_b4(t, t3, lg, gdi_dir=None, rbf=None, strict=False):
+    print(f"B4 (feature b4): power-on boot, v55p {t['IMAGE']['len']} B from NETGD.BIT, the GDI of one folder")
+    if lg is None:
+        print(f"no --log: image len {t['IMAGE']['len']} cksum {t['IMAGE']['cksum']} crc 0x{t['IMAGE_CRC32']:08x} "
+              f"CONF_DONE at {t['IMAGE']['done_clk']}; {t['NC']} counters")
+        return 0
+    res = check_b4(t, t3, lg, gdi_dir, rbf)
+    for name, verdict, detail in res:
+        print(f"{verdict:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -6803,7 +7042,12 @@ def main(argv=None):
                     help="boot phase B1 (ps-b1): the SD card, NETGD.BIT, the PS stages and the bus test (bit-banged vs "
                          "SMC), pass / fail per check (exit 1 with --strict on any fail); --rbf: the file copied to "
                          "the card as NETGD.BIT, --gdi: the local copy of the card's folder 01")
-    ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1)")
+    ap.add_argument("--b4", action="store_true",
+                    help="boot stage B4 (feature b4, the power-on firmware): the escapes, the card, NETGD.BIT = v55p, "
+                         "the PS load, g1gate_p up, every command and DMA read (--gdi: CRC-32 of each read and GET_TOC "
+                         "against the local copy of the folder), the counters, a stop (exit 1 with --strict on any fail)")
+    ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1); "
+                                  "--b4: the same against psload::b4 (v55p)")
     ap.add_argument("--gdi", help="--b1: the local copy of folder 01 (each logged track's first sector CRCs); "
                                    "--run6 with a ps-run6h (B3) log: the local copy of folder NN (tracks, every "
                                    "read's CRC-32, the GET_TOC replies)")
@@ -6820,6 +7064,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.b4:
+        lg = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                lg = parse_log_b4(select_run(f.read()))
+        return main_b4(parse_table_b4(), parse_table_b3(), lg, args.gdi, args.rbf, args.strict)
     if args.b1:
         lg = None
         if args.log:
