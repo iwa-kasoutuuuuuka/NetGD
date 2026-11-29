@@ -54,7 +54,7 @@ const NSTATUS_BIT: u32 = 1 << 2; // PB2
 const BTN_BIT: u32 = 1 << 20; // PA20, the board button (low = pressed)
 
 /// The folder when GPBR5 holds no override: `NETGD_B4_DIR` at build time
-/// (1..99), else 01.
+/// (1..99; unset or empty: 01).
 const DEFAULT_DIR: u8 = match option_env!("NETGD_B4_DIR") {
     Some(s) => parse_dir(s.as_bytes()),
     None => 1,
@@ -62,7 +62,10 @@ const DEFAULT_DIR: u8 = match option_env!("NETGD_B4_DIR") {
 const fn parse_dir(b: &[u8]) -> u8 {
     let mut v = 0u32;
     let mut i = 0;
-    if b.is_empty() || b.len() > 2 {
+    if b.is_empty() {
+        return 1;
+    }
+    if b.len() > 2 {
         panic!("NETGD_B4_DIR: 1 or 2 digits (1..99)");
     }
     while i < b.len() {
@@ -79,6 +82,16 @@ const fn parse_dir(b: &[u8]) -> u8 {
     v as u8
 }
 const _: () = assert!(t::folder_ok(DEFAULT_DIR));
+/// `NETGD_B4_SMC=t2` at build time: B1's T2 timing by default (the GPBR5
+/// bit `HOST_T2` asks for it too), else v55p's recommended timing.
+const DEFAULT_T2: bool = match option_env!("NETGD_B4_SMC") {
+    Some(s) => match s.as_bytes() {
+        b"t2" => true,
+        b"p" => false,
+        _ => panic!("NETGD_B4_SMC: t2 or p"),
+    },
+    None => false,
+};
 
 pub(crate) fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
@@ -389,7 +402,8 @@ pub async fn run() -> ! {
     dwt::on();
     let state = gpbr_read(t::GPBR_STATE);
     let host = gpbr_read(t::GPBR_HOST);
-    let cfg = t::cfg(host, DEFAULT_DIR);
+    let mut cfg = t::cfg(host, DEFAULT_DIR);
+    cfg.t2 |= DEFAULT_T2;
     info!(
         "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u8} def={=u8} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
         t::IMAGE.len as u32,
