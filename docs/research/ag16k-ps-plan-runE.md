@@ -343,3 +343,115 @@ probe-rs read @P b32 0x400E1298 1                                               
 
 - バリアントは **毎回** 書く（0 も）。arm の前に GPBR2 を読み返して確かめてもよい。
 - `python tools/pinfind/psmodel.py --run6 --log run6v-run.log` は `var=` を読み、`PASS r6 variant 0x00000001 (E0a/E0b observe 2000 ms)` のように表示し、`obs_ms` がその値と一致するかを確かめる。`var=` のない古いログは INFO だけ。
+
+## 17. E2 の実行（ps-run6e、表で答える PIO の応答、2026-11-29）
+
+計画は `ag16k-ps-plan-runE2.md`。ここは実装（build/pinfind-stage0）と実行の手順。ハードウェアではまだ動かしていない。
+
+- **ビルド**: `cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6e,ps-v55s`（ps-run6e は ps-run6c を含む）。ELF は `tools/pinfind/out/run6f0.elf`（コミットしない）。sha256 `60dd6f94…`、フラッシュ 122,228 / 122,880 B（空き 652 B）。
+- **純粋な部分**: `common/psload/src/run6e.rs`（架空のディスク D0〜D3・D7、ドライブの状態、コマンドごとの表 `plan`、応答 `reply`、セクタの式、CRC-32）。ホストテスト `common/psload/tests/run6e.rs` は TOC / REQ_SES / REQ_STAT / REQ_ERROR を主ファームの `discimg::atapi` とバイトごとに照合する（テストだけ。ファームには入らない）。psmodel は同じものを Python で別に作り、ログの CRC と先頭の語を照合する。
+- **ファーム**: `mcu/netgd/src/pinfind_run6e.rs`（E0b のループの子）。グループは E1 と同じ 4 / 1 / 5。DMARQ（0xBA）は許可リストの外のまま。安全装置（R14 を最初に放す、更新 500 ms / 1.5 s、グループの自己タイムアウト、ab の経路）は変えていない。
+
+### 17.1 E2 の流れ
+
+1. E-pre は今までどおり。ただし SECNR は「ディスクあり、待機」（D1 = 0x1412。表 17.3）を、グループを有効にする前に書く。SRST のあともその時のドライブの状態を書き直す。
+2. コマンドごとに `psload::run6e::plan` を引き、その答えを実行する。
+   - 止める（Stop）: 何も返さない（ack なし、BSY のまま、INTRQ なし）。以後コマンドは取らず、2 s 観察して通常の終わり方（`PF r6b end stop=4`、`PF e2 sum why=`）。**ab ではない**。
+   - データなし: 番号つき ack、IRR 0x03（ATA のコマンドでは書かない）、ERROR、STATUS 0x50 / 0x11 + INTRQ、INTRQ は 20 ms 以内に下がる。
+   - データ入力 / CD_READ: スロット 19 = 0x0F08（PIO 読み出しのフロー制御。FIFO が空の間はコアが BSY を見せる）。ブロック（1 セクタ、または小さな応答全体）ごとに: 前の更新から 400 ms 以上なら更新、STATUS 0xD0、語を積む（1 語ずつ水位を確かめ、400 ms 以内、ab 58）、バイト数、IRR 0x02 / ERROR 0（最初のブロック）、STATUS 0x58 + INTRQ、INTRQ が下がる、100 ms 以内に読み切られる（ab 59）。最後に STATUS 0xD0、スロット 19 = 0x0F00、完了。
+   - SET_MODE（データ出力）: IRR 0x00、バイト数、STATUS 0x58 + INTRQ、ホストの語が 50 ms 以内に write FIFO に来る（ab 60）、取り出して記録・設定に反映、STATUS 0xD0、完了。
+3. 表が変えたドライブの状態（読み込みのあと一時停止など）は、完了の前に SECNR に書いて読み戻す（ab 62）。
+4. 新しいコマンドや SRST が途中で来たら、完了を返さずに終える（次の周回で取る）。
+5. 終わりは E0A_MS（12 s）、最後の答えから obs_ms（既定 11.5 s、bit 0 = 1 で 2 s）、止めてから 2 s、64 コマンド、のどれか早いもの。
+
+表（plan §4.2 から変えたところに ※）:
+
+| コマンド | 答え |
+|---|---|
+| 0x00 TEST UNIT READY | 最初の TUR の方針（bits 5:4）。既定 GOOD |
+| 0x10 REQ_STAT / 0x11 REQ_MODE | 窓（バイト 2 = 開始、4 = 長さ）。長さ 0 は GOOD、範囲外は CHECK 5/24/00。REQ_MODE の名前は自前（`NETGD   E2 v0.1 261129`、D-2） |
+| 0x12 SET_MODE | データ出力を受けて記録（※既定で受ける。bit 15 = 1 で止める） |
+| 0x13 REQ_ERROR | 覚えているセンス（送ったら消す） |
+| 0x14 GET_TOC | 408 バイト。※CD は両方の領域で同じ TOC（`discimg::atapi::build_toc` の CDI と同じ。計画の「高密度は全部 0xFF」ではない） |
+| 0x15 REQ_SES | セッション 0 = 数とリードアウト（※最後のトラックの終わり、`discimg` と同じ）、n = その最初のトラック。範囲外は CHECK 5/24/00 |
+| 0x20 / 0x22 / 0x21 | GOOD（状態を再生 / 一時停止に） |
+| 0x30 / 0x31 CD_READ | FAD、ユーザーデータ（0x2_）だけ、最大 16 セクタ、PIO。型の不一致は CHECK 5/64/00（※止めない）。DMA ビット・MSF・生のセクタ・音声トラック・範囲外・17 セクタ以上は止める |
+| 0x70 | GOOD |
+| 0x71 | 止める（D-1）。bits 13:12 = 1 で CHECK 5/20/00 で続ける。データは何も返さない |
+| 0x16、0x40 GET_SCD、ほか | ※表にない扱いで止める（bit 14 = 1 で CHECK 5/20/00） |
+| ATA 0xEF SET FEATURES | GOOD（IRR は書かない） |
+| ATA 0xA1 IDENTIFY | 止める（D-3） |
+| ほかの ATA | ※止める（計画の ABRT 4 回はしない） |
+| D7（ディスクなし） | REQ_ERROR 以外は全部 CHECK 2/3A/00（E1 と同じ答え） |
+
+セクタの中身は `NETGD E2 SECTOR ` + FAD（BE）+ `(i + FAD) & 0xFF`。起動できる中身ではない（D-4、ハードウェアの名前なし）。
+
+### 17.2 バリアントの語（GPBR2、ps-run6e だけが受ける）
+
+§16 の bits 1:0 はそのまま。0 が既定（D1、最初の TUR GOOD、止める段階なし、0x71 で止める）になるように、計画 §7 の位置を移した。ほかのビルド（ps-run6c など）は E2 のビットを知らないビットとして拒む（何も駆動せずに止まる）。
+
+| ビット | 意味 |
+|---|---|
+| 1:0 | 観察（§16）: 0 = 11.5 s、1 = 2 s |
+| 5:4 | 最初の TUR: 0 A GOOD、1 B CHECK 6/28/00 のあと GOOD、2 C 6/29/00 のあと GOOD、3 D 最初の TUR から 1 s は 2/04/01、次に 6/28/00、そのあと GOOD |
+| 11:8 | 止める段階: 0 なし、1 最初のデータ相の前、2 GET_TOC の次のコマンド、3 0x70 の次のコマンド、4 CD_READ、5 CD_READ の 1 セクタ目のあと（完了なし）。6〜15 は拒否 |
+| 13:12 | 0x71: 0 止める、1 CHECK 5/20/00 で続ける。2・3 は拒否 |
+| 14 | 表にないコード: 1 = CHECK 5/20/00 で続ける |
+| 15 | SET_MODE: 1 = 止める |
+| 16 | DMA の読み込み: 1 = CHECK 5/24/00 で続ける（DMARQ はどちらでも出さない） |
+| 22:20 | ディスク: 0 D1 CD-ROM、1 D0 音声 CD、2 D2 MIL-CD 風、3 D3 GD 風、7 D7 ディスクなし。4〜6 は拒否 |
+| ほか | 0 であること（17 は D-2 で不要になった） |
+
+### 17.3 ディスクと SECNR
+
+| 値（22:20） | ディスク | トラック | SECNR（待機） | 起動領域の予想 |
+|---|---|---|---|---|
+| 0 | D1 CD-ROM | T1 Mode 1 FAD 150、1000 | 0x1412 | FAD 150 |
+| 1 | D0 音声 | T1 音声 FAD 150、4500 | 0x1402 | なし |
+| 2 | D2 MIL-CD 風 | T1 音声 150、300（S1）、T2 Mode 2 Form 1 11850、1000（S2） | 0x1422 | FAD 11850 |
+| 3 | D3 GD 風 | T1 Mode 1 150、300、T2 音声 750、300、T3 Mode 1 45150、2000 | 0x1482 | FAD 45150 |
+| 7 | D7 ディスクなし | — | 0x1407 | — |
+
+読み込みのあと状態は一時停止（下位 4 ビット 1）、ヘッドは開始 FAD + 送ったセクタ数。
+
+### 17.4 実行の手順（PowerShell 5.1）
+
+ELF の download は最初の 1 回だけ。各回のあと Dreamcast の電源を入れ直す（§16 と同じ）。
+
+```powershell
+$P = '--chip','ATSAM3U2E','--protocol','swd','--speed','100'
+$E = 'H:\OpenGDEmu-stage0\tools\pinfind\out\run6f0.elf'
+probe-rs download @P --verify --binary-format elf $E                                     # 最初の 1 回だけ
+probe-rs write @P b32 0x400E1298 0x00000000                                              # バリアント（毎回。既定も 0 を書く）
+probe-rs write @P b32 0x400E129C 0x4F474650; if ($?) { probe-rs reset @P }               # arm + リセット
+probe-rs attach @P $E | Tee-Object -FilePath run6e-1.log                                 # PF var= / PF r6 cfg stage=3 ... var= / PF e2 ...
+probe-rs read @P b32 0x400E1298 1                                                        # 0 を期待（ファームが消した）
+python tools/pinfind/psmodel.py --run6 --log run6e-1.log
+```
+
+### 17.5 試す順（各回はバリアントの語だけを変える）
+
+1. `0x00000000` E2-1: D1、TUR GOOD、0x71 で止める。最初の TUR のあと何が来るか（REQ_STAT、REQ_MODE、GET_TOC、REQ_SES、0x70、0x71）。0x71 の長さの欄。
+2. `0x00001000` E2-2: D1、0x71 を CHECK 5/20/00 で拒否して続ける。BIOS が読み込みに進むか（PIO なら M2、DMA なら `why=3` で止まる）。
+3. `0x00201000` E2-3: D2（MIL-CD 風、起動領域 11850）で 2 と同じ。
+4. `0x00301000` E2-4: D3（GD 風）。高密度の TOC（バイト 1 = 1）と FAD 45150。
+5. `0x00100000` E2-5: D0（音声 CD）。CD プレーヤーの表示と GET_SCD（0x40 で止まる）。
+6. 1 で TUR のあと何も来なければ: `0x00000010`（B）→ `0x00000020`（C）→ `0x00000030`（D）。
+7. 比較用: `0x00700000`（D7、E1 と同じ答え）。
+
+### 17.6 見ること
+
+- `PF var=` と `PF r6 cfg stage=3 ... secnr=<表 17.3> var=` が書いた値と同じ。E-pre の SECNR も同じ値。
+- psmodel: `E2 command k (...): answered as the table says`、データ入力ごとの `bytes sent, CRC-32 and first words as the model`、`every step`、`SECNR low byte = the drive`、`INTRQ down within 20 ms`、`INTRQ rises (0x17) ...`、`E2: flow`（BIOS のコマンドの順）、`E2 M1`（GET_TOC / REQ_SES / 0x70 / 0x71 / CD_READ のどれかが来た）、`E2 M2`（PIO の CD_READ が 1 セクタ以上読まれ完了した）。
+- `PF e2 x ... push_us=`（1 ブロックの積み込みの時間。1 セクタ 1024 語で 130 ms 前後の見込み）、`drain_us=`、`rds=`（Data の読みの数 = 送った語数）。
+- 止まったときは `PF e2 sum why=`（1 表にない、2 0x71、3 DMA、4 読み込みの形、5 範囲外、6 長すぎ、7 SET_MODE、8 IDENTIFY、9 64 コマンド、10 段階、11 ATA）と、そのパケットの 12 バイト（`PF r6b pkt`）。
+- WARN: 同じコマンドが 3 回続く、最後の答えのあと BIOS が黙った、TUR しか来ない、CD_READ の開始が起動領域の予想と違う。
+- テレビ（ユーザーに聞く）: メニューのまま、ディスクの表示、CD プレーヤー、「使えないディスク」の表示、ロゴ、黒い画面、固まる。
+
+### 17.7 計画（runE2）から変えたところ
+
+- バリアントの位置（17.2）: ディスクを bits 22:20 に移し 0 = D1。SET_MODE の bit 15 は意味を逆にした（既定で受ける）。bit 17（純正の名前）はなくした（D-2）。印 0xE2 は使わない（§16 の「知らないビットは拒否」で足りる）。
+- E2 の時間の上限は E0A_MS の 12 s（計画は 20 s）。RUN6_MS と NREF の検査はそのまま。
+- 0x16、0x40 は表にない扱い（止める）。17 セクタ以上の CD_READ は答えずに止める。型の不一致は CHECK 5/64/00。
+- 小さな応答も含めて、データ入力は全部スロット 19 の PIO 読み出しのフロー制御つき（E1 の REQUEST SENSE はなしで通った）。
+- ab 58〜62 は E2 のもの（58 積み込み、59 読み残し、60 データ出力、61 表の番人、62 SECNR の読み戻し）。E3 の計画の ab 60〜64 は番号を付け直す必要がある。
