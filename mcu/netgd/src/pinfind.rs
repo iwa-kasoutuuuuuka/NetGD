@@ -2933,9 +2933,17 @@ pub fn main_sweep3<S: PsSource>(
 }
 
 /// Every exit: DCLK / DATA0 to inputs first, then nCONFIG low if it is armed.
-/// From any context; idempotent.
-#[inline(always)]
+/// From any context; idempotent. One out-of-line copy (it inlined to ~0.5 KB
+/// at every call site); HardFault keeps its own inlined copy
+/// ([`fpga_off_inline`]) so the fault path needs no call.
+#[inline(never)]
 pub fn fpga_off() {
+    fpga_off_inline()
+}
+
+/// [`fpga_off`], always inlined: for the HardFault handler only.
+#[inline(always)]
+fn fpga_off_inline() {
     // `ps-sweep9`: every candidate line back to its boot state first (a
     // no-op before the capture; only lines the measurement may touch).
     // `ps-sweep11`: the bus and test lines first (PA21 back from PCK0).
@@ -3844,7 +3852,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
-    fpga_off();
+    fpga_off_inline();
     loop {
         cortex_m::asm::wfi();
     }
