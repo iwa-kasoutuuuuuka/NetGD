@@ -6037,7 +6037,7 @@ ID_WORD_B1, VERSION_B1, CORE_ID_B1 = 0x5C55, 0x0001, 0xC0DE
 END_B1 = {0: "ok", 1: "not armed", 2: "variant", 3: "SD", 4: "FAT", 5: "no NETGD.BIT", 6: "NETGD.BIT not v55s",
           7: "PS", 8: "bus", 9: "time limit", 10: "bus lines not inputs at boot"}
 BUS_AB_B1 = {0: "none", 1: "trip", 2: "guard", 3: "setup", 4: "PCK0", 5: "wrapper words", 6: "core_run",
-             7: "core", 8: "write", 9: "group enabled"}
+             7: "core", 8: "write", 9: "group enabled", 10: "DMAC did not finish"}
 
 
 def parse_table_b1(path=TABLE_B1):

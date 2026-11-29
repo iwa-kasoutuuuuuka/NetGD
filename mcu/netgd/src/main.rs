@@ -45,6 +45,8 @@ mod resident;
 mod b1;
 #[cfg(all(feature = "ps-b1", any(feature = "pinfind", feature = "census", feature = "resident")))]
 compile_error!("`ps-b1` is its own test firmware (flashed at 0x80000); build it without pinfind / census / resident");
+#[cfg(all(feature = "ps-b1", any(feature = "sd-highspeed", feature = "sd-multiblock", feature = "sd-fast")))]
+compile_error!("`ps-b1` reads the card with plain CMD17 at 12 / 24 MHz; build it without sd-highspeed / sd-multiblock / sd-fast");
 
 static EXECUTOR0: StaticCell<Executor> = StaticCell::new();
 

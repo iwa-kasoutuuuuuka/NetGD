@@ -37,7 +37,7 @@ SD スロット（フルサイズ SD）の接点番号：1 = DAT3、2 = CMD、3 
 - **R14（PA28）には一度も触らない**（入力のまま。FPGA とマイコンのプルアップで High = g1gate の master は放された状態）。g1gate はグループの許可（0xB9〜0xBE）に R14 Low を要るので、**G1 側の出力はどれも有効にできない**。ファームにもグループのコマンドは無い（`psload::b1::access_ok` が 0xB2〜0xB5 以外のコマンドを拒み、ホストテストで全アドレスを確認）。
 - SMC は wrapper モードで 0x40 未満しか読まない（0x40 以上の読みは g1gate のコマンドになる）。コマンドはビットバンだけ。
 - 安全の作り（ハーネスと同じ）：arm を使い切るまで何も駆動しない、nCONFIG は Low に引くだけ、DCLK / DATA0 は握手のあとだけ出力、SysTick の期限（全体 120 s、ロード 15 s、保持 1 s / バス試験 15 s）・panic・HardFault・既定の割り込みで、バスの線を戻してから nCONFIG Low。
-- ビットストリームはフラッシュに入れない（SD から）。ファームのフラッシュは **38,744 B**。
+- ビットストリームはフラッシュに入れない（SD から）。ファームのフラッシュは **38,700 B**。
 
 ### PS の段階（バリアント bits 2:0 = 試す最大の段階）
 
@@ -105,7 +105,7 @@ probe-rs read @P b32 0x400E1298 1                                               
 python tools/pinfind/psmodel.py --b1 --strict --rbf H:\OpenGDEmu-ep2c5\out-ci\v55s-run1\v55s-ep2c5-rbf\v55s.rbf --gdi <PC の 01 のコピー> --log b1-1.log
 ```
 
-- ELF：`tools/pinfind/out/b1v0.elf`（コミットしない）。SHA-256 `1ce8628bcae84cd81ef378aa8531bd2ea522788397a3cb08c6a97daf9a36650a`、フラッシュ 38,744 B。
+- ELF：`tools/pinfind/out/b1v0.elf`（コミットしない）。SHA-256 `a4552a15bcdd82fcd317da55b0888a1980c3e7d0ad80bafb2c4bf64b1daebe1d`、フラッシュ 38,700 B。
 - ビルド：`cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-b1`（4 KB 未満の RTT と `DEFMT_LOG=off` は build.rs が拒む）。
 - テレビの様子と、ログの最後の `PF b1 end why=` を教えてほしい。
 
@@ -139,6 +139,14 @@ python tools/pinfind/psmodel.py --b1 --strict --rbf H:\OpenGDEmu-ep2c5\out-ci\v5
 6. FIFO の試験はコアのリセット（PA30 Low）で空にしてから行う。Dreamcast がコマンドを書くと FIFO が消える（`ide_device.py`）ので、g1gate の書き込みの数（0x14）が変わったら WARN にしている。
 7. 読み FIFO にデータを入れたままにしない（最後に PA30 Low でコアをリセット、0xB2）。グループは一度も有効にしていないので、ホストからは何も見えない。
 8. SDSC（2 GB 以下）のカードは止まる（ブロック番地とバイト番地の違い。主ファームと同じ前提）。
+
+### 5.1 Sonnet のレビュー（060c87b5）を受けて直したこと
+
+- **D0〜D15 のマルチドライブ**：ビットバンでオープンドレイン（MDER）にした D を、SMC に渡すときに MDDR で戻すようにした（SAM3U のマルチドライブは周辺機能が駆動するピンにも効くので、そのままだと SMC の書き込みは Low にしか引けず、T0〜T2 の結果が意味を持たなかった）。PIO に戻すときに MDER。push-pull が安全な理由は上の 2（v55s.v:116-123：D を出すのは生の NCS3 と NRD がともに Low のときだけ）。
+- **SMC を外す前に書き込みを終わらせる**：DMAC のチャネル 0 を止め、DSB のあと語 0（wrapper の ID か、コアの HW_INFO。どちらも副作用なし）を 1 回読んでから PIO に戻す。期限・panic の経路も同じ。
+- **止めるときの順番**：バスを静かにする（SMC を外す、PA26 Low、PA30 Low = コアをリセット）→ DCLK / DATA0 を入力、nCONFIG Low → そのあとで線を起動時の状態（PA30 / PA26 はプルアップの入力）に戻す。FPGA がコンフィグされたままコアがリセットから出ることはない。通常の終わりも同じで、線を戻すのはロードが nCONFIG を Low にしたあと。
+- **DMAC の待ちに上限**：`dmac::wait_done` は使わず、1 チャンク 10 ms と期限で打ち切る（チャネルを止めて ab=10）。`push_halfwords` の中の待ちは、直前に空いたことを確かめるので回らない。`embassy-atsam3` は変えていない（主ファームのイメージはそのまま）。
+- **そのほか**：`ps-b1` と `sd-highspeed` / `sd-multiblock` / `sd-fast` の組み合わせは compile_error。終わり（halt）で PA3〜PA8 を PIO の入力に戻す。
 
 ## 6. 次
 

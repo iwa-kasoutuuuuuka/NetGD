@@ -283,9 +283,20 @@ fn ps_lines_to_input() {
 /// Any context, idempotent.
 #[inline(never)]
 pub fn fpga_off() {
-    bus::release_all();
+    // The bus quiet first (DMAC off, the SMC's last write finished, the
+    // pins back to PIO, PA30 low = core in reset, PA26 low), then DCLK /
+    // DATA0 inputs and nCONFIG low, and only then the bus lines back to
+    // their boot state (PA30 / PA26 pull-up inputs), so the core never
+    // leaves reset while the FPGA is still configured.
+    bus::quiesce();
     guarded::fault_release(&mut Pins, NCONFIG_ARMED.load(Relaxed));
+    bus::release_all();
 }
+
+/// HSMCI was set up: the SD pins go back to PIO inputs at the end.
+static SD_ON: AtomicBool = AtomicBool::new(false);
+const SD_PINS: u32 = 0x1F8; // PA3..PA8
+
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -312,6 +323,13 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 /// Release everything and stop for good (RTT stays readable).
 fn halt(why: &'static str, end: u8) -> ! {
     fpga_off();
+    // The SD lines back to PIO inputs (pull-ups as HSMCI init left them).
+    if SD_ON.swap(false, Relaxed) {
+        unsafe {
+            pio(0).odr.write_with_zero(|w| w.bits(SD_PINS));
+            pio(0).per.write_with_zero(|w| w.bits(SD_PINS));
+        }
+    }
     let st = pio(1).pdsr.read().bits();
     info!(
         "PF b1 end why={=u8} tripped={=bool} ncfg_low={=bool} cd={=bool} ns={=bool} restored={=bool}",
@@ -418,6 +436,7 @@ struct Card {
 async fn sd_init(v: u32) -> Card {
     let cd = pio(0).pdsr.read().bits() & CD_BIT != 0;
     info!("PF b1 cd pa1={=bool}", cd);
+    SD_ON.store(true, Relaxed);
     unsafe { hsmci::init(MCK_HZ) };
     let t0 = Instant::now();
     let card = match sdcard::init().await {
@@ -946,9 +965,12 @@ fn bus_load(card: &Card, best: usize, v: u32) -> ! {
         if l == L_NSTATUS | L_CONF_DONE {
             bus::test(v, &mut out);
         }
-        bus::release_all();
+        // PA30 stays low (core in reset) until nCONFIG is low.
+        bus::quiesce();
         us_of(dwt::now().wrapping_sub(c0))
     });
+    // nCONFIG is low again (load_measure): now the lines go back to boot.
+    bus::release_all();
     bus::log(&out);
     if tripped() {
         halt("time limit passed", t::END_TRIP);
@@ -1060,6 +1082,7 @@ mod bus {
         if !CAPTURED.load(Relaxed) || !LIVE.load(Relaxed) {
             return;
         }
+        quiesce();
         for port in 0..3 {
             let p = pio(port);
             let m = LINES[port];
@@ -1186,6 +1209,7 @@ mod bus {
     pub const AB_CORE: u8 = 7;
     pub const AB_WRITE: u8 = 8;
     pub const AB_GRP: u8 = 9;
+    pub const AB_DMA: u8 = 10;
 
     fn guard(kind: u8, a: u8, smc: bool) -> Result<(), u8> {
         if tripped() || !LIVE.load(Relaxed) {
@@ -1333,6 +1357,12 @@ mod bus {
             unsafe {
                 let b = pio(1);
                 b.odr.write_with_zero(|w| w.bits(DM));
+                // Multi-drive off on D0..D15: it applies to peripheral-driven
+                // pins too, and would let SMC writes only pull low. Safe as
+                // push-pull: v55s drives MCU_DATA only while the raw NCS3 and
+                // NRD are both low (and, in core mode, its filtered read
+                // agrees; v55s.v:116-123); an SMC write holds NRD high.
+                b.mddr.write_with_zero(|w| w.bits(DM));
                 let ab = b.absr.read().bits();
                 b.absr.write_with_zero(|w| w.bits(ab & !t::SMC_PIOB | t::SMC_PIOB_B));
                 let c = pio(2);
@@ -1349,16 +1379,68 @@ mod bus {
     /// Back to the bit-banged idle (PIO again; the PIO latches still hold
     /// the idle levels, D are inputs).
     fn smc_detach() {
+        cortex_m::interrupt::free(|_| smc_detach_inner())
+    }
+
+    /// Any context (masked or the tick hook): the DMAC channel stopped, the
+    /// SMC's buffered write finished (DSB, then a read of word 0: the
+    /// wrapper ID or the core's HW_INFO, no side effect in either mode; the
+    /// read completes only after every earlier SMC access), then PIO again
+    /// and D0..D15 open drain as in the bit-banged idle.
+    fn smc_detach_inner() {
+        if !LIVE.load(Relaxed) || !SMC_ON.load(Relaxed) {
+            return;
+        }
+        if DMA_ON.load(Relaxed) {
+            dma_stop();
+        }
+        cortex_m::asm::dsb();
+        let _ = smc_rd(0);
+        cortex_m::asm::dsb();
+        unsafe {
+            pio(1).per.write_with_zero(|w| w.bits(t::SMC_PIOB));
+            pio(2).per.write_with_zero(|w| w.bits(t::SMC_PIOC));
+            pio(1).mder.write_with_zero(|w| w.bits(DM));
+        }
+        SMC_ON.store(false, Relaxed);
+    }
+
+    /// The bus quiet, lines still ours: SMC drained and detached, PA26 low
+    /// (wrapper mode), PA30 low (core in reset). Any context, idempotent.
+    pub fn quiesce() {
         cortex_m::interrupt::free(|_| {
-            if !LIVE.load(Relaxed) {
+            if !CAPTURED.load(Relaxed) || !LIVE.load(Relaxed) {
                 return;
             }
-            unsafe {
-                pio(1).per.write_with_zero(|w| w.bits(t::SMC_PIOB));
-                pio(2).per.write_with_zero(|w| w.bits(t::SMC_PIOC));
-            }
-            SMC_ON.store(false, Relaxed);
+            smc_detach_inner();
+            lo(0, WRAP | RST);
+            MODE.store(t::MODE_WRAP, Relaxed);
         })
+    }
+
+    // ---- the DMAC (channel 0), bounded ----
+
+    /// `dmac::init` ran (its clock is on).
+    static DMA_ON: AtomicBool = AtomicBool::new(false);
+    /// Longest one chunk may take: 510 words at T0 (625 ns) is 0.32 ms.
+    const DMA_CHUNK_MAX: u32 = cyc(10_000_000);
+
+    fn dma_stop() {
+        unsafe { (*pac::DMAC::PTR).chdr.write_with_zero(|w| w.bits(1)) };
+        cortex_m::asm::dsb();
+    }
+
+    /// Wait for channel 0 to be idle, bounded and trip-aware: false (and the
+    /// channel disabled) on a trip or past [`DMA_CHUNK_MAX`].
+    fn dma_idle() -> bool {
+        let c0 = dwt::now();
+        while embassy_atsam3::dmac::busy() {
+            if tripped() || dwt::now().wrapping_sub(c0) > DMA_CHUNK_MAX {
+                dma_stop();
+                return false;
+            }
+        }
+        true
     }
 
     #[inline(always)]
@@ -1628,8 +1710,15 @@ mod bus {
                 if tripped() {
                     return Err(AB_TRIP);
                 }
+                // Idle first, so push_halfwords' own wait returns at once;
+                // then a bounded wait (never dmac::wait_done).
+                if !dma_idle() {
+                    return Err(AB_DMA);
+                }
                 unsafe { embassy_atsam3::dmac::push_halfwords(buf.as_ptr(), dst, t::DMA_CHUNK) };
-                embassy_atsam3::dmac::wait_done();
+                if !dma_idle() {
+                    return Err(AB_DMA);
+                }
                 sent += t::DMA_CHUNK;
             }
             p.c_dma = dwt::now().wrapping_sub(c0);
@@ -1663,7 +1752,7 @@ mod bus {
             out.st_end = wrd(run4::W_ST, false).unwrap_or(0xFFFF);
             core_reset(true);
         }
-        release_all();
+        quiesce();
     }
 
     fn run(v: u32, out: &mut Out) -> Result<(), u8> {
@@ -1712,6 +1801,7 @@ mod bus {
         let dma = v & t::VAR_NO_DMAC == 0;
         if dma {
             unsafe { embassy_atsam3::dmac::init() };
+            DMA_ON.store(true, Relaxed);
         }
         out.dma_on = dma;
         for k in 0..=t::var_smc_max(v) {
