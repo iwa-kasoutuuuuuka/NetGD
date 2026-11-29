@@ -347,8 +347,10 @@ pub const REFRESH_MAX_MS: u32 = 1_500;
 /// The service poll.
 pub const SERVICE_US: u32 = 500;
 /// E0a: at most this long in all, and this long after the first command.
-pub const E0A_MS: u32 = 8_000;
-pub const OBS_MS: u32 = 2_000;
+/// (run6s3: 12 s / 11.5 s, to see whether the BIOS asks again after
+/// REQUEST SENSE; run6s2 saw nothing for 2 s.)
+pub const E0A_MS: u32 = 12_000;
+pub const OBS_MS: u32 = 11_500;
 /// The 6 packet words must be in the FIFO this long after COMMAND_PEND.
 pub const PKT_WAIT_MS: u32 = 50;
 /// E0b: INTRQ high at most this long (not used by E0a).
@@ -379,13 +381,14 @@ pub const fn refresh_late(now: u32, last: u32) -> bool {
 /// Records kept: refreshes (time-stamped counters), commands taken.
 pub const NREF: usize = 32;
 pub const NCMD: usize = 2;
-const _: () = assert!(NREF as u32 * REFRESH_MS > E0A_MS + OBS_MS + 2 * REFRESH_MS);
+// E0a ends at E0A_MS after its start whatever OBS_MS says.
+const _: () = assert!(NREF as u32 * REFRESH_MS > E0A_MS + 2 * REFRESH_MS);
 
 /// The whole run: set-up and G0, E-pre (reset wait, ready, count window,
-/// the bus cycles), E0a (8 s at most, or the observation after a command
-/// that came late) and the end.
+/// the bus cycles), E0a ([`E0A_MS`] at most: the observation after a
+/// command never runs past it) and the end.
 pub const EPRE_MS: u32 = CORE_RST_WAIT_MS + READY_WAIT_MS + ALT_WIN_MS + 100;
-pub const RUN6_MS: u32 = 200 + G0_MS + EPRE_MS + E0A_MS + OBS_MS + END_ALT_MS + 200;
+pub const RUN6_MS: u32 = 200 + G0_MS + EPRE_MS + E0A_MS + END_ALT_MS + 200;
 const _: () = assert!(RUN6_MS as u64 * 3 / 2 + 1_000 <= TESTS_MS, "ps-run6 must fit ps-run4's TESTS_MS");
 
 // ---- the words logged -------------------------------------------------------------------------------
