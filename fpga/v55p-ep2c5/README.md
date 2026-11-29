@@ -117,7 +117,7 @@ cycle3: nwe_cycle 16, nrd_cycle 24
 
 ## 4. CI の結果
 
-run 46223541657（コミット 1e3ac1b1 の時点のソース。RTL はそれ以降変えていない）。成果物は H:\OpenGDEmu-ep2c5\out-ci55p-run1\（コミットしない）。
+run 46223541657（コミット 1e3ac1b1 の時点のソース。RTL はそれ以降変えていない）。成果物は H:\OpenGDEmu-ep2c5\out-ci\v55p-run1\（コミットしない）。
 
 | 項目 | v55p | v55s（参考） |
 |---|---|---|
