@@ -31,6 +31,9 @@ pub struct CardInfo {
     pub rca: u16,
     pub csd: [u32; 4],
     pub size_blocks: u32,
+    /// `ps-b1` only: the CID (CMD2), for its log.
+    #[cfg(feature = "ps-b1")]
+    pub cid: [u32; 4],
 }
 
 #[derive(Debug, Copy, Clone, defmt::Format)]
@@ -201,7 +204,14 @@ async fn init_once() -> Result<CardInfo, InitError> {
 
     let size_blocks = csd_size_blocks(&csd, capacity);
 
-    Ok(CardInfo { capacity, rca, csd, size_blocks })
+    Ok(CardInfo {
+        capacity,
+        rca,
+        csd,
+        size_blocks,
+        #[cfg(feature = "ps-b1")]
+        cid,
+    })
 }
 
 #[cfg(feature = "sd-highspeed")]

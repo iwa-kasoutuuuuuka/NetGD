@@ -2786,6 +2786,16 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - ELF: `tools/pinfind/out/netgd-pinfind-sweep10-f377fe36.elf`（SHA-256 6b11c415…f7a3、フラッシュ 96,996 B）。実機では未実行。
 - 関連: `docs/research/ag16k-ps-plan-sweep10.md`、`docs/research/ag16k-ps-runs-20261124.md` §16。
 
+### R198 起動の段階 B1 の試験ビルド ps-b1（SD・NETGD.BIT からの PS・SMC）（Opus）
+
+- 担当: Opus。問い：ag16k-boot-plan.md §6 B1 を、G1 を一切駆動しない試験ファームとして作る。
+- 結論: `ps-b1`（board-v60、no-board-io、arm は GPBR3 PFGO、バリアントは GPBR2）。R14（PA28）には触らず、g1gate のグループのコマンドはファームに無い（`psload::b1::access_ok`、ホストテストで全アドレス）。(a) HSMCI で SD（12 MHz、bit 3 で 24 MHz）、CID / CSD、FAT32（fat.rs）、ルート、`NETGD.BIT` は v55s と長さ・cksum・CRC-32 0xAFEF43F9 が一致しなければ止まる、01/*.gdi の先頭 3 トラックの 16 セクタの CRC。読むだけ。(b) v55s を SD からハーネスと同じ全量ロード（sweep10::load_measure）で段階 0（ps-slow）〜4（no-op なし）。セクタは CRC が一致したものだけ送る。(c) 最後のロードの保持中に g1gate・core_run（0xB4）・コアの ID・slot 4 の 35 語・読み FIFO の語数を、ビットバン → SMC T0〜T2（v55s.v:44-47 から導いたタイミング）→ DMAC で比べる。
+- 根拠: v55s.v:44-47, 116-123（D を出す条件）、g1gate.v:173-183, 470-479（v55g-ep2c5 の g1gate.v、v55s が使うもの）（コマンドは wrapper の読み、グループは R14 Low が要る）、ide_device.py:248, 662, 697（FIFO の消去）。ps-run6g,ps-v55s のビルドは変更前と同じ 122,740 B。
+- テスト: psload `tests/b1.rs` 10 件、`test_psmodel.py` `B1` 14 件。既存のテストもすべて成功。
+- ELF: `tools/pinfind/out/b1v0.elf`（SHA-256 1ce8628b…650a、フラッシュ 38,744 B、ビットストリームなし）。
+- 追記（同日）：Sonnet の書き込み前レビューで安全上の阻害なし。指摘 5 件を直した（D のマルチドライブを SMC の間は外す、SMC を外す前に DMAC 停止・DSB・読み戻し、止める順番を nCONFIG Low の後に線を戻す形に、DMAC の待ちに上限、sd-* との組み合わせを compile_error、終わりに SD の線を入力に）。さらに、ユーザーの実際のカード（01 は GDmenu の CDI だけ）に合わせ、01 に .gdi が無ければ GDI を飛ばして WARN、代わりに .cdi の先頭 64 ブロックの CRC を出す（psmodel INFO、--gdi で照合）。新しい ELF の SHA-256 4cdeeaf3…15d3、フラッシュ 39,304 B。詳細は ag16k-b1-plan.md §5.1。実機では未実行。信頼度：推測（実機未確認）。Opus の検証：ホストテストとビルドだけ。
+- 関連: `docs/research/ag16k-b1-plan.md`（N10 の測り方、手順、psmodel の判定、未確認の点）、`mcu/netgd/src/b1.rs`、`common/psload/src/b1.rs`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2842,3 +2852,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-22 | GDEMU 6.0 の MCU はロックされている（GPNVM0 のセキュリティビット）とみなしてプロジェクトを進める。純正ファームのバックアップはできない前提。ERASE は実行しない（行うかどうか・いつ行うかはユーザーが決める） | SWD の DP が一切応答しない（R177）。データシート上はロックだけでは説明しきれないが、ユーザーが調査を打ち切り、ロック前提で進めることを指示 | ユーザー |
 | 2026-11-27 | pinfind のファームは DWT の CYCCNT を時間を計る直前に毎回自分で有効にして確かめ、だめなら SysTick で計る（sweep9b） | probe-rs はセッションを閉じるときに DEMCR を 0 にする。PFGO + reset の開始ではファーム起動後に CYCCNT が止まった（R196） | Opus |
 | 2026-11-27 | 全量ロードはファイルを最後まで送る（CONF_DONE で止めない）。ボールの対応はプルアップ符号 10 本を 1 回の電源で順にロードして読む（ps-sweep10） | sweep9b で user mode は CONF_DONE の後の残り 17 クロックで入ると分かった。予算 18.7 s で 30 s の制限に 1 回で収まる（R197） | Opus |
+| 2026-11-29 | B1 は v55s を SD の `NETGD.BIT` から読み（埋め込みなし）、PS は段階 0〜4 を順に、SMC は T0〜T2 を順に試して最初の失敗で止める。R14 には触らず、グループのコマンドは持たない | フラッシュ 38.7 KB で B3 / B4 と同じ道を先に試せる。G1 は構造的に有効にできない（R198） | Opus |

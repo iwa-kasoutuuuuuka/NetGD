@@ -331,6 +331,18 @@ ps-v55s = []
 # Off by default; the other builds do not change. Not run on hardware.
 census = ["board-v60", "dep:pincensus", "embassy-atsam3/no-board-io"]
 
+# Boot phase B1 (docs/research/ag16k-b1-plan.md, src/b1.rs, psload::b1). NOT
+# a NetGD firmware: a one-shot test armed like the harness (GPBR3 = PFGO,
+# GPBR2 = the variant). With R14 (PA28) never driven and no g1gate group
+# command, it (a) reads the SD card over the HSMCI (CID / CSD, FAT32, the
+# root, NETGD.BIT = the v55s .rbf, the first sectors of 01/*.gdi; read only),
+# (b) PS-loads v55s from NETGD.BIT stage by stage faster (variant bits 2:0),
+# (c) tests the MCU bus in the last load's hold: bit-banged, then through
+# the SMC (variant bits 5:4) and the DMAC, compared. No bitstream is embedded
+# (the image comes from the card). 4 KB RTT:
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-b1
+ps-b1 = ["board-v60", "embassy-atsam3/no-board-io"]
+
 # Read a track file that is too fragmented for the shared extent pool
 # through a small on-demand window over its cluster chain (fat.rs, `lazy_*`),
 # instead of through embedded-sdmmc one 512-byte CMD17 at a time. About 1.1 KB

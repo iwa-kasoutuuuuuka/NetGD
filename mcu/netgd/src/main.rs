@@ -7,7 +7,8 @@ use embassy_time::{Duration, Timer};
 // use gpio::{Level, Output};
 use defmt_rtt as _;
 // The pin-finder has its own panic handler (nCONFIG low first): src/pinfind.rs.
-#[cfg(not(feature = "pinfind"))]
+// `ps-b1` likewise (src/b1.rs).
+#[cfg(not(any(feature = "pinfind", feature = "ps-b1")))]
 use panic_probe as _;
 
 use embassy_atsam3::{config::Config, gpio::{Output, Level}, smc, UserPeripherals};
@@ -40,6 +41,12 @@ compile_error!("`census` and `pinfind` are separate firmwares; build one of them
 compile_error!("`census` is flashed on its own at 0x80000 (no resident); drop `resident`");
 #[cfg(feature = "resident")]
 mod resident;
+#[cfg(feature = "ps-b1")]
+mod b1;
+#[cfg(all(feature = "ps-b1", any(feature = "pinfind", feature = "census", feature = "resident")))]
+compile_error!("`ps-b1` is its own test firmware (flashed at 0x80000); build it without pinfind / census / resident");
+#[cfg(all(feature = "ps-b1", any(feature = "sd-highspeed", feature = "sd-multiblock", feature = "sd-fast")))]
+compile_error!("`ps-b1` reads the card with plain CMD17 at 12 / 24 MHz; build it without sd-highspeed / sd-multiblock / sd-fast");
 
 static EXECUTOR0: StaticCell<Executor> = StaticCell::new();
 
@@ -48,6 +55,8 @@ unsafe fn DefaultHandler(irqn: i16) {
     // Pin-finder: the FPGA off before anything else (LOG R143 item 4).
     #[cfg(feature = "pinfind")]
     pinfind::fpga_off();
+    #[cfg(feature = "ps-b1")]
+    b1::fpga_off();
     cortex_m::asm::bkpt();
     defmt::panic!("Unhandled exception (IRQn = {})", irqn);
 }
@@ -73,9 +82,25 @@ fn main() -> ! {
    
     let executor0 = EXECUTOR0.init(Executor::new());
     executor0.run(|spawner| {
+        // Boot phase B1 test build: its own task, the whole run, then halt
+        // (src/b1.rs). `main_task` is never spawned, so none of the NetGD
+        // firmware (IDE, CDDA, GDI mount) is linked in.
+        #[cfg(feature = "ps-b1")]
+        {
+            let _ = p;
+            spawner.spawn(b1_task().unwrap());
+        }
+        #[cfg(not(feature = "ps-b1"))]
         spawner.spawn(main_task(spawner, p).unwrap());
     })
     
+}
+
+/// `ps-b1`: the B1 run (never returns).
+#[cfg(feature = "ps-b1")]
+#[embassy_executor::task]
+async fn b1_task() {
+    b1::run().await
 }
 
 /// FPGA bitstream, LZMA-compressed by `build.rs` and parked in the second
@@ -108,6 +133,7 @@ async fn blink_stamp_mismatch(led: &mut Output<'static, embassy_atsam3::peripher
 #[embassy_executor::task]
 // `pinfind` never comes back from `pinfind::run`: the rest is dead code there.
 #[cfg_attr(any(feature = "pinfind", feature = "census"), allow(unreachable_code, unused_variables, unused_mut))]
+#[cfg_attr(feature = "ps-b1", allow(dead_code))]
 async fn main_task(spawner: Spawner, p: UserPeripherals) {
     // Pin census build: before anything touches a pin -- the PS loader below
     // would drive nCONFIG / DCLK / DATA0 on pins not yet confirmed on 6.0.
