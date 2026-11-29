@@ -8,7 +8,28 @@
 use defmt::{debug, info, warn};
 
 use embassy_atsam3::hsmci::{self, CmdError, Response};
-use embassy_time::{Duration, Timer};
+use embassy_time::Duration;
+#[cfg(not(feature = "pinfind"))]
+use embassy_time::Timer;
+
+/// The init's delays. The pin-finder (B3) calls `init` from plain code
+/// through `embassy_futures::block_on`, whose waker is not an Embassy one,
+/// and `Timer` panics on a foreign waker ("Found waker not created by the
+/// Embassy executor", HW 2026-11-29 b3-12a). There the delay is a busy
+/// wait at the 96 MHz MCK, so the future is always ready at once and no
+/// waker is ever stored. Elsewhere it is the usual `Timer`.
+pub(crate) async fn pause(d: Duration) {
+    #[cfg(feature = "pinfind")]
+    {
+        const CYC_PER_MS: u32 = 96_000;
+        let ms = d.as_millis() as u32;
+        for _ in 0..ms {
+            cortex_m::asm::delay(CYC_PER_MS);
+        }
+    }
+    #[cfg(not(feature = "pinfind"))]
+    Timer::after(d).await;
+}
 #[cfg(feature = "sd-bench")]
 use embassy_time::Instant;
 
@@ -64,7 +85,7 @@ async fn cmd_retry(
             Ok(v) => return Ok(v),
             Err(InitError::Cmd { err: CmdError::ResponseTimeout, .. }) if i + 1 < attempts => {
                 debug!("CMD{} retry {}", n, i + 1);
-                Timer::after(Duration::from_millis(2)).await;
+                crate::sdcard::pause(Duration::from_millis(2)).await;
                 continue;
             }
             Err(e) => return Err(e),
@@ -121,7 +142,7 @@ async fn init_once() -> Result<CardInfo, InitError> {
         match cmd(41, init_arg, Response::Short, true, true) {
             Ok(v) => ocr = v,
             Err(InitError::Cmd { err: CmdError::ResponseTimeout, .. }) => {
-                Timer::after(Duration::from_millis(5)).await;
+                crate::sdcard::pause(Duration::from_millis(5)).await;
                 continue;
             }
             Err(e) => return Err(e),
@@ -130,7 +151,7 @@ async fn init_once() -> Result<CardInfo, InitError> {
             ready = true;
             break;
         }
-        Timer::after(Duration::from_millis(5)).await;
+        crate::sdcard::pause(Duration::from_millis(5)).await;
     }
     if !ready {
         warn!("ACMD41 stuck on OCR={:#010x} (busy bit never set)", ocr);
@@ -150,7 +171,7 @@ async fn init_once() -> Result<CardInfo, InitError> {
     let cid = unsafe { hsmci::long_response() };
     debug!("CID = {:08x} {:08x} {:08x} {:08x}", cid[0], cid[1], cid[2], cid[3]);
 
-    Timer::after(Duration::from_millis(10)).await;
+    crate::sdcard::pause(Duration::from_millis(10)).await;
 
     // CMD3: SEND_RELATIVE_ADDR. Card returns a published RCA in the upper
     // 16 bits of the R6 response. Push-pull — though ASF's table flags
@@ -158,18 +179,18 @@ async fn init_once() -> Result<CardInfo, InitError> {
     let r6 = cmd_retry(3, 0, Response::Short, false, false, 5).await?;
     let rca = ((r6 >> 16) & 0xFFFF) as u16;
     debug!("CMD3 RCA = {:#06x}", rca);
-    Timer::after(Duration::from_millis(10)).await;
+    crate::sdcard::pause(Duration::from_millis(10)).await;
 
     // CMD9: SEND_CSD — long R2, CSD is 128 bits across rspr[0..4].
     let _ = cmd_retry(9, (rca as u32) << 16, Response::Long, false, false, 5).await?;
     let csd = unsafe { hsmci::long_response() };
     debug!("CSD = {:08x} {:08x} {:08x} {:08x}", csd[0], csd[1], csd[2], csd[3]);
-    Timer::after(Duration::from_millis(10)).await;
+    crate::sdcard::pause(Duration::from_millis(10)).await;
 
     // CMD7: SELECT_CARD → puts the addressed card in TRANSFER state.
     // Response is R1b (busy).
     let _ = cmd_retry(7, (rca as u32) << 16, Response::Short, false, false, 5).await?;
-    Timer::after(Duration::from_millis(10)).await;
+    crate::sdcard::pause(Duration::from_millis(10)).await;
 
     // SD spec: cards default to 512-byte block length. CMD16 enforces it
     // for SDSC; SDHC/SDXC silently ignore it but the call is harmless.
@@ -381,7 +402,7 @@ mod hs {
             }
         };
         if switched {
-            Timer::after(HS_SETTLE).await;
+            crate::sdcard::pause(HS_SETTLE).await;
             unsafe { hsmci::set_high_speed_mode(true) };
             let hz = unsafe { hsmci::set_clock_hz(HS_CLOCK_HZ) };
             if verify_windows(wins, buf, REPS) {
@@ -418,7 +439,7 @@ mod hs {
                     break;
                 }
             }
-            Timer::after(Duration::from_millis(2)).await;
+            crate::sdcard::pause(Duration::from_millis(2)).await;
         }
         if !tran {
             warn!("SD high-speed back-out: card did not return to tran");
@@ -434,13 +455,13 @@ mod hs {
                 ok = true;
                 break;
             }
-            Timer::after(Duration::from_millis(2)).await;
+            crate::sdcard::pause(Duration::from_millis(2)).await;
         }
         if !ok {
             warn!("SD high-speed back-out: CMD6 switch to default failed");
             return false;
         }
-        Timer::after(HS_SETTLE).await;
+        crate::sdcard::pause(HS_SETTLE).await;
         unsafe { hsmci::set_high_speed_mode(false) };
 
         // Ask the card what it has selected now.
@@ -466,7 +487,7 @@ mod hs {
 async fn set_bus_width_4bit(rca: u16) -> Result<(), InitError> {
     let _ = cmd_retry(55, (rca as u32) << 16, Response::Short, false, false, 5).await?;
     let _ = cmd_retry(6, 2, Response::Short, false, false, 5).await?;
-    Timer::after(Duration::from_millis(2)).await;
+    crate::sdcard::pause(Duration::from_millis(2)).await;
     Ok(())
 }
 
