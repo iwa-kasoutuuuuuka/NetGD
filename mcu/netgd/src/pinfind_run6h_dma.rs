@@ -224,6 +224,11 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
             return end_h(r, q, armed, h::RES_SD);
         }
         q[h::R_SD_US] += b3::take_sd_us();
+        // A DC_super::super::super::super::rstnn fall seen by a refresh during the SD reads.
+        if super::super::super::super::rstn::count() != rst0 {
+            q[h::R_PUSHED] = done;
+            return end_h(r, q, armed, h::RES_HOST);
+        }
         let wds = &b3::words()[off as usize..(off + n) as usize];
         let cp = nowc(r);
         if b3::smc_ok() {
@@ -244,7 +249,7 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
             for i in 0..n {
                 if i != 0 && i % g::FILL_CHECK_WORDS == 0 {
                     maybe_ref(r)?;
-                    if host(seq)? {
+                    if host(seq)? || super::super::super::super::rstn::count() != rst0 {
                         q[h::R_PUSHED] = done + i;
                         return end_h(r, q, armed, h::RES_HOST);
                     }
@@ -291,6 +296,12 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
             refresh(r, false)?;
             to_core()?;
         }
+        // No DMA mode after a DC_super::super::super::super::rstnn fall (the arming refresh or one
+        // between chunks saw it): DMA off (dphase cleared), no completion.
+        if super::super::super::super::rstn::count() != rst0 {
+            q[h::R_PUSHED] = done;
+            return end_h(r, q, true, h::RES_HOST);
+        }
         xfer(r, g::XFER_DMA_RD)?;
         let cm0 = nowc(r);
         if !armed {
@@ -313,7 +324,7 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
                     break h::RES_HOST;
                 }
                 maybe_ref(r)?;
-                // A DC_super::super::super::super::rstnn fall (seen by that refresh): the data phase
+                // A DC_RSTn fall (seen by that refresh): the data phase
                 // ends now, DMA mode off.
                 if super::super::super::super::rstn::count() != rst0 {
                     break h::RES_HOST;

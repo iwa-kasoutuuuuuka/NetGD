@@ -368,8 +368,15 @@ fn data_in(r: &mut Res, tok: u16, v: u32, src: Src, n: u32, x: &mut X) -> Result
             }
         }
         bsy(r, tok)?;
+        #[cfg(not(feature = "ps-run6h"))]
         if crd(t::SL_RLVL)? != 0 {
             return fail(t::AB_E1);
+        }
+        // ps-run6h: as a DMA read's RES_FIFO: no completion, the host asks
+        // again (a command write clears the FIFO).
+        #[cfg(feature = "ps-run6h")]
+        if crd(t::SL_RLVL)? != 0 {
+            break false;
         }
         // Each push counted (slot 10); one that did not land is made once
         // more, one that landed twice stops (as E1).

@@ -756,7 +756,10 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
     // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
     #[cfg(feature = "ps-run6h")]
-    let rst_bad = rst == rstn::TOO_MANY || rstn::seen(w[6], now) == rstn::TOO_MANY;
+    #[cfg(feature = "ps-run6h")]
+    let rst2 = rstn::seen(w[6], now);
+    #[cfg(feature = "ps-run6h")]
+    let rst_bad = rst == rstn::TOO_MANY || rst2 == rstn::TOO_MANY;
     #[cfg(not(feature = "ps-run6h"))]
     let rst_bad = w[6] != 0;
     let bad = if rst_bad {
@@ -779,7 +782,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     // ps-run6h: not right after a DC_RSTn fall (the read in progress ends
     // at once, RES_HOST, with DMA mode off).
     #[cfg(feature = "ps-run6h")]
-    let dmarq = dphase() && rst == rstn::OK;
+    let dmarq = dphase() && rst == rstn::OK && rst2 == rstn::OK;
     #[cfg(all(feature = "ps-run6g", not(feature = "ps-run6h")))]
     let dmarq = dphase();
     #[cfg(feature = "ps-run6g")]

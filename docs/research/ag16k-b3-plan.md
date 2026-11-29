@@ -13,7 +13,7 @@
   4. **DMA の読み込みは長さの制限なし**（1 トラックの中、時間で制限）。4080 語の塊ごとに：SD の 5 セクタの窓に読み（CMD17）、SMC（T2）+ DMAC で FIFO に押し、語数（slot 10）が塊と同じか確かめ、DMA を開けて空になるのを待つ（Holly は DMA を開けたまま塊の間を待つ。F0 §9.3：1 s の間でも起動した）。押し込みの食い違いは SMC をその回から止めて（以後はビットバン）、その読みは完了なしで終える（BIOS は約 10 s で SRST し、同じ CD_READ を出し直す）。ビットバンの押し込みは E3 と同じ（1 語ずつ数える）。
   5. **E0A の 12 s・64 コマンド・E3 の 4 回 / 16 セクタ / 6.6 s の制限を外した**。最長 120 s、または最後のコマンドから 20 s 何も来なければ終わり（バリアント bit 0 で 60 s / 10 s）。コマンドの記録は最後の 24 件の環、DMA の読みは最後の 8 件、更新の記録は最後の 32 件。数は全部の計数（`PF b3 sum`）。
   6. **途中のやり直しに耐える**：ATA 0xEF（GOOD）、SRST（`srst` が SECNR を書き直し、ループは続く）、ATA 0x08 DEVICE RESET（ATAPI の印、ERROR 1、STATUS 0x00、INTRQ なし）、ATA 0x00 NOP（既定 GOOD = `ide.rs` の v5.5 実機の扱い。bit 16 で ABRT 0x04 / 0x51）。データ相の途中の新しいコマンド・SRST・NOP は DMA を切って完了なしで E2 に戻る（何回でも。E3 の「2 回目は ab 68」はなし）。完了の INTRQ が 50 ms で下がらなくても止めない（ライセンス画面の間 BIOS は約 2.1 s STATUS を読まない、F0 §9.2）。DC_RSTn の立ち下がりは 8 回まで、次の更新でグループを開け直す（3 s の猶予）。
-- フラッシュ **75,048 B**（ps-run6g は 122,740 B）。RAM：.bss 6,628 B、SRAM1 16,132 / 16,384 B。
+- フラッシュ **74,992 B**（ps-run6g は 122,740 B）。RAM：.bss 6,628 B、SRAM1 16,132 / 16,384 B。
 
 ## 1. SD カード
 
@@ -90,7 +90,7 @@ python tools/pinfind/psmodel.py --run6 --strict --gdi H:\DC\netgd-images\gd_b0he
 8. 1 回の読みの上限：最初の語まで 5 s、塊が止まって 5 s、全体 0.3 s × セクタ + 10 s。超えれば完了なしで終える（BIOS は約 10 s で SRST して読み直す）。ab にはしない。
 9. MIL-CD（CDI）はまだ読めない（GDI だけ）。NOP の打ち切りとデータ相の途中の終わり方は MIL-CD の 32 B の DMA でも同じ経路を通る。
 10. スタック：.bss を 8.6 KB → 6.6 KB にしたので、保持中のスタックの余裕は ps-run6g（約 3.5 KB）より多い（約 5.5 KB）。2352 B のファイルの読みのブロックは SRAM1。
-11. ELF：`tools/pinfind/out/b3v0.elf`（コミットしない、sha256 `5554ed62633fe9174d56e97b3d8c86a24e619e4a235795d7bc855d752b7cffa7`）。ビルド：`cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6h`。
+11. ELF：`tools/pinfind/out/b3v0.elf`（コミットしない、sha256 `85fc38fca76cbf9585c9160085274934beea80cc641e816d583bcf0226a9f16b`）。ビルド：`cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6h`。
 
 ### 5.1 Sonnet のレビュー（b3v0 ed1eaf2a）を受けて直したこと
 
@@ -102,3 +102,4 @@ python tools/pinfind/psmodel.py --run6 --strict --gdi H:\DC\netgd-images\gd_b0he
 - GDI の LBA + 150 + セクタ数が 24 ビットを超えるトラックは拒む（`GDI_RANGE`）。
 - SysTick の期限では `TRIPPED` を先に立ててから `fpga_off`（`smc_kill`）。
 - 残る未確認：DC_RSTn の Low の間に Holly の線（DMACK など）が動けば、更新の DMACK の判定で止まる（ab 43）。
+- 再レビュー（e48930a9）を受けて：立ち下がりの数の確認を、SD の読みのあと、DMA を開ける直前（最初の塊の更新のあと。データ相を閉じて終える）、ビットバンの押し込みの途中の更新のあとにも置いた。更新の 0xBA は、その更新の 2 回の数の読みのどちらにも新しい立ち下がりがないときだけ。PIO のデータ入力で FIFO が空でないときも ab 57 ではなく完了なしで終える。
