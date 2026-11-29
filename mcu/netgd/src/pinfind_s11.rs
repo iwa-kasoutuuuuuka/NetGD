@@ -443,9 +443,35 @@ pub(super) enum WrErr {
 /// released, NCS3 released, the D lines and NBS released. The core takes a
 /// register write as a level (`cs & wr`), so the data is settled and
 /// checked before NWE falls. Interrupts masked (~35 us).
-#[cfg(feature = "ps-run6")]
+#[cfg(all(feature = "ps-run6", not(feature = "ps-run6g")))]
 #[inline(never)]
 pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
+    write_at(addr, val, C_WSETTLE0, C_WSETTLE, C_NWE)
+}
+/// `ps-run6g`: [`write`] at the long timing (every core write), and
+/// [`write_fast`] (E3's FIFO pushes once E3-pre's fast pass read every word
+/// back, variant bit 19): one out-of-line copy, the delays as arguments.
+#[cfg(feature = "ps-run6g")]
+#[inline(always)]
+pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
+    write_rt(addr, val, C_WSETTLE0, C_WSETTLE, C_NWE)
+}
+#[cfg(feature = "ps-run6g")]
+pub(super) fn write_fast(addr: u8, val: u16) -> Result<(), WrErr> {
+    const C_F: u32 = cyc(psload::run6g::WR_SETTLE_FAST_US * 1_000);
+    const C_FN: u32 = cyc(psload::run6g::NWE_FAST_US * 1_000);
+    write_rt(addr, val, C_F, C_F, C_FN)
+}
+#[cfg(feature = "ps-run6g")]
+#[inline(never)]
+fn write_rt(addr: u8, val: u16, c_rel: u32, c_set: u32, c_nwe: u32) -> Result<(), WrErr> {
+    write_at(addr, val, c_rel, c_set, c_nwe)
+}
+/// The write cycle of [`write`]: `c_rel` the released-lines settle, `c_set`
+/// the 0 bits' settle, `c_nwe` NWE low (cycles).
+#[cfg(feature = "ps-run6")]
+#[inline(always)]
+fn write_at(addr: u8, val: u16, c_rel: u32, c_set: u32, c_nwe: u32) -> Result<(), WrErr> {
     let dm = dl::TOUCH.load(Relaxed);
     cortex_m::interrupt::free(|_| {
         if TRIPPED.load(Relaxed) || !LIVE.load(Relaxed) || dm != DM {
@@ -455,7 +481,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
             return Err(WrErr::Busy);
         }
         release(1, dm);
-        cortex_m::asm::delay(C_WSETTLE0);
+        cortex_m::asm::delay(c_rel);
         let d0 = t::data_of(pio(1).pdsr.read().bits());
         if d0 != 0xFFFF {
             return Err(WrErr::Driven(d0));
@@ -468,7 +494,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
         // Only latch-0, open-drain D lines of dl::TOUCH (= DM, checked).
         let zm = psload::run6::data_low_mask(val) & dm;
         unsafe { pio(1).oer.write_with_zero(|w| w.bits(zm)) };
-        cortex_m::asm::delay(C_WSETTLE);
+        cortex_m::asm::delay(c_set);
         let d1 = t::data_of(pio(1).pdsr.read().bits());
         if d1 != val {
             release(1, dm);
@@ -480,7 +506,7 @@ pub(super) fn write(addr: u8, val: u16) -> Result<(), WrErr> {
         low(2, NCS_BIT);
         cortex_m::asm::delay(C_CS);
         low(1, NWE_BIT);
-        cortex_m::asm::delay(C_NWE); #[cfg(not(any(feature = "ps-run6d", feature = "ps-run6c")))] wdn_check(t::data_of(pio(1).pdsr.read().bits()), val);
+        cortex_m::asm::delay(c_nwe); #[cfg(not(any(feature = "ps-run6d", feature = "ps-run6c")))] wdn_check(t::data_of(pio(1).pdsr.read().bits()), val);
         release(1, NWE_BIT);
         cortex_m::asm::delay(C_RDH);
         release(2, NCS_BIT);

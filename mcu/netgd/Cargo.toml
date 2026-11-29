@@ -303,6 +303,15 @@ ps-run6c = ["ps-run6b"]
 # stop-and-log. Fake disc and policies from the GPBR2 variant. DMARQ never.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6e,ps-v55s
 ps-run6e = ["ps-run6c"]
+# Run E stage E3 (docs/research/ag16k-ps-plan-runE3-dma.md, pinfind_run6g.rs):
+# ps-run6e plus a CD_READ with FEATURES bit 0 (DMA) served by G1 DMA: the
+# sectors (E2's generated pattern) staged in the core's read FIFO first,
+# then slot 19 DMA mode and g1gate group 2 (0xBA, DMARQ) for the data phase
+# only, BSY 0xD0 throughout, the completion 0x50 + INTRQ once the FIFO is
+# empty. Variant bit 18 = E2's behaviour for a DMA read; bit 19 = fast FIFO
+# pushes after E3-pre's test; stop stage 6. With ps-v55s:
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6g,ps-v55s
+ps-run6g = ["ps-run6e"]
 # The ps-run4 family with the v55s image instead of v55g (ep2c5 a7975427:
 # synchronised, glitch-filtered MCU port; same pins and g1gate). An image
 # selector only: combine with ps-run4 / ps-run6*, e.g. the E1 build

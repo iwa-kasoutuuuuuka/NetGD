@@ -39,6 +39,9 @@ pub const E1: u8 = 2;
 /// E2 (`ps-run6e`, `psload::run6e`): E1's groups and writes, the
 /// table-driven PIO responder.
 pub const E2: u8 = 3;
+/// E3 (`ps-run6g`, `psload::run6g`): E2 plus a DMA CD_READ served by G1 DMA
+/// (group 2, DMARQ, in its data phase only).
+pub const E3: u8 = 4;
 /// The one stage this build runs after E-pre.
 pub const STAGE: u8 = E0A;
 

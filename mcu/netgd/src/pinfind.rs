@@ -104,6 +104,25 @@
 compile_error!("`ps-sweep3` is its own sweep; build it without `ps-sweep` / `ps-sweep2`");
 
 use crate::cyclone;
+/// The reason `halt` logs: a plain string, or (`ps-run6g`, flash) a defmt
+/// interned one (the text lives in the ELF's defmt table, not in flash;
+/// the decoded log reads the same).
+#[cfg(not(feature = "ps-run6g"))]
+type Why = &'static str;
+#[cfg(feature = "ps-run6g")]
+type Why = defmt::Str;
+#[cfg(not(feature = "ps-run6g"))]
+macro_rules! why {
+    ($s:literal) => {
+        $s
+    };
+}
+#[cfg(feature = "ps-run6g")]
+macro_rules! why {
+    ($s:literal) => {
+        defmt::intern!($s)
+    };
+}
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use cortex_m::peripheral::DWT;
 use defmt::{error, info, warn};
@@ -191,7 +210,7 @@ fn consume_arm() {
     let back = unsafe { core::ptr::read_volatile(GPBR3) };
     if back != RAN_MAGIC {
         error!("PF GPBR3 reads 0x{=u32:08x} after writing PFRN", back);
-        halt("GPBR3 did not take PFRN; not running");
+        halt(why!("GPBR3 did not take PFRN; not running"));
     }
     RUN_ARMED.store(true, Ordering::SeqCst);
     info!("PF armed: GPBR3 was PFGO, now PFRN (0x{=u32:08x}); one run", back);
@@ -224,12 +243,15 @@ fn latch_variant() {
     info!("PF var=0x{=u32:08x}", v);
     // ps-run6e knows E2's fields too (psload::run6::VAR_KNOWN_E2); every
     // other ps-run6 build refuses them.
-    #[cfg(feature = "ps-run6e")]
+    #[cfg(all(feature = "ps-run6e", not(feature = "ps-run6g")))]
     let ok = psload::run6::variant_ok_e2(v);
+    // ps-run6g: E2's fields plus bits 18 / 19 and stop stage 6.
+    #[cfg(feature = "ps-run6g")]
+    let ok = psload::run6g::variant_ok_g(v);
     #[cfg(not(feature = "ps-run6e"))]
     let ok = psload::run6::variant_ok(v);
     if !ok {
-        halt("variant: GPBR2 (0x400E1298) holds unknown bits; write a known variant (0 = default) and reset");
+        halt(why!("variant: GPBR2 (0x400E1298) holds unknown bits; write a known variant (0 = default) and reset"));
     }
     VARIANT.store(v, Ordering::Relaxed);
     unsafe { core::ptr::write_volatile(GPBR2, 0) };
@@ -488,7 +510,7 @@ impl GuardedPsPins for RegPins {
     }
     fn mark_run_started(&mut self) {
         if !RUN_ARMED.load(Ordering::SeqCst) {
-            halt("a load started without a consumed arm (GPBR3); not running");
+            halt(why!("a load started without a consumed arm (GPBR3); not running"));
         }
         unsafe { core::ptr::write_volatile(GPBR3, RAN_MAGIC) };
         cortex_m::asm::dsb();
@@ -2893,14 +2915,19 @@ pub fn main_sweep3<S: PsSource>(
     }
     #[cfg(any(feature = "ps-sweep12", feature = "ps-run4"))]
     let _ = &mut make_comp;
+    // ps-run6g (flash): no 1 KB head table; `precheck_armed` above already
+    // decoded the whole AG16K stream to its length and cksum, and no
+    // ps-run4 attempt is built from the table (sweep 8's cut attempts
+    // stream from the LZMA source).
+    #[cfg(not(feature = "ps-run6g"))]
     if let Some(at) = sweep3::check_head(make_real(), &s3params::REAL_HEAD) {
         error!("PF s3: real stream head differs at {=u16}", at);
-        halt("precheck: head table");
+        halt(why!("precheck: head table"));
     }
     #[cfg(not(any(feature = "ps-sweep12", feature = "ps-run4")))]
     if let Some(at) = sweep3::check_head(make_comp(), &s3params::COMP_HEAD) {
         error!("PF s3: compressed stream head differs at {=u16}", at);
-        halt("precheck: head table");
+        halt(why!("precheck: head table"));
     }
     // `ps-sweep7`: the Cyclone II prefix decodes whole, to its length and
     // cksum, before anything is driven.
@@ -3900,12 +3927,19 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 }
 
 /// Release the lines and stop for good (RTT stays readable).
-fn halt(why: &str) -> ! {
+fn halt(why: Why) -> ! {
     fpga_off();
+    #[cfg(not(feature = "ps-run6g"))]
     if NCONFIG_ARMED.load(Ordering::Relaxed) {
         error!("PF stop: {=str}. DCLK/DATA0 inputs, FPGA held in reset (nCONFIG low). Power off.", why);
     } else {
         error!("PF stop: {=str}. PA23/PA24/PA25 all inputs, nothing driven. Power off.", why);
+    }
+    #[cfg(feature = "ps-run6g")]
+    if NCONFIG_ARMED.load(Ordering::Relaxed) {
+        error!("PF stop: {=istr}. DCLK/DATA0 inputs, FPGA held in reset (nCONFIG low). Power off.", why);
+    } else {
+        error!("PF stop: {=istr}. PA23/PA24/PA25 all inputs, nothing driven. Power off.", why);
     }
     loop {
         fpga_off();
@@ -3920,29 +3954,29 @@ fn report_precheck(e: PrecheckError) -> ! {
                 error!("PF precheck: CONF_DONE (PB1) reads high: the FPGA may still be configured from the earlier run. Remove power now.");
             }
             error!("PF not armed (GPBR3=0x{=u32:08x}): write PFGO over SWD and reset", RAN_MAGIC);
-            halt("precheck: GPBR3 is PFRN, this arm already ran; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run again")
+            halt(why!("precheck: GPBR3 is PFRN, this arm already ran; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run again"))
         }
         PrecheckError::NotArmed { word } => {
             if RegPins.conf_done_high() {
                 error!("PF precheck: CONF_DONE (PB1) reads high: the FPGA may be configured. Remove power now.");
             }
             error!("PF not armed (GPBR3=0x{=u32:08x}): write PFGO over SWD and reset", word);
-            halt("precheck: GPBR3 not armed; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run")
+            halt(why!("precheck: GPBR3 not armed; write PFGO (0x4F474650) to 0x400E129C over SWD and reset to run"))
         }
         PrecheckError::NoBitstream => {
-            halt("precheck: no bitstream in this firmware (fpga/pinfind/output/pinfind_ag16k.rbf was missing at build time)")
+            halt(why!("precheck: no bitstream in this firmware (fpga/pinfind/output/pinfind_ag16k.rbf was missing at build time)"))
         }
         PrecheckError::Decode { produced } => {
             error!("PF precheck: bitstream does not decode (stopped after {} bytes)", produced);
-            halt("precheck: corrupt bitstream")
+            halt(why!("precheck: corrupt bitstream"))
         }
         PrecheckError::Length { got, want } => {
             error!("PF precheck: bitstream decodes to {} bytes, expected {}", got, want);
-            halt("precheck: bitstream length")
+            halt(why!("precheck: bitstream length"))
         }
         PrecheckError::Cksum { got, want } => {
             error!("PF precheck: bitstream cksum {=u32} != {=u32}", got, want);
-            halt("precheck: bitstream checksum")
+            halt(why!("precheck: bitstream checksum"))
         }
     }
 }
@@ -3954,31 +3988,31 @@ fn report_load(e: GuardedError) -> ! {
     match e {
         GuardedError::NstatusLowBeforeReset => {
             error!("PF handshake FAILED: nSTATUS (PB2) already low before nCONFIG moved; PA25 not driven");
-            halt("handshake: nSTATUS low at start")
+            halt(why!("handshake: nSTATUS low at start"))
         }
         GuardedError::NstatusStuckHigh => {
             error!("PF handshake FAILED: nSTATUS (PB2) did not fall with PA25 low; PA25 released, PA23/PA24 never enabled");
-            halt("handshake: nSTATUS stuck high")
+            halt(why!("handshake: nSTATUS stuck high"))
         }
         GuardedError::NstatusRoseWhileLow => {
             error!("PF handshake FAILED: nSTATUS (PB2) read high again while PA25 was still low; PA25 released, PA23/PA24 never enabled; PA25 is not shown to control PB2");
-            halt("handshake: nSTATUS rose while nCONFIG low")
+            halt(why!("handshake: nSTATUS rose while nCONFIG low"))
         }
         GuardedError::DeadlineBeforeReset => {
             error!("PF handshake FAILED: time limit passed before PA25 moved; nothing driven");
-            halt("handshake: deadline before reset")
+            halt(why!("handshake: deadline before reset"))
         }
         GuardedError::DeadlineTripped => {
             error!("PF handshake FAILED: time limit passed during the handshake; PB2 not shown to move; PA23/PA24 never enabled, PA25 held low");
-            halt("handshake: deadline")
+            halt(why!("handshake: deadline"))
         }
         GuardedError::NstatusStuckLow => {
             error!("PF handshake FAILED: nSTATUS (PB2) did not rise after PA25 release; PA23/PA24 never enabled");
-            halt("handshake: nSTATUS stuck low")
+            halt(why!("handshake: nSTATUS stuck low"))
         }
         GuardedError::ConfDoneHighAfterReset => {
             error!("PF handshake FAILED: CONF_DONE (PB1) high after reset; PA23/PA24 never enabled");
-            halt("handshake: CONF_DONE high")
+            halt(why!("handshake: CONF_DONE high"))
         }
         GuardedError::DataLinesNotHigh(l) => {
             error!(
@@ -3987,9 +4021,9 @@ fn report_load(e: GuardedError) -> ! {
                 l.dclk_high,
                 guarded::DATA_LINE_SAMPLES
             );
-            halt("data lines not high before enable")
+            halt(why!("data lines not high before enable"))
         }
-        GuardedError::OutputsRefused => halt("load: deadline passed before DCLK/DATA0 were enabled"),
+        GuardedError::OutputsRefused => halt(why!("load: deadline passed before DCLK/DATA0 were enabled")),
         GuardedError::Load(f) => {
             error!("PF stream FAILED: {}", f);
             #[cfg(feature = "ps-slow")]
@@ -3997,15 +4031,15 @@ fn report_load(e: GuardedError) -> ! {
                 diag::log_drop();
                 diag::log_stream();
             }
-            halt("load failed")
+            halt(why!("load failed"))
         }
         GuardedError::EarlyDone { sent, want } => {
             error!("PF stream: CONF_DONE early, {} of {} bytes", sent, want);
-            halt("configuration did not take the whole bitstream")
+            halt(why!("configuration did not take the whole bitstream"))
         }
         GuardedError::ShortTransfer { sent, want } => {
             error!("PF stream: short transfer, {} of {} bytes", sent, want);
-            halt("configuration did not take the whole bitstream")
+            halt(why!("configuration did not take the whole bitstream"))
         }
     }
 }
@@ -4122,7 +4156,7 @@ fn load_and_run<S: PsSource>(raw_len: usize, make_source: impl FnMut() -> S) -> 
         Err(e) => report_load(e),
     };
     if TRIPPED.load(Ordering::Relaxed) {
-        halt("load took longer than the limit");
+        halt(why!("load took longer than the limit"));
     }
     info!(
         "PF FPGA configured ({} ms, {} bytes, padding {}); PA23{} back to input",

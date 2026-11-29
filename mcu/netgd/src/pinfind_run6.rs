@@ -408,7 +408,7 @@ fn cpop() -> Result<(u16, bool), u8> {
 /// A core register write (`epre`: the slot-4 test).
 fn cwr(r: &mut Res, a: u8, v: u16, epre: bool) -> Result<(), u8> {
     guard(if epre { t::ACC_CWR_EPRE } else { t::ACC_CWR }, a)?;
-    if !t::write_value_ok(a, v, STG) {
+    if !wv_ok(a, v) {
         return fail(t::AB_GUARD);
     }
     let (k, seen) = match s11::write(a, v) {
@@ -607,6 +607,8 @@ fn epre(r: &mut Res) -> Result<(), u8> {
             if ev::mismatch(fr0).is_err() || !ev::retry(r, k, v)? { return fail(t::AB_WTEST); } // evidence best-effort; a lone glitch retried (PF r6 rt)
         }
     }
+    #[cfg(feature = "ps-run6g")]
+    g::fast_init();
     r.ep.hw_wt = crd(t::SL_HW)?;
     if r.ep.hw_wt & t::HW_CMD_PEND != 0 {
         return fail(t::AB_WTEST);
@@ -741,17 +743,17 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     w[10] = wrd(t::W_LV2)?;
     w[11..15].copy_from_slice(&r.core);
     // only DMACKn (15) and the INTRQ pad (0) are judged
-    w[15] = wlive(t::W_LV1, 0x8001)?;
+    w[15] = wlive(t::W_LV1, lv1_mask())?;
     // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
     // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
     let bad = if w[6] != 0 {
         t::AB_RSTFALL
-    } else if w[5] != 0 || !t::dmackn_high(w[15]) {
+    } else if dmack_bad(w[5], w[15]) {
         t::AB_DMACK
     } else if w[7] > intrq_ok() || intrq_pad_high(w[15]) {
         t::AB_INTRQ
     } else {
-        t::AB_NONE
+        dmarq_ab(w[15])
     };
     if bad != t::AB_NONE {
         push_ref(r, &w);
@@ -760,13 +762,18 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     for &c in GRP_CMDS6.iter() {
         cmd(c)?;
     }
+    // E3: group 2 (DMARQ) only in the data phase.
+    #[cfg(feature = "ps-run6g")]
+    if dphase() {
+        cmd(psload::run6g::C_DMARQ_ON)?;
+    }
     let t_cmd = ms(r);
     cortex_m::asm::delay(C_SHORT);
     let lv2 = wrd(t::W_LV2)?;
     w[0] = t_cmd as u16;
     w[10] = lv2;
     push_ref(r, &w);
-    if lv2 & t::LV2_GRP != t::grp_want(STG) {
+    if !grp_ok(lv2) {
         return fail(t::AB_REFRESH);
     }
     r.t_ref = t_cmd;
@@ -1038,6 +1045,9 @@ pub fn log_results() {
         info!("PF r6 ref k={=u8} w={=[?]}", k as u8, &r.refs[k][..]);
         gap();
     }
+    // E0a's records (ps-run6g, flash: E0b's loop takes every command, so
+    // there are none).
+    #[cfg(not(feature = "ps-run6g"))]
     for k in 0..r.ncmd as usize {
         let c = &r.cmds[k];
         info!(
@@ -1450,6 +1460,7 @@ mod ev {
     }
 
     /// Slot 0, 24, 25, 26, then the free counter again (core mode).
+    #[cfg(not(feature = "ps-run6g"))]
     fn evidence(fr0: u16) -> Result<[u16; t::EV_W], u8> {
         let mut w = [0u16; t::EV_W];
         w[0] = fr0;
@@ -1460,6 +1471,14 @@ mod ev {
         Ok(w)
     }
 
+    /// ps-run6g (flash): no evidence (a mismatch stops with ab 46, as in
+    /// ps-run6c; `PF r6 ev` keeps its format with `w` / `e` zero).
+    #[cfg(feature = "ps-run6g")]
+    #[inline(always)]
+    pub(super) fn mismatch(_fr0: u16) -> Result<(), u8> {
+        Ok(())
+    }
+    #[cfg(not(feature = "ps-run6g"))]
     pub(super) fn mismatch(fr0: u16) -> Result<(), u8> {
         let v = get();
         v.w = evidence(fr0)?;
@@ -1490,6 +1509,12 @@ mod ev {
         fail(t::AB_CORE_RST)
     }
 
+    #[cfg(feature = "ps-run6g")]
+    #[inline(always)]
+    pub(super) fn end() -> Result<(), u8> {
+        Ok(())
+    }
+    #[cfg(not(feature = "ps-run6g"))]
     pub(super) fn end() -> Result<(), u8> {
         let fr0 = super::cfree()?;
         let v = get();
@@ -1511,9 +1536,14 @@ mod ev {
             v.nk,
             &v.k[..]
         );
-        let q = rt();
-        for n in 0..q.na as usize {
-            info!("PF r6 rt n={=u8} nw={=u8} a={=[?]}", n as u8, q.nw, &q.a[n][..]);
+        // ps-run6c and later never retry (`retry`): no record. ps-run6g
+        // (flash) drops the loop.
+        #[cfg(not(feature = "ps-run6g"))]
+        {
+            let q = rt();
+            for n in 0..q.na as usize {
+                info!("PF r6 rt n={=u8} nw={=u8} a={=[?]}", n as u8, q.nw, &q.a[n][..]);
+            }
         }
         #[cfg(not(feature = "ps-run6c"))]
         {
@@ -1539,8 +1569,10 @@ const STG: u8 = t::STAGE;
 const STG: u8 = t::STAGE_B;
 #[cfg(all(feature = "ps-run6c", not(feature = "ps-run6e")))]
 const STG: u8 = t::STAGE_C;
-#[cfg(feature = "ps-run6e")]
+#[cfg(all(feature = "ps-run6e", not(feature = "ps-run6g")))]
 const STG: u8 = t::E2;
+#[cfg(feature = "ps-run6g")]
+const STG: u8 = t::E3;
 /// The SECNR word (slot 6) E-pre, a reset and the service check use: NO
 /// DISC 0x1407, or E2's drive (the variant's disc, its current status).
 #[cfg(not(feature = "ps-run6e"))]
@@ -1608,8 +1640,130 @@ fn intrq_pad_high(lv1: u16) -> bool {
 fn access_ok6(mode: u8, acc: u8, a: u8) -> bool {
     t::access_ok(mode, acc, a, STG)
 }
-#[cfg(feature = "ps-run6c")]
+#[cfg(all(feature = "ps-run6c", not(feature = "ps-run6g")))]
 #[inline(always)]
 fn access_ok6(mode: u8, acc: u8, a: u8) -> bool {
     t::access_ok_e1(mode, acc, a)
+}
+
+// ---- E3 (ps-run6g): the data phase's guard and refresh rules, E3-pre -----------------------------
+
+/// The value rule of a core write (E3: slot 19's DMA mode in the data phase
+/// only, `psload::run6g::write_value_ok_g`).
+#[cfg(not(feature = "ps-run6g"))]
+#[inline(always)]
+fn wv_ok(a: u8, v: u16) -> bool {
+    t::write_value_ok(a, v, STG)
+}
+/// 0x19 bits a refresh needs stable: DMACKn (15), INTRQ (0); E3 also DMARQ
+/// (1) outside the data phase, only INTRQ in it.
+#[cfg(not(feature = "ps-run6g"))]
+#[inline(always)]
+fn lv1_mask() -> u16 {
+    0x8001
+}
+/// A DMACK fall since E-pre's clear, or DMACKn low (E3: only outside the
+/// data phase, falls beyond the data phases' own).
+#[cfg(not(feature = "ps-run6g"))]
+#[inline(always)]
+fn dmack_bad(falls: u16, lv1: u16) -> bool {
+    falls != 0 || !t::dmackn_high(lv1)
+}
+/// E3: the DMARQ pad high outside the data phase (ab 67), else none.
+#[cfg(not(feature = "ps-run6g"))]
+#[inline(always)]
+fn dmarq_ab(_lv1: u16) -> u8 {
+    t::AB_NONE
+}
+/// grp_en (0x1A) after a refresh (E3: + group 2 in the data phase, group
+/// 2 not judged outside it: it expires by itself).
+#[cfg(not(feature = "ps-run6g"))]
+#[inline(always)]
+fn grp_ok(lv2: u16) -> bool {
+    lv2 & t::LV2_GRP == t::grp_want(STG)
+}
+
+#[cfg(feature = "ps-run6g")]
+use g::{dmack_bad, dmarq_ab, dphase, grp_ok, lv1_mask, wv_ok};
+#[cfg(feature = "ps-run6g")]
+#[inline(always)]
+fn access_ok6(mode: u8, acc: u8, a: u8) -> bool {
+    psload::run6g::access_ok_g(mode, acc, a, dphase())
+}
+#[cfg(feature = "ps-run6g")]
+pub(super) mod g {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU16};
+    use psload::run6g as g;
+
+    /// In the data phase (from the arming refresh to the DMA mode off).
+    static DPHASE: AtomicBool = AtomicBool::new(false);
+    /// DMACK falls (0x15) allowed outside the data phase: the count read
+    /// when the last one ended.
+    static DMACK_OK: AtomicU16 = AtomicU16::new(0);
+    /// Variant bit 19: FIFO pushes at the fast timing (set in E-pre, after
+    /// the slot-4 test at the long timing).
+    static FAST: AtomicBool = AtomicBool::new(false);
+    pub(super) fn fast_init() {
+        FAST.store(g::fast_wanted(crate::pinfind::variant()), Relaxed)
+    }
+
+    #[inline(always)]
+    pub(super) fn dphase() -> bool {
+        DPHASE.load(Relaxed)
+    }
+    pub(super) fn set_dphase(on: bool) {
+        DPHASE.store(on, Relaxed)
+    }
+    pub(super) fn set_dmack_ok(n: u16) {
+        DMACK_OK.store(n, Relaxed)
+    }
+    pub(super) fn fast() -> bool {
+        FAST.load(Relaxed)
+    }
+    #[inline(always)]
+    pub(super) fn wv_ok(a: u8, v: u16) -> bool {
+        g::write_value_ok_g(a, v, dphase())
+    }
+    #[inline(always)]
+    pub(super) fn lv1_mask() -> u16 {
+        g::lv1_mask_g(dphase())
+    }
+    #[inline(always)]
+    pub(super) fn dmack_bad(falls: u16, lv1: u16) -> bool {
+        !g::dmack_ok_g(falls, lv1, DMACK_OK.load(Relaxed), dphase())
+    }
+    #[inline(always)]
+    pub(super) fn dmarq_ab(lv1: u16) -> u8 {
+        if g::dmarq_bad_g(lv1, dphase()) {
+            g::AB_E3_DMARQ
+        } else {
+            t::AB_NONE
+        }
+    }
+    #[inline(always)]
+    pub(super) fn grp_ok(lv2: u16) -> bool {
+        g::grp_ok_g(lv2, dphase())
+    }
+
+    /// One FIFO push (slot 9): at the fast timing with variant bit 19 (a
+    /// cycle that did not strobe is made again at the long timing, counted
+    /// in `nslow`), else [`cwr`]. Every push of E3 is counted on slot 10
+    /// with DMA off (`pinfind_run6g.rs`): a fast push that did not land is
+    /// made again at the long timing there, one that landed twice stops.
+    pub(super) fn push(r: &mut Res, v: u16, nslow: &mut u16) -> Result<(), u8> {
+        if FAST.load(Relaxed) {
+            guard(t::ACC_CWR, t::SL_FIFO)?;
+            if !wv_ok(t::SL_FIFO, v) {
+                return fail(t::AB_GUARD);
+            }
+            match s11::write_fast(t::SL_FIFO, v) {
+                Ok(()) => return Ok(()),
+                Err(s11::WrErr::Trip) => return fail(t::AB_TRIP),
+                Err(s11::WrErr::Busy) => return fail(t::AB_WPATH),
+                Err(_) => *nslow = nslow.saturating_add(1),
+            }
+        }
+        cwr(r, t::SL_FIFO, v, false)
+    }
 }
