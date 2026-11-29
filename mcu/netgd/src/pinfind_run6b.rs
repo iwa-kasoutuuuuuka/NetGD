@@ -18,7 +18,8 @@
 //! - a command that is not PACKET, or a packet that asks for a data phase
 //!   (REQUEST SENSE, ...), is recorded, not answered, and E0b ends there
 //!   (normal end). At most `NPKT_B` answers; the next command after them
-//!   ends it too. 2 s after the last command, or 8 s.
+//!   ends it too. `OBS_MS` after the last command (variant bits 1:0 = 1:
+//!   `OBS_SHORT_MS`), or `E0A_MS`.
 
 use super::*;
 
@@ -163,7 +164,7 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
         }
         let now = ms(r);
         let b = get();
-        if (b.n > 0 && now.wrapping_sub(b.t_last) >= t::OBS_MS) || now.wrapping_sub(b.t0) >= t::E0A_MS {
+        if (b.n > 0 && now.wrapping_sub(b.t_last) >= t::obs_ms(crate::pinfind::variant())) || now.wrapping_sub(b.t0) >= t::E0A_MS {
             b.stop = t::BSTOP_TIME;
             break;
         }

@@ -184,6 +184,8 @@ static RUN_ARMED: AtomicBool = AtomicBool::new(false);
 /// The precheck passed on an armed GPBR3: use the arm up (GPBR3 = `PFRN`)
 /// before the wait and before any line is driven, and allow the drives.
 fn consume_arm() {
+    #[cfg(feature = "ps-run6")]
+    latch_variant();
     unsafe { core::ptr::write_volatile(GPBR3, RAN_MAGIC) };
     cortex_m::asm::dsb();
     let back = unsafe { core::ptr::read_volatile(GPBR3) };
@@ -193,6 +195,39 @@ fn consume_arm() {
     }
     RUN_ARMED.store(true, Ordering::SeqCst);
     info!("PF armed: GPBR3 was PFGO, now PFRN (0x{=u32:08x}); one run", back);
+}
+
+/// `ps-run6`: GPBR2, the host's run-time variant word
+/// (`psload::run6::VARIANT_ADDR`, bit layout there and in
+/// docs/research/ag16k-ps-plan-runE.md "Run-time variants"). GPBR0 / GPBR1
+/// are the resident's, GPBR3 the arm word; nothing else uses GPBR2.
+#[cfg(feature = "ps-run6")]
+const GPBR2: *mut u32 = psload::run6::VARIANT_ADDR as *mut u32;
+#[cfg(feature = "ps-run6")]
+static VARIANT: AtomicU32 = AtomicU32::new(0);
+
+/// `ps-run6`: the variant this run uses (latched once with the arm; 0 = the
+/// compiled-in run).
+#[cfg(feature = "ps-run6")]
+pub fn variant() -> u32 {
+    VARIANT.load(Ordering::Relaxed)
+}
+
+/// `ps-run6`: read GPBR2 once, as the arm is used up (before the wait and
+/// before any line is driven). A word this firmware does not know stops
+/// here with the arm left as it is (GPBR2 too: fix it and reset). Else the
+/// variant is latched and GPBR2 cleared, so a later arm without a new
+/// variant write runs variant 0.
+#[cfg(feature = "ps-run6")]
+fn latch_variant() {
+    let v = unsafe { core::ptr::read_volatile(GPBR2) };
+    info!("PF var=0x{=u32:08x}", v);
+    if !psload::run6::variant_ok(v) {
+        halt("variant: GPBR2 (0x400E1298) holds unknown bits; write a known variant (0 = default) and reset");
+    }
+    VARIANT.store(v, Ordering::Relaxed);
+    unsafe { core::ptr::write_volatile(GPBR2, 0) };
+    cortex_m::asm::dsb();
 }
 
 /// The DWT cycle counter as a time base, made to count by the firmware

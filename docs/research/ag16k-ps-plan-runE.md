@@ -315,3 +315,31 @@ Run B の 1〜26、Run C の 27〜34 はそのまま（使う分だけ）。新�
 8. **書き込みの経路**: NWE と D 線の書き込み方向は T1 で線の対応しか見ていない。コアがレベルで取り込むので、オープンドレインの遅い立ち上がりで十分か（§5 の 10 µs 待ちと読み戻しで守る）。
 9. **残る未証明**: DMACKn（A8）は E2 まで、RSTn（D15）は Dreamcast の電源投入時に NetGD が動いている必要がある（Run E の範囲外）。
 10. **読みのすぐあとの書き込み**: パケットの 6 ワードの前、Holly は AltStatus を読んでからすぐ書く。コアの出力が切れるまで（15 ns 以内）に Holly が DATA を駆動し始めるか。E0a の fault の有無で答えが出る。
+
+## 16. 実行時のバリアント（GPBR2、build/pinfind-variant）
+
+probe-rs の download のたびにデバッグ用 Pico が止まり、手で電源を入れ直す必要がある。そこで 1 つの ELF のまま、リセット前にホストが書く 1 語でふるまいを選べるようにした。
+
+- **場所**: GPBR2 = `0x400E1298`（`psload::run6::VARIANT_ADDR`）。GPBR0 / GPBR1 は常駐部、GPBR3 は arm 語（PFGO）。GPBR2 はほかに誰も使わない（resident-app-contract G3）。
+- **読む時**: arm を使い切るとき（`consume_arm`、precheck の後、10 s 待ちと最初の駆動の前）に 1 回だけ読み、`PF var=0x........` を出し、GPBR2 を 0 にする。Run E は `pinfind::variant()` でこの値を使う。`PF r6 cfg` の行の最後に `var=0x........` が付き、`obs_ms=` は選ばれた値になる。
+- **知らないビット**（下の表にないビット、予約の値）があると、何も駆動せずに `PF stop: variant: ...` で止まる。このとき GPBR3（PFGO）と GPBR2 はそのまま残るので、正しい値を書き直してリセットすればよい。
+- **0 = これまでの run6s3 とまったく同じ**（E0a 12 s、コマンドのあと 11.5 s 観察）。
+
+| ビット | 名前 | 値 |
+|---|---|---|
+| 1:0 | E0a / E0b の観察（最初のコマンド / 最後のパケットのあと） | 0 = `OBS_MS` 11,500 ms（既定）、1 = `OBS_SHORT_MS` 2,000 ms、2・3 = 予約（拒否） |
+| 31:2 | 予約 | 0 であること |
+
+上限は どちらでも `E0A_MS` 12 s のままなので、`RUN6_MS` や `NREF` のコンパイル時の検査はそのまま成り立つ（最大で計算している）。
+
+ホストの手順（PowerShell 5.1。`$P` と `$E` は `ag16k-ps-runs-20261124.md` の手順と同じ。ELF の download は最初の 1 回だけで、バリアントを変えるたびには要らない）:
+
+```powershell
+probe-rs write @P b32 0x400E1298 0x00000001                                              # バリアント（既定なら 0 を必ず書く）
+probe-rs write @P b32 0x400E129C 0x4F474650; if ($?) { probe-rs reset @P }               # arm + リセット
+probe-rs attach @P $E | Tee-Object -FilePath run6v-run.log                               # PF var= と PF r6 cfg ... var= を確認
+probe-rs read @P b32 0x400E1298 1                                                        # 終わったあと 0 を期待（ファームが消した）
+```
+
+- バリアントは **毎回** 書く（0 も）。arm の前に GPBR2 を読み返して確かめてもよい。
+- `python tools/pinfind/psmodel.py --run6 --log run6v-run.log` は `var=` を読み、`PASS r6 variant 0x00000001 (E0a/E0b observe 2000 ms)` のように表示し、`obs_ms` がその値と一致するかを確かめる。`var=` のない古いログは INFO だけ。

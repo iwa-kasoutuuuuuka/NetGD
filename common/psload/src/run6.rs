@@ -351,6 +351,37 @@ pub const SERVICE_US: u32 = 500;
 /// REQUEST SENSE; run6s2 saw nothing for 2 s.)
 pub const E0A_MS: u32 = 12_000;
 pub const OBS_MS: u32 = 11_500;
+
+// ---- the run-time variant word (GPBR2) ----------------------------------------------------------
+
+/// The variant word: the host writes it to GPBR2 ([`VARIANT_ADDR`]) with
+/// the arm word, before the reset; the firmware latches it when it uses
+/// the arm up, clears GPBR2, and logs it. 0 = the compiled-in run exactly.
+/// Any bit outside [`VAR_KNOWN`] (or a reserved field value) refuses the
+/// run before anything is driven.
+pub const VARIANT_ADDR: u32 = 0x400E_1298;
+/// Bits 1:0, the E0a / E0b observation after a command: 0 = [`OBS_MS`],
+/// 1 = [`OBS_SHORT_MS`]; 2 and 3 reserved (refused). [`E0A_MS`] is the
+/// cap either way, so every budget below holds for each choice.
+pub const VAR_OBS_MASK: u32 = 0x3;
+pub const VAR_OBS_SHORT: u32 = 1;
+pub const OBS_SHORT_MS: u32 = 2_000;
+/// The bits a variant may set (bits 31:2 reserved, must be 0).
+pub const VAR_KNOWN: u32 = VAR_OBS_MASK;
+/// Is `v` a variant this firmware knows?
+pub const fn variant_ok(v: u32) -> bool {
+    v & !VAR_KNOWN == 0 && v & VAR_OBS_MASK <= VAR_OBS_SHORT
+}
+/// The observation after a command for variant `v` (an unknown field value
+/// gives the default; such a variant never runs, [`variant_ok`]).
+pub const fn obs_ms(v: u32) -> u32 {
+    if v & VAR_OBS_MASK == VAR_OBS_SHORT {
+        OBS_SHORT_MS
+    } else {
+        OBS_MS
+    }
+}
+const _: () = assert!(obs_ms(0) == OBS_MS && OBS_SHORT_MS <= OBS_MS && OBS_SHORT_MS < E0A_MS);
 /// The 6 packet words must be in the FIFO this long after COMMAND_PEND.
 pub const PKT_WAIT_MS: u32 = 50;
 /// E0b: INTRQ high at most this long (not used by E0a).

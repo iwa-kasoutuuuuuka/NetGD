@@ -16,7 +16,8 @@
 //!   written again; a new command is snapshotted (`take_command`'s way) and,
 //!   if it is PACKET, its 6 words are read from the FIFO; nothing is
 //!   answered. Group 4 is refreshed in wrapper mode every 500 ms (health,
-//!   faults, counters, 0xBC, 0x1A). 2 s after the first command, or 8 s.
+//!   faults, counters, 0xBC, 0x1A). `OBS_MS` after the first command
+//!   (variant bits 1:0 = 1: `OBS_SHORT_MS`), or `E0A_MS`.
 //! - The end: if the BIOS still polls, STATUS = 0x80 (BSY on DATA[7:0])
 //!   for two AltStatus reads; R14 released; 0xB2; PCK0 off; the last words;
 //!   PA30 low; `release_all`.
@@ -783,6 +784,7 @@ fn e0a(r: &mut Res) -> Result<(), u8> {
     refresh(r, true)?;
     r.done |= t::DONE_GRP;
     to_core()?;
+    let obs = t::obs_ms(super::variant());
     let t0 = ms(r);
     let mut t_cmd0 = 0u32;
     let mut seq_last = 0xFFu8;
@@ -817,7 +819,7 @@ fn e0a(r: &mut Res) -> Result<(), u8> {
             to_core()?;
         }
         let now = ms(r);
-        if (r.ncmd > 0 && now.wrapping_sub(t_cmd0) >= t::OBS_MS) || now.wrapping_sub(t0) >= t::E0A_MS {
+        if (r.ncmd > 0 && now.wrapping_sub(t_cmd0) >= obs) || now.wrapping_sub(t0) >= t::E0A_MS {
             break;
         }
     }
@@ -970,16 +972,17 @@ pub fn log_results() {
     let r = res();
     let gap = || cortex_m::asm::delay(C_LOG_GAP);
     info!(
-        "PF r6 cfg stage={=u8} run_ms={=u32} ref_ms={=u32} ref_max={=u32} e0a_ms={=u32} obs_ms={=u32} nwt={=u8} secnr=0x{=u16:04x} grp=0x{=u16:04x}",
+        "PF r6 cfg stage={=u8} run_ms={=u32} ref_ms={=u32} ref_max={=u32} e0a_ms={=u32} obs_ms={=u32} nwt={=u8} secnr=0x{=u16:04x} grp=0x{=u16:04x} var=0x{=u32:08x}",
         STG,
         t::RUN6_MS,
         t::REFRESH_MS,
         t::REFRESH_MAX_MS,
         t::E0A_MS,
-        t::OBS_MS,
+        t::obs_ms(super::variant()),
         t::NWT as u8,
         t::SECNR_WORD,
-        t::grp_want(STG)
+        t::grp_want(STG),
+        super::variant()
     );
     info!(
         "PF r4 pre n={=u8} bad={=u8} unst={=u8} h16={=bool} w={=[?]}",
