@@ -6826,6 +6826,93 @@ def parse_log_b4(text):
     return lg
 
 
+RSTTYP_B4 = {0: "general (power-on)", 1: "backup", 2: "watchdog", 3: "software", 4: "user (NRST)"}
+END_B4 = {0: "none (the run was still going: cut by a reset or a power loss)", 1: "escape", 2: "stop",
+          3: "panic", 4: "HardFault", 5: "trip (SysTick / fault path)"}
+PH_B4 = {0: "-", 1: "boot", 2: "card mounted", 3: "PS loaded", 4: "serving (R14 low, groups on)"}
+PF_B4 = {8: "big read ok", 9: "big read ended by the host (NOP abort)", 10: "GET_TOC answered",
+         11: "IP.BIN read ok"}
+
+
+def prev_words_b4(text):
+    """The record's words from probe-rs output ('0x20083f80: 5650.. ..' or bare hex), or a 'PF b4 prev w=[..]'
+    log line."""
+    m = re.search(r"PF b4 prev w=\[([^\]]*)\]", text)
+    if m:
+        return [int(x.strip(), 0) for x in m.group(1).split(",") if x.strip()]
+    out = []
+    for tok in re.split(r"[\s,\[\]]+", text):
+        if not tok or tok.endswith(":"):
+            continue
+        try:
+            out.append(int(tok, 16))
+        except ValueError:
+            continue
+    return out
+
+
+def decode_b4_prev(t, w):
+    """[(field, value text)] of a persistent summary record (psload::b4::P_*)."""
+    import zlib
+    nw = t["P_NW"]
+    if len(w) < nw:
+        raise ValueError(f"--b4-prev: {len(w)} words, the record has {nw}")
+    w = w[:nw]
+    crc_i = nw - 1
+    magic = int.from_bytes(b"B4PV", "little")
+    ver = 1 | nw << 16
+    crc = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in w[:crc_i])) & 0xFFFFFFFF
+    P = {k[2:]: v for k, v in t.items() if re.fullmatch(r"P_[A-Z0-9_]+", k) and k != "P_NW"}
+    g = lambda n: w[P[n]]
+    r = [("magic / layout", f"{'ok' if w[0] == magic and w[1] == ver else 'NOT a B4 record'} "
+                            f"(0x{w[0]:08x} / 0x{w[1]:08x})"),
+         ("crc", f"{'ok' if crc == w[crc_i] else 'BAD (torn or stale; fields below may be mixed)'} "
+                 f"(stored 0x{w[crc_i]:08x}, computed 0x{crc:08x})")]
+    rst = g("RSTC")
+    r.append(("boot count", str(g("BOOT"))))
+    r.append(("reset cause (RSTC_SR)", f"0x{rst:08x}: {RSTTYP_B4.get(rst >> 8 & 7, '?')}"))
+    def mark(v):
+        for n in ("MARK_RUN", "MARK_FAULT", "MARK_STOP"):
+            if t.get(n) == v:
+                return n
+        return "0" if v == 0 else "?"
+    r.append(("GPBR4 / GPBR5 at boot", f"0x{g('GPBR4'):08x} ({mark(g('GPBR4'))}) / 0x{g('GPBR5'):08x}"))
+    ph = g("PHASE")
+    flags = [d for b, d in PF_B4.items() if ph >> b & 1]
+    r.append(("phase", f"{PH_B4.get(ph & 0xFF, ph & 0xFF)}; " + (", ".join(flags) if flags else "no flags")))
+    e = g("END")
+    how = e >> 24
+    det = ""
+    if how == 1:
+        det = f": esc={e & 0xFF} {ESC_B4.get(e & 0xFF, '')}"
+    elif how:
+        det = f": ab={e >> 8 & 0xFF} {AB_B4.get(e >> 8 & 0xFF, '')}, trip ab={e >> 16 & 0xFF}"
+    r.append(("end", END_B4.get(how, str(how)) + det))
+    d = g("DISC")
+    r.append(("disc", f"folder {d & 0xFF:02d}, {'CDI' if d >> 8 & 1 else 'GDI'}, {d >> 16 & 0xFF} tracks"))
+    sd = g("SD")
+    r.append(("SD init", f"attempts {sd & 0xFF}, result {sd >> 8 & 0xFF} (0 ok)"))
+    r.append(("commands", f"{g('NCMD')} (checks {g('NCHECK')}); last cmd 0x{g('LAST') & 0xFF:02x} "
+                          f"op 0x{g('LAST') >> 8 & 0xFF:02x}, taken {g('LAST') >> 16}"))
+    r.append(("DMA reads", f"{g('NREAD_OK')} of {g('NREAD')} completed, {g('NSEC')} sectors"))
+    r.append(("CD_READ first / last", f"FAD {g('FAD0')} / FAD {g('FADL')} x {g('CNTL')}"))
+    r.append(("errors", f"SD {g('ERR') & 0xFFFF}, host-side ends {g('ERR') >> 16}"))
+    r.append(("resets", f"DC_RSTn falls {g('RST') & 0xFFFF}, SRST served {g('RST') >> 16}"))
+    br = g("BIG_RES")
+    r.append(("big read (1ST_READ)", "none" if g("T_BIG") == 0 else
+              f"FAD {g('BIG_FAD')} x {g('BIG_CNT')}, res {br & 0xFF}, {br >> 8} sectors pushed, ended t={g('T_BIG')} ms"))
+    r.append(("times (ms since boot)", f"up {g('T_UP')}, first CD_READ {g('T_RD0')}, big read end {g('T_BIG')}, "
+                                       f"last write {g('T_LAST')}"))
+    return r
+
+
+def main_b4_prev(t, words):
+    print(f"B4 persistent summary (psload::b4::PREV_ADDR 0x{t['PREV_ADDR']:08x}, {t['P_NW']} words)")
+    for k, v in decode_b4_prev(t, words):
+        print(f"  {k:24s} {v}")
+    return 0
+
+
 def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
     """[(name, PASS / FAIL / WARN / INFO, detail)] of one B4 boot."""
     res = []
@@ -7046,6 +7133,10 @@ def main(argv=None):
                     help="boot stage B4 (feature b4, the power-on firmware): the escapes, the card, NETGD.BIT = v55p, "
                          "the PS load, g1gate_p up, every command and DMA read (--gdi: CRC-32 of each read and GET_TOC "
                          "against the local copy of the folder), the counters, a stop (exit 1 with --strict on any fail)")
+    ap.add_argument("--b4-prev", nargs="*", metavar="WORD",
+                    help="B4's persistent boot summary: the 32 words read over SWD (probe-rs read --chip ATSAM3U4E "
+                         "b32 0x20083F80 32), as hex words on the command line, or none with --log FILE holding the "
+                         "probe-rs output or a 'PF b4 prev w=[..]' line")
     ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1); "
                                   "--b4: the same against psload::b4 (v55p)")
     ap.add_argument("--gdi", help="--b1: the local copy of folder 01 (each logged track's first sector CRCs); "
@@ -7064,6 +7155,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.b4_prev is not None:
+        text = " ".join(args.b4_prev)
+        if not args.b4_prev and args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        return main_b4_prev(parse_table_b4(), prev_words_b4(text))
     if args.b4:
         lg = None
         if args.log:

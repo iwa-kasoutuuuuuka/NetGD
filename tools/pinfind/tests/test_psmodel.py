@@ -3780,6 +3780,28 @@ class B4(unittest.TestCase):
             for k in keys:
                 self.assertRegex(fmts[tag], rf"(^|\s){k}=", f"{tag}: {k}")
 
+class B4Prev(unittest.TestCase):
+    """--b4-prev: the record a fresh boot writes (psload tests/b4.rs prev_record: CRC 0x4f39536b)."""
+
+    def test_decode(self):
+        t = psmodel.parse_table_b4()
+        self.assertEqual(t["PREV_ADDR"], 0x20083F80)
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]], w[t["P_PHASE"]] = 1, 0x400, t["MARK_RUN"], 1
+        w[-1] = 0x4F39536B
+        txt = "0x20083f80: " + " ".join(f"{x:08x}" for x in w)
+        r = dict(psmodel.decode_b4_prev(t, psmodel.prev_words_b4(txt)))
+        self.assertTrue(r["crc"].startswith("ok"))
+        self.assertIn("user (NRST)", r["reset cause (RSTC_SR)"])
+        self.assertIn("MARK_RUN", r["GPBR4 / GPBR5 at boot"])
+        w[5] ^= 1
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertTrue(r["crc"].startswith("BAD"))
+        log = "PF b4 prev w=[" + ", ".join(str(x) for x in w) + "]"
+        self.assertEqual(psmodel.prev_words_b4(log), w)
+
 
 if __name__ == "__main__":
     unittest.main()

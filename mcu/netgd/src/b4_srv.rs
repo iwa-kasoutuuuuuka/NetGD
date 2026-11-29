@@ -35,6 +35,7 @@
 
 use super::bus::{self, cmd, cpop, crd, cwr, level, to_core, to_wrap, wlive};
 use super::card;
+use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
@@ -428,6 +429,7 @@ fn health() -> R<()> {
     sv.dmack_ok = d15;
     to_core()?;
     sv.t_health = ms();
+    prev_sync();
     Ok(())
 }
 
@@ -533,6 +535,29 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if cmd == e::PACKET && pk[0] == e::OP_GET_TOC {
         count(t::C_NTOC, 1);
     }
+    let rd = match ha {
+        h::HAct::Dma { fad, cnt } => Some((fad, cnt)),
+        h::HAct::E2(e::Act::Read { fad, cnt }) => Some((fad, cnt as u32)),
+        _ => None,
+    };
+    {
+        let (now, ntot) = (ms(), sv.ntot);
+        let toc = cmd == e::PACKET && pk[0] == e::OP_GET_TOC;
+        prev::with(|w| {
+            w[t::P_LAST] = cmd as u32 | (pk[0] as u32) << 8 | (ntot & 0xFFFF) << 16;
+            if toc {
+                t::prev_phase(w, 0, t::PF_TOC);
+            }
+            if let Some((fad, cnt)) = rd {
+                if w[t::P_T_RD0] == 0 {
+                    w[t::P_FAD0] = fad;
+                    w[t::P_T_RD0] = now.max(1);
+                }
+                w[t::P_FADL] = fad;
+                w[t::P_CNTL] = cnt;
+            }
+        });
+    }
     let mut x = X0;
     let res = match ha {
         h::HAct::E2(a) => {
@@ -563,6 +588,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
     }
+    prev_sync();
     info!(
         "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
         k,
@@ -1003,7 +1029,38 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         _ => {}
     }
     info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
+    let boot = card::disc().boot_lba() + 150;
+    let (rs, pushed, ok, now) = (q[h::R_RES], q[h::R_PUSHED] / h::SECTOR_WORDS, matches!(res, Ok(true)), ms());
+    prev::with(|w| {
+        if ok && t::is_ip_read(boot, fad) {
+            t::prev_phase(w, 0, t::PF_IP);
+        }
+        if t::is_big_read(boot, fad, cnt) && w[t::P_T_BIG] == 0 {
+            w[t::P_T_BIG] = now.max(1);
+            w[t::P_BIG_FAD] = fad;
+            w[t::P_BIG_CNT] = cnt;
+            w[t::P_BIG_RES] = rs & 0xFF | pushed << 8;
+            let f = if ok { t::PF_BIG_OK } else { 0 } | if rs == h::RES_HOST as u32 { t::PF_BIG_HOST } else { 0 };
+            t::prev_phase(w, 0, f);
+        }
+    });
     res
+}
+
+/// The record's counters (`b4_prev.rs`): after each command, each health
+/// check and each `PF b4 sum`.
+fn prev_sync() {
+    let c = s().c;
+    let m = |v: u32| v.min(0xFFFF);
+    prev::with(|w| {
+        w[t::P_NCMD] = c[t::C_NCMD];
+        w[t::P_NREAD] = c[t::C_NREAD];
+        w[t::P_NREAD_OK] = c[t::C_NREAD_OK];
+        w[t::P_NSEC] = c[t::C_NSEC];
+        w[t::P_ERR] = m(c[t::C_NSDERR]) | m(c[t::C_NHOST]) << 16;
+        w[t::P_RST] = m(c[t::C_NRSTN]) | m(c[t::C_NSRST]) << 16;
+        w[t::P_NCHECK] = c[t::C_NCHECK];
+    });
 }
 
 fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R<bool> {
@@ -1150,6 +1207,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
 
 /// `PF b4 sum`: the counters (`psload::b4::C_*`).
 pub fn log_sum() {
+    prev_sync();
     let sv = s();
     sv.c[t::C_T_MS] = ms();
     info!(

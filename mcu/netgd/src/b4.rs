@@ -27,6 +27,8 @@
 mod bus;
 #[path = "b4_card.rs"]
 mod card;
+#[path = "b4_prev.rs"]
+mod prev;
 #[path = "b4_srv.rs"]
 mod srv;
 
@@ -174,6 +176,7 @@ fn trip(ab: u8) {
     if DRIVE_OK.load(Relaxed) {
         gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
     }
+    prev::end(t::END_TRIP, 0, ab, TRIP_AB.load(Relaxed));
 }
 
 fn gpbr_read(a: u32) -> u32 {
@@ -335,6 +338,7 @@ pub fn fault_stop() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    prev::end(t::END_PANIC, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
     trip(t::AB_TRIP);
     cortex_m::interrupt::disable();
     match info.location() {
@@ -355,6 +359,7 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
     if DRIVE_OK.load(Relaxed) {
         gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
     }
+    prev::end(t::END_HARDFAULT, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
     loop {
         cortex_m::asm::wfi();
     }
@@ -370,6 +375,7 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
     if let Some(m) = mark {
         gpbr_write(t::GPBR_STATE, m);
     }
+    prev::end(if why != t::ESC_NONE { t::END_ESC } else { t::END_STOP }, why, ab, TRIP_AB.load(Relaxed));
     let st = pio(1).pdsr.read().bits();
     info!(
         "PF b4 end esc={=u8} ab={=u8} trip={=u8} tripped={=bool} ncfg_low={=bool} cd={=bool} ns={=bool} gpbr4=0x{=u32:08x} t={=u32}",
@@ -402,6 +408,8 @@ pub async fn run() -> ! {
     dwt::on();
     let state = gpbr_read(t::GPBR_STATE);
     let host = gpbr_read(t::GPBR_HOST);
+    // The last run's summary first (it survives a reset without power loss).
+    prev::boot(state, host);
     let mut cfg = t::cfg(host, DEFAULT_DIR);
     cfg.t2 |= DEFAULT_T2;
     info!(
@@ -444,6 +452,7 @@ pub async fn run() -> ! {
     if let Err(why) = card::mount(cfg.dir).await {
         end(why, 0, Some(t::MARK_STOP));
     }
+    prev::phase(t::PH_CARD, 0);
     if !bus::capture_boot() {
         for p in 0..3 {
             let (psr, osr, mdsr) = bus::boot_word(p);
@@ -486,6 +495,7 @@ pub async fn run() -> ! {
     if !ok {
         end(t::ESC_PS, 0, Some(t::MARK_STOP));
     }
+    prev::phase(t::PH_PS, 0);
 
     // (4) the bus, g1gate_p, the groups. 10 ms for the device's own init
     // after CONF_DONE (main.rs's slack; the 512 extra clocks went already).
@@ -505,6 +515,8 @@ pub async fn run() -> ! {
         }
         Err((true, ab)) => stop(ab),
     }
+    prev::set(t::P_T_UP, ms());
+    prev::phase(t::PH_UP, 0);
     let ab = srv::run();
     stop(ab)
 }
@@ -516,6 +528,7 @@ fn stop(ab: u8) -> ! {
     let (mode, dphase) = (bus::mode(), srv::in_dphase());
     fpga_off();
     gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
+    prev::end(t::END_STOP, 0, ab, TRIP_AB.load(Relaxed));
     error!("PF b4 stop ab={=u8} trip={=u8} mode={=u8} dphase={=bool} t={=u32}", ab, TRIP_AB.load(Relaxed), mode, dphase, ms());
     srv::log_sum();
     end(t::ESC_NONE, ab, Some(t::MARK_FAULT))

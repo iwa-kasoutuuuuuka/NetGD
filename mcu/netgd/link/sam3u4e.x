@@ -42,6 +42,16 @@ SECTIONS
     . = ALIGN(4);
   } > sram1
 
+  /* `b4` only: the persistent boot summary (psload::b4::PREV_ADDR), the
+   * last 128 bytes of SRAM1 at a fixed address so the host can read it over
+   * SWD without the ELF. NOLOAD and never zeroed: it survives an MCU reset
+   * without power loss. Empty (discarded) in every other build. If .sram1
+   * ever grows into it, the link fails with an overlap. */
+  .b4keep 0x20083F80 (NOLOAD) : ALIGN(4)
+  {
+    KEEP(*(.b4keep .b4keep.*));
+  } > sram1
+
   /* The NAND flash controller's SRAM, unused by this firmware. Empty on 4E,
    * where SRAM0 is not tight enough to be worth the NOLOAD caveat; it is
    * declared here only so both linker scripts stay the same shape. */

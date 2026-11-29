@@ -172,3 +172,46 @@ fn counter_layout() {
         assert_eq!(k, i);
     }
 }
+
+#[test]
+fn prev_record() {
+    let junk = [0xA5A5_A5A5u32; P_NW];
+    assert_eq!(prev_check(&junk), (false, false));
+    let mut w = prev_new(&junk, 0x0000_0400, MARK_RUN, 0);
+    assert_eq!(prev_check(&w), (true, true));
+    assert_eq!(w[P_BOOT], 1);
+    assert_eq!(w[P_PHASE], PH_BOOT);
+    prev_phase(&mut w, PH_UP, PF_TOC);
+    prev_phase(&mut w, PH_CARD, PF_IP);
+    assert_eq!(w[P_PHASE], PH_UP | PF_TOC | PF_IP);
+    // Unsealed: the CRC no longer holds.
+    assert_eq!(prev_check(&w), (true, false));
+    prev_seal(&mut w);
+    assert_eq!(prev_check(&w), (true, true));
+    prev_end(&mut w, END_STOP, 0, 13, 8);
+    prev_end(&mut w, END_ESC, 4, 0, 0);
+    assert_eq!(w[P_END], 13 << 8 | 8 << 16 | END_STOP << 24);
+    prev_seal(&mut w);
+    let w2 = prev_new(&w, 0, 0, 0);
+    assert_eq!(w2[P_BOOT], 2);
+    assert_eq!(w2[P_END], 0);
+    // A torn record restarts the count.
+    let mut t = w2;
+    t[P_NCMD] = 5;
+    assert_eq!(prev_new(&t, 0, 0, 0)[P_BOOT], 1);
+    // The same CRC as zlib (psmodel.py --b4-prev, tests/test_psmodel.py B4Prev).
+    assert_eq!(prev_new(&junk, 0x0000_0400, MARK_RUN, 0)[P_CRC], 0x4F39_536B);
+    assert_eq!(PREV_ADDR, 0x2008_3F80);
+    assert_eq!(PREV_MAGIC, 0x5650_3442);
+}
+
+#[test]
+fn big_read() {
+    let boot = 45_150;
+    assert!(!is_big_read(boot, boot, 7));
+    assert!(!is_big_read(boot, boot + 7, 9));
+    assert!(!is_big_read(boot, boot + 16, 1));
+    assert!(is_big_read(boot, 500_000, 207));
+    assert!(is_big_read(11_852, 0x04F9B4, 1990));
+    assert!(is_ip_read(boot, boot + 15) && !is_ip_read(boot, boot + 16));
+}

@@ -439,3 +439,143 @@ pub fn load_ok(r: &s10::Report10) -> bool {
     b1::stage_ok(r.a.code, r.done_ok, r.rest_code, r.extra_code, r.a.tripped)
         && r.line == s10::L_NSTATUS | s10::L_CONF_DONE
 }
+
+// ---- the persistent boot summary (`PF b4 prev`) -----------------------------------------------------
+
+/// The summary record: [`P_NW`] words at [`PREV_ADDR`], the last 128 bytes of
+/// SRAM1 (`link/sam3u4e.x` section `.b4keep`, NOLOAD: nothing zeroes it, so
+/// it survives an MCU reset that keeps power -- NRST, a watchdog, a
+/// software reset, a probe's reset; a power loss leaves garbage, which the
+/// magic and the CRC reject). The firmware updates it live (after each
+/// command, each DMA read, each health check, at every stop) and logs the
+/// previous one as `PF b4 prev` first thing at boot. Over SWD without RTT:
+/// `probe-rs read --chip ATSAM3U4E b32 0x20083F80 32`, decoded by
+/// `psmodel.py --b4-prev`.
+pub const PREV_ADDR: u32 = 0x2008_3F80;
+pub const P_NW: usize = 32;
+const _: () = assert!(PREV_ADDR as usize + P_NW * 4 == 0x2008_4000, "the last 128 bytes of SRAM1");
+/// Word 0: `B4PV`.
+pub const PREV_MAGIC: u32 = u32::from_le_bytes(*b"B4PV");
+/// Word 1: the layout (version | words << 16).
+pub const PREV_VER: u32 = 1 | (P_NW as u32) << 16;
+pub const P_MAGIC: usize = 0;
+pub const P_VER: usize = 1;
+/// Boots counted since the record was last invalid (1 = the first).
+pub const P_BOOT: usize = 2;
+/// RSTC_SR at this boot (bits 10:8 RSTTYP: 0 general / power-on, 1 backup,
+/// 2 watchdog, 3 software, 4 user = NRST).
+pub const P_RSTC: usize = 3;
+/// GPBR4 / GPBR5 as found at this boot.
+pub const P_GPBR4: usize = 4;
+pub const P_GPBR5: usize = 5;
+/// Bits 7:0 the furthest phase (`PH_*`), bits 15:8 `PF_*` flags.
+pub const P_PHASE: usize = 6;
+/// The end: esc | ab << 8 | trip ab << 16 | `END_*` << 24 (0 = the run was
+/// still going when the record was last written: cut by a reset or a power
+/// loss).
+pub const P_END: usize = 7;
+/// The folder | 1 << 8 for a CDI | tracks << 16.
+pub const P_DISC: usize = 8;
+pub const P_NCMD: usize = 9;
+/// DMA reads started / completed, sectors completed.
+pub const P_NREAD: usize = 10;
+pub const P_NREAD_OK: usize = 11;
+pub const P_NSEC: usize = 12;
+/// The first and the last CD_READ (any): FAD, the last one's count.
+pub const P_FAD0: usize = 13;
+pub const P_FADL: usize = 14;
+pub const P_CNTL: usize = 15;
+/// SD errors (low half) | host-side ends (high half).
+pub const P_ERR: usize = 16;
+/// DC_RSTn falls (low half) | SRST / RESET_SEEN served (high half).
+pub const P_RST: usize = 17;
+/// ms since boot: the service up (R14 low, the groups on), the first
+/// CD_READ, the end of the first big read (`is_big_read`), the last write.
+pub const P_T_UP: usize = 18;
+pub const P_T_RD0: usize = 19;
+pub const P_T_BIG: usize = 20;
+pub const P_T_LAST: usize = 21;
+/// The first big read: FAD, count, its `run6h::RES_*` | sectors pushed << 8.
+pub const P_BIG_FAD: usize = 22;
+pub const P_BIG_CNT: usize = 23;
+pub const P_BIG_RES: usize = 24;
+/// The last command: ATA cmd | packet byte 0 << 8 | (commands taken & 0xFFFF) << 16.
+pub const P_LAST: usize = 25;
+/// CHECKs answered.
+pub const P_NCHECK: usize = 26;
+/// SD init attempts (`sdcard::init_recover`) | the boot's SD result << 8.
+pub const P_SD: usize = 27;
+/// CRC-32 (`b1::crc32`) of words 0 .. P_CRC, little-endian bytes.
+pub const P_CRC: usize = P_NW - 1;
+/// Phases (`P_PHASE` bits 7:0): how far the run got.
+pub const PH_BOOT: u32 = 1;
+pub const PH_CARD: u32 = 2;
+pub const PH_PS: u32 = 3;
+pub const PH_UP: u32 = 4;
+/// `P_PHASE` flags (bits 15:8): a big read completed; a big read ended by
+/// the host (a MIL-CD's NOP abort is the normal end of its 1ST_READ); a
+/// GET_TOC was answered; an IP.BIN read (the boot area) completed.
+pub const PF_BIG_OK: u32 = 1 << 8;
+pub const PF_BIG_HOST: u32 = 1 << 9;
+pub const PF_TOC: u32 = 1 << 10;
+pub const PF_IP: u32 = 1 << 11;
+/// `P_END` bits 31:24: how the run ended.
+pub const END_ESC: u32 = 1;
+pub const END_STOP: u32 = 2;
+pub const END_PANIC: u32 = 3;
+pub const END_HARDFAULT: u32 = 4;
+pub const END_TRIP: u32 = 5;
+
+/// The CRC of a record.
+pub fn prev_crc(w: &[u32; P_NW]) -> u32 {
+    let mut c = b1::CRC_INIT;
+    for x in &w[..P_CRC] {
+        c = b1::crc32_update(c, &x.to_le_bytes());
+    }
+    b1::crc32_finish(c)
+}
+/// Seal a record (the CRC word).
+pub fn prev_seal(w: &mut [u32; P_NW]) {
+    w[P_CRC] = prev_crc(w);
+}
+/// What a boot finds: (the magic and layout are B4's, the CRC holds).
+pub fn prev_check(w: &[u32; P_NW]) -> (bool, bool) {
+    let m = w[P_MAGIC] == PREV_MAGIC && w[P_VER] == PREV_VER;
+    (m, m && w[P_CRC] == prev_crc(w))
+}
+/// A new record for this boot: the boot count carried from a valid previous
+/// one (else 1), everything else 0 but the reset cause and the GPBRs.
+pub fn prev_new(old: &[u32; P_NW], rstc: u32, gpbr4: u32, gpbr5: u32) -> [u32; P_NW] {
+    let (_, ok) = prev_check(old);
+    let mut w = [0u32; P_NW];
+    w[P_MAGIC] = PREV_MAGIC;
+    w[P_VER] = PREV_VER;
+    w[P_BOOT] = if ok { old[P_BOOT].wrapping_add(1).max(1) } else { 1 };
+    w[P_RSTC] = rstc;
+    w[P_GPBR4] = gpbr4;
+    w[P_GPBR5] = gpbr5;
+    w[P_PHASE] = PH_BOOT;
+    prev_seal(&mut w);
+    w
+}
+/// Raise the phase (never lowers it), set flags.
+pub fn prev_phase(w: &mut [u32; P_NW], ph: u32, flags: u32) {
+    let p = w[P_PHASE];
+    let lo = (p & 0xFF).max(ph & 0xFF);
+    w[P_PHASE] = (p & !0xFF) | lo | (flags & 0xFF00);
+}
+/// The end word (the first end wins: a stop then its end line keep the stop).
+pub fn prev_end(w: &mut [u32; P_NW], how: u32, esc: u8, ab: u8, trip: u8) {
+    if w[P_END] >> 24 == 0 {
+        w[P_END] = esc as u32 | (ab as u32) << 8 | (trip as u32) << 16 | (how & 0xFF) << 24;
+    }
+}
+/// A "big" read: the 1ST_READ candidate. Not the boot area's IP.BIN (its
+/// first 16 sectors), not a one-sector read (the PVD, a directory).
+pub const fn is_big_read(boot_fad: u32, fad: u32, cnt: u32) -> bool {
+    cnt >= 2 && !(fad >= boot_fad && fad < boot_fad + 16)
+}
+/// A read of the boot area's IP.BIN.
+pub const fn is_ip_read(boot_fad: u32, fad: u32) -> bool {
+    fad >= boot_fad && fad < boot_fad + 16
+}

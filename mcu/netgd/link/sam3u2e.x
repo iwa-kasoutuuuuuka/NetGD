@@ -32,6 +32,13 @@ SECTIONS
     . = ALIGN(4);
   } > sram1
 
+  /* `b4` only: the persistent boot summary at a fixed address (see
+   * link/sam3u4e.x and psload::b4::PREV_ADDR). Empty in other builds. */
+  .b4keep 0x20083F80 (NOLOAD) : ALIGN(4)
+  {
+    KEEP(*(.b4keep .b4keep.*));
+  } > sram1
+
   /* The NAND flash controller's SRAM. Nothing in this firmware drives the
    * NFC, so on 2E its 4,224 bytes are the one block of RAM available for
    * free -- which is exactly enough for cdda::RING. NOLOAD, so anything
