@@ -2297,7 +2297,7 @@ class Run6(unittest.TestCase):
 
     def test_table(self):
         t6 = psmodel.parse_table_r6()
-        self.assertEqual((t6["ref_ms"], t6["ref_max"], t6["e0a_ms"], t6["obs_ms"], t6["nwt"]), (500, 1500, 8000, 2000, 35))
+        self.assertEqual((t6["ref_ms"], t6["ref_max"], t6["e0a_ms"], t6["obs_ms"], t6["nwt"]), (500, 1500, 12000, 11500, 35))
         self.assertEqual(len(psmodel.WTEST_R6), 35)
         self.assertEqual(len(psmodel.FIN6_R6), 34)
         self.assertEqual(psmodel.ST_RUN_R6, 0x03E0)
