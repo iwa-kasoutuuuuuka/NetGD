@@ -37,6 +37,8 @@ const MCK_HZ: u32 = bootcore::part::MCK_HZ;
 
 static SD_ON: AtomicBool = AtomicBool::new(false);
 const SD_PINS: u32 = 0x1F8; // PA3..PA8
+/// B4 v3: how long the mount waits for PA1 (card detect) to read low.
+const CD_WAIT_MS: u32 = 1500;
 
 /// The SD lines back to PIO inputs (the stop paths; any context, idempotent).
 #[inline(always)]
@@ -86,9 +88,26 @@ pub async fn mount(dir: u8) -> Result<(), u8> {
         HD = h::HDISC0;
         FILES = [(0, 0, 0); h::NTRK_H];
     }
-    let cd = pio(0).pdsr.read().bits() & (1 << 1) != 0;
+    // B4 v3: PA1 (card detect, low = a card in, census role / B3 HW logs)
+    // read high on every failed warm-reset boot (HW 2026-11-29, b4-1 / b4-5)
+    // and low on the B3 harness's mounts 10 s after the same resets. Give it
+    // up to CD_WAIT_MS to go low before the first command (a power-on with
+    // PA1 already low costs nothing), and log how long it took.
+    let cd0 = pio(0).pdsr.read().bits() & (1 << 1) != 0;
+    let w0 = super::ms();
+    let mut cd = cd0;
+    while cd && super::ms().wrapping_sub(w0) < CD_WAIT_MS {
+        cd = pio(0).pdsr.read().bits() & (1 << 1) != 0;
+    }
+    let cd_wait = super::ms().wrapping_sub(w0);
+    if cd0 {
+        info!("PF b4 sd cd0=true cd={=bool} cd_wait={=u32} (PA1 high at mount start)", cd, cd_wait);
+    }
+    crate::sdcard::hostdiag::log_start(super::ms(), cd_wait);
     SD_ON.store(true, Relaxed);
-    unsafe { hsmci::init(MCK_HZ) };
+    // The HSMCI from scratch (PMC clock off / on, SWRST, pins), its divider
+    // from the MCK the PMC registers say (MCK_HZ = 96 MHz expected).
+    unsafe { crate::sdcard::hostdiag::hard_reset() };
     let t0 = embassy_time::Instant::now();
     let (r, tries) = crate::sdcard::init_recover().await;
     super::prev::set(t::P_SD, tries as u32 | if r.is_ok() { 0 } else { 1 << 8 });

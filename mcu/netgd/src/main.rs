@@ -71,6 +71,10 @@ unsafe fn DefaultHandler(irqn: i16) {
 
 #[entry]
 fn main() -> ! {
+    // `b4`: what the reset left in the PMC / PIOA / HSMCI / DMAC, before
+    // anything is set up (logged at the mount, sdcard::hostdiag).
+    #[cfg(feature = "b4")]
+    sdcard::hostdiag::capture_early();
     info!("CPU Booted!!!\n");
 
     // Clock constants shared with the resident (bootcore::part, contract N3).
