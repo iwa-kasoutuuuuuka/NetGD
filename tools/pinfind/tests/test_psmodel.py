@@ -2743,7 +2743,7 @@ class Run6b(unittest.TestCase):
         self.assertEqual(rc, 0, out[-3000:])
         self.assertIn("PASS r6 cfg (stage E0b", out)
         self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): CHECK / NOT READY taken", out)
-        self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 20 ms: "
+        self.assertIn("PASS E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 50 ms: "
                       "150 us", out)
         self.assertIn("INFO E0b: after the answer to packet 0: REQUEST SENSE 300 ms later", out)
         self.assertIn("INFO E0b: the data-phase packet (not answered): 0x13 REQ_SENSE", out)
@@ -2762,7 +2762,7 @@ class Run6b(unittest.TestCase):
     def test_intrq_stuck(self):
         rc, out = self.run_r6(log_r6b([TUR_B], stop=0, ab=49, irq_us=0xFFFF))
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 20 ms: "
+        self.assertIn("FAIL E0b packet 0 (0x00 TEST_UNIT at 822 ms): INTRQ down (Holly read Status) within 50 ms: "
                       "stuck", out)
         self.assertIn("FAIL tests: no abort: ab=49", out)
 
@@ -2961,10 +2961,10 @@ class Run6e(unittest.TestCase):
         self.assertEqual(psmodel.parse_table_r6e()["npkt"], 64)
         self.assertTrue(psmodel.variant_ok_e2(0))
         t6 = psmodel.parse_table_r6()
-        for v in (1 << 4, 3 << 20, 1 << 12):
+        for v in (1 << 4, 3 << 20, 1 << 12, 1 << 17):
             self.assertTrue(psmodel.variant_ok_e2(v))
             self.assertFalse(psmodel.variant_ok_r6(t6, v), "an E1 build refuses E2 bits")
-        for v in (2 << 12, 6 << 8, 4 << 20, 1 << 17, 1 << 24):
+        for v in (2 << 12, 6 << 8, 4 << 20, 1 << 18, 1 << 24):
             self.assertFalse(psmodel.variant_ok_e2(v), hex(v))
         # The sector pattern, the TOC of D3's HD area (as the Rust host test).
         b = psmodel.sector_bytes_e2(150)

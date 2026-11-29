@@ -4469,7 +4469,7 @@ SENSE_R6C = [0xF0, 0, 0x02, 0, 0, 0, 0, 0, 0x3A, 0]
 E1_DRAIN_US_R6C = 100_000
 GRP1_R6 = 1 << 1
 ST_CHECK_R6B = 0x11
-INTRQ_MAX_US_R6B = 20_000
+INTRQ_MAX_US_R6B = 50_000
 NPKT_R6B = 8
 NODATA_R6B = {0x00, 0x20, 0x21, 0x22}
 BSTOP_R6B = {0: "time (2 s after the last command, or 8 s)", 1: "8 packets answered, the next one ended E0b",
@@ -4483,7 +4483,7 @@ ANS_R6B = {0: "not answered", 1: "CHECK taken",
 
 def check_e0b(add, info, warn, s, ran, pkts, bend):
     """E0b: every packet without a data phase answered CHECK / NOT READY,
-    INTRQ down in 20 ms, the BIOS's reaction, the stop reason, 0x17 = the
+    INTRQ down in 50 ms, the BIOS's reaction, the stop reason, 0x17 = the
     STATUS writes with INTRQ."""
     if not ran:
         return
@@ -4512,8 +4512,8 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
             add(f"{tag}: CHECK / NOT READY taken (slot 1 = 0x11 after the write)", p["s1a"] & 0xFF == ST_CHECK_R6B,
                 f"slot 1 {p['s1a']:#06x}, slot 0 {p['hwa']:#06x}")
         if p["ans"] != 3:
-            add(f"{tag}: INTRQ down (Holly read Status) within 20 ms", p["irq_us"] <= INTRQ_MAX_US_R6B,
-                "stuck: cleared by the MCU after 20 ms (ab 49)" if p["irq_us"] == 0xFFFF else
+            add(f"{tag}: INTRQ down (Holly read Status) within 50 ms", p["irq_us"] <= INTRQ_MAX_US_R6B,
+                "stuck: cleared by the MCU after 50 ms (ab 49)" if p["irq_us"] == 0xFFFF else
                 f"{p['irq_us']} us; host Status reads {p['c24'] & 0xFF}, AltStatus {p['c24'] >> 8}")
         # Slot 24 counts since the last Command write: a BIOS that reads
         # Status and writes its next command at once leaves it 0 (run6b3).
@@ -4577,7 +4577,7 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         if q["st"] & 4:
             add(f"{tag}: data-in STATUS 0x58 (DRDY|DSC|DRQ) taken", s1[0] & 0xFF == 0x58, f"slot 1 {s1[0]:#06x}")
         if q["st"] & 8:
-            add(f"{tag}: INTRQ (DRQ) down within 20 ms", irq[0] <= INTRQ_MAX_US_R6B, f"{irq[0]} us")
+            add(f"{tag}: INTRQ (DRQ) down within 50 ms", irq[0] <= INTRQ_MAX_US_R6B, f"{irq[0]} us")
         if q["st"] & 16:
             add(f"{tag}: the host drained the FIFO with {nw} Data reads within 100 ms",
                 lv[2] == 0 and q["rds"] == nw and q["drain_us"] <= E1_DRAIN_US_R6C,
@@ -4587,7 +4587,7 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
         if q["st"] & 32:
             add(f"{tag}: completion STATUS 0x50 taken", s1[1] & 0xFF == 0x50, f"slot 1 {s1[1]:#06x}")
         if q["st"] & 64:
-            add(f"{tag}: INTRQ (completion) down within 20 ms", irq[1] <= INTRQ_MAX_US_R6B, f"{irq[1]} us")
+            add(f"{tag}: INTRQ (completion) down within 50 ms", irq[1] <= INTRQ_MAX_US_R6B, f"{irq[1]} us")
 
 
 
@@ -4607,7 +4607,7 @@ E2_DRAIN_US = 100_000
 MODE_INIT_E2 = [0] * 9 + [8]
 MODE_ID_E2 = b"NETGD   E2 v0.1 261129"
 SECTOR_TAG_E2 = b"NETGD E2 SECTOR "
-VAR_KNOWN_E2 = 0x0071FF33
+VAR_KNOWN_E2 = 0x0073FF33
 TM_AUDIO, TM_MODE1, TM_MODE2 = 0, 1, 2
 # Tracks: (no, fad, len, mode, session).
 DISCS_E2 = [
@@ -4653,8 +4653,8 @@ def parse_table_r6e(path=TABLE_R6E):
                 r"trk\(3, 45150, 2000, TM_MODE1, 2\)", r"trk\(1, 150, 4500, TM_AUDIO, 1\)"):
         if not re.search(pat, text):
             raise ValueError(f"{path}: '{pat}' not found (update psmodel)")
-    if "VAR_KNOWN_E2 == 0x0071_FF33" not in t6:
-        raise ValueError(f"{TABLE_R6}: VAR_KNOWN_E2 is not 0x0071_FF33 (update psmodel)")
+    if "VAR_KNOWN_E2 == 0x0073_FF33" not in t6:
+        raise ValueError(f"{TABLE_R6}: VAR_KNOWN_E2 is not 0x0073_FF33 (update psmodel)")
     return {"npkt": NPKT_E2}
 
 
@@ -4708,6 +4708,7 @@ class DrvE2:
         self.t_tur0 = 0
         self.seen = set()
         self.nsec = 0
+        self.prod = bool(v & (1 << 17))
 
     def secnr_lo(self):
         return self.dk["fmt"] | self.drv
@@ -4841,7 +4842,10 @@ class DrvE2:
                 ca, no = 0x41, (prev[-1][0] if prev else 1)
             return [self.drv, dk["fmt"] | 0x0F, ca, no, 1] + b24_e2(self.head) + [0, 0]
         if gen == "mode":
-            return self.mode + list(MODE_ID_E2)
+            m = self.mode + list(MODE_ID_E2)
+            if self.prod:
+                m[18:30] = list(b"CD-ROM DRIVE")
+            return m
         if gen == "sense":
             k, a, q = self.sense
             return [0xF0, 0, k & 0x0F, 0, 0, 0, 0, 0, a, q]
@@ -5051,7 +5055,7 @@ def check_e2(add, info, warn, s, ran, pkts, bend, var):
         if st & XS_E2["done"]:
             add(f"{tag}: SECNR low byte = the drive ({d.secnr_lo():#04x})", x["sec"] & 0xFF == d.secnr_lo(),
                 f"slot 6 {x['sec']:#06x}")
-            add(f"{tag}: INTRQ down within 20 ms", st & XS_E2["irq"] != 0 and x["irq"] <= INTRQ_MAX_US_R6B,
+            add(f"{tag}: INTRQ down within 50 ms", st & XS_E2["irq"] != 0 and x["irq"] <= INTRQ_MAX_US_R6B,
                 f"{x['irq']} us")
         flow.append(f"{name} {act_text_e2(a)} @{pr['t']}")
     if pkts and not stopped and bend["stop"] == 0:

@@ -66,13 +66,13 @@ fn bytes(d: &Drv, a: &Act, p: &[u8; 12]) -> Vec<u8> {
 #[test]
 fn variant_fields() {
     assert!(variant_ok_e2(0));
-    assert_eq!(VAR_KNOWN_E2, 0x0071_FF33);
+    assert_eq!(VAR_KNOWN_E2, 0x0073_FF33);
     // Every single known bit / field value accepted, the reserved ones not.
-    for v in [1u32, 1 << 4, 2 << 4, 3 << 4, 5 << 8, 1 << 12, 1 << 14, 1 << 15, 1 << 16, var_d(1), var_d(2), var_d(3), var_d(7)] {
+    for v in [1u32, 1 << 4, 2 << 4, 3 << 4, 5 << 8, 1 << 12, 1 << 14, 1 << 15, 1 << 16, 1 << 17, var_d(1), var_d(2), var_d(3), var_d(7)] {
         assert!(variant_ok_e2(v), "{v:#x}");
         assert!(!variant_ok(v) || v == 1, "{v:#x}: E2 bits are refused by the other builds");
     }
-    for v in [2u32, 3, 1 << 2, 1 << 3, 6 << 8, 15 << 8, 2 << 12, 3 << 12, 1 << 17, var_d(4), var_d(5), var_d(6), 1 << 23, 1 << 24, 0x4F47_4650, u32::MAX] {
+    for v in [2u32, 3, 1 << 2, 1 << 3, 6 << 8, 15 << 8, 2 << 12, 3 << 12, 1 << 18, var_d(4), var_d(5), var_d(6), 1 << 23, 1 << 24, 0x4F47_4650, u32::MAX] {
         assert!(!variant_ok_e2(v), "{v:#x}");
     }
     // 0 = the sensible default: D1 CD-ROM, first TUR GOOD, no stage, stop at 0x71.

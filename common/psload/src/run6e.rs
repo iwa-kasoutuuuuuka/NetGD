@@ -141,6 +141,7 @@ pub const MODE_INIT: [u8; MODE_SET] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 8];
 /// own strings, never the stock ones).
 pub const MODE_ID: [u8; 22] = *b"NETGD   E2 v0.1 261129";
 pub const MODE_LEN: usize = 32;
+pub const MODE_PRODUCT: &[u8; 12] = b"CD-ROM DRIVE";
 const _: () = assert!(MODE_SET + MODE_ID.len() == MODE_LEN);
 
 /// What the drive remembers between commands.
@@ -163,6 +164,8 @@ pub struct Drv {
     pub seen: u8,
     /// Sectors sent in all.
     pub nsec: u16,
+    /// [`VAR_E2_PRODUCT`].
+    pub prod: bool,
 }
 pub const SEEN_TOC: u8 = 1;
 pub const SEEN_70: u8 = 2;
@@ -180,6 +183,7 @@ pub const fn drv_new(v: u32) -> Drv {
         t_tur0: 0,
         seen: 0,
         nsec: 0,
+        prod: v & VAR_E2_PRODUCT != 0,
     }
 }
 pub const fn disc(d: &Drv) -> &'static Disc {
@@ -574,6 +578,9 @@ pub fn reply(d: &Drv, gen: u8, p: &[u8; 12], o: &mut [u8; REPLY_MAX]) -> usize {
         GEN_MODE => {
             o[..MODE_SET].copy_from_slice(&d.mode);
             o[MODE_SET..MODE_LEN].copy_from_slice(&MODE_ID);
+            if d.prod {
+                o[18..30].copy_from_slice(MODE_PRODUCT);
+            }
             MODE_LEN
         }
         GEN_SENSE => {

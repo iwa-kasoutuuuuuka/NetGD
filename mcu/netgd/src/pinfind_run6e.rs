@@ -63,7 +63,7 @@ struct S {
 }
 /// All zero (.bss, no flash copy); `init` sets the drive.
 static mut S2: S = S {
-    d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
+    d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0, prod: false },
     x: [X0; NPKT],
     nx: 0,
     why: 0,
