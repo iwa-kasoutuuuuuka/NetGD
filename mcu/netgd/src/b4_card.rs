@@ -83,10 +83,12 @@ pub async fn mount(dir: u8) -> Result<(), u8> {
     SD_ON.store(true, Relaxed);
     unsafe { hsmci::init(MCK_HZ) };
     let t0 = embassy_time::Instant::now();
-    let c = match crate::sdcard::init().await {
+    let (r, tries) = crate::sdcard::init_recover().await;
+    super::prev::set(t::P_SD, tries as u32 | if r.is_ok() { 0 } else { 1 << 8 });
+    let c = match r {
         Ok(c) => c,
         Err(e) => {
-            error!("PF b4 sd r=1 cd={=bool} err={}", cd, e);
+            error!("PF b4 sd r=1 cd={=bool} tries={=u8} err={}", cd, tries, e);
             return Err(t::ESC_SD);
         }
     };
@@ -94,9 +96,10 @@ pub async fn mount(dir: u8) -> Result<(), u8> {
     let bus4 = unsafe { (*pac::HSMCI::ptr()).sdcr.read().bits() } >> 6 & 3 == 2;
     let hz = if bus4 { unsafe { hsmci::set_clock_hz(b1t::SD_HZ) } } else { 0 };
     info!(
-        "PF b4 sd r={=u8} cd={=bool} hc={=bool} blocks={=u32} bus4={=bool} hz={=u32} ms={=u32}",
+        "PF b4 sd r={=u8} cd={=bool} tries={=u8} hc={=bool} blocks={=u32} bus4={=bool} hz={=u32} ms={=u32}",
         if hc { 0u8 } else { 2 },
         cd,
+        tries,
         hc,
         c.size_blocks,
         bus4,

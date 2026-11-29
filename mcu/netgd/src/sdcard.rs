@@ -111,6 +111,44 @@ pub async fn init() -> Result<CardInfo, InitError> {
     r
 }
 
+/// `b4`: the delay before each retry of [`init_recover`] (ms).
+#[cfg(feature = "b4")]
+const RECOVER_MS: [u64; 4] = [20, 100, 300, 800];
+/// `b4`: the attempts of [`init_recover`] at most.
+#[cfg(feature = "b4")]
+pub const RECOVER_TRIES: u8 = RECOVER_MS.len() as u8 + 1;
+
+/// `b4`: [`init`], retried for a card that is still powered from an earlier
+/// boot (an MCU reset without power loss: the card stays in transfer state,
+/// 4-bit, maybe mid-block). HW 2026-11-29 (§42): CMD0 then CMD8 timed out
+/// on such a card. Before each retry: the HSMCI reset to identification mode
+/// (1-bit, 400 kHz), CMD12 (stop a transfer the card may still be in) and
+/// CMD7 with RCA 0 (deselect), both ignored, a growing wait, four rounds of
+/// 74+ clocks and a CMD0; then `init` from the top (its own clocks, CMD0,
+/// CMD8 ...). Returns the last result and the attempts made (1 = the first
+/// `init` worked). Other builds keep `init` as it was.
+#[cfg(feature = "b4")]
+pub async fn init_recover() -> (Result<CardInfo, InitError>, u8) {
+    let mut r = init().await;
+    let mut n = 1u8;
+    for &ms in RECOVER_MS.iter() {
+        let Err(e) = r else { break };
+        warn!("SD init attempt {} failed: {}; retrying after {} ms", n, e, ms);
+        unsafe { hsmci::restore_identification_mode() };
+        let _ = cmd(12, 0, Response::Short, false, true);
+        let _ = cmd(7, 0, Response::None, false, false);
+        pause(Duration::from_millis(ms)).await;
+        for _ in 0..4 {
+            unsafe { hsmci::send_init_clocks() };
+        }
+        let _ = cmd(0, 0, Response::None, true, false);
+        pause(Duration::from_millis(2)).await;
+        n += 1;
+        r = init().await;
+    }
+    (r, n)
+}
+
 async fn init_once() -> Result<CardInfo, InitError> {
     // Re-send 74+ init clocks every entry so a partially-initialized card
     // (e.g. from a prior failed attempt) gets a fresh start.
