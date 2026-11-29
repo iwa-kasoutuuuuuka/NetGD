@@ -283,7 +283,7 @@ pub struct Report10 {
 }
 
 impl Report10 {
-    const fn new(k: u8) -> Self {
+    pub(crate) const fn new(k: u8) -> Self {
         Report10 {
             k,
             a: s8::FullReport::new(),

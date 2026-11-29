@@ -1,0 +1,500 @@
+//! `b4` (boot stage B4): the SD card, `NETGD.BIT`, the GDI of the folder and
+//! the sector window. Ported from the B3 harness (`pinfind_run6h.rs`, HW
+//! 2026-11-29 runs 48-57) without its harness hooks:
+//!
+//! - HSMCI 4-bit at 12 MHz (`psload::b1::SD_HZ`), SDHC / SDXC only, read
+//!   only (CMD17 single blocks; no write function is called in this build);
+//! - FAT32 (`fat.rs`), `NETGD.BIT` in the root: mapped whole, its length,
+//!   POSIX cksum and CRC-32 must be v55p's (`psload::b4::IMAGE`), a CRC per
+//!   512-byte sector is kept and checked again as the PS source reads it;
+//! - the folder `NN`: its first `.GDI` parsed (`discimg::gdi`), each track
+//!   file found (8.3 or long name) and sized (`psload::run6h::HDisc`);
+//! - the window: whole 2048-byte user-data sectors from the track files (a
+//!   2352 file: the 2048 bytes after the 16-byte header) in SRAM1.
+//!
+//! The SD lines (PA3..PA8) stay HSMCI from the mount to the stop: nothing in
+//! B4 puts them back to PIO while reads are still needed (B3 pitfall 2).
+
+use super::pio;
+use crate::fat;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use defmt::{error, info};
+use embassy_atsam3::{hsmci, pac};
+use embedded_sdmmc::ShortFileName;
+use fatmap::extent::Extent;
+use heapless::Vec;
+use psload::b1 as b1t;
+use psload::b4 as t;
+use psload::run6h as h;
+use psload::PsSource;
+
+const MCK_HZ: u32 = bootcore::part::MCK_HZ;
+
+static SD_ON: AtomicBool = AtomicBool::new(false);
+const SD_PINS: u32 = 0x1F8; // PA3..PA8
+
+/// The SD lines back to PIO inputs (the stop paths; any context, idempotent).
+#[inline(always)]
+pub fn sd_off() {
+    if SD_ON.swap(false, Relaxed) {
+        unsafe {
+            pio(0).odr.write_with_zero(|w| w.bits(SD_PINS));
+            pio(0).per.write_with_zero(|w| w.bits(SD_PINS));
+        }
+    }
+}
+
+struct Card {
+    geom: Option<fat::Geometry>,
+    /// NETGD.BIT's runs and one CRC-32 per 512-byte sector.
+    ext: Vec<Extent, 16>,
+    sec: [u32; t::SECTORS],
+}
+static mut CARD: Card = Card { geom: None, ext: Vec::new(), sec: [0; t::SECTORS] };
+fn card() -> &'static mut Card {
+    unsafe { &mut *core::ptr::addr_of_mut!(CARD) }
+}
+
+/// The disc and each track's file (first cluster, size), in SRAM1 (NOLOAD:
+/// written by `mount` before any use).
+#[link_section = ".sram1"]
+static mut HD: h::HDisc = h::HDISC0;
+#[link_section = ".sram1"]
+static mut FILES: [(u32, u32); h::NTRK_H] = [(0, 0); h::NTRK_H];
+pub fn disc() -> &'static h::HDisc {
+    unsafe { &*core::ptr::addr_of!(HD) }
+}
+
+fn read_block(lba: u32, buf: &mut [u8; 512]) -> bool {
+    if !SD_ON.load(Relaxed) {
+        return false;
+    }
+    unsafe { hsmci::read_block(lba, buf) }.is_ok()
+}
+
+/// The card, NETGD.BIT and the GDI of folder `dir` (nothing of the FPGA is
+/// touched here). Err: the `psload::b4::ESC_*` reason (logged).
+pub async fn mount(dir: u8) -> Result<(), u8> {
+    unsafe {
+        HD = h::HDISC0;
+        FILES = [(0, 0); h::NTRK_H];
+    }
+    let cd = pio(0).pdsr.read().bits() & (1 << 1) != 0;
+    SD_ON.store(true, Relaxed);
+    unsafe { hsmci::init(MCK_HZ) };
+    let t0 = embassy_time::Instant::now();
+    let c = match crate::sdcard::init().await {
+        Ok(c) => c,
+        Err(e) => {
+            error!("PF b4 sd r=1 cd={=bool} err={}", cd, e);
+            return Err(t::ESC_SD);
+        }
+    };
+    let hc = c.capacity == crate::sdcard::CardCapacity::HighCapacity;
+    let bus4 = unsafe { (*pac::HSMCI::ptr()).sdcr.read().bits() } >> 6 & 3 == 2;
+    let hz = if bus4 { unsafe { hsmci::set_clock_hz(b1t::SD_HZ) } } else { 0 };
+    info!(
+        "PF b4 sd r={=u8} cd={=bool} hc={=bool} blocks={=u32} bus4={=bool} hz={=u32} ms={=u32}",
+        if hc { 0u8 } else { 2 },
+        cd,
+        hc,
+        c.size_blocks,
+        bus4,
+        hz,
+        (embassy_time::Instant::now() - t0).as_millis() as u32
+    );
+    if !hc {
+        // fat.rs and CMD17 here address blocks (SDHC / SDXC).
+        return Err(t::ESC_SD);
+    }
+    let Some(g) = fat::probe() else {
+        info!("PF b4 fat r=1");
+        return Err(t::ESC_FAT);
+    };
+    info!("PF b4 fat r=0 spc={=u32} root={=u32}", g.blocks_per_cluster, g.root_cluster);
+    card().geom = Some(g);
+    bit(&g)?;
+    gdi(&g, dir)?;
+    Ok(())
+}
+
+/// NETGD.BIT: found in the root, mapped whole, length / cksum / CRC-32 of
+/// v55p, a CRC per sector kept.
+fn bit(g: &fat::Geometry) -> Result<(), u8> {
+    let k = card();
+    let mut buf = [0u8; 512];
+    let name = ShortFileName::create_from_str("NETGD.BIT").unwrap();
+    let Some(e) = fat::find_in_dir(g, g.root_cluster, &name, &mut buf).filter(|e| !e.is_dir) else {
+        info!("PF b4 bit found=false");
+        return Err(t::ESC_BIT);
+    };
+    k.ext.clear();
+    let mapped = fat::map_extents(g, &e, &mut k.ext).is_ok();
+    let mut ck = psload::guarded::Cksum::new();
+    let mut crc = b1t::CRC_INIT;
+    let mut ok = mapped && e.size as usize == t::IMAGE.len;
+    if ok {
+        for s in 0..t::SECTORS {
+            match fat::locate(&k.ext, s as u32 * 512) {
+                Some((lba, _, _)) if read_block(lba, &mut buf) => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            let len = (t::IMAGE.len - s * 512).min(512);
+            for &b in &buf[..len] {
+                ck.update(b);
+            }
+            crc = b1t::crc32_update(crc, &buf[..len]);
+            k.sec[s] = b1t::crc32(&buf[..len]);
+        }
+    }
+    let (ckv, crcv) = (ck.finish(), b1t::crc32_finish(crc));
+    let ok = ok && ckv == t::IMAGE.cksum && crcv == t::IMAGE_CRC32;
+    info!(
+        "PF b4 bit found=true size={=u32} ext={=u8} mapped={=bool} ck={=u32} crc=0x{=u32:08x} ok={=bool}",
+        e.size,
+        k.ext.len() as u8,
+        mapped,
+        ckv,
+        crcv,
+        ok
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(t::ESC_BIT)
+    }
+}
+
+/// Every 32-byte entry of the directory at `cluster` until `f` says stop.
+fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -> bool {
+    let mut buf = [0u8; 512];
+    let mut fbuf = [0u8; 512];
+    let mut cl = cluster;
+    let mut cached = 0u32;
+    let mut hops = 0;
+    loop {
+        hops += 1;
+        if hops > g.dir_max_hops() {
+            return false;
+        }
+        let Some(base) = g.cluster_lba(cl) else { return false };
+        for b in 0..g.blocks_per_cluster {
+            if !read_block(base + b, &mut buf) {
+                return false;
+            }
+            for e in buf.chunks_exact(32) {
+                match e[0] {
+                    0x00 => return true,
+                    0xE5 => continue,
+                    _ => {}
+                }
+                if e[11] & 0x0F == 0x0F || e[11] & 0x08 != 0 {
+                    continue;
+                }
+                if !f(e) {
+                    return true;
+                }
+            }
+        }
+        match fat::fat_next(g, cl, &mut cached, &mut fbuf) {
+            Ok(Some(n)) => cl = n,
+            _ => return true,
+        }
+    }
+}
+
+struct Sink {
+    g: fat::Geometry,
+    dcl: u32,
+    r: u8,
+    n: u8,
+}
+impl discimg::TrackSink for Sink {
+    type Error = ();
+    fn clear(&mut self) {
+        self.n = 0;
+    }
+    fn push(&mut self, d: &discimg::TrackDesc) -> Result<(), ()> {
+        self.n = self.n.saturating_add(1);
+        if self.r != h::GDI_OK {
+            return Ok(());
+        }
+        let mut buf = [0u8; 512];
+        let name = d.filename.as_str();
+        let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
+        let e = short
+            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, &mut buf))
+            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), &mut buf))
+            .filter(|e| !e.is_dir);
+        let ss = d.sector_size as u32;
+        let size = e.map_or(0, |e| e.size);
+        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 } };
+        info!(
+            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} file={=str}",
+            tk.no,
+            tk.lba,
+            tk.ctrl,
+            tk.ss,
+            e.is_some(),
+            size,
+            tk.count,
+            name
+        );
+        let Some(e) = e else {
+            self.r = h::GDI_MISSING;
+            return Ok(());
+        };
+        let hd = unsafe { &mut *core::ptr::addr_of_mut!(HD) };
+        let i = hd.nt as usize;
+        match hd.push(tk) {
+            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size) },
+            Err(r) => self.r = r,
+        }
+        Ok(())
+    }
+}
+
+/// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
+/// file found and sized.
+fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
+    let nm = [b'0' + dir / 10, b'0' + dir % 10];
+    let fname = core::str::from_utf8(&nm[..]).unwrap_or("01");
+    let mut buf = [0u8; 512];
+    let folder = ShortFileName::create_from_str(fname).unwrap();
+    let Some(d) = fat::find_in_dir(g, g.root_cluster, &folder, &mut buf).filter(|e| e.is_dir) else {
+        info!("PF b4 gdi r=1 dir={=u8} (no folder)", dir);
+        return Err(t::ESC_DIR);
+    };
+    let mut ge: Option<fat::Entry> = None;
+    let mut cdi = false;
+    walk_dir(g, d.first_cluster, |e| {
+        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
+            let rd16 = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]) as u32;
+            let mut short = [0u8; 11];
+            short.copy_from_slice(&e[..11]);
+            ge = Some(fat::Entry {
+                first_cluster: rd16(0x14) << 16 | rd16(0x1A),
+                size: u32::from_le_bytes([e[0x1C], e[0x1D], e[0x1E], e[0x1F]]),
+                is_dir: false,
+                short,
+            });
+            return false;
+        }
+        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") {
+            cdi = true;
+        }
+        true
+    });
+    let Some(ge) = ge else {
+        info!("PF b4 gdi r=2 dir={=u8} cdi={=bool} (no .GDI; MIL-CD / CDI is not in B4 v0)", dir, cdi);
+        return Err(t::ESC_GDI);
+    };
+    // The text into the window (free: nothing is served yet).
+    let text = win_bytes();
+    let len = ge.size as usize;
+    let mut ext: Vec<Extent, 16> = Vec::new();
+    let mut ok = len <= text.len() && fat::map_extents(g, &ge, &mut ext).is_ok();
+    let mut off = 0;
+    while ok && off < len {
+        match fat::locate(&ext, off as u32) {
+            Some((lba, _, _)) if read_block(lba, &mut buf) => {
+                let m = (len - off).min(512);
+                text[off..off + m].copy_from_slice(&buf[..m]);
+                off += m;
+            }
+            _ => ok = false,
+        }
+    }
+    let mut sink = Sink { g: *g, dcl: d.first_cluster, r: h::GDI_OK, n: 0 };
+    let parsed = ok && discimg::gdi::parse(&text[..len], &mut sink).is_ok();
+    let r = if !parsed {
+        3
+    } else if sink.r != h::GDI_OK {
+        10 + sink.r
+    } else if disc().check() != h::GDI_OK {
+        10 + h::GDI_EMPTY
+    } else {
+        0
+    };
+    let hd = disc();
+    info!(
+        "PF b4 gdi r={=u8} dir={=u8} size={=u32} ntrk={=u8} nt={=u8} boot={=u32} lead={=u32}",
+        r,
+        dir,
+        ge.size,
+        sink.n,
+        hd.nt,
+        hd.boot_lba(),
+        hd.leadout_lba()
+    );
+    if r != 0 {
+        return Err(if sink.r == h::GDI_MISSING { t::ESC_TRK } else { t::ESC_GDI });
+    }
+    Ok(())
+}
+
+// ---- NETGD.BIT as the PS source ------------------------------------------------------------------
+
+/// The v55p image from the card, sector by sector; a sector is used only
+/// if its CRC is the mount's (else the source fails: `Decode`, no byte of
+/// it goes out). B1's / B3's source.
+pub struct BitSource {
+    off: u32,
+    buf: [u8; 512],
+    failed: bool,
+}
+impl BitSource {
+    pub fn new() -> Self {
+        BitSource { off: 0, buf: [0; 512], failed: false }
+    }
+    #[inline(never)]
+    fn fill(&mut self) -> bool {
+        let k = card();
+        let s = (self.off / 512) as usize;
+        let ok = match fat::locate(&k.ext, self.off) {
+            Some((lba, _, _)) => read_block(lba, &mut self.buf),
+            None => false,
+        };
+        let len = (t::IMAGE.len - s * 512).min(512);
+        ok && s < t::SECTORS && b1t::crc32(&self.buf[..len]) == k.sec[s]
+    }
+}
+impl Iterator for BitSource {
+    type Item = u8;
+    #[inline(always)]
+    fn next(&mut self) -> Option<u8> {
+        if self.failed || self.off as usize >= t::IMAGE.len {
+            return None;
+        }
+        if self.off % 512 == 0 && !self.fill() {
+            self.failed = true;
+            return None;
+        }
+        let b = self.buf[(self.off % 512) as usize];
+        self.off += 1;
+        Some(b)
+    }
+}
+impl PsSource for BitSource {
+    fn failed(&self) -> bool {
+        self.failed
+    }
+    fn produced(&self) -> u32 {
+        self.off
+    }
+}
+
+// ---- the sector window ----------------------------------------------------------------------------
+
+/// [`h::WIN_SECTORS`] sectors from `WIN_FAD`, halfwords (SRAM1).
+const WIN_WORDS: usize = (h::WIN_SECTORS * h::SECTOR_WORDS) as usize;
+#[link_section = ".sram1"]
+static mut WIN: [u16; WIN_WORDS] = [0; WIN_WORDS];
+static WIN_FAD: AtomicU32 = AtomicU32::new(0);
+static WIN_N: AtomicU32 = AtomicU32::new(0);
+/// The track whose extents are mapped (`u32::MAX`: none).
+static EXT_TRK: AtomicU32 = AtomicU32::new(u32::MAX);
+static mut TEXT: Vec<Extent, 32> = Vec::new();
+/// SD read time (cycles) since the last `take_sd_us`.
+static SD_CYC: AtomicU32 = AtomicU32::new(0);
+#[link_section = ".sram1"]
+static mut BLK: [u8; 512] = [0; 512];
+
+fn win() -> &'static mut [u16; WIN_WORDS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(WIN) }
+}
+fn win_bytes() -> &'static mut [u8] {
+    let w = win();
+    unsafe { core::slice::from_raw_parts_mut(w.as_mut_ptr() as *mut u8, WIN_WORDS * 2) }
+}
+/// The window's words (sector `i` of the window at `i * 1024`).
+pub fn words() -> &'static [u16] {
+    &win()[..]
+}
+/// Forget the window (a new read: the card is the truth).
+pub fn win_reset() {
+    WIN_N.store(0, Relaxed);
+}
+
+/// us of SD reads since the last call.
+pub fn take_sd_us() -> u32 {
+    SD_CYC.swap(0, Relaxed) / (MCK_HZ / 1_000_000)
+}
+
+/// Sector `fad`'s 2048 bytes into `dst` (1024 words), from its track file.
+fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
+    let hd = disc();
+    let Some((ti, off)) = h::locate(hd, fad) else { return false };
+    let Some(g) = card().geom.as_ref() else { return false };
+    let ext = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    if EXT_TRK.load(Relaxed) != ti as u32 {
+        EXT_TRK.store(u32::MAX, Relaxed);
+        let (cl, size) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
+        let e = fat::Entry { first_cluster: cl, size, is_dir: false, short: [b' '; 11] };
+        ext.clear();
+        if fat::map_extents(g, &e, ext).is_err() {
+            return false;
+        }
+        EXT_TRK.store(ti as u32, Relaxed);
+    }
+    let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, 2048) };
+    let blk = unsafe { &mut *core::ptr::addr_of_mut!(BLK) };
+    let mut o = 0usize;
+    while o < 2048 {
+        let at = off + o as u32;
+        let Some((lba, _, _)) = fat::locate(ext, at & !511) else { return false };
+        let a = (at % 512) as usize;
+        let m = (512 - a).min(2048 - o);
+        if a == 0 && m == 512 {
+            let d: &mut [u8; 512] = (&mut bytes[o..o + 512]).try_into().unwrap();
+            if !read_block(lba, d) {
+                return false;
+            }
+        } else {
+            if !read_block(lba, blk) {
+                return false;
+            }
+            bytes[o..o + m].copy_from_slice(&blk[a..a + m]);
+        }
+        o += m;
+    }
+    true
+}
+
+/// The window holds sectors `fad0 .. fad0 + ns` at its start (what it
+/// already holds is moved down, the rest read). `tick` runs before each
+/// sector read (the caller's checks: a slow card cannot starve them).
+/// Ok(false): an SD read failed (the window is then empty); Err: `tick`'s
+/// stop.
+pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    let c0 = super::dwt::now();
+    let w = win();
+    let (f, n) = (WIN_FAD.load(Relaxed), WIN_N.load(Relaxed));
+    let mut have = 0u32;
+    if n != 0 && fad0 >= f && fad0 < f + n {
+        let k = fad0 - f;
+        have = n - k;
+        w.copy_within((k * h::SECTOR_WORDS) as usize..(n * h::SECTOR_WORDS) as usize, 0);
+    }
+    WIN_FAD.store(fad0, Relaxed);
+    let mut ok = true;
+    while have < ns {
+        if let Err(ab) = tick() {
+            WIN_N.store(0, Relaxed);
+            return Err(ab);
+        }
+        let a = (have * h::SECTOR_WORDS) as usize;
+        if !read_sector(fad0 + have, &mut w[a..a + h::SECTOR_WORDS as usize]) {
+            ok = false;
+            have = 0;
+            break;
+        }
+        have += 1;
+    }
+    WIN_N.store(have, Relaxed);
+    SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
+    Ok(ok)
+}

@@ -1,0 +1,1169 @@
+//! `b4` (boot stage B4): bringing g1gate_p up and serving the GDI to the
+//! Dreamcast. The exchange is the B3 harness's, step for step (HW-proven
+//! 2026-11-29 runs 51 / 57: initial checks, TOC, IP.BIN, 1ST_READ by G1
+//! DMA, KOS's re-init): `pinfind_run6b.rs` (take, ack, post, INTRQ wait),
+//! `pinfind_run6e.rs` (E2's exchange, PIO data-in / data-out),
+//! `pinfind_run6g.rs` + `pinfind_run6h_dma.rs` (the DMA data phase from the
+//! card through SMC + DMAC pushes, DEVICE RESET), `pinfind_run6.rs` (SRST,
+//! the SECNR check). Every answer comes from the same pure planner,
+//! `psload::run6h::plan_h` with B3's default variant (`psload::b4::plan_var`).
+//!
+//! What changed for a firmware that runs until power-off:
+//!
+//! - every core / wrapper access goes through the SMC (`b4_bus.rs`), no
+//!   bit-banging, no E-pre write tests (they needed the BIOS polling);
+//! - g1gate_p: the groups are enabled once (1, 4, 5 at the start; 2 at the
+//!   first DMA data phase) and stay; no 500 ms refresh. A health check in
+//!   wrapper mode at most every `HEALTH_MS`, between commands only;
+//! - no run limit, no quiet end, no command limit, any number of DC_RSTn
+//!   falls (g1gate_p gives the groups back itself; the core's reset shows
+//!   as RESET_SEEN and is served as SRST);
+//! - host-side timeouts (a PIO drain, a SET_MODE data-out, a DMA start or
+//!   stall) end the exchange without a completion (the BIOS resets the
+//!   drive and asks again, F0 §9.3) instead of stopping; a dev1 command,
+//!   a SECNR lost without RESET_SEEN, DMACK falls outside a data phase
+//!   are counted (SECNR rewritten);
+//! - what still stops (R14 released first, then the bus and the FPGA,
+//!   GPBR4 = MARK_FAULT): g1gate_p's fault / R14 / H16 / core_run health,
+//!   the groups gone, a guard miss, a write that does not read back, DMACKn
+//!   low or DMARQ high outside a data phase, a FIFO level that rises, a
+//!   packet / data path that does not count, the heartbeat.
+//!
+//! Logged live (the run has no end to log at): `PF b4 up`, one `PF b4 x`
+//! per command, one `PF b4 r` per DMA read (B3's `PF b3 r` record), `PF b4
+//! rstn`, `PF b4 sum` every `SUM_MS`, `PF b4 stop` (psmodel `--b4`).
+
+use super::bus::{self, cmd, cpop, crd, cwr, level, to_core, to_wrap, wlive};
+use super::card;
+use super::{beat, cyc, dwt, ms, tripped};
+use defmt::{error, info};
+use psload::b4 as t;
+use psload::run4 as r4;
+use psload::run6 as r6;
+use psload::run6e as e;
+use psload::run6g as g;
+use psload::run6h as h;
+
+type R<T> = Result<T, u8>;
+
+/// One command taken: (time, token, CMD/IRR/SECNR/LBAH/DEVICE, packet).
+#[derive(Clone, Copy)]
+struct Pkt {
+    t: u32,
+    tok: u16,
+    w: [u16; r6::NPKW_B],
+    pk: [u16; 6],
+}
+const PKT0: Pkt = Pkt { t: 0, tok: 0, w: [0; r6::NPKW_B], pk: [0; 6] };
+
+/// The `PF b4 x` record of one exchange.
+#[derive(Clone, Copy)]
+struct X {
+    a: u8,
+    st: u8,
+    rt: u8,
+    n: u32,
+    ck: u32,
+    crc: u32,
+    irq: u16,
+    sec: u16,
+}
+const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0 };
+/// `PF b4 x a=` for a DMA read / DEVICE RESET (E2's codes are below 8).
+const ACT_DMA: u8 = g::ACT_DMA;
+const ACT_DEVRST: u8 = 9;
+
+struct Srv {
+    d: e::Drv,
+    var: u32,
+    buf: [u8; e::REPLY_MAX],
+    ntot: u32,
+    /// DMA reads served / drained (plan_h's `ndone`).
+    nserved: u32,
+    ndone: u32,
+    /// Group 2 (DMARQ) is on (from the first DMA data phase on).
+    dmarq: bool,
+    /// In a DMA data phase (slot 19 DMA mode on, or about to be).
+    dphase: bool,
+    /// DMACK falls (wrapper 0x15) allowed outside a data phase.
+    dmack_ok: u16,
+    /// DC_RSTn falls (wrapper 0x16) seen, and when the last was (ms).
+    rst_n: u16,
+    t_rst: u32,
+    /// Collision mismatches (wrapper 0x0F) seen.
+    mis: u16,
+    t_health: u32,
+    t_sum: u32,
+    dev1_seq: u8,
+    c: [u32; t::NC],
+}
+static mut SRV: Srv = Srv {
+    d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
+    var: 0,
+    buf: [0; e::REPLY_MAX],
+    ntot: 0,
+    nserved: 0,
+    ndone: 0,
+    dmarq: false,
+    dphase: false,
+    dmack_ok: 0,
+    rst_n: 0,
+    t_rst: u32::MAX,
+    mis: 0,
+    t_health: 0,
+    t_sum: 0,
+    dev1_seq: 0xFF,
+    c: [0; t::NC],
+};
+fn s() -> &'static mut Srv {
+    unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
+}
+fn count(i: usize, n: u32) {
+    let c = &mut s().c[i];
+    *c = c.saturating_add(n);
+}
+
+/// The heartbeat, then: tripped?
+#[inline(always)]
+fn check() -> R<()> {
+    beat();
+    if tripped() {
+        Err(t::AB_TRIP)
+    } else {
+        Ok(())
+    }
+}
+#[inline(never)]
+fn us_since(c0: u32) -> u32 {
+    dwt::now().wrapping_sub(c0) / (bootcore::part::MCK_HZ / 1_000_000)
+}
+fn wait_ms(n: u32) -> R<()> {
+    let t0 = ms();
+    while ms().wrapping_sub(t0) < n {
+        check()?;
+    }
+    Ok(())
+}
+
+/// The drive's SECNR word (status, format, the ATAPI signature's 0x14).
+fn secnr() -> u16 {
+    e::secnr_word(&s().d)
+}
+
+// ---- bring-up -----------------------------------------------------------------------------------
+
+/// g1gate_p and the core up, then the groups (fpga/v55p-ep2c5 README §2.2,
+/// in the harness's order: E-pre's core start, SECNR, then R14 and the
+/// groups). Err before any group is on: an escape (`ESC_UP`, with the stop
+/// code in the log); after: a stop.
+pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
+    let sv = s();
+    sv.var = t::plan_var(cfg);
+    sv.d = e::drv_new(h::eff_variant(sv.var));
+    let pre = |ab: u8| (false, ab);
+    let t0 = ms();
+    to_wrap().map_err(pre)?;
+    if !bus::pck0_on() {
+        return Err((false, t::AB_H16));
+    }
+    // H16 alive, no fault, R14 not yet seen, core_run off.
+    let st0 = loop {
+        let st = wlive(r4::W_ST, r4::ST_ALIVE | r4::ST_FAULT | r4::ST_MASTER | r4::ST_CORE_RUN).map_err(pre)?;
+        if st & r4::ST_ALIVE != 0 {
+            break st;
+        }
+        if ms().wrapping_sub(t0) > 200 {
+            return Err((false, t::AB_H16));
+        }
+        check().map_err(pre)?;
+    };
+    if st0 & (r4::ST_FAULT | r4::ST_MASTER | r4::ST_CORE_RUN) != 0 {
+        info!("PF b4 up st0=0x{=u16:04x}", st0);
+        return Err((false, t::AB_FAULT));
+    }
+    cmd(r4::C_CLEAR).map_err(pre)?;
+    cmd(r6::C_CORE_ON).map_err(pre)?;
+    let st1 = wlive(r4::W_ST, r4::ST_CORE_RUN | r4::ST_ALIVE).map_err(pre)?;
+    if st1 & r4::ST_CORE_RUN == 0 {
+        return Err((false, t::AB_CORE_RUN));
+    }
+    // The core out of reset (core_run and MCU_RSTn high).
+    if !bus::core_release() {
+        return Err((false, t::AB_TRIP));
+    }
+    wait_ms(r6::CORE_RST_WAIT_MS + 1).map_err(pre)?;
+    if !r6::dmackn_high(wlive(r4::W_LV1, 0x8000).map_err(pre)?) {
+        return Err((false, t::AB_DMACK));
+    }
+    to_core().map_err(pre)?;
+    let hw = crd(r6::SL_HW).map_err(pre)?;
+    let hw1 = crd(r6::DEV1).map_err(pre)?;
+    let id1 = crd(r6::DEV1_ID).map_err(pre)?;
+    if id1 != r6::CORE_ID || hw & r6::HW_DEV_ID != 0 || hw & r6::HW_ACK_BY_SEQ == 0 || hw1 & r6::HW_DEV_ID == 0 {
+        info!("PF b4 up hw=0x{=u16:04x} hw1=0x{=u16:04x} id1=0x{=u16:04x}", hw, hw1, id1);
+        return Err((false, t::AB_MODE));
+    }
+    // The core's post-reset BSY (0x80 -> 0x50; longer while DC_RSTn holds it).
+    let t_rel = ms();
+    loop {
+        let s1 = crd(r6::SL_STATUS).map_err(pre)?;
+        if s1 == r6::ST_CORE_READY {
+            break;
+        }
+        if ms().wrapping_sub(t_rel) > t::READY_WAIT_MS + t::SRST_WAIT_MS {
+            info!("PF b4 up s1=0x{=u16:04x}", s1);
+            return Err((false, t::AB_MODE));
+        }
+        check().map_err(pre)?;
+    }
+    let rdy = ms().wrapping_sub(t_rel);
+    // SECNR (the GD drive, ready), ERROR 0, RESET_SEEN cleared.
+    wr_check(r6::SL_SECNR, secnr(), 0xFFFF).map_err(pre)?;
+    wr_check(r6::SL_ERROR, 0, 0x00FF).map_err(pre)?;
+    // R14 low: g1gate_p's master. Nothing drives yet (no group).
+    to_wrap().map_err(pre)?;
+    if !bus::master_low() {
+        return Err((false, t::AB_TRIP));
+    }
+    cortex_m::asm::delay(cyc(r6::MASTER_SETTLE_US));
+    let st2 = wlive(r4::W_ST, 0x0FF0).map_err(pre)?;
+    if let Some(ab) = t::health_p(st2) {
+        info!("PF b4 up st2=0x{=u16:04x}", st2);
+        return Err((false, ab));
+    }
+    // Fresh counters (DC_RSTn falls, DMACK falls, the sticky bits).
+    cmd(r4::C_CLEAR).map_err(pre)?;
+    // From here G1 is driven: any error is a stop.
+    for &c in r6::GRP_CMDS_C.iter() {
+        cmd(c).map_err(|ab| (true, ab))?;
+    }
+    let lv2 = wlive(r4::W_LV2, t::LV2_GRP).map_err(|ab| (true, ab))?;
+    let act = wlive(r4::W_ACT0, 0x00FE).map_err(|ab| (true, ab))?;
+    let st3 = wlive(r4::W_ST, 0x0FF0).map_err(|ab| (true, ab))?;
+    sv.dmack_ok = wlive(r4::W_DMACK, 0).map_err(|ab| (true, ab))?;
+    sv.rst_n = wlive(r4::W_RST, 0).map_err(|ab| (true, ab))?;
+    sv.mis = wlive(r4::W_MIS, 0).map_err(|ab| (true, ab))?;
+    info!(
+        "PF b4 up ms={=u32} rdy={=u32} st=0x{=u16:04x} lv2=0x{=u16:04x} act=0x{=u16:04x} secnr=0x{=u16:04x} d15={=u16} rst={=u16} mis={=u16}",
+        ms().wrapping_sub(t0),
+        rdy,
+        st3,
+        lv2,
+        act,
+        secnr(),
+        sv.dmack_ok,
+        sv.rst_n,
+        sv.mis
+    );
+    if !t::grp_ok_p(lv2, false) {
+        return Err((true, t::AB_MASTER));
+    }
+    if let Some(ab) = t::health_p(st3) {
+        return Err((true, ab));
+    }
+    to_core().map_err(|ab| (true, ab))?;
+    sv.t_health = ms();
+    sv.t_sum = ms();
+    Ok(())
+}
+
+/// A core write, read back (`mask`), written once more; still wrong: stop,
+/// unless the core is in (or came out of) a host reset meanwhile (its
+/// registers reload; `srst` writes them again).
+fn wr_check(a: u8, v: u16, mask: u16) -> R<()> {
+    for _ in 0..2 {
+        cwr(a, v)?;
+        if crd(a)? & mask == v & mask {
+            return Ok(());
+        }
+    }
+    if crd(r6::SL_HW)? & (r6::HW_RESET_SEEN | r6::HW_IN_RESET) != 0 {
+        return Ok(());
+    }
+    Err(t::AB_WRITE)
+}
+
+// ---- the service loop ---------------------------------------------------------------------------
+
+/// Serve until power-off. Returns only a stop code.
+pub fn run() -> u8 {
+    match run_inner() {
+        Ok(()) => t::AB_NONE,
+        Err(ab) => ab,
+    }
+}
+
+fn run_inner() -> R<()> {
+    let mut seq_last = 0xFFu8;
+    loop {
+        cortex_m::asm::delay(cyc(t::SERVICE_US));
+        check()?;
+        let hw = crd(r6::SL_HW)?;
+        let hw1 = crd(r6::DEV1)?;
+        if hw1 & r6::HW_CMD_PEND != 0 && r6::cmd_seq(hw1) != s().dev1_seq {
+            // A command to device 1 (the BIOS never sends one): counted,
+            // not answered (the host sees dev1 BSY and gives up on it).
+            s().dev1_seq = r6::cmd_seq(hw1);
+            count(t::C_NDEV1, 1);
+        }
+        if hw & r6::HW_RESET_SEEN != 0 {
+            srst()?;
+            count(t::C_NSRST, 1);
+            // A reset clears the core's command state.
+            seq_last = 0xFF;
+            continue;
+        }
+        secnr_check()?;
+        let seq = r6::cmd_seq(hw);
+        if hw & r6::HW_CMD_PEND != 0 && seq != seq_last {
+            seq_last = seq;
+            let k = s().ntot;
+            s().ntot += 1;
+            if let Some(p) = take(hw)? {
+                serve(k, &p)?;
+            }
+        }
+        let now = ms();
+        if now.wrapping_sub(s().t_health) >= t::HEALTH_MS {
+            health()?;
+        }
+        if now.wrapping_sub(s().t_sum) >= t::SUM_MS {
+            s().t_sum = now;
+            log_sum();
+        }
+    }
+}
+
+/// RESET_SEEN (SRST or DC_RSTn): wait for IN_RESET to end, SECNR again
+/// (the reset reloads LBA_LOW 0x81), RESET_SEEN cleared.
+fn srst() -> R<()> {
+    let c0 = ms();
+    let mut long = false;
+    let mut hw = crd(r6::SL_HW)?;
+    while hw & r6::HW_IN_RESET != 0 {
+        // The host (or DC_RSTn) may hold the reset: wait as long as it
+        // does (B3 stopped after 3 s; never seen), checking the wrapper.
+        if !long && ms().wrapping_sub(c0) > t::SRST_WAIT_MS {
+            long = true;
+            info!("PF b4 srst long t={=u32}", ms());
+        }
+        cortex_m::asm::delay(cyc(t::SERVICE_US));
+        check()?;
+        if ms().wrapping_sub(s().t_health) >= t::HEALTH_MS {
+            health()?;
+        }
+        hw = crd(r6::SL_HW)?;
+    }
+    wr_check(r6::SL_SECNR, secnr(), 0xFFFF)?;
+    let hw = crd(r6::SL_HW)?;
+    cwr(r6::SL_HW, r6::clear_reset_seen_word(hw))?;
+    if crd(r6::SL_HW)? & r6::HW_RESET_SEEN != 0 {
+        return Err(t::AB_SRST);
+    }
+    Ok(())
+}
+
+/// Slot 6's low byte must still be the drive's status: a core reset that
+/// did not show RESET_SEEN reloads 0x81. Rewritten and counted (B3
+/// stopped, ab 56; never seen on HW).
+fn secnr_check() -> R<()> {
+    let s6 = crd(r6::SL_SECNR)?;
+    if s6 & 0xFF == secnr() & 0xFF {
+        return Ok(());
+    }
+    if crd(r6::SL_HW)? & r6::HW_RESET_SEEN != 0 {
+        return Ok(());
+    }
+    count(t::C_NSECNR, 1);
+    if s().c[t::C_NSECNR] <= 8 {
+        info!("PF b4 secnr lost s6=0x{=u16:04x} want=0x{=u16:04x}", s6, secnr());
+    }
+    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | (secnr() & 0x00FF), 0x00FF)
+}
+
+/// The wrapper's view (between commands; not in a data phase): g1gate_p's
+/// health, the groups, DMACKn / DMARQ at rest, the DC_RSTn / DMACK falls.
+fn health() -> R<()> {
+    let sv = s();
+    count(t::C_NHEALTH, 1);
+    to_wrap()?;
+    let st = wlive(r4::W_ST, r4::ST_FAULT | r4::ST_MASTER | r4::ST_ALIVE | r4::ST_CORE_RUN | r4::ST_MDROP)?;
+    if let Some(ab) = t::health_p(st) {
+        info!("PF b4 hl st=0x{=u16:04x}", st);
+        return Err(ab);
+    }
+    let now = ms();
+    let rst = wlive(r4::W_RST, 0)?;
+    if rst != sv.rst_n {
+        count(t::C_NRSTN, rst.wrapping_sub(sv.rst_n) as u32);
+        info!("PF b4 rstn n={=u16} t={=u32} st=0x{=u16:04x}", rst, now, st);
+        sv.rst_n = rst;
+        sv.t_rst = now;
+    }
+    let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
+    if !t::grp_ok_p(lv2, sv.dmarq) {
+        info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2, st);
+        return Err(t::AB_MASTER);
+    }
+    let mis = wlive(r4::W_MIS, 0)?;
+    if mis != sv.mis {
+        info!("PF b4 mis n={=u16} t={=u32}", mis, now);
+        sv.mis = mis;
+    }
+    // DMACKn high and the DMARQ pad low at rest (not while DC_RSTn is low or
+    // within 3 s of a fall: Holly's lines are not at rest then).
+    let in_rst = st & r4::ST_RSTN == 0 || (sv.t_rst != u32::MAX && now.wrapping_sub(sv.t_rst) < h::RSTN_GRACE_MS);
+    let d15 = wlive(r4::W_DMACK, 0)?;
+    if !in_rst {
+        let lv1 = wlive(r4::W_LV1, g::lv1_mask_g(false))?;
+        if !r6::dmackn_high(lv1) || g::dmarq_bad_g(lv1, false) {
+            info!("PF b4 hl lv1=0x{=u16:04x} st=0x{=u16:04x}", lv1, st);
+            return Err(t::AB_DMACK);
+        }
+        if d15 != sv.dmack_ok {
+            count(t::C_NDMACK, 1);
+            info!("PF b4 dmack n={=u16} ok={=u16} t={=u32}", d15, sv.dmack_ok, now);
+        }
+    }
+    sv.dmack_ok = d15;
+    to_core()?;
+    sv.t_health = ms();
+    Ok(())
+}
+
+// ---- one command --------------------------------------------------------------------------------
+
+/// Two reads of the write-FIFO level: (lower, higher).
+fn lvl2() -> R<(u16, u16)> {
+    let (a, b) = (crd(r6::SL_WLVL)?, crd(r6::SL_WLVL)?);
+    Ok(if a < b { (a, b) } else { (b, a) })
+}
+
+/// The command's registers with the number read on both sides
+/// (`take_command`'s way); if PACKET, its 6 words from the FIFO. None: a
+/// newer command or a reset came on the way, or the 6 words did not
+/// (counted; B3 stopped there, ab 47, never seen on HW).
+fn take(hw: u16) -> R<Option<Pkt>> {
+    let mut p = PKT0;
+    p.t = ms();
+    let mut tok = hw & r6::HW_TOKEN;
+    let mut tries = 0u8;
+    loop {
+        for (i, &a) in [r6::SL_CMD, r6::SL_IRR, r6::SL_SECNR, r6::SL_LBAH, r6::SL_DEVICE].iter().enumerate() {
+            p.w[i] = crd(a)?;
+        }
+        tries += 1;
+        let again = crd(r6::SL_HW)? & r6::HW_TOKEN;
+        if again == tok || tries >= 4 {
+            tok = again;
+            break;
+        }
+        tok = again;
+    }
+    p.tok = tok;
+    if p.w[0] & 0xFF != r6::PACKET as u16 {
+        return Ok(Some(p));
+    }
+    let seq = r6::cmd_seq(tok);
+    let c0 = ms();
+    loop {
+        let (lo, hi) = lvl2()?;
+        if hi > r6::PKT_WORDS {
+            return pkt_bad(seq);
+        }
+        if lo == r6::PKT_WORDS {
+            break;
+        }
+        if ms().wrapping_sub(c0) > r6::PKT_WAIT_MS {
+            count(t::C_NDROP, 1);
+            return Ok(None);
+        }
+        check()?;
+    }
+    for i in 0..r6::PKT_WORDS {
+        let (lo, hi) = lvl2()?;
+        if !r6::pop_ok(lo, hi, r6::PKT_WORDS - i) {
+            return pkt_bad(seq);
+        }
+        p.pk[i as usize] = cpop()?;
+    }
+    let (_, hi) = lvl2()?;
+    if hi != 0 {
+        return pkt_bad(seq);
+    }
+    Ok(Some(p))
+}
+/// The packet's words did not count: dropped if the host moved on, else a
+/// stop (the FIFO path is not what the core says).
+fn pkt_bad(seq: u8) -> R<Option<Pkt>> {
+    if gone(seq)? {
+        count(t::C_NDROP, 1);
+        Ok(None)
+    } else {
+        Err(t::AB_PKT)
+    }
+}
+
+/// The plan of command `k` and its exchange; the `PF b4 x` line.
+fn serve(k: u32, p: &Pkt) -> R<()> {
+    let sv = s();
+    let mut pk = [0u8; 12];
+    for i in 0..6 {
+        pk[2 * i] = p.pk[i] as u8;
+        pk[2 * i + 1] = (p.pk[i] >> 8) as u8;
+    }
+    let cmd = p.w[0] as u8;
+    let feat = (p.w[0] >> 8) as u8;
+    let bc = (p.w[2] >> 8) | (p.w[3] & 0xFF) << 8;
+    let disc = card::disc();
+    let mut ha = h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms());
+    if !h::act_ok_h(&ha) || matches!(ha, h::HAct::E2(e::Act::Stop(_))) {
+        // Never from B4's variant on a GDI (a stop is a harness stage); a
+        // CHECK 5/24/00 rather than a command left BSY.
+        count(t::C_NSTOP, 1);
+        ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+    }
+    count(t::C_NCMD, 1);
+    match cmd {
+        h::ATA_NOP => count(t::C_NNOP, 1),
+        h::ATA_DEVICE_RESET => count(t::C_NDEVRST, 1),
+        e::ATA_SET_FEATURES => count(t::C_NEF, 1),
+        _ => {}
+    }
+    if cmd == e::PACKET && pk[0] == e::OP_GET_TOC {
+        count(t::C_NTOC, 1);
+    }
+    let mut x = X0;
+    let res = match ha {
+        h::HAct::E2(a) => {
+            x.a = e::act_code(&a);
+            if let e::Act::Done { st, .. } = a {
+                let sn = sv.d.sense;
+                x.ck = (st as u32) << 24 | (sn[0] as u32) << 16 | (sn[1] as u32) << 8 | sn[2] as u32;
+                if st == r6::ST_CHECK {
+                    count(t::C_NCHECK, 1);
+                }
+            }
+            if matches!(a, e::Act::Read { .. }) {
+                count(t::C_NPIO, 1);
+            }
+            xchg(k, p.tok, &a, &pk, &mut x, None)
+        }
+        h::HAct::Dma { fad, cnt } => {
+            x.a = ACT_DMA;
+            let a = e::Act::Read { fad, cnt: cnt.min(0xFFFF) as u16 };
+            xchg(k, p.tok, &a, &pk, &mut x, Some(cnt))
+        }
+        h::HAct::DevReset => {
+            x.a = ACT_DEVRST;
+            x.ck = 1;
+            devrst(p.tok, &mut x)
+        }
+    };
+    if x.st & t::XS_DROP != 0 {
+        count(t::C_NDROP, 1);
+    }
+    info!(
+        "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
+        k,
+        p.t,
+        p.w[0],
+        &p.pk[..],
+        x.a,
+        x.st,
+        x.rt,
+        x.n,
+        x.ck,
+        x.crc,
+        x.irq,
+        x.sec
+    );
+    res
+}
+
+/// The numbered ack: false = a newer command replaced this one.
+fn ack(tok: u16, rt: &mut u8) -> R<bool> {
+    let seq = r6::cmd_seq(tok);
+    cwr(r6::SL_HW, r6::ack_word(tok))?;
+    let mut hw = crd(r6::SL_HW)?;
+    if r6::cmd_seq(hw) == seq && hw & r6::HW_CMD_PEND != 0 {
+        *rt |= r6::BRT_ACK;
+        cwr(r6::SL_HW, r6::ack_word(tok))?;
+        hw = crd(r6::SL_HW)?;
+    }
+    Ok(r6::cmd_seq(hw) == seq)
+}
+
+/// A newer command or a reset since the take?
+fn gone(seq: u8) -> R<bool> {
+    let hw = crd(r6::SL_HW)?;
+    Ok(r6::cmd_seq(hw) != seq || hw & r6::HW_RESET_SEEN != 0)
+}
+
+/// STATUS 0xD0 (BSY | DRDY | DSC), no INTRQ, numbered.
+fn bsy(tok: u16) -> R<()> {
+    cwr(r6::SL_STATUS, r6::status_word(r6::ATA_BSY | r6::ST_ATA_IDLE, false, tok))
+}
+
+/// A core write read back (`mask`) and written once more if it differs.
+fn wr_rb(a: u8, v: u16, mask: u16, bit: u8, rt: &mut u8) -> R<()> {
+    cwr(a, v)?;
+    if crd(a)? & mask != v & mask {
+        *rt |= bit;
+        cwr(a, v)?;
+    }
+    Ok(())
+}
+
+/// The byte count `bb` into slots 6 (high byte) / 7 (low byte), SECNR and
+/// LBA_LOW_PREV kept as read.
+fn byte_count(bb: u16, rt: &mut u8) -> R<()> {
+    let s6 = crd(r6::SL_SECNR)?;
+    wr_rb(r6::SL_SECNR, (s6 & 0x00FF) | (bb & 0xFF) << 8, 0xFFFF, r6::BRT_BC, rt)?;
+    let s7 = crd(r6::SL_LBAH)?;
+    wr_rb(r6::SL_LBAH, (s7 & 0xFF00) | bb >> 8, 0xFFFF, r6::BRT_BC, rt)
+}
+
+/// STATUS `stv` | INTRQ | the number of `tok`, with the harness's read-back
+/// rules (a retry carries INTRQ only if it has not risen and the host has
+/// not read Status since `st0`; a STATUS that took without bit 8 gets slot
+/// 13 = 1 under the same rule). (slot 1 after, a newer command came).
+fn post(tok: u16, stv: u8, st0: u16, rt: &mut u8) -> R<(u16, bool)> {
+    let seq = r6::cmd_seq(tok);
+    cwr(r6::SL_STATUS, r6::status_word(stv, true, tok))?;
+    let mut s1 = crd(r6::SL_STATUS)?;
+    let mut i0 = crd(r6::SL_INTRQ)? & 1;
+    if r6::cmd_seq(crd(r6::SL_HW)?) != seq {
+        return Ok((s1, true));
+    }
+    if s1 & 0xFF != stv as u16 {
+        let raised = i0 != 0 || crd(r6::SL_HOSTRD)? & 0xFF != st0;
+        *rt |= if raised { r6::BRT_ST_NOIRQ } else { r6::BRT_ST };
+        cwr(r6::SL_STATUS, r6::status_word(stv, !raised, tok))?;
+        s1 = crd(r6::SL_STATUS)?;
+        i0 = crd(r6::SL_INTRQ)? & 1;
+    }
+    if s1 & 0xFF == stv as u16 && i0 == 0 && crd(r6::SL_HOSTRD)? & 0xFF == st0 {
+        *rt |= r6::BRT_IRQ;
+        cwr(r6::SL_INTRQ, 1)?;
+    }
+    Ok((s1, false))
+}
+
+/// INTRQ (slot 13) down: the host read Status. Past `INTRQ_MAX_MS` it is
+/// counted and the service goes on (INTRQ stays up until the host reads
+/// Status; the BIOS reads it ~2.1 s late on the licence screen, F0 §9.2),
+/// as B3. The time in us (0xFFFF: late).
+fn irq_wait(c0: u32) -> R<u16> {
+    loop {
+        let i = crd(r6::SL_INTRQ)? & 1;
+        let us = us_since(c0);
+        if i == 0 {
+            return Ok(us.min(0xFFFE) as u16);
+        }
+        if us > r6::INTRQ_MAX_MS * 1_000 {
+            count(t::C_NINTRQ_LATE, 1);
+            return Ok(0xFFFF);
+        }
+        check()?;
+    }
+}
+
+/// One exchange of a planned command. `dma`: the DMA read's sector count.
+fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>) -> R<()> {
+    let sv = s();
+    let data = !matches!(a, e::Act::Done { .. });
+    if !ack(tok, &mut x.rt)? {
+        x.st |= t::XS_DROP;
+        return Ok(());
+    }
+    x.st |= t::XS_ACK;
+    let seq = r6::cmd_seq(tok);
+    let mut sent = 0u32;
+    let ok = match (*a, dma) {
+        (e::Act::In { gen, off, n }, _) => {
+            h::reply_h(&sv.d, card::disc(), gen, pk, &mut sv.buf);
+            data_in(tok, Src::Buf(off, n), n as u32, x)?
+        }
+        (e::Act::Read { fad, .. }, Some(cnt)) => {
+            let o = dma_read(k, tok, fad, cnt, x)?;
+            if o {
+                sent = cnt;
+            }
+            o
+        }
+        (e::Act::Read { fad, cnt }, None) => {
+            let o = data_in(tok, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?;
+            if o {
+                sent = cnt as u32;
+            }
+            o
+        }
+        (e::Act::Out { off, n }, _) => data_out(tok, off, n, x)?,
+        _ => true,
+    };
+    if !ok {
+        x.st |= t::XS_DROP;
+        return Ok(());
+    }
+    if data {
+        x.st |= t::XS_DATA;
+    }
+    e::after(&mut sv.d, a, pk, sent);
+    // SECNR: the status the table set, read back.
+    let want = e::secnr_lo(&sv.d) as u16;
+    let s6 = crd(r6::SL_SECNR)?;
+    if s6 & 0xFF != want {
+        wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
+    }
+    x.sec = crd(r6::SL_SECNR)?;
+    // The completion.
+    let (err, st, ata) = match *a {
+        e::Act::Done { err, st, ata } => (err, st, ata),
+        _ => (0, r6::ST_ATA_IDLE, false),
+    };
+    if gone(seq)? {
+        x.st |= t::XS_DROP;
+        return Ok(());
+    }
+    if !ata {
+        wr_rb(r6::SL_IRR, r6::IRR_CHECK, 0x00FF, r6::BRT_IRR, &mut x.rt)?;
+    }
+    wr_rb(r6::SL_ERROR, err as u16, 0x00FF, r6::BRT_ERR, &mut x.rt)?;
+    let st0 = crd(r6::SL_HOSTRD)? & 0xFF;
+    let c0 = dwt::now();
+    let (_, newer) = post(tok, st, st0, &mut x.rt)?;
+    if newer {
+        x.st |= t::XS_DROP;
+        return Ok(());
+    }
+    x.st |= t::XS_DONE;
+    x.irq = irq_wait(c0)?;
+    x.st |= t::XS_IRQ;
+    Ok(())
+}
+
+/// ATA DEVICE RESET (after the numbered ack and the SECNR check): the
+/// ATAPI signature (IRR 1, byte count 0xEB14 with SECNR kept), ERROR 0x01,
+/// STATUS 0x00 numbered and without INTRQ (`ide.rs` `CMD_DEVICE_RESET`,
+/// B3's `dev_reset`).
+fn devrst(tok: u16, x: &mut X) -> R<()> {
+    if !ack(tok, &mut x.rt)? {
+        x.st |= t::XS_DROP;
+        return Ok(());
+    }
+    x.st |= t::XS_ACK;
+    let want = e::secnr_lo(&s().d) as u16;
+    let s6 = crd(r6::SL_SECNR)?;
+    if s6 & 0xFF != want {
+        wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
+    }
+    let s6 = crd(r6::SL_SECNR)?;
+    wr_rb(r6::SL_SECNR, (s6 & 0x00FF) | (r6::LBA_MID_SIG as u16) << 8, 0xFFFF, r6::BRT_BC, &mut x.rt)?;
+    let s7 = crd(r6::SL_LBAH)?;
+    wr_rb(r6::SL_LBAH, (s7 & 0xFF00) | 0x00EB, 0xFFFF, r6::BRT_BC, &mut x.rt)?;
+    wr_rb(r6::SL_IRR, 0x01, 0x00FF, r6::BRT_IRR, &mut x.rt)?;
+    wr_rb(r6::SL_ERROR, 0x01, 0x00FF, r6::BRT_ERR, &mut x.rt)?;
+    x.sec = crd(r6::SL_SECNR)?;
+    cwr(r6::SL_STATUS, r6::status_word(0x00, false, tok))?;
+    x.st |= t::XS_DONE;
+    Ok(())
+}
+
+/// Where a data-in's words come from: the reply buffer (`off`, `n` bytes)
+/// or the sectors from `fad` (through the window, one sector a block).
+#[derive(Clone, Copy)]
+enum Src {
+    Buf(u16, u16),
+    Sec(u32),
+}
+
+/// A host-side wait inside an exchange (a PIO drain, a SET_MODE data-out)
+/// gives up after this: no completion, the BIOS resets and asks again.
+const HOST_WAIT_MS: u32 = 2_000;
+
+/// The PIO data-in of `n` bytes in blocks of at most one sector. Ok(false):
+/// a newer command, a reset, an SD read error or the host's wait ended it.
+fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
+    let seq = r6::cmd_seq(tok);
+    let nw = e::in_words(n);
+    let mut w0 = 0u32;
+    let mut crc = e::CRC_INIT;
+    cwr(r6::SL_XFER, r6::XFER_PIO_RD)?;
+    let ok = 'blk: loop {
+        if w0 >= nw {
+            break true;
+        }
+        if gone(seq)? {
+            break false;
+        }
+        let bw = (nw - w0).min(1024);
+        if let Src::Sec(fad) = src {
+            card::win_reset();
+            if !card::win_load(fad + w0 / 1024, 1, &mut || check())? {
+                count(t::C_NSDERR, 1);
+                break false;
+            }
+        }
+        bsy(tok)?;
+        // Not empty (a command write clears the FIFO, so not expected): no
+        // completion, the host asks again (B3's RES_FIFO).
+        if crd(r6::SL_RLVL)? != 0 {
+            break false;
+        }
+        // Each push counted (slot 10); one that did not land is made once
+        // more, one that landed twice stops.
+        let words = card::words();
+        for i in 0..bw {
+            let w = match src {
+                Src::Buf(off, nb) => e::in_word(&s().buf, off, nb, (w0 + i) as u16),
+                Src::Sec(_) => words[i as usize],
+            };
+            cwr(r6::SL_FIFO, w)?;
+            let mut lv = crd(r6::SL_RLVL)? as u32;
+            if lv == i {
+                x.rt |= r6::BRT_FIFO;
+                cwr(r6::SL_FIFO, w)?;
+                lv = crd(r6::SL_RLVL)? as u32;
+            }
+            if lv != i + 1 {
+                if gone(seq)? {
+                    break 'blk false;
+                }
+                return Err(t::AB_PIO);
+            }
+            crc = e::crc_word(crc, w);
+        }
+        byte_count((bw * 2) as u16, &mut x.rt)?;
+        if w0 == 0 {
+            wr_rb(r6::SL_IRR, r6::IRR_DATA_IN, 0x00FF, r6::BRT_IRR, &mut x.rt)?;
+            wr_rb(r6::SL_ERROR, 0, 0x00FF, r6::BRT_ERR, &mut x.rt)?;
+        }
+        let st0 = crd(r6::SL_HOSTRD)? & 0xFF;
+        let c1 = dwt::now();
+        if post(tok, r6::ST_DATA_IN, st0, &mut x.rt)?.1 {
+            break false;
+        }
+        x.irq = irq_wait(c1)?;
+        let c2 = ms();
+        while crd(r6::SL_RLVL)? != 0 {
+            if gone(seq)? {
+                break 'blk false;
+            }
+            if ms().wrapping_sub(c2) > HOST_WAIT_MS {
+                count(t::C_NHOST, 1);
+                break 'blk false;
+            }
+            check()?;
+        }
+        w0 += bw;
+        x.n = w0 * 2;
+    };
+    // BSY before the flow control goes (its BSY lasts only while armed).
+    // Not after a newer command / a reset: STATUS is theirs then.
+    if ok {
+        bsy(tok)?;
+    }
+    cwr(r6::SL_XFER, r6::XFER_OFF)?;
+    x.crc = !crc;
+    Ok(ok)
+}
+
+/// SET_MODE's data-out of `n` bytes at `off`. Ok(false): replaced, or the
+/// host's words did not come.
+fn data_out(tok: u16, off: u8, n: u8, x: &mut X) -> R<bool> {
+    let seq = r6::cmd_seq(tok);
+    let nw = (n as u16 + 1) / 2;
+    wr_rb(r6::SL_IRR, 0, 0x00FF, r6::BRT_IRR, &mut x.rt)?;
+    byte_count(nw * 2, &mut x.rt)?;
+    wr_rb(r6::SL_ERROR, 0, 0x00FF, r6::BRT_ERR, &mut x.rt)?;
+    let st0 = crd(r6::SL_HOSTRD)? & 0xFF;
+    let c0 = dwt::now();
+    if post(tok, r6::ST_DATA_IN, st0, &mut x.rt)?.1 {
+        return Ok(false);
+    }
+    x.irq = irq_wait(c0)?;
+    let c1 = ms();
+    loop {
+        let (lo, hi) = lvl2()?;
+        if hi > nw {
+            return Err(t::AB_OUT);
+        }
+        if lo == nw {
+            break;
+        }
+        if gone(seq)? {
+            return Ok(false);
+        }
+        if ms().wrapping_sub(c1) > HOST_WAIT_MS {
+            count(t::C_NHOST, 1);
+            return Ok(false);
+        }
+        check()?;
+    }
+    let mut b = [0u8; e::MODE_SET];
+    let mut crc = e::CRC_INIT;
+    for i in 0..nw {
+        let (lo, hi) = lvl2()?;
+        if !r6::pop_ok(lo, hi, nw - i) {
+            return Err(t::AB_OUT);
+        }
+        let w = cpop()?;
+        crc = e::crc_word(crc, w);
+        if (2 * i as usize + 1) < b.len() {
+            b[2 * i as usize] = w as u8;
+            b[2 * i as usize + 1] = (w >> 8) as u8;
+        }
+    }
+    bsy(tok)?;
+    e::apply_out(&mut s().d, off, &b[..(n as usize).min(e::MODE_SET)]);
+    x.n = nw as u32 * 2;
+    x.crc = !crc;
+    Ok(true)
+}
+
+// ---- the DMA read (B3's `dma_h` / `inner`) --------------------------------------------------------
+
+/// Slot 19 = `v`, read back (bits 0..3), written once more; still wrong: stop.
+fn xfer(v: u16) -> R<()> {
+    wr_check(r6::SL_XFER, v, g::XFER_RB_MASK)
+}
+
+/// The first DMA data phase: group 2 (DMARQ) on, checked (it stays on).
+fn dmarq_on() -> R<()> {
+    let sv = s();
+    if sv.dmarq {
+        return Ok(());
+    }
+    to_wrap()?;
+    cmd(g::C_DMARQ_ON)?;
+    let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
+    if !t::grp_ok_p(lv2, true) {
+        info!("PF b4 hl dmarq lv2=0x{=u16:04x}", lv2);
+        return Err(t::AB_MASTER);
+    }
+    sv.dmarq = true;
+    to_core()
+}
+
+/// DMA off at the end of a data phase: slot 19 = 0 read back; in wrapper
+/// mode the DMACK falls taken as allowed from now on, DMACKn high and the
+/// DMARQ pad low (E3's `dma_off`).
+fn dma_off(q: &mut [u32; h::NR]) -> R<()> {
+    let sv = s();
+    xfer(r6::XFER_OFF)?;
+    sv.dphase = false;
+    q[h::R_TEND] = ms();
+    to_wrap()?;
+    let d15 = wlive(r4::W_DMACK, 0)?;
+    q[h::R_D15] = d15 as u32;
+    sv.dmack_ok = d15;
+    let st = wlive(r4::W_ST, r4::ST_RSTN)?;
+    let lv1 = wlive(r4::W_LV1, g::lv1_mask_g(false))?;
+    if st & r4::ST_RSTN != 0 && (!r6::dmackn_high(lv1) || g::dmarq_bad_g(lv1, false)) {
+        info!("PF b4 hl off lv1=0x{=u16:04x}", lv1);
+        return Err(t::AB_DMACK);
+    }
+    to_core()
+}
+
+/// The data phase ended without a completion (`res`).
+fn end_h(q: &mut [u32; h::NR], armed: bool, res: u8) -> R<bool> {
+    if armed {
+        dma_off(q)?;
+    }
+    q[h::R_RES] = res as u32;
+    Ok(false)
+}
+
+/// The DMA read of `cnt` sectors from `fad` (the numbered ack is done).
+/// Ok(true): every word went (DMA off, the byte count set; the caller posts
+/// the completion). Ok(false): it ended without one (the record says why).
+fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
+    let mut q = [0u32; h::NR];
+    q[h::R_K] = k;
+    q[h::R_FAD] = fad;
+    q[h::R_CNT] = cnt;
+    q[h::R_T] = ms();
+    count(t::C_NREAD, 1);
+    let res = dma_inner(tok, fad, cnt, x, &mut q);
+    let sv = s();
+    let i = sv.nserved;
+    sv.nserved += 1;
+    s().dphase = false;
+    if let Ok(true) = res {
+        sv.ndone += 1;
+        count(t::C_NREAD_OK, 1);
+        count(t::C_NSEC, cnt);
+    }
+    match q[h::R_RES] as u8 {
+        h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => count(t::C_NHOST, 1),
+        h::RES_SD => count(t::C_NSDERR, 1),
+        h::RES_PUSH => count(t::C_NPUSHBAD, 1),
+        _ => {}
+    }
+    info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
+    res
+}
+
+fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R<bool> {
+    let seq = r6::cmd_seq(tok);
+    let nw = cnt * h::SECTOR_WORDS;
+    let mut crc = e::CRC_INIT;
+    let mut done = 0u32;
+    let mut armed = false;
+    let mut ca = 0u32;
+    bsy(tok)?;
+    if crd(r6::SL_RLVL)? != 0 {
+        return end_h(q, false, h::RES_FIFO);
+    }
+    card::win_reset();
+    let _ = card::take_sd_us();
+    let c0 = dwt::now();
+    let t0 = ms();
+    let max_ms = h::h_max_ms(cnt);
+    loop {
+        let n = g::chunk_words(nw - done);
+        let (s0, off, ns) = h::window(done, n);
+        if gone(seq)? {
+            q[h::R_PUSHED] = done;
+            return end_h(q, armed, h::RES_HOST);
+        }
+        if !card::win_load(fad + s0, ns, &mut || check())? {
+            q[h::R_SD_US] += card::take_sd_us();
+            q[h::R_PUSHED] = done;
+            return end_h(q, armed, h::RES_SD);
+        }
+        q[h::R_SD_US] += card::take_sd_us();
+        let wds = &card::words()[off as usize..(off + n) as usize];
+        let cp = dwt::now();
+        // SMC + DMAC, then the level must be the chunk (DMA off: nothing
+        // pops). A short chunk cannot be taken back: no completion (B3's
+        // RES_PUSH; B3 fell back to bit-banged pushes, B4 has none).
+        let ok = bus::push(wds)?;
+        check()?;
+        let lv = crd(r6::SL_RLVL)? as u32;
+        if !ok || lv != n {
+            q[h::R_LVBAD] = lv << 16 | n;
+            q[h::R_PUSHED] = done;
+            error!("PF b4 push bad ok={=bool} lv={=u32} n={=u32}", ok, lv, n);
+            return end_h(q, armed, h::RES_PUSH);
+        }
+        q[h::R_NSMC] += 1;
+        q[h::R_PUSH_US] += us_since(cp);
+        for (j, &w) in wds.iter().enumerate() {
+            crc = e::crc_word(crc, w);
+            if done == 0 && j == 0 {
+                q[h::R_W0] = w as u32;
+            }
+        }
+        q[h::R_NCHUNK] += 1;
+        if !armed {
+            // E3's data-in envelope, BSY, no INTRQ; the data phase opens.
+            byte_count(g::dma_bc(nw * 2), &mut x.rt)?;
+            wr_rb(r6::SL_IRR, r6::IRR_DATA_IN, 0x00FF, r6::BRT_IRR, &mut x.rt)?;
+            wr_rb(r6::SL_ERROR, 0, 0x00FF, r6::BRT_ERR, &mut x.rt)?;
+            bsy(tok)?;
+            if gone(seq)? {
+                return end_h(q, false, h::RES_HOST);
+            }
+            s().dphase = true;
+            dmarq_on()?;
+        }
+        xfer(g::XFER_DMA_RD)?;
+        let cm0 = dwt::now();
+        if !armed {
+            armed = true;
+            ca = cm0;
+            q[h::R_TARM] = ms();
+        }
+        let first = done == 0;
+        let mut lvp = n;
+        let mut moved = false;
+        let mut cm = cm0;
+        let mut zeros = 0u8;
+        let mut bad = 0u8;
+        let mut it = 0u32;
+        let res = loop {
+            check()?;
+            it = it.wrapping_add(1);
+            if it % 64 == 0 && gone(seq)? {
+                break h::RES_HOST;
+            }
+            if ms().wrapping_sub(t0) > max_ms {
+                break h::RES_LONG;
+            }
+            if us_since(cm) > if moved { h::H_STALL_MS } else { h::H_START_MS } * 1_000 {
+                break if moved { h::RES_STALL } else { h::RES_START };
+            }
+            let Some(lv) = level()? else {
+                q[h::R_NSKIP] += 1;
+                continue;
+            };
+            if lv > lvp {
+                bad += 1;
+                if bad >= 2 {
+                    return Err(t::AB_LEVEL);
+                }
+                continue;
+            }
+            bad = 0;
+            if lv < lvp {
+                if first && !moved {
+                    q[h::R_FIRST_US] = us_since(ca);
+                }
+                moved = true;
+                lvp = lv;
+                cm = dwt::now();
+            }
+            zeros = if lv == 0 { zeros + 1 } else { 0 };
+            if zeros >= g::E3_ZEROS {
+                break h::RES_OK;
+            }
+        };
+        q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(us_since(cm0));
+        if res != h::RES_OK {
+            q[h::R_PUSHED] = done + n;
+            return end_h(q, true, res);
+        }
+        done += n;
+        q[h::R_PUSHED] = done;
+        if done == nw {
+            break;
+        }
+        xfer(r6::XFER_OFF)?;
+    }
+    q[h::R_EMPTY_US] = us_since(ca);
+    q[h::R_CRC] = !crc;
+    let _ = c0;
+    dma_off(q)?;
+    byte_count(g::dma_bc(done * 2), &mut x.rt)?;
+    q[h::R_H24] = crd(r6::SL_HOSTRD)? as u32;
+    q[h::R_H25] = crd(r6::SL_HOSTDATA)? as u32;
+    q[h::R_RES] = h::RES_OK as u32;
+    x.n = done * 2;
+    x.crc = !crc;
+    Ok(true)
+}
+
+// ---- the log ------------------------------------------------------------------------------------
+
+/// `PF b4 sum`: the counters (`psload::b4::C_*`).
+pub fn log_sum() {
+    let sv = s();
+    sv.c[t::C_T_MS] = ms();
+    info!(
+        "PF b4 sum ntot={=u32} reads={=u32} done={=u32} dmarq={=bool} secnr=0x{=u16:04x} head={=u32} c={=[?]}",
+        sv.ntot,
+        sv.nserved,
+        sv.ndone,
+        sv.dmarq,
+        e::secnr_word(&sv.d),
+        sv.d.head,
+        &sv.c[..]
+    );
+}
+/// Which mode the bus was in, for the stop line.
+pub fn in_dphase() -> bool {
+    s().dphase
+}

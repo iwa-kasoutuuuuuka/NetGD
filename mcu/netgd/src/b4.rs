@@ -1,0 +1,522 @@
+//! `b4`: boot stage B4 on the GDEMU 6.0 (`docs/research/ag16k-b4-plan.md`,
+//! pure part `psload::b4`). The first production-style NetGD build: flashed
+//! at 0x80000 on its own (no resident), it runs at power-on with no SWD arm:
+//!
+//! 1. Escapes first (user decision U3), before any line moves: GPBR4 left at
+//!    `B4RN` (the last run was reset while it may have been driving) or
+//!    `B4FL` (it stopped on a fault / panic), or the board button (PA20)
+//!    held: drive nothing, R14 never low, the FPGA never loaded.
+//! 2. The SD card (`b4_card.rs`, B3's mount): HSMCI, FAT32, `NETGD.BIT` =
+//!    v55p (length, POSIX cksum, CRC-32, a CRC per sector), the GDI of the
+//!    folder (GPBR5 override, else the build's `NETGD_B4_DIR`, else 01).
+//!    Any failure: an escape (nothing driven; GPBR4 = `B4SP`).
+//! 3. GPBR4 = `B4RN`, then v55p by PS from the card (B1 / B3's load at
+//!    stage 4, `psload::b4::load_keep`: CONF_DONE at the predicted clock, the
+//!    whole file, nCONFIG left released). Not ok: nCONFIG low, an escape.
+//! 4. The bus on the SMC at v55p's timing (`b4_bus.rs`), g1gate_p and the
+//!    core up, SECNR, R14 low, groups 1 / 4 / 5 (`b4_srv.rs` `up`), then the
+//!    service until power-off (`b4_srv.rs` `run`).
+//!
+//! Every stop of a driving run (a service stop, panic, HardFault, the
+//! default handler, the SysTick heartbeat) releases R14 FIRST, then the bus
+//! (DMAC, SMC pins, PA30 / PA26), then DCLK / DATA0 and nCONFIG low, then
+//! writes GPBR4 = `B4FL` and halts with RTT readable (`fpga_off`).
+//! Logged as `PF b4 ...` (psmodel `--b4`).
+
+#[path = "b4_bus.rs"]
+mod bus;
+#[path = "b4_card.rs"]
+mod card;
+#[path = "b4_srv.rs"]
+mod srv;
+
+use crate::cyclone;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use defmt::{error, info};
+use embassy_atsam3::pac;
+use psload::b4 as t;
+use psload::guarded::{self, GuardedPsPins};
+use psload::sweep8::{LinePins, L_CONF_DONE, L_NSTATUS};
+use psload::PsPins;
+
+const MCK_HZ: u32 = bootcore::part::MCK_HZ;
+const _: () = assert!(MCK_HZ / 1_000_000 == psload::b1::MCK_MHZ, "psload::b1 / b4's SMC cycles assume this MCK");
+/// MCK cycles in `us` microseconds.
+pub(crate) const fn cyc(us: u32) -> u32 {
+    us * (MCK_HZ / 1_000_000)
+}
+
+const NCONFIG_BIT: u32 = 1 << 25; // PA25
+const DATA0_BIT: u32 = 1 << 23; // PA23
+const DCLK_BIT: u32 = 1 << 24; // PA24
+const CONF_DONE_BIT: u32 = 1 << 1; // PB1
+const NSTATUS_BIT: u32 = 1 << 2; // PB2
+const BTN_BIT: u32 = 1 << 20; // PA20, the board button (low = pressed)
+
+/// The folder when GPBR5 holds no override: `NETGD_B4_DIR` at build time
+/// (1..99; unset or empty: 01).
+const DEFAULT_DIR: u8 = match option_env!("NETGD_B4_DIR") {
+    Some(s) => parse_dir(s.as_bytes()),
+    None => 1,
+};
+const fn parse_dir(b: &[u8]) -> u8 {
+    let mut v = 0u32;
+    let mut i = 0;
+    if b.is_empty() {
+        return 1;
+    }
+    if b.len() > 2 {
+        panic!("NETGD_B4_DIR: 1 or 2 digits (1..99)");
+    }
+    while i < b.len() {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            panic!("NETGD_B4_DIR: digits only");
+        }
+        v = v * 10 + (c - b'0') as u32;
+        i += 1;
+    }
+    if v < 1 || v > 99 {
+        panic!("NETGD_B4_DIR: 1..99");
+    }
+    v as u8
+}
+const _: () = assert!(t::folder_ok(DEFAULT_DIR));
+/// `NETGD_B4_SMC=t2` at build time: B1's T2 timing by default (the GPBR5
+/// bit `HOST_T2` asks for it too), else v55p's recommended timing.
+const DEFAULT_T2: bool = match option_env!("NETGD_B4_SMC") {
+    Some(s) => match s.as_bytes() {
+        b"t2" => true,
+        b"p" => false,
+        _ => panic!("NETGD_B4_SMC: t2 or p"),
+    },
+    None => false,
+};
+
+pub(crate) fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
+    unsafe {
+        match port {
+            0 => &*pac::PIOA::PTR,
+            1 => &*pac::PIOB::PTR,
+            _ => &*pac::PIOC::PTR,
+        }
+    }
+}
+
+pub(crate) mod dwt {
+    use core::ptr::{read_volatile, write_volatile};
+    const DEMCR: *mut u32 = 0xE000_EDFC as *mut u32;
+    const DWT_CTRL: *mut u32 = 0xE000_1000 as *mut u32;
+    const DWT_CYCCNT: *mut u32 = 0xE000_1004 as *mut u32;
+    /// TRCENA and CYCCNTENA on (a probe-rs reset may have cleared DEMCR).
+    pub fn on() {
+        unsafe {
+            write_volatile(DEMCR, read_volatile(DEMCR) | 1 << 24);
+            cortex_m::asm::dsb();
+            write_volatile(DWT_CTRL, read_volatile(DWT_CTRL) | 1);
+        }
+    }
+    #[inline(always)]
+    pub fn now() -> u32 {
+        unsafe { read_volatile(DWT_CYCCNT) }
+    }
+}
+
+// ---- time, the trip and the heartbeat -----------------------------------------------------------
+
+static TICKS: AtomicU32 = AtomicU32::new(0);
+/// The PS load's limit (tick), `u32::MAX` = none.
+static DEADLINE: AtomicU32 = AtomicU32::new(u32::MAX);
+static TRIPPED: AtomicBool = AtomicBool::new(false);
+static TRIP_AB: AtomicU8 = AtomicU8::new(0);
+/// The service's heartbeat (tick of the last `beat`), armed once G1 may be
+/// driven.
+static HB: AtomicU32 = AtomicU32::new(0);
+static HB_ON: AtomicBool = AtomicBool::new(false);
+/// The PS lines and the bus may be driven (after the escapes and the mount).
+static DRIVE_OK: AtomicBool = AtomicBool::new(false);
+/// nCONFIG may be sunk by the fault paths.
+static NCONFIG_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// ms since boot (SysTick, 1 kHz).
+#[inline(always)]
+pub(crate) fn ms() -> u32 {
+    TICKS.load(Relaxed)
+}
+#[inline(always)]
+pub(crate) fn tripped() -> bool {
+    TRIPPED.load(Relaxed)
+}
+#[inline(always)]
+pub(crate) fn beat() {
+    HB.store(TICKS.load(Relaxed), Relaxed);
+}
+
+/// The SysTick hook: the PS load's limit and the service's heartbeat.
+fn on_tick() {
+    let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    if t >= DEADLINE.load(Relaxed) {
+        trip(t::AB_TRIP);
+    }
+    if HB_ON.load(Relaxed) && t.wrapping_sub(HB.load(Relaxed)) > t::HB_MS {
+        trip(t::AB_HANG);
+    }
+}
+/// From any context: tripped first (the code it interrupts sees it), then
+/// R14, the bus and the FPGA off, the fault marker.
+fn trip(ab: u8) {
+    if !TRIPPED.swap(true, Relaxed) {
+        TRIP_AB.store(ab, Relaxed);
+    }
+    HB_ON.store(false, Relaxed);
+    DEADLINE.store(u32::MAX, Relaxed);
+    fpga_off();
+    if DRIVE_OK.load(Relaxed) {
+        gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
+    }
+}
+
+fn gpbr_read(a: u32) -> u32 {
+    unsafe { core::ptr::read_volatile(a as *const u32) }
+}
+fn gpbr_write(a: u32, v: u32) {
+    unsafe { core::ptr::write_volatile(a as *mut u32, v) };
+    cortex_m::asm::dsb();
+}
+
+// ---- the PS lines -------------------------------------------------------------------------------
+
+/// The five PS lines by register (any context, zero-sized), as B1's. Every
+/// drive is refused before `DRIVE_OK` (the escapes and the mount passed).
+pub struct Pins;
+
+impl PsPins for Pins {
+    #[inline(always)]
+    fn set_nconfig(&mut self, high: bool) {
+        if high {
+            self.release_nconfig()
+        } else {
+            self.assert_nconfig()
+        }
+    }
+    #[inline(always)]
+    fn set_dclk(&mut self, high: bool) {
+        unsafe {
+            if high {
+                pio(0).sodr.write_with_zero(|w| w.bits(DCLK_BIT));
+            } else {
+                pio(0).codr.write_with_zero(|w| w.bits(DCLK_BIT));
+            }
+        }
+    }
+    #[inline(always)]
+    fn set_data(&mut self, high: bool) {
+        unsafe {
+            if high {
+                pio(0).sodr.write_with_zero(|w| w.bits(DATA0_BIT));
+            } else {
+                pio(0).codr.write_with_zero(|w| w.bits(DATA0_BIT));
+            }
+        }
+    }
+    #[inline(always)]
+    fn nstatus_high(&mut self) -> bool {
+        !tripped() && pio(1).pdsr.read().bits() & NSTATUS_BIT != 0
+    }
+    #[inline(always)]
+    fn conf_done_high(&mut self) -> bool {
+        pio(1).pdsr.read().bits() & CONF_DONE_BIT != 0
+    }
+}
+
+impl GuardedPsPins for Pins {
+    #[inline(always)]
+    fn tripped(&mut self) -> bool {
+        tripped()
+    }
+    fn mark_run_started(&mut self) {}
+    #[inline(always)]
+    fn assert_nconfig(&mut self) {
+        if !DRIVE_OK.load(Relaxed) {
+            return;
+        }
+        NCONFIG_ARMED.store(true, Relaxed);
+        unsafe {
+            pio(0).codr.write_with_zero(|w| w.bits(NCONFIG_BIT));
+            pio(0).oer.write_with_zero(|w| w.bits(NCONFIG_BIT));
+        }
+    }
+    fn release_nconfig(&mut self) {
+        cortex_m::interrupt::free(|_| {
+            if !tripped() {
+                unsafe { pio(0).odr.write_with_zero(|w| w.bits(NCONFIG_BIT)) };
+            }
+        });
+    }
+    fn disarm_nconfig(&mut self) {
+        NCONFIG_ARMED.store(false, Relaxed);
+        unsafe { pio(0).odr.write_with_zero(|w| w.bits(NCONFIG_BIT)) };
+    }
+    #[inline(always)]
+    fn data0_high(&mut self) -> bool {
+        pio(0).pdsr.read().bits() & DATA0_BIT != 0
+    }
+    #[inline(always)]
+    fn dclk_high(&mut self) -> bool {
+        pio(0).pdsr.read().bits() & DCLK_BIT != 0
+    }
+    fn data_lines_passed(&mut self, _l: guarded::DataLineLevels) {}
+    fn enable_data_outputs(&mut self) -> bool {
+        cortex_m::interrupt::free(|_| {
+            if tripped() || !DRIVE_OK.load(Relaxed) {
+                return false;
+            }
+            unsafe {
+                pio(0).codr.write_with_zero(|w| w.bits(DCLK_BIT | DATA0_BIT));
+                pio(0).oer.write_with_zero(|w| w.bits(DCLK_BIT | DATA0_BIT));
+            }
+            true
+        })
+    }
+    #[inline(always)]
+    fn release_data_outputs(&mut self, keep_dclk: bool) {
+        let bits = if keep_dclk { DATA0_BIT } else { DATA0_BIT | DCLK_BIT };
+        unsafe {
+            pio(0).odr.write_with_zero(|w| w.bits(bits));
+            pio(0).puer.write_with_zero(|w| w.bits(bits));
+        }
+    }
+}
+
+impl LinePins for Pins {
+    #[inline(always)]
+    fn lines(&mut self) -> u8 {
+        let b = pio(1).pdsr.read().bits();
+        (b & NSTATUS_BIT != 0) as u8 * L_NSTATUS | (b & CONF_DONE_BIT != 0) as u8 * L_CONF_DONE
+    }
+}
+
+/// The five PS lines and the button to PIO inputs with pull-up, latches 0,
+/// nothing driven (whatever the boot ROM or an earlier firmware left).
+fn lines_to_input() {
+    const A: u32 = NCONFIG_BIT | DCLK_BIT | DATA0_BIT | BTN_BIT;
+    const B: u32 = NSTATUS_BIT | CONF_DONE_BIT;
+    for (port, m) in [(0, A), (1, B)] {
+        let p = pio(port);
+        unsafe {
+            p.odr.write_with_zero(|w| w.bits(m));
+            p.codr.write_with_zero(|w| w.bits(m));
+            p.idr.write_with_zero(|w| w.bits(m));
+            p.mddr.write_with_zero(|w| w.bits(m));
+            p.ifdr.write_with_zero(|w| w.bits(m));
+            p.puer.write_with_zero(|w| w.bits(m));
+            p.per.write_with_zero(|w| w.bits(m));
+        }
+    }
+}
+
+// ---- the stop paths -----------------------------------------------------------------------------
+
+/// Every exit: R14 released first and the bus quiet (DMAC off, SMC pins
+/// back to PIO, PA30 low = core in reset, PA26 low), then DCLK / DATA0
+/// inputs and nCONFIG low if armed, then the bus lines back to their boot
+/// state (PCK0 off). Any context, idempotent.
+#[inline(never)]
+pub fn fpga_off() {
+    bus::quiesce();
+    guarded::fault_release(&mut Pins, NCONFIG_ARMED.load(Relaxed));
+    bus::release_all();
+}
+
+/// The default handler's path (main.rs): off, the fault marker.
+pub fn fault_stop() {
+    trip(t::AB_TRIP);
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    trip(t::AB_TRIP);
+    cortex_m::interrupt::disable();
+    match info.location() {
+        Some(l) => error!("PF b4 panic at {=str}:{=u32}; R14 / bus / FPGA released", l.file(), l.line()),
+        None => error!("PF b4 panic; R14 / bus / FPGA released"),
+    }
+    loop {
+        fpga_off();
+        cortex_m::asm::wfi();
+    }
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    bus::quiesce();
+    guarded::fault_release(&mut Pins, NCONFIG_ARMED.load(Relaxed));
+    bus::release_all();
+    if DRIVE_OK.load(Relaxed) {
+        gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
+    }
+    loop {
+        cortex_m::asm::wfi();
+    }
+}
+
+/// Nothing on G1 (it never was, or it is released now): the lines back,
+/// the SD lines too, GPBR4 = `mark` if given, the end line, then wait for
+/// power-off with RTT readable.
+fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
+    HB_ON.store(false, Relaxed);
+    fpga_off();
+    card::sd_off();
+    if let Some(m) = mark {
+        gpbr_write(t::GPBR_STATE, m);
+    }
+    let st = pio(1).pdsr.read().bits();
+    info!(
+        "PF b4 end esc={=u8} ab={=u8} trip={=u8} tripped={=bool} ncfg_low={=bool} cd={=bool} ns={=bool} gpbr4=0x{=u32:08x} t={=u32}",
+        why,
+        ab,
+        TRIP_AB.load(Relaxed),
+        tripped(),
+        NCONFIG_ARMED.load(Relaxed),
+        st & CONF_DONE_BIT != 0,
+        st & NSTATUS_BIT != 0,
+        gpbr_read(t::GPBR_STATE),
+        ms()
+    );
+    if why != t::ESC_NONE {
+        error!("PF b4 escape: drove nothing on G1 (R14 released). Power off to retry.");
+    } else {
+        error!("PF b4 stop: R14 released, bus and FPGA off, GPBR4 = B4FL (the next warm boot escapes). Power off.");
+    }
+    loop {
+        fpga_off();
+        cortex_m::asm::wfi();
+    }
+}
+
+// ---- the run ------------------------------------------------------------------------------------
+
+/// The B4 firmware. Called first thing in its task; never returns.
+pub async fn run() -> ! {
+    lines_to_input();
+    dwt::on();
+    let state = gpbr_read(t::GPBR_STATE);
+    let host = gpbr_read(t::GPBR_HOST);
+    let mut cfg = t::cfg(host, DEFAULT_DIR);
+    cfg.t2 |= DEFAULT_T2;
+    info!(
+        "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u8} def={=u8} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
+        t::IMAGE.len as u32,
+        t::IMAGE.cksum,
+        t::IMAGE_CRC32,
+        t::IMAGE.done_clk,
+        cfg.dir,
+        DEFAULT_DIR,
+        cfg.host,
+        cfg.t2,
+        cfg.nop_abrt,
+        state,
+        host
+    );
+    if Pins.conf_done_high() {
+        // Only a warm reset can leave the FPGA configured: R14 is an input
+        // since the reset (released), so g1gate drives nothing either way.
+        info!("PF b4 note: CONF_DONE high at boot (a warm reset); the load reconfigures");
+    }
+    embassy_atsam3::systick::set_tick_hook(on_tick);
+    // (b) the button: low on every sample.
+    let mut lows = 0;
+    for k in 0..t::BTN_SAMPLES {
+        if k != 0 {
+            let t0 = ms();
+            while ms().wrapping_sub(t0) < t::BTN_GAP_MS {}
+        }
+        lows += (pio(0).pdsr.read().bits() & BTN_BIT == 0) as u32;
+    }
+    let esc = t::escape_at_boot(state, t::button_held(lows));
+    info!("PF b4 boot btn_lows={=u32} esc={=u8}", lows, esc);
+    if esc != t::ESC_NONE {
+        // The marker stays as it was (power-off or the host clears it).
+        end(esc, 0, None);
+    }
+
+    // (a) the card, the image, the GDI.
+    if let Err(why) = card::mount(cfg.dir).await {
+        end(why, 0, Some(t::MARK_STOP));
+    }
+    if !bus::capture_boot() {
+        for p in 0..3 {
+            let (psr, osr, mdsr) = bus::boot_word(p);
+            info!("PF b4 boot port={=u8} psr=0x{=u32:08x} osr=0x{=u32:08x} mdsr=0x{=u32:08x}", p as u8, psr, osr, mdsr);
+        }
+        end(t::ESC_UP, t::AB_GUARD, Some(t::MARK_STOP));
+    }
+
+    // From here the FPGA and (later) G1 may be driven: the run marker first.
+    gpbr_write(t::GPBR_STATE, t::MARK_RUN);
+    DRIVE_OK.store(true, Relaxed);
+    let t0 = ms();
+    DEADLINE.store(ms().saturating_add(t::LOAD_LIMIT_MS), Relaxed);
+    let prof = psload::b1::profile(t::PS_STAGE);
+    let r = t::load_keep(&prof, &mut Pins, &mut cyclone::McuClock, t::IMAGE.len, t::IMAGE.done_clk, card::BitSource::new, || {
+        DEADLINE.store(u32::MAX, Relaxed)
+    });
+    DEADLINE.store(u32::MAX, Relaxed);
+    let ok = t::load_ok(&r) && !tripped();
+    info!(
+        "PF b4 ps r={=u8} clk={=u32} pred={=u32} dok={=bool} bytes={=u32} pad={=u32} rest={=u32} rc={=u8} extra={=u32} xc={=u8} line={=u8} tripped={=bool} ms={=u32} ok={=bool}",
+        r.a.code,
+        r.a.clk,
+        t::IMAGE.done_clk,
+        r.done_ok,
+        r.a.bytes,
+        r.a.pad,
+        r.rest,
+        r.rest_code,
+        r.extra,
+        r.extra_code,
+        r.line,
+        r.a.tripped,
+        ms().wrapping_sub(t0),
+        ok
+    );
+    if let Some(g) = r.a.guard {
+        info!("PF b4 ps guard {}", g);
+    }
+    if !ok {
+        end(t::ESC_PS, 0, Some(t::MARK_STOP));
+    }
+
+    // (4) the bus, g1gate_p, the groups. 10 ms for the device's own init
+    // after CONF_DONE (main.rs's slack; the 512 extra clocks went already).
+    let t1 = ms();
+    while ms().wrapping_sub(t1) < 10 {}
+    let regs = if cfg.t2 { t::SMC_T2 } else { t::SMC_P };
+    if !bus::setup(&regs) {
+        end(t::ESC_UP, t::AB_TRIP, Some(t::MARK_STOP));
+    }
+    beat();
+    HB_ON.store(true, Relaxed);
+    match srv::up(&cfg) {
+        Ok(()) => {}
+        Err((false, ab)) => {
+            info!("PF b4 up failed ab={=u8} (no group was on)", ab);
+            end(t::ESC_UP, ab, Some(t::MARK_STOP));
+        }
+        Err((true, ab)) => stop(ab),
+    }
+    let ab = srv::run();
+    stop(ab)
+}
+
+/// A driving run stops: R14 first (`fpga_off`), the fault marker, the
+/// counters, the end line.
+fn stop(ab: u8) -> ! {
+    HB_ON.store(false, Relaxed);
+    let (mode, dphase) = (bus::mode(), srv::in_dphase());
+    fpga_off();
+    gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
+    error!("PF b4 stop ab={=u8} trip={=u8} mode={=u8} dphase={=bool} t={=u32}", ab, TRIP_AB.load(Relaxed), mode, dphase, ms());
+    srv::log_sum();
+    end(t::ESC_NONE, ab, Some(t::MARK_FAULT))
+}

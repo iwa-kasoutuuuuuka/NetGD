@@ -3637,5 +3637,149 @@ class B3(unittest.TestCase):
                 self.assertRegex(fmts[tag], rf"(^|\s){k}=", f"{tag}: {k}")
 
 
+B4_FW = [os.path.join(HERE, "..", "..", "..", "mcu", "netgd", "src", n) for n in ("b4.rs", "b4_card.rs", "b4_srv.rs")]
+
+
+def b4_log(gdi_dir, bad_crc=False, res=0, esc=0, stop=None, toc_bad=False):
+    """A synthetic B4 boot log in the firmware's formats (b4*.rs): the card, v55p, up, commands, reads."""
+    t = psmodel.parse_table_b4()
+    t3 = psmodel.parse_table_b3()
+    R, C, img = t3["R"], t["C"], t["IMAGE"]
+    trk = psmodel.gdi_local_b3(gdi_dir)
+    lines = ["[INFO ] CPU Booted!!!",
+             f"[INFO ] PF b4 cfg len={img['len']} ck={img['cksum']} crc=0x{t['IMAGE_CRC32']:08x} done={img['done_clk']} "
+             "dir=12 def=12 host=false t2=false nop_abrt=false gpbr4=0x00000000 gpbr5=0x00000000",
+             f"[INFO ] PF b4 boot btn_lows=0 esc={1 if esc == 1 else 0}"]
+    if esc == 1:
+        lines.append("[INFO ] PF b4 end esc=1 ab=0 trip=0 tripped=false ncfg_low=false cd=false ns=true gpbr4=0x4e523442 t=60")
+        return "\n".join(lines) + "\n"
+    lines += ["[INFO ] PF b4 sd r=0 cd=false hc=true blocks=249737216 bus4=true hz=12000000 ms=420",
+              "[INFO ] PF b4 fat r=0 spc=64 root=2",
+              f"[INFO ] PF b4 bit found=true size={img['len']} ext=1 mapped=true ck={img['cksum']} "
+              f"crc=0x{t['IMAGE_CRC32']:08x} ok=true"]
+    for x in trk:
+        lines.append(f"[INFO ] PF b4 trk n={x['no']} lba={x['lba']} ctrl={x['ctrl']} ss={x['ss']} found=true "
+                     f"size={x['size']} count={x['count']} file={x['file']}")
+    lines.append("[INFO ] PF b4 gdi r=0 dir=12 size=150 ntrk=5 nt=5 boot=45000 lead=549150")
+    lines.append(f"[INFO ] PF b4 ps r=1 clk={img['done_clk']} pred={img['done_clk']} dok=true bytes={img['len']} pad=0 "
+                 "rest=25 rc=1 extra=512 xc=1 line=3 tripped=false ms=730 ok=true")
+    lines.append("[INFO ] PF b4 up ms=190 rdy=176 st=0x03b0 lv2=0x0032 act=0x00b2 secnr=0x1482 d15=0 rst=0 mis=0")
+    toc = psmodel.gdi_toc_b3(trk, 1)
+    crc = zlib.crc32(toc) ^ (1 if toc_bad else 0)
+    lines.append("[INFO ] PF b4 x k=0 t=2100 w0=0x00a0 pk=[0, 0, 0, 0, 0, 0] a=0 st=0x0f rt=0x00 n=0 "
+                 "ck=0x50000000 crc=0x00000000 irq=40 sec=0x1482")
+    lines.append(f"[INFO ] PF b4 x k=1 t=2200 w0=0x00a0 pk=[276, 408, 0, 0, 0, 0] a=3 st=0x0f rt=0x00 n=408 "
+                 f"ck=0x00000000 crc=0x{crc:08x} irq=40 sec=0x1482")
+    reads = [(45150, 7), (45157, 9), (549150 - 5 + 150, 5)]
+    for i, (fad, cnt) in enumerate(reads):
+        w = [0] * t3["NR"]
+        w[R["K"]], w[R["FAD"]], w[R["CNT"]], w[R["PUSHED"]] = 2 + i, fad, cnt, cnt * 1024
+        w[R["NCHUNK"]] = (cnt * 1024 + 4079) // 4080
+        w[R["NSMC"]] = w[R["NCHUNK"]]
+        data = psmodel.gdi_sectors_b3(trk, fad, cnt)
+        w[R["CRC"]] = zlib.crc32(data) ^ (1 if bad_crc and i == 2 else 0)
+        w[R["RES"]] = res if i == 2 else 0
+        lines.append(f"[INFO ] PF b4 x k={2 + i} t=3000 w0=0x01a0 pk=[36, 0, 0, 0, 0, 0] a=6 st=0x0f rt=0x00 "
+                     f"n={cnt * 2048} ck=0x00000000 crc=0x{w[R['CRC']]:08x} irq=40 sec=0x1481")
+        lines.append(f"[INFO ] PF b4 r i={i} w=[{', '.join(map(str, w))}]")
+    c = [0] * t["NC"]
+    c[C["NCMD"]], c[C["NREAD"]], c[C["NREAD_OK"]] = 5, 3, 3
+    lines.append(f"[INFO ] PF b4 sum ntot=5 reads=3 done=3 dmarq=true secnr=0x1481 head=549315 c=[{', '.join(map(str, c))}]")
+    if stop is not None:
+        lines.append(f"[ERROR] PF b4 stop ab={stop} trip=0 mode=1 dphase=false t=9000")
+        lines.append("[INFO ] PF b4 end esc=0 ab=1 trip=0 tripped=false ncfg_low=true cd=false ns=false gpbr4=0x4c463442 t=9001")
+    return "\n".join(lines) + "\n"
+
+
+class B4(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        b3_make_gdi(self.dir)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_b4(self, text, strict=True, gdi=True):
+        import io
+        from contextlib import redirect_stdout
+        path = os.path.join(self.dir, "run.log")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = psmodel.main(["--b4", "--log", path] + (["--gdi", self.dir] if gdi else []) + (["--strict"] if strict else []))
+        return rc, buf.getvalue()
+
+    def test_table(self):
+        t = psmodel.parse_table_b4()
+        self.assertEqual(t["IMAGE"]["len"], 82373)
+        self.assertEqual(t["IMAGE"]["cksum"], 143098937)
+        self.assertEqual(t["IMAGE_CRC32"], 0xDA7C3F9C)
+        self.assertEqual(t["IMAGE"]["done_clk"], t["IMAGE"]["hdr_bits"] - 17)
+        self.assertEqual(t["NC"], 23)
+        self.assertEqual(t["MARK_RUN"].to_bytes(4, "little"), b"B4RN")
+        self.assertEqual(t["GPBR_STATE"], 0x400E12A0)
+        self.assertEqual(t["GPBR_HOST"], 0x400E12A4)
+        # The escape / stop names cover every code.
+        for k, v in t.items():
+            if k.startswith("ESC_") and v:
+                self.assertIn(v, psmodel.ESC_B4, k)
+            if k.startswith("AB_") and v:
+                self.assertIn(v, psmodel.AB_B4, k)
+
+    def test_boot_passes(self):
+        rc, out = self.run_b4(b4_log(self.dir))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS B4: a read at FAD >= 450000 (1ST_READ) served: yes", out)
+        self.assertIn("PASS cmd 1 GET_TOC area 1: CRC-32 = the GDI's TOC", out)
+        self.assertIn("PASS tracks = the local copy (--gdi)", out)
+        self.assertIn("PASS g1gate_p up", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_bad_crc_and_toc_fail(self):
+        rc, out = self.run_b4(b4_log(self.dir, bad_crc=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL read 2", out)
+        rc, out = self.run_b4(b4_log(self.dir, toc_bad=True))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL cmd 1 GET_TOC", out)
+
+    def test_host_end_is_a_warning(self):
+        rc, out = self.run_b4(b4_log(self.dir, res=1))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN read 2", out)
+        self.assertIn("INFO B4: a read", out)
+
+    def test_escape_and_stop_fail(self):
+        rc, out = self.run_b4(b4_log(self.dir, esc=1))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("B4RN", out)
+        rc, out = self.run_b4(b4_log(self.dir, stop=1))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL the service did not stop: ab=1 (g1gate_p fault", out)
+
+    def test_firmware_lines_carry_the_keys(self):
+        src = ""
+        for p in B4_FW:
+            with open(p, encoding="utf-8") as f:
+                src += f.read()
+        fmts = {}
+        for tag, f in re.findall(r'"PF b4 (\w+) ([^"]*)"', src):
+            fmts[tag] = fmts.get(tag, "") + " " + f
+        need = {"cfg": ("len", "ck", "crc", "done", "dir", "def", "host", "t2", "nop_abrt", "gpbr4"),
+                "boot": ("btn_lows", "esc"), "sd": ("r", "hc", "bus4", "hz", "blocks", "ms"), "fat": ("r",),
+                "bit": ("ok", "size", "crc"), "trk": ("n", "lba", "ctrl", "ss", "found", "count", "file"),
+                "gdi": ("r", "dir", "nt", "boot", "lead"), "ps": ("r", "clk", "dok", "ok", "ms"),
+                "up": ("ms", "st", "lv2", "act", "secnr"), "x": ("k", "w0", "pk", "a", "st", "n", "crc", "irq"),
+                "r": ("i", "w"), "sum": ("c",), "stop": ("ab", "trip", "t"), "end": ("esc", "ab", "gpbr4"),
+                "rstn": ("n", "t")}
+        for tag, keys in need.items():
+            self.assertIn(tag, fmts, tag)
+            for k in keys:
+                self.assertRegex(fmts[tag], rf"(^|\s){k}=", f"{tag}: {k}")
+
+
 if __name__ == "__main__":
     unittest.main()

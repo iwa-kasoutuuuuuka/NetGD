@@ -353,6 +353,17 @@ census = ["board-v60", "dep:pincensus", "embassy-atsam3/no-board-io"]
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-b1
 ps-b1 = ["board-v60", "embassy-atsam3/no-board-io"]
 
+# Boot stage B4 (docs/research/ag16k-b4-plan.md, src/b4.rs, psload::b4): the
+# first production-style build. No arm: at power-on it reads the SD card,
+# PS-loads v55p from NETGD.BIT (checked: length, cksum, CRC-32), enables
+# g1gate_p once and serves the GDI of one folder (default 01; build-time
+# NETGD_B4_DIR=NN, or GPBR5 = 0xB40000NN over SWD before a reset) to the
+# Dreamcast the way the B3 harness did on HW. Escapes (drive nothing): the
+# button (PA20) held at power-on, GPBR4 left at B4RN / B4FL by the last run,
+# the card / the image / the GDI unusable. Flash it at 0x80000 on its own.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4
+b4 = ["board-v60", "embassy-atsam3/no-board-io"]
+
 # Read a track file that is too fragmented for the shared extent pool
 # through a small on-demand window over its cluster chain (fat.rs, `lazy_*`),
 # instead of through embedded-sdmmc one 512-byte CMD17 at a time. About 1.1 KB

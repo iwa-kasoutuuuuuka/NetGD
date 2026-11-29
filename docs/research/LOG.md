@@ -2796,6 +2796,22 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 追記（同日）：Sonnet の書き込み前レビューで安全上の阻害なし。指摘 5 件を直した（D のマルチドライブを SMC の間は外す、SMC を外す前に DMAC 停止・DSB・読み戻し、止める順番を nCONFIG Low の後に線を戻す形に、DMAC の待ちに上限、sd-* との組み合わせを compile_error、終わりに SD の線を入力に）。さらに、ユーザーの実際のカード（01 は GDmenu の CDI だけ）に合わせ、01 に .gdi が無ければ GDI を飛ばして WARN、代わりに .cdi の先頭 64 ブロックの CRC を出す（psmodel INFO、--gdi で照合）。新しい ELF の SHA-256 4cdeeaf3…15d3、フラッシュ 39,304 B。詳細は ag16k-b1-plan.md §5.1。実機では未実行。信頼度：推測（実機未確認）。Opus の検証：ホストテストとビルドだけ。
 - 関連: `docs/research/ag16k-b1-plan.md`（N10 の測り方、手順、psmodel の判定、未確認の点）、`mcu/netgd/src/b1.rs`、`common/psload/src/b1.rs`。
 
+### R199 起動の段階 B4：製品の形のファーム（feature `b4`、電源投入から GDI を起動）（Opus）
+
+- 担当：Opus（実装・ビルド・ホストテスト）。ブランチ build/netgd-b4（9478b018 から、push しない）。
+- 問い：B3（ハーネス）で実機起動した道を、arm なしで電源投入から走る主ファームのビルドにする。v55p（fpga/v55p、CI run 46223541657）を SD の `NETGD.BIT` から読み、U3 の逃げ道を付ける。
+- 結論：
+  - 主ファームの ide.rs ではなく、**ハーネスの応答（E0b / E2 / E3 / B3）を主ファームの別の入口 `b4` に移植**した。ide.rs は 6.0 で未実行、REQ_MODE と 0x71 が純正の記録（U5・D-1 に反する、ide.rs:4827-4834）、細部が B3 と違う。答えは B3 と同じ純粋なプランナー `run6h::plan_h`（既定の語 0）。
+  - バスは全部 SMC（v55p の推奨 2/8/16・2/16/24、代わりに B1 の T2）。g1gate_p のグループは 1 回だけ開け（1 / 4 / 5、最初の DMA で 2）、500 ms ごとの開け直しはなし。上限（時間・コマンド・DC_RSTn）なし。ホスト側の時間切れは完了なしで終え（BIOS が出し直す）、fault・R14・H16・core_run・グループ消失・書き込み不良・休止中の DMACKn / DMARQ・FIFO の増加・心拍 10 s では R14 を最初に放して止める。
+  - 逃げ道：GPBR4（0x400E12A0）= `B4RN` / `B4FL` が残っている、ボタン PA20 を押したまま、カード / v55p / PS / GDI の不備 → 何も駆動しない。フォルダは GPBR5（0x400E12A4）= 0xB40000NN、なければビルド時の `NETGD_B4_DIR`、なければ 01。
+  - PS は `psload::b4::load_keep`（`load_measure` の手順 1〜2 と同じピンの呼び出し、nCONFIG を放したまま。ホストテストで比較）。
+  - フラッシュ 47,048 B。ELF `tools/pinfind/out/b4v0.elf`（フォルダ 12、sha256 e09bbd4b…a729）、`b4v0-t2.elf`（417bd4ba…）、`b4v0-d01.elf`（c874f6c9…）。コミットしない。
+  - MIL-CD（CDI）は未対応（`.GDI` のないフォルダは esc=9）。
+- 根拠：`mcu/netgd/src/b4*.rs`、`common/psload/src/b4.rs`、`cargo test`（psload 全部、`tests/b4.rs` 9 件、`tests/sweep10.rs` の load_keep 2 件）、`python -m unittest tests.test_psmodel`（191 件、B4 6 件）、ELF のシンボル表に SD の書き込み関数がない。v55p の数値は CI の成果物（H:\OpenGDEmu-ep2c5\out-ci\v55p-run1）から長さ・cksum・CRC-32・header bits・ff tail だけを計算（README §4 の cksum と一致）。
+- 信頼度：推測（実機未確認）。Opus の検証：ホストテストとビルドだけ。書き込み前に Sonnet のレビューが要る。
+- ユーザーに決めてほしいこと：カードの `NETGD.BIT` を v55p に差し替えるか（今は v55s）、GPBR4 の印の扱い、GDI のないフォルダでドライブを出すか、既定フォルダ、SMC の既定（ag16k-b4-plan.md §11）。
+- 関連: `docs/research/ag16k-b4-plan.md`、`tools/pinfind/psmodel.py --b4`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2853,3 +2869,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-27 | pinfind のファームは DWT の CYCCNT を時間を計る直前に毎回自分で有効にして確かめ、だめなら SysTick で計る（sweep9b） | probe-rs はセッションを閉じるときに DEMCR を 0 にする。PFGO + reset の開始ではファーム起動後に CYCCNT が止まった（R196） | Opus |
 | 2026-11-27 | 全量ロードはファイルを最後まで送る（CONF_DONE で止めない）。ボールの対応はプルアップ符号 10 本を 1 回の電源で順にロードして読む（ps-sweep10） | sweep9b で user mode は CONF_DONE の後の残り 17 クロックで入ると分かった。予算 18.7 s で 30 s の制限に 1 回で収まる（R197） | Opus |
 | 2026-11-29 | B1 は v55s を SD の `NETGD.BIT` から読み（埋め込みなし）、PS は段階 0〜4 を順に、SMC は T0〜T2 を順に試して最初の失敗で止める。R14 には触らず、グループのコマンドは持たない | フラッシュ 38.7 KB で B3 / B4 と同じ道を先に試せる。G1 は構造的に有効にできない（R198） | Opus |
+| 2026-11-29 | B4 はハーネスの応答（B3 で実機起動した道）を主ファームの `b4` に移植し、ide.rs は使わない。バスは全部 SMC、g1gate_p のグループは 1 回だけ開ける。異常の印は GPBR4、ホストの上書きは GPBR5 | ide.rs は 6.0 で未実行で純正の記録を返す（U5・D-1）。v55p は SMC 対応・期限なし（R199） | Opus（U3・U4・U5・D-1 はユーザー） |

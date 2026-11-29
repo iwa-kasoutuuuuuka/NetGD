@@ -208,12 +208,18 @@ fn main() {
     if b1 {
         b1_rtt();
     }
+    // `b4` (boot stage B4) reads v55p from NETGD.BIT on the SD card: embed
+    // nothing. Its log is the only view of a run: the same RTT rule as B1.
+    let b4 = std::env::var_os("CARGO_FEATURE_B4").is_some();
+    if b4 {
+        b1_rtt();
+    }
     println!("cargo:rerun-if-env-changed=DEFMT_LOG");
     if census && std::env::var("DEFMT_LOG").as_deref() == Ok("off") {
         println!("cargo:warning=census: DEFMT_LOG=off drops every log line, and the census's only output is its RTT log; build without it");
     }
     let raw = match std::fs::read(rbf) {
-        _ if census || b1 => None,
+        _ if census || b1 || b4 => None,
         Ok(raw) => Some(raw),
         Err(e) if v60 && e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => panic!("cannot read {rbf}: {e} -- build the FPGA project first"),
@@ -249,6 +255,10 @@ fn main() {
         }
         None if b1 => {
             println!("cargo:warning=ps-b1: no FPGA bitstream embedded (v55s comes from NETGD.BIT on the SD card)");
+            (Vec::new(), 0)
+        }
+        None if b4 => {
+            println!("cargo:warning=b4: no FPGA bitstream embedded (v55p comes from NETGD.BIT on the SD card)");
             (Vec::new(), 0)
         }
         None => {
@@ -640,7 +650,7 @@ const SWEEP9_RTT_MIN: usize = 4096;
 
 /// `ps-sweep9`: refuse a build whose RTT buffer cannot hold the run's log.
 /// `ps-b1`: the run logs ~3 KB in bursts; refuse the 1 KB default buffer,
-/// and DEFMT_LOG=off (the log is the run's only output).
+/// and DEFMT_LOG=off (the log is the run's only output). `b4` the same.
 fn b1_rtt() {
     println!("cargo:rerun-if-env-changed=DEFMT_RTT_BUFFER_SIZE");
     let v = std::env::var("DEFMT_RTT_BUFFER_SIZE").unwrap_or_default();
@@ -1108,6 +1118,7 @@ fn select_linker_script(out_dir: &Path) {
     if part == "sam3u2e"
         && std::env::var_os("CARGO_FEATURE_PINFIND").is_none()
         && std::env::var_os("CARGO_FEATURE_PS_B1").is_none()
+        && std::env::var_os("CARGO_FEATURE_B4").is_none()
         && std::env::var("DEFMT_LOG").as_deref() != Ok("off")
     {
         println!(
