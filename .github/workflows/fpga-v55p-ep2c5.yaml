@@ -6,9 +6,9 @@ name: Build FPGA v55p (production g1gate, SMC-ready MCU port, EP2C5F256)
 # DC_RSTn pulse) and one freeze clock less on the MCU port (back-to-back
 # SMC cycles). Pins / pull-ups / strengths: v55s.qsf, gated by
 # tools/pinfind/ep2c5gate.py --v55g with tools/pinfind/ep2c5_v55s.csv.
-# Icarus: tb_v55p at the recommended SMC timing and at a tighter one, the
-# 3 s group-survival run (-DLONG, core stub), tb_v55s and tb_v55g's top
-# checks run against v55p.
+# Icarus: tb_v55p at the recommended SMC timing and at a tighter one,
+# tb_v55s and tb_v55g's top checks run against v55p (gate the build); the
+# 3 s group-survival run (tb_v55p -DLONG, core stub, ~1.7 h) in its own job.
 #
 # ARTIFACTS ONLY: the .rbf is never committed. Not hardware-verified.
 
@@ -42,7 +42,7 @@ jobs:
   unit-tests:
     name: Gate unit tests, v55p simulation
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Unit tests
@@ -59,8 +59,6 @@ jobs:
           # recommended SMC timing (README), then a tighter one (floor + ~1 MCK)
           timeout 900 vvp -n tbp.out | tee tbp.txt &
           timeout 900 vvp -n tbp.out +ws=1 +wp=6 +wc=12 +rs=2 +rp=12 +rc=18 > tbp2.txt &
-          iverilog -g2005 -DLONG -o tbl.out fpga/v55p-ep2c5/tb/tb_v55p.v $B fpga/v55p-ep2c5/tb/core_stub.v
-          timeout 2400 vvp -n tbl.out > tbl.txt &
           sed 's/^    v55s dut (/    v55p dut (/' fpga/v55s-ep2c5/tb/tb_v55s.v > tb_s_p.v
           grep -q 'v55p dut' tb_s_p.v
           iverilog -g2005 -o tbs.out tb_s_p.v $C
@@ -70,9 +68,26 @@ jobs:
           iverilog -g2005 -o tbg.out tb_g_p.v $C
           timeout 600 vvp -n tbg.out > tbg.txt &
           wait
-          for f in tbp tbp2 tbl tbs tbg; do echo "== $f"; cat $f.txt; done
-          for f in tbp tbp2 tbl tbs tbg; do grep -q '^TB PASS' $f.txt || { echo "::error::$f failed"; exit 1; }; done
-          { for f in tbp tbp2 tbl tbs tbg; do echo "### $f"; echo '```'; cat $f.txt; echo '```'; done; } >> "$GITHUB_STEP_SUMMARY"
+          for f in tbp tbp2 tbs tbg; do echo "== $f"; cat $f.txt; done
+          for f in tbp tbp2 tbs tbg; do grep -q '^TB PASS' $f.txt || { echo "::error::$f failed"; exit 1; }; done
+          { for f in tbp tbp2 tbs tbg; do echo "### $f"; echo '```'; cat $f.txt; echo '```'; done; } >> "$GITHUB_STEP_SUMMARY"
+
+  long-sim:
+    # tb_v55p -DLONG: 3.0 s of simulated time with the groups on (the
+    # removed expiry was 2^27 H16 ticks = 2.80 s). Icarus needs ~1.7 h for
+    # it (~2 s per simulated ms), so it runs beside the build, not before it.
+    name: v55p 3 s group-survival simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: tb_v55p -DLONG (core stub)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq iverilog
+          iverilog -g2005 -DLONG -o tbl.out fpga/v55p-ep2c5/tb/tb_v55p.v             fpga/v55g-ep2c5/tb/audio_pll_stub.v fpga/v55p-ep2c5/v55p.v             fpga/v55p-ep2c5/g1gate_p.v fpga/v55p-ep2c5/tb/core_stub.v
+          timeout 19000 vvp -n tbl.out | tee tbl.txt
+          grep -q '^TB PASS' tbl.txt
+          { echo "### tb_v55p -DLONG"; echo '```'; cat tbl.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   quartus-compile:
     name: Quartus II 13.0 SP1 compile + gate (v55p)
