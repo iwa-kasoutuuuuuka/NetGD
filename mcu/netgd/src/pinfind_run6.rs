@@ -50,6 +50,8 @@ const C_LOG_GAP: u32 = bootcore::part::MCK_HZ / 50;
 /// The bus mode the firmware holds (PA26): [`t::MODE_WRAP`] / [`t::MODE_CORE`].
 static MODE: AtomicU8 = AtomicU8::new(t::MODE_WRAP);
 static UNST: AtomicU32 = AtomicU32::new(0);
+/// The slot whose read gave ab 13 (wrapper slots | 0x80); 0 = none.
+static UNST_SLOT: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy)]
 struct Epre {
@@ -220,6 +222,9 @@ pub fn tests(l: u8) -> u32 {
     let r = res();
     MODE.store(t::MODE_WRAP, Relaxed);
     r.ab = run_tests(r, l);
+    if r.ab == t::AB_UNST && r.wslot == 0 {
+        r.wslot = UNST_SLOT.load(Relaxed);
+    }
     s11::release_all();
     r.us = (Instant::now() - t0).as_micros() as u32;
     r.us
@@ -350,6 +355,25 @@ fn wrd(a: u8) -> Result<u16, u8> {
         }
         UNST.fetch_add(1, Relaxed);
     }
+    UNST_SLOT.store(a | 0x80, Relaxed);
+    fail(t::AB_UNST)
+}
+
+/// A live wrapper read (G1 levels, host counters): the DC bus moves under
+/// it, so only the bits in `m` must agree across two reads (m = 0: one
+/// value taken as is).
+fn wlive(a: u8, m: u16) -> Result<u16, u8> {
+    guard(t::ACC_WRD, a)?;
+    let mut p = read(a).ok_or(t::AB_TRIP)?.0;
+    for _ in 0..4 {
+        let w = read(a).ok_or(t::AB_TRIP)?.0;
+        if (w ^ p) & m == 0 {
+            return Ok(w);
+        }
+        UNST.fetch_add(1, Relaxed);
+        p = w;
+    }
+    UNST_SLOT.store(a | 0x80, Relaxed);
     fail(t::AB_UNST)
 }
 
@@ -370,6 +394,7 @@ fn crd(a: u8) -> Result<u16, u8> {
         }
         UNST.fetch_add(1, Relaxed);
     }
+    UNST_SLOT.store(a, Relaxed);
     fail(t::AB_UNST)
 }
 
@@ -707,13 +732,14 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     w[0] = now as u16;
     w[1] = st;
     for k in 0..6 {
-        w[2 + k] = wrd(t::W_ALT + k as u8)?;
+        w[2 + k] = wlive(t::W_ALT + k as u8, 0)?;
     }
     w[8] = wrd(t::W_VALID_LO)?;
     w[9] = wrd(t::W_VALID_HI)?;
     w[10] = wrd(t::W_LV2)?;
     w[11..15].copy_from_slice(&r.core);
-    w[15] = wrd(t::W_LV1)?;
+    // only DMACKn (15) and the INTRQ pad (0) are judged
+    w[15] = wlive(t::W_LV1, 0x8001)?;
     // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
     // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
     let bad = if w[6] != 0 {
@@ -919,11 +945,11 @@ fn end_bsy(r: &mut Res) -> Result<(), u8> {
     }
     cwr(r, t::SL_STATUS, t::END_BSY, false)?;
     to_wrap()?;
-    let a0 = wrd(t::W_ALT)?;
+    let a0 = wlive(t::W_ALT, 0)?;
     let c0 = ms(r);
     r.endb = 3;
     loop {
-        r.end_alt = wrd(t::W_ALT)?.wrapping_sub(a0);
+        r.end_alt = wlive(t::W_ALT, 0)?.wrapping_sub(a0);
         if r.end_alt >= t::END_NALT {
             r.endb = 2;
             break;
