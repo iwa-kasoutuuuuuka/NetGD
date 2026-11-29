@@ -182,6 +182,10 @@ pub const GDI_SIZE: u8 = 4;
 pub const GDI_NUMBER: u8 = 5;
 /// A track's file is not in the folder (the firmware's own check).
 pub const GDI_MISSING: u8 = 6;
+/// A track whose FADs do not fit 24 bits (a malformed .gdi).
+pub const GDI_RANGE: u8 = 7;
+/// The last FAD a track may reach (CD_READ carries 24 bits).
+pub const FAD_MAX: u32 = 0x00FF_FFFF;
 impl HDisc {
     pub fn tracks(&self) -> &[HTrk] {
         &self.t[..self.nt as usize]
@@ -199,6 +203,10 @@ impl HDisc {
         }
         if t.ss != 2048 && t.ss != 2352 {
             return Err(GDI_SIZE);
+        }
+        // lba + 150 + count must not wrap (or pass 24 bits).
+        if t.lba > FAD_MAX - 150 || t.count > FAD_MAX - 150 - t.lba {
+            return Err(GDI_RANGE);
         }
         if let Some(l) = self.tracks().last() {
             if t.no <= l.no || t.lba < l.lba {
@@ -515,6 +523,12 @@ pub const RES_PUSH: u8 = 3;
 pub const RES_START: u8 = 4;
 pub const RES_STALL: u8 = 5;
 pub const RES_LONG: u8 = 6;
+/// The read FIFO was not empty at the start (words a read ended without a
+/// completion left; a command write clears it, so this is not expected):
+/// the read ends without one, the BIOS asks again.
+pub const RES_FIFO: u8 = 7;
+/// The run's own end (`run_ms`) came during the read.
+pub const RES_RUN: u8 = 8;
 /// Timing of a B3 DMA read. None of these aborts the run: the read ends
 /// without a completion and the BIOS resets the drive (~10 s after the
 /// command, F0 §9.3).
@@ -600,6 +614,43 @@ pub const END_STOP: u8 = 3;
 /// DC_RSTn falls the run rides through (the groups re-armed by the next
 /// refresh); one more stops (ab 42).
 pub const NRSTN_MAX: u16 = 8;
+/// The wrapper status at a refresh (`run6::health6` with B3's reset rule):
+/// a fault stops (41); DC_RSTn low or the sticky "fell" bit (g1gate
+/// `seen_rst`, cleared only by 0xB3, which also clears every counter, so it
+/// is never sent mid-run) are excused while `rst_ok` (the fall count is
+/// within [`NRSTN_MAX`]), RSTn low only within the grace after the last
+/// fall (`grace`); anything else must be `want` (40); else 42.
+pub const fn health_h(st: u16, want: u16, rst_ok: bool, grace: bool) -> Option<u8> {
+    if st & ST_FAULT != 0 {
+        return Some(AB_FAULT6);
+    }
+    let low = st & ST_RSTN == 0;
+    let fell = st & ST_RST_FELL != 0;
+    if (low || fell) && !rst_ok {
+        return Some(AB_RSTFALL);
+    }
+    if low && !grace {
+        return Some(AB_RSTFALL);
+    }
+    // core_run survives DC_RSTn in g1gate (only 0xB5 / 0xB2 clear it).
+    if (st | ST_RSTN) & !ST_RST_FELL != want {
+        Some(AB_WSTATE)
+    } else {
+        None
+    }
+}
+const _: () = {
+    assert!(health_h(ST_RUN, ST_RUN, true, false).is_none());
+    assert!(health_h(ST_RUN | ST_RST_FELL, ST_RUN, true, false).is_none());
+    assert!(matches!(health_h(ST_RUN | ST_RST_FELL, ST_RUN, false, true), Some(AB_RSTFALL)));
+    assert!(health_h(ST_RUN & !ST_RSTN | ST_RST_FELL, ST_RUN, true, true).is_none());
+    assert!(matches!(health_h(ST_RUN & !ST_RSTN, ST_RUN, true, false), Some(AB_RSTFALL)));
+    assert!(matches!(health_h(ST_RUN & !ST_CORE_RUN, ST_RUN, true, true), Some(AB_WSTATE)));
+};
+/// The SRST / reset wait of a B3 run (`srst`): the Dreamcast may hold its
+/// reset longer than the harness's 200 ms; refreshes run meanwhile.
+pub const SRST_WAIT_H_MS: u32 = RSTN_GRACE_MS;
+
 /// After a DC_RSTn fall the groups may stay off (the core in reset while
 /// the Dreamcast holds RSTn low) this long before the refresh check
 /// stops the run.

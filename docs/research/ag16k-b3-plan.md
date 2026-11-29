@@ -13,7 +13,7 @@
   4. **DMA の読み込みは長さの制限なし**（1 トラックの中、時間で制限）。4080 語の塊ごとに：SD の 5 セクタの窓に読み（CMD17）、SMC（T2）+ DMAC で FIFO に押し、語数（slot 10）が塊と同じか確かめ、DMA を開けて空になるのを待つ（Holly は DMA を開けたまま塊の間を待つ。F0 §9.3：1 s の間でも起動した）。押し込みの食い違いは SMC をその回から止めて（以後はビットバン）、その読みは完了なしで終える（BIOS は約 10 s で SRST し、同じ CD_READ を出し直す）。ビットバンの押し込みは E3 と同じ（1 語ずつ数える）。
   5. **E0A の 12 s・64 コマンド・E3 の 4 回 / 16 セクタ / 6.6 s の制限を外した**。最長 120 s、または最後のコマンドから 20 s 何も来なければ終わり（バリアント bit 0 で 60 s / 10 s）。コマンドの記録は最後の 24 件の環、DMA の読みは最後の 8 件、更新の記録は最後の 32 件。数は全部の計数（`PF b3 sum`）。
   6. **途中のやり直しに耐える**：ATA 0xEF（GOOD）、SRST（`srst` が SECNR を書き直し、ループは続く）、ATA 0x08 DEVICE RESET（ATAPI の印、ERROR 1、STATUS 0x00、INTRQ なし）、ATA 0x00 NOP（既定 GOOD = `ide.rs` の v5.5 実機の扱い。bit 16 で ABRT 0x04 / 0x51）。データ相の途中の新しいコマンド・SRST・NOP は DMA を切って完了なしで E2 に戻る（何回でも。E3 の「2 回目は ab 68」はなし）。完了の INTRQ が 50 ms で下がらなくても止めない（ライセンス画面の間 BIOS は約 2.1 s STATUS を読まない、F0 §9.2）。DC_RSTn の立ち下がりは 8 回まで、次の更新でグループを開け直す（3 s の猶予）。
-- フラッシュ **74,180 B**（ps-run6g は 122,740 B）。RAM：.bss 6,628 B、SRAM1 16,132 / 16,384 B。
+- フラッシュ **75,048 B**（ps-run6g は 122,740 B）。RAM：.bss 6,628 B、SRAM1 16,132 / 16,384 B。
 
 ## 1. SD カード
 
@@ -90,4 +90,15 @@ python tools/pinfind/psmodel.py --run6 --strict --gdi H:\DC\netgd-images\gd_b0he
 8. 1 回の読みの上限：最初の語まで 5 s、塊が止まって 5 s、全体 0.3 s × セクタ + 10 s。超えれば完了なしで終える（BIOS は約 10 s で SRST して読み直す）。ab にはしない。
 9. MIL-CD（CDI）はまだ読めない（GDI だけ）。NOP の打ち切りとデータ相の途中の終わり方は MIL-CD の 32 B の DMA でも同じ経路を通る。
 10. スタック：.bss を 8.6 KB → 6.6 KB にしたので、保持中のスタックの余裕は ps-run6g（約 3.5 KB）より多い（約 5.5 KB）。2352 B のファイルの読みのブロックは SRAM1。
-11. ELF：`tools/pinfind/out/b3v0.elf`（コミットしない、sha256 `ed1eaf2a04a50e149f8035375f40112799da5e534e83306367a95eb50c878e4c`）。ビルド：`cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6h`。
+11. ELF：`tools/pinfind/out/b3v0.elf`（コミットしない、sha256 `5554ed62633fe9174d56e97b3d8c86a24e619e4a235795d7bc855d752b7cffa7`）。ビルド：`cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6h`。
+
+### 5.1 Sonnet のレビュー（b3v0 ed1eaf2a）を受けて直したこと
+
+- **DC_RSTn を越える道が通っていなかった**：更新の最初の `health6` が、DC_RSTn が Low のときと g1gate の `seen_rst`（0xB3 でしか消えない。0xB3 はカウンタも全部消すので途中では送らない）で ab 42 にしていた。B3 では先に 0x16（立ち下がりの数）を読み、`run6h::health_h` で判定する：数が 8 以下なら `seen_rst` は許し、RSTn の Low は最後の立ち下がりから 3 s だけ許す。fault と core_run の消失（g1gate では DC_RSTn で core_run は消えない）は今までどおり止める。ホストテスト `reset_rule`。SRST / リセットの待ち（`srst`）も 200 ms → 3 s にして、その間も更新する。
+- 立ち下がりを見た更新ではグループ 2（0xBA）を送らない。DMA の読みの途中で数が増えたら、すぐにデータ相を終える（slot 19 = 0、完了なし、`res=1`）。
+- DMA の読みの中でも、実行の終わり（120 s）を見る（`res=8`）。
+- SD の読み（窓の 1 セクタごと）の前に更新の期限を見る。
+- 読みの始めに FIFO が空でなければ ab 63 ではなく完了なしで終える（`res=7`。コマンドの書き込みで FIFO は消えるので、起きない見込み）。
+- GDI の LBA + 150 + セクタ数が 24 ビットを超えるトラックは拒む（`GDI_RANGE`）。
+- SysTick の期限では `TRIPPED` を先に立ててから `fpga_off`（`smc_kill`）。
+- 残る未確認：DC_RSTn の Low の間に Holly の線（DMACK など）が動けば、更新の DMACK の判定で止まる（ab 43）。

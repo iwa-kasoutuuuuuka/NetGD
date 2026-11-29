@@ -724,7 +724,16 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     }
     check()?;
     let st = wrd(t::W_ST)?;
-    if let Some(ab) = t::health6(st, t::ST_RUN) {
+    // ps-run6h: the DC_RSTn fall count (0x16) first, then the status with
+    // B3's reset rule (run6h::health_h: the sticky fall bit and RSTn low
+    // excused within the fall limit / grace).
+    #[cfg(feature = "ps-run6h")]
+    let rst = rstn::seen(wlive(t::W_RST, 0)?, now);
+    #[cfg(feature = "ps-run6h")]
+    let hl = psload::run6h::health_h(st, t::ST_RUN, rst != rstn::TOO_MANY, rstn::grace(now));
+    #[cfg(not(feature = "ps-run6h"))]
+    let hl = t::health6(st, t::ST_RUN);
+    if let Some(ab) = hl {
         return fail(ab);
     }
     let flt = wrd(t::W_FAULT_LO)? | wrd(t::W_FAULT_HI)?;
@@ -747,7 +756,7 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     // DC_RSTn, DMACK (falls, or DMACKn low: a stuck A8 would let the core
     // drive DATA on CS-less reads), INTRQ: the record is kept, then stop.
     #[cfg(feature = "ps-run6h")]
-    let rst_bad = rstn::seen(w[6], now);
+    let rst_bad = rst == rstn::TOO_MANY || rstn::seen(w[6], now) == rstn::TOO_MANY;
     #[cfg(not(feature = "ps-run6h"))]
     let rst_bad = w[6] != 0;
     let bad = if rst_bad {
@@ -767,8 +776,14 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
         cmd(c)?;
     }
     // E3: group 2 (DMARQ) only in the data phase.
+    // ps-run6h: not right after a DC_RSTn fall (the read in progress ends
+    // at once, RES_HOST, with DMA mode off).
+    #[cfg(feature = "ps-run6h")]
+    let dmarq = dphase() && rst == rstn::OK;
+    #[cfg(all(feature = "ps-run6g", not(feature = "ps-run6h")))]
+    let dmarq = dphase();
     #[cfg(feature = "ps-run6g")]
-    if dphase() {
+    if dmarq {
         cmd(psload::run6g::C_DMARQ_ON)?;
     }
     let t_cmd = ms(r);
@@ -822,19 +837,24 @@ pub(super) mod rstn {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     use psload::run6h as h;
     pub static NREF_TOT: AtomicU32 = AtomicU32::new(0);
-    static OK: AtomicU32 = AtomicU32::new(0);
+    static OK_N: AtomicU32 = AtomicU32::new(0);
     static T_FALL: AtomicU32 = AtomicU32::new(u32::MAX);
-    /// The fall count `n` at a refresh at `now` (ms): true = one too many.
-    pub fn seen(n: u16, now: u32) -> bool {
-        let ok = OK.load(Relaxed);
+    pub const OK: u8 = 0;
+    pub const NEW: u8 = 1;
+    pub const TOO_MANY: u8 = 2;
+    /// The fall count `n` at a refresh at `now` (ms): OK (no new fall), NEW
+    /// (counted, the grace starts), TOO_MANY (past `NRSTN_MAX`).
+    pub fn seen(n: u16, now: u32) -> u8 {
+        let ok = OK_N.load(Relaxed);
         if n as u32 > ok {
             if n > h::NRSTN_MAX {
-                return true;
+                return TOO_MANY;
             }
-            OK.store(n as u32, Relaxed);
+            OK_N.store(n as u32, Relaxed);
             T_FALL.store(now, Relaxed);
+            return NEW;
         }
-        false
+        OK
     }
     /// Within the grace after the last fall.
     pub fn grace(now: u32) -> bool {
@@ -842,7 +862,7 @@ pub(super) mod rstn {
         t != u32::MAX && now.wrapping_sub(t) < h::RSTN_GRACE_MS
     }
     pub fn count() -> u32 {
-        OK.load(Relaxed)
+        OK_N.load(Relaxed)
     }
 }
 
@@ -899,12 +919,26 @@ fn srst(r: &mut Res) -> Result<(), u8> {
     r.nsrst = r.nsrst.saturating_add(1);
     let c0 = ms(r);
     let mut hw = crd(t::SL_HW)?;
+    // ps-run6h: the Dreamcast may hold its reset for longer (a DC_RSTn
+    // fall): up to SRST_WAIT_H_MS, refreshing when due.
+    #[cfg(feature = "ps-run6h")]
+    let lim = psload::run6h::SRST_WAIT_H_MS;
+    #[cfg(not(feature = "ps-run6h"))]
+    let lim = t::SRST_WAIT_MS;
     while hw & t::HW_IN_RESET != 0 {
-        if ms(r).wrapping_sub(c0) > t::SRST_WAIT_MS {
+        if ms(r).wrapping_sub(c0) > lim {
             return fail(t::AB_SECNR);
         }
         cortex_m::asm::delay(C_SERVICE);
         check()?;
+        #[cfg(feature = "ps-run6h")]
+        if t::refresh_due(ms(r), r.t_ref) {
+            r.core[2] = crd(t::SL_HOSTRD)?;
+            r.core[3] = crd(t::SL_DEVCTL)?;
+            to_wrap()?;
+            refresh(r, false)?;
+            to_core()?;
+        }
         hw = crd(t::SL_HW)?;
     }
     cwr(r, t::SL_SECNR, secnr6(), false)?;

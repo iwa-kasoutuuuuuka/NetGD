@@ -6499,7 +6499,8 @@ def main_b1(t, lg, rbf=None, gdi_dir=None, strict=False):
 TABLE_B3 = os.path.join(REPO, "common", "psload", "src", "run6h.rs")
 B3_LINE_RE = re.compile(r"PF (b3 \w+|r4 load|r6 tests|r6b pkt|r6b end|e2 x|e2 sum) (.*?)\s*$")
 RES_B3 = {0: "ok", 1: "ended by the host (new command / reset / NOP)", 2: "SD read failed", 3: "SMC push mismatch",
-          4: "no word left within the start limit", 5: "stalled", 6: "past the read's time limit"}
+          4: "no word left within the start limit", 5: "stalled", 6: "past the read's time limit",
+          7: "FIFO not empty at the start", 8: "the run's end came during the read"}
 END_B3 = {1: "run time", 2: "quiet", 3: "stopped (variant stop stage)"}
 MNT_B3 = {1: "SD init / not SDHC", 2: "no FAT32", 3: "NETGD.BIT missing or not v55s", 4: "no folder",
           5: "no .GDI / GDI not usable", 6: "a track file is missing"}
@@ -6717,7 +6718,7 @@ def check_b3(t, lg, gdi_dir=None):
                     want = zlib.crc32(data) & 0xFFFFFFFF
                     add(tag + ": CRC-32 = the local GDI's sectors", w[R["CRC"]] == want,
                         f"0x{w[R['CRC']]:08x} / 0x{want:08x}")
-        elif rs == 1:
+        elif rs in (1, 8):
             warn(tag + f": res={rs} ({RES_B3[rs]})")
         else:
             add(tag + f": res={rs} ({RES_B3.get(rs, '?')})", False)

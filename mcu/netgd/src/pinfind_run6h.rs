@@ -496,10 +496,22 @@ fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
     true
 }
 
+/// The run's end (the tests' ms) for a DMA read in progress.
+static RUN_END: AtomicU32 = AtomicU32::new(u32::MAX);
+pub fn set_run_end(ms: u32) {
+    RUN_END.store(ms, Relaxed)
+}
+/// `now` (the tests' ms) is at / past the run's end.
+pub fn run_over(now: u32) -> bool {
+    now >= RUN_END.load(Relaxed)
+}
+
 /// The window holds sectors `fad0 .. fad0 + ns` at its start (what it
-/// already holds is moved down, the rest read). False: an SD read failed
-/// (the window is then empty).
-pub fn win_load(fad0: u32, ns: u32) -> bool {
+/// already holds is moved down, the rest read). `tick` runs before each
+/// sector read (the caller's refresh when due: a slow card cannot make it
+/// late). Ok(false): an SD read failed (the window is then empty); Err:
+/// `tick`'s abort.
+pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
     let c0 = cyc_now();
     let w = win();
     let (f, n) = (WIN_FAD.load(Relaxed), WIN_N.load(Relaxed));
@@ -512,6 +524,10 @@ pub fn win_load(fad0: u32, ns: u32) -> bool {
     WIN_FAD.store(fad0, Relaxed);
     let mut ok = true;
     while have < ns {
+        if let Err(ab) = tick() {
+            WIN_N.store(0, Relaxed);
+            return Err(ab);
+        }
         let a = (have * h::SECTOR_WORDS) as usize;
         if !read_sector(fad0 + have, &mut w[a..a + h::SECTOR_WORDS as usize]) {
             ok = false;
@@ -522,7 +538,7 @@ pub fn win_load(fad0: u32, ns: u32) -> bool {
     }
     WIN_N.store(have, Relaxed);
     SD_CYC.fetch_add(cyc_now().wrapping_sub(c0), Relaxed);
-    ok
+    Ok(ok)
 }
 
 // ---- the SMC and the DMAC --------------------------------------------------------------------------

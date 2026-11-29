@@ -232,3 +232,27 @@ fn chunks() {
     assert_eq!(window(0, 3 * 1024), (0, 0, 3));
     assert!(h_max_ms(207) > 207 * 258 / 1000 * 4);
 }
+
+#[test]
+fn reset_rule() {
+    // health6 stops at any DC_RSTn fall; B3's rule rides through up to
+    // NRSTN_MAX of them (the sticky seen_rst bit excused), RSTn low only in
+    // the grace, and never a fault or a lost core_run.
+    assert_eq!(health6(ST_RUN | ST_RST_FELL, ST_RUN), Some(AB_RSTFALL));
+    assert_eq!(health_h(ST_RUN, ST_RUN, true, false), None);
+    assert_eq!(health_h(ST_RUN | ST_RST_FELL, ST_RUN, true, false), None);
+    assert_eq!(health_h(ST_RUN | ST_RST_FELL, ST_RUN, false, false), Some(AB_RSTFALL));
+    assert_eq!(health_h((ST_RUN & !ST_RSTN) | ST_RST_FELL, ST_RUN, true, true), None);
+    assert_eq!(health_h((ST_RUN & !ST_RSTN) | ST_RST_FELL, ST_RUN, true, false), Some(AB_RSTFALL));
+    assert_eq!(health_h(ST_RUN & !ST_CORE_RUN, ST_RUN, true, true), Some(AB_WSTATE));
+    assert_eq!(health_h(ST_RUN | ST_FAULT, ST_RUN, true, true), Some(AB_FAULT6));
+    assert!(SRST_WAIT_H_MS + 100 < REFRESH_MAX_MS * 3);
+}
+
+#[test]
+fn gdi_fad_range() {
+    let mut hd = HDISC0;
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: u32::MAX - 10, count: 1 }), Err(GDI_RANGE));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: u32::MAX }), Err(GDI_RANGE));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: FAD_MAX - 151, count: 1 }), Ok(()));
+}

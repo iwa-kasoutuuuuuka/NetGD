@@ -226,6 +226,8 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
     let v = super::super::b3::var();
     let (run_ms, quiet_ms) = (h::run_ms(v), h::quiet_ms(v));
     get().t0 = ms(r);
+    // A DMA read in progress ends at the run's end too.
+    super::super::b3::set_run_end(get().t0.wrapping_add(run_ms));
     let mut seq_last = 0xFFu8;
     let mut t_stop: Option<u32> = None;
     let why = loop {

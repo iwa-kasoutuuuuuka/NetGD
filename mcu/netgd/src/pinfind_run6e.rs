@@ -362,7 +362,7 @@ fn data_in(r: &mut Res, tok: u16, v: u32, src: Src, n: u32, x: &mut X) -> Result
         #[cfg(feature = "ps-run6h")]
         if let Src::Sec(fad) = src {
             crate::pinfind::b3::win_reset();
-            if !crate::pinfind::b3::win_load(fad + w0 / 1024, 1) {
+            if !crate::pinfind::b3::win_load(fad + w0 / 1024, 1, &mut || maybe_ref(r))? {
                 crate::pinfind::b3::count_add(psload::run6h::C_NSDERR, 1);
                 break false;
             }

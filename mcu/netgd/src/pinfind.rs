@@ -3108,6 +3108,10 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 fn on_tick() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if t >= DEADLINE.load(Ordering::Relaxed) {
+        // ps-run6h: TRIPPED first, so a DMAC / SMC chunk the hook cuts
+        // (smc_kill in fpga_off) is seen as tripped by the code it returns to.
+        #[cfg(feature = "ps-run6h")]
+        TRIPPED.store(true, Ordering::Relaxed);
         fpga_off();
         TRIPPED.store(true, Ordering::Relaxed);
     }
@@ -3678,6 +3682,8 @@ mod m9 {
     #[inline(always)]
     pub fn on_tick(now: u32) {
         if now >= HOLD_DEADLINE.load(Relaxed) {
+            #[cfg(feature = "ps-run6h")]
+            TRIPPED.store(true, Relaxed);
             fpga_off();
             TRIPPED.store(true, Relaxed);
             HOLD_TRIPPED.store(true, Relaxed);

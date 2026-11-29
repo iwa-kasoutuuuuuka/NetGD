@@ -196,9 +196,12 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
     let mut armed = false;
     let mut ca = 0u32;
     bsy(r, tok)?;
+    // Words a read ended without a completion left (a command write clears
+    // the FIFO, so not expected): no completion, the BIOS asks again.
     if crd(t::SL_RLVL)? != 0 {
-        return fail(g::AB_E3_PUSH);
+        return end_h(r, q, false, h::RES_FIFO);
     }
+    let rst0 = super::super::super::super::rstn::count();
     b3::win_reset();
     let _ = b3::take_sd_us();
     let c0 = nowc(r);
@@ -207,11 +210,15 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
         let n = g::chunk_words(nw - done);
         let (s0, off, ns) = h::window(done, n);
         maybe_ref(r)?;
-        if host(seq)? {
+        if host(seq)? || super::super::super::super::rstn::count() != rst0 {
             q[h::R_PUSHED] = done;
             return end_h(r, q, armed, h::RES_HOST);
         }
-        if !b3::win_load(fad + s0, ns) {
+        if b3::run_over(ms(r)) {
+            q[h::R_PUSHED] = done;
+            return end_h(r, q, armed, h::RES_RUN);
+        }
+        if !b3::win_load(fad + s0, ns, &mut || maybe_ref(r))? {
             q[h::R_SD_US] += b3::take_sd_us();
             q[h::R_PUSHED] = done;
             return end_h(r, q, armed, h::RES_SD);
@@ -306,6 +313,14 @@ fn inner(r: &mut Res, tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::
                     break h::RES_HOST;
                 }
                 maybe_ref(r)?;
+                // A DC_super::super::super::super::rstnn fall (seen by that refresh): the data phase
+                // ends now, DMA mode off.
+                if super::super::super::super::rstn::count() != rst0 {
+                    break h::RES_HOST;
+                }
+                if b3::run_over(ms(r)) {
+                    break h::RES_RUN;
+                }
             }
             if el(r, c0) > max_us {
                 break h::RES_LONG;
