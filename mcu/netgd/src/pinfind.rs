@@ -3028,6 +3028,12 @@ pub fn main_sweep3<S: PsSource>(
         b3::sd_off();
         halt(why!("B3: the SD card, NETGD.BIT or the GDI could not be used (PF b3 mnt r=)"));
     }
+    // `ps-run6h`: the SMC's CS3 timing and the DMAC (registers only; the
+    // bus pins stay the harness's PIO until a push attaches them). Without
+    // this `smc_ok` stayed false and every read was bit-banged (HW
+    // 2026-11-29 b3-12e: 99 sectors in 26.6 s, `smc=0`).
+    #[cfg(feature = "ps-run6h")]
+    b3::smc_init();
     #[cfg(not(any(feature = "ps-sweep7", feature = "ps-sweep8")))]
     sweep3::run(raw_len, make_real, make_comp);
     #[cfg(any(feature = "ps-sweep7", feature = "ps-sweep8"))]
