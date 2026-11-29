@@ -6767,7 +6767,7 @@ ESC_B4 = {1: "GPBR4 = B4RN (the last run was reset while it may have been drivin
           2: "GPBR4 = B4FL (the last run stopped on a fault)", 3: "the button (PA20) held at power-on",
           4: "SD init / not SDHC", 5: "no FAT32", 6: "NETGD.BIT missing or not v55p",
           7: "the PS load did not configure v55p", 8: "no folder",
-          9: "no usable .GDI in the folder (a CDI is not served by B4 v0)", 10: "a track file is missing",
+          9: "no usable .GDI, or (no .GDI) no usable .CDI in the folder", 10: "a track file is missing",
           11: "the bus / g1gate_p set-up before any group"}
 AB_B4 = {1: "g1gate_p fault (a ball's collision)", 2: "R14 / the groups lost", 3: "H16 not alive",
          4: "core_run gone", 5: "a mode switch did not read back (wrapper ID / VERSION or 0xC0DE)", 6: "bus guard",

@@ -195,8 +195,9 @@ pub const ESC_SD: u8 = 4;
 pub const ESC_FAT: u8 = 5;
 pub const ESC_BIT: u8 = 6;
 pub const ESC_PS: u8 = 7;
-/// No disc to serve: no folder, no usable `.gdi` (a CDI-only folder too:
-/// MIL-CD is not in B4 v0), a track file missing.
+/// No disc to serve: no folder; no usable `.gdi`, or (a folder with no
+/// `.gdi`) no `.cdi`, one whose descriptor does not parse or whose boot
+/// track is not data (B4 v1 serves a CDI); a track file missing.
 pub const ESC_DIR: u8 = 8;
 pub const ESC_GDI: u8 = 9;
 pub const ESC_TRK: u8 = 10;

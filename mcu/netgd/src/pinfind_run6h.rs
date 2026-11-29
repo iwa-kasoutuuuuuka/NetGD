@@ -270,7 +270,7 @@ impl discimg::TrackSink for Sink {
             .filter(|e| !e.is_dir);
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
-        let t = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 } };
+        let t = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 }, ..h::HTRK0 };
         info!(
             "PF b3 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} file={=str}",
             t.no,

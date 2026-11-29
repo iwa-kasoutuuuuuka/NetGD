@@ -111,6 +111,18 @@ const _: () = {
     assert!(!variant_ok_h(100 << VH_DIR_SHIFT) && !variant_ok_h(5 << VH_PS_SHIFT) && !variant_ok_h(1 << 31) && !variant_ok_h(2));
     assert!(variant_ok_g(eff_variant(VH_KNOWN & !VH_STAGE_MASK & !VH_OBS_MASK)));
 };
+/// [`eff_variant`] for disc `hd`: a CDI is E2's D2 (CD-ROM XA, SECNR 0x2_)
+/// when it has a Mode 2 track, else D1 (CD-ROM, 0x1_): the format nibble
+/// is what sends the BIOS down the CD path (F2 §8.2; GD 0x80 the GD path).
+/// TOC, REQ_SES, REQ_STAT and CD_READ stay [`plan_h`]'s.
+pub fn eff_variant_hd(v: u32, hd: &HDisc) -> u32 {
+    let e = eff_variant(v);
+    if !hd.cdi {
+        return e;
+    }
+    let dk = if hd.fmt() == 0x20 { 2 } else { 0 };
+    (e & !(7 << VAR_E2_DISC_SHIFT)) | dk << VAR_E2_DISC_SHIFT
+}
 /// The run's length and the quiet end (no command for this long after at
 /// least one) of variant `v`.
 pub const RUN_MS: u32 = 120_000;
@@ -146,8 +158,11 @@ const _: () = assert!(
 
 /// Tracks of a GDI at most (a GD has 3 or more; games with CD-DA ~30).
 pub const NTRK_H: usize = 64;
-/// One GDI track: number, first LBA, sectors (file size / sector size),
-/// CTRL (4 data, 0 audio), the sector size of its file (2048 / 2352).
+/// One track: number, first LBA, sectors (GDI: file size / sector size;
+/// CDI: the descriptor's count), CTRL (4 data, 0 audio), the stored sector
+/// size (GDI 2048 / 2352; a CDI also 2336), the mode (`m`: [`HM_CTRL`] for a
+/// GDI, else [`hm_cd`] of the CDI track's mode) and the CDI session (0 for a
+/// GDI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct HTrk {
     pub no: u8,
@@ -155,10 +170,52 @@ pub struct HTrk {
     pub ss: u16,
     pub lba: u32,
     pub count: u32,
+    pub m: u8,
+    pub ses: u8,
 }
+/// `HTrk::m`: a GDI track (data = CTRL bit 2, data is Mode 1).
+pub const HM_CTRL: u8 = 0;
+/// `HTrk::m` of a CDI track whose mode is `tm` (`run6e::TM_*`, the same
+/// values as `discimg::TRACK_*`).
+pub const fn hm_cd(tm: u8) -> u8 {
+    1 + tm
+}
+pub const HTRK0: HTrk = HTrk { no: 0, ctrl: 0, ss: 0, lba: 0, count: 0, m: HM_CTRL, ses: 0 };
 impl HTrk {
+    /// A CDI track from its descriptor (`discimg::TrackDesc`: number, ctrl,
+    /// sector size, start LBA, count, mode `TRACK_*`, session).
+    pub const fn cd(no: u8, ctrl: u8, ss: u16, lba: u32, count: u32, tm: u8, ses: u8) -> HTrk {
+        HTrk { no, ctrl, ss, lba, count, m: hm_cd(tm), ses }
+    }
     pub const fn data(&self) -> bool {
-        self.ctrl & 4 != 0
+        match self.m {
+            HM_CTRL => self.ctrl & 4 != 0,
+            m => m != hm_cd(TM_AUDIO),
+        }
+    }
+    /// The sector mode (`TM_*`): a GDI's data tracks are Mode 1.
+    pub const fn tmode(&self) -> u8 {
+        match self.m {
+            HM_CTRL => {
+                if self.ctrl & 4 != 0 {
+                    TM_MODE1
+                } else {
+                    TM_AUDIO
+                }
+            }
+            m => m - 1,
+        }
+    }
+    /// Where the 2048 user-data bytes start in a stored sector: 0 (2048),
+    /// 16 (2352 Mode 1: sync + header), 24 (2352 Mode 2: + the 8-byte
+    /// subheader), 8 (2336 Mode 2: the subheader).
+    pub const fn user_off(&self) -> u32 {
+        match (self.ss, self.tmode()) {
+            (2352, TM_MODE2) => 24,
+            (2352, _) => 16,
+            (2336, _) => 8,
+            _ => 0,
+        }
     }
     pub const fn fad(&self) -> u32 {
         self.lba + 150
@@ -167,12 +224,23 @@ impl HTrk {
         self.lba + self.count + 150
     }
 }
+/// The disc: a GDI (`cdi` false: a GD-ROM, sessions and areas fixed) or a
+/// CDI (a CD-ROM / CD-ROM XA: `nses` sessions, the boot area at the first
+/// track of the last session, `boot_no`).
 #[derive(Clone, Copy, Debug)]
 pub struct HDisc {
     pub nt: u8,
     pub t: [HTrk; NTRK_H],
+    pub cdi: bool,
+    pub nses: u8,
+    pub boot_no: u8,
 }
-pub const HDISC0: HDisc = HDisc { nt: 0, t: [HTrk { no: 0, ctrl: 0, ss: 0, lba: 0, count: 0 }; NTRK_H] };
+pub const HDISC0: HDisc = HDisc { nt: 0, t: [HTRK0; NTRK_H], cdi: false, nses: 0, boot_no: 0 };
+/// An empty CDI disc of `nses` sessions booting from track `boot_no`
+/// (`discimg::cdi::CdiInfo`); tracks are pushed after.
+pub const fn hdisc_cdi(nses: u8, boot_no: u8) -> HDisc {
+    HDisc { nt: 0, t: [HTRK0; NTRK_H], cdi: true, nses, boot_no }
+}
 /// Why a GDI cannot be served (`PF b3 gdi r=`).
 pub const GDI_OK: u8 = 0;
 pub const GDI_EMPTY: u8 = 1;
@@ -201,7 +269,7 @@ impl HDisc {
         if t.no == 0 || t.no > 99 {
             return Err(GDI_NUMBER);
         }
-        if t.ss != 2048 && t.ss != 2352 {
+        if t.ss != 2048 && t.ss != 2352 && !(self.cdi && t.ss == 2336) {
             return Err(GDI_SIZE);
         }
         // lba + 150 + count must not wrap (or pass 24 bits).
@@ -217,18 +285,44 @@ impl HDisc {
         self.nt += 1;
         Ok(())
     }
-    /// A GD: 3 tracks or more, track 3 data (the HD area's first).
+    /// A GD: 3 tracks or more, track 3 data (the HD area's first). A CDI:
+    /// a track, and the boot track a data track.
     pub fn check(&self) -> u8 {
-        if self.nt < 3 {
+        if self.cdi {
+            match self.tracks().iter().find(|t| t.no == self.boot_no) {
+                Some(t) if t.data() => GDI_OK,
+                _ => GDI_EMPTY,
+            }
+        } else if self.nt < 3 {
             GDI_EMPTY
         } else {
             GDI_OK
         }
     }
     /// `discimg::atapi::gdi_boot_area_lba`: the first track numbered 3 or
-    /// more, else 45000.
+    /// more, else 45000. A CDI: `cdi_boot_area_lba` (the boot track, else
+    /// the first).
     pub fn boot_lba(&self) -> u32 {
+        if self.cdi {
+            return self
+                .tracks()
+                .iter()
+                .find(|t| t.no == self.boot_no)
+                .or_else(|| self.tracks().first())
+                .map_or(0, |t| t.lba);
+        }
         self.tracks().iter().find(|t| t.no >= 3).map_or(45_000, |t| t.lba)
+    }
+    /// SECNR's / REQ_STAT's format (`discimg::atapi::disc_format`): GD-ROM
+    /// 0x80; a CDI with a Mode 2 track CD-ROM XA 0x20, else CD-ROM 0x10.
+    pub fn fmt(&self) -> u8 {
+        if !self.cdi {
+            0x80
+        } else if self.tracks().iter().any(|t| t.tmode() == TM_MODE2) {
+            0x20
+        } else {
+            0x10
+        }
     }
     /// `discimg::atapi::leadout_lba`: the last track's end.
     pub fn leadout_lba(&self) -> u32 {
@@ -244,7 +338,8 @@ impl HDisc {
 }
 
 /// GET_TOC (408 bytes) of `area` (0 low density, 1 high density) as
-/// `discimg::atapi::build_toc(.., is_cdi = false, boot_lba, area, ..)`.
+/// `discimg::atapi::build_toc(.., is_cdi, boot_lba, area, ..)`: a CDI has
+/// no areas (every area gets all its tracks).
 pub fn toc_h(hd: &HDisc, area: u8, o: &mut [u8]) {
     o[..REPLY_MAX].fill(0xFF);
     let boot = hd.boot_lba();
@@ -253,7 +348,7 @@ pub fn toc_h(hd: &HDisc, area: u8, o: &mut [u8]) {
     let mut last: Option<&HTrk> = None;
     for t in hd.tracks() {
         let hdz = t.lba >= boot;
-        if (area == 0) == hdz {
+        if !hd.cdi && (area == 0) == hdz {
             continue;
         }
         let i = (t.no as usize - 1) * 4;
@@ -288,13 +383,23 @@ pub fn toc_h(hd: &HDisc, area: u8, o: &mut [u8]) {
 /// A GD's sessions (REQ_SES 0).
 pub const NSES_GD: u8 = 2;
 /// REQ_SES (6 bytes) of session `s` as `discimg::atapi::req_ses_reply(..,
-/// is_cdi = false, boot_lba, 2, s, status)`: 0 the count and the lead-out,
-/// 1 the first low-density track; anything else None (CHECK 5/24/00).
+/// is_cdi, boot_lba, sessions, s, status)`: 0 the count and the lead-out,
+/// 1 the first low-density track (a CDI: its first track), a CDI's session
+/// 2.. its first track; anything else None (CHECK 5/24/00).
 pub fn ses_h(hd: &HDisc, s: u8, status: u8) -> Option<[u8; 6]> {
+    let boot = hd.boot_lba();
     let (no, fad) = match s {
-        0 => (NSES_GD, hd.leadout_lba() + 150),
+        0 => (if hd.cdi { hd.nses } else { NSES_GD }, hd.leadout_lba() + 150),
         1 => {
-            let t = hd.tracks().iter().find(|t| t.lba < hd.boot_lba())?;
+            let t = if hd.cdi { hd.tracks().first()? } else { hd.tracks().iter().find(|t| t.lba < boot)? };
+            (t.no, t.fad())
+        }
+        n if hd.cdi && n >= 2 && hd.tracks().iter().any(|t| t.ses != 0) => {
+            let t = hd.tracks().iter().find(|t| t.ses == n)?;
+            (t.no, t.fad())
+        }
+        2 if hd.cdi && hd.nses >= 2 => {
+            let t = hd.tracks().iter().find(|t| t.lba >= boot)?;
             (t.no, t.fad())
         }
         _ => return None,
@@ -309,7 +414,7 @@ pub fn stat_h(hd: &HDisc, d: &Drv, o: &mut [u8]) {
     };
     o[..10].copy_from_slice(&[
         d.drv,
-        0x80 | 0x0F,
+        hd.fmt() | 0x0F,
         ca,
         no,
         1,
@@ -322,13 +427,15 @@ pub fn stat_h(hd: &HDisc, d: &Drv, o: &mut [u8]) {
 }
 
 /// Where the 2048 user-data bytes of the sector at `fad` are: (track
-/// index, byte offset in its file). A 2352 file holds Mode 1 raw sectors
-/// (12 sync + 4 header, then the data).
+/// index, byte offset from the track's first stored sector; a GDI track's
+/// file starts there, a CDI's track at its `file_offset` in the image). A
+/// 2352 GDI file holds Mode 1 raw sectors (12 sync + 4 header, then the
+/// data); a CDI's track as [`HTrk::user_off`].
 pub fn locate(hd: &HDisc, fad: u32) -> Option<(usize, u32)> {
     let i = hd.index_at(fad)?;
     let t = &hd.t[i];
     let k = fad - t.fad();
-    let off = k * t.ss as u32 + if t.ss == 2352 { 16 } else { 0 };
+    let off = k * t.ss as u32 + t.user_off();
     Some((i, off))
 }
 
@@ -380,8 +487,9 @@ fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct 
         Some(t) if fad + cnt <= t.end_fad() => *t,
         _ => return ck(d, ASC_RANGE),
     };
-    // A GDI's data tracks are Mode 1.
-    if !t.data() || want == Some(TM_MODE2) {
+    // A GDI's data tracks are Mode 1; a CDI's as its descriptor says
+    // (`discimg::atapi::cd_read_type_mismatch`).
+    if !t.data() || matches!(want, Some(m) if m != t.tmode()) {
         return ck(d, ASC_BAD_MODE);
     }
     if feat & 1 != 0 {
@@ -405,7 +513,7 @@ fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct 
 /// unknown ATA; GET_TOC, REQ_SES, REQ_STAT, CD_READ (0x30) from the GDI;
 /// 0x31 CHECK 5/20/00; everything else E2's table; then stage 1.
 pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc: u16, p: &[u8; 12], now: u32) -> HAct {
-    let e = eff_variant(v);
+    let e = eff_variant_hd(v, hd);
     let stg = var_stage(e);
     let pkt = cmd == PACKET;
     let op = p[0];

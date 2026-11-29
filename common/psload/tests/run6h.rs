@@ -27,7 +27,7 @@ fn disc(n5: u32, ss3: u32) -> (HDisc, heapless::Vec<discimg::TrackDesc, { discim
     let mut hd = HDISC0;
     for (i, t) in v.iter_mut().enumerate() {
         t.sector_count = counts[i];
-        hd.push(HTrk { no: t.number, ctrl: t.ctrl, ss: t.sector_size, lba: t.start_lba, count: counts[i] }).unwrap();
+        hd.push(HTrk { no: t.number, ctrl: t.ctrl, ss: t.sector_size, lba: t.start_lba, count: counts[i], ..HTRK0 }).unwrap();
     }
     assert_eq!(v[2].filename.as_str(), "track 03.bin");
     (hd, v)
@@ -191,22 +191,22 @@ fn other_commands() {
 fn disc_rules() {
     let mut hd = HDISC0;
     assert_eq!(hd.check(), GDI_EMPTY);
-    hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 100 }).unwrap();
+    hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 100, ..HTRK0 }).unwrap();
     hd.t[0].lba = 100;
-    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 50, count: 10 }), Err(GDI_ORDER));
-    assert_eq!(hd.push(HTrk { no: 1, ctrl: 0, ss: 2352, lba: 450, count: 10 }), Err(GDI_ORDER));
+    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 50, count: 10, ..HTRK0 }), Err(GDI_ORDER));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 0, ss: 2352, lba: 450, count: 10, ..HTRK0 }), Err(GDI_ORDER));
     hd.t[0].lba = 0;
-    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2336, lba: 450, count: 10 }), Err(GDI_SIZE));
-    assert_eq!(hd.push(HTrk { no: 0, ctrl: 0, ss: 2352, lba: 450, count: 10 }), Err(GDI_NUMBER));
+    assert_eq!(hd.push(HTrk { no: 2, ctrl: 0, ss: 2336, lba: 450, count: 10, ..HTRK0 }), Err(GDI_SIZE));
+    assert_eq!(hd.push(HTrk { no: 0, ctrl: 0, ss: 2352, lba: 450, count: 10, ..HTRK0 }), Err(GDI_NUMBER));
     for i in 2..=NTRK_H as u32 {
-        hd.push(HTrk { no: i as u8, ctrl: 0, ss: 2352, lba: 1000 * i, count: 10 }).unwrap();
+        hd.push(HTrk { no: i as u8, ctrl: 0, ss: 2352, lba: 1000 * i, count: 10, ..HTRK0 }).unwrap();
     }
-    assert_eq!(hd.push(HTrk { no: 99, ctrl: 0, ss: 2352, lba: 900_000, count: 10 }), Err(GDI_MANY));
+    assert_eq!(hd.push(HTrk { no: 99, ctrl: 0, ss: 2352, lba: 900_000, count: 10, ..HTRK0 }), Err(GDI_MANY));
     assert_eq!(hd.check(), GDI_OK);
     // A file running into the next track: the later track holds the overlap.
     let mut o = HDISC0;
-    o.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 600 }).unwrap();
-    o.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300 }).unwrap();
+    o.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 600, ..HTRK0 }).unwrap();
+    o.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300, ..HTRK0 }).unwrap();
     assert_eq!(o.index_at(150 + 449), Some(0));
     assert_eq!(o.index_at(150 + 450), Some(1));
     assert_eq!(o.index_at(150 + 750), None);
@@ -252,7 +252,7 @@ fn reset_rule() {
 #[test]
 fn gdi_fad_range() {
     let mut hd = HDISC0;
-    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: u32::MAX - 10, count: 1 }), Err(GDI_RANGE));
-    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: u32::MAX }), Err(GDI_RANGE));
-    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: FAD_MAX - 151, count: 1 }), Ok(()));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: u32::MAX - 10, count: 1, ..HTRK0 }), Err(GDI_RANGE));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: u32::MAX, ..HTRK0 }), Err(GDI_RANGE));
+    assert_eq!(hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: FAD_MAX - 151, count: 1, ..HTRK0 }), Ok(()));
 }

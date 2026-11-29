@@ -160,7 +160,7 @@ fn secnr() -> u16 {
 pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let sv = s();
     sv.var = t::plan_var(cfg);
-    sv.d = e::drv_new(h::eff_variant(sv.var));
+    sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     let pre = |ab: u8| (false, ab);
     let t0 = ms();
     to_wrap().map_err(pre)?;

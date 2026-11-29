@@ -8,9 +8,14 @@
 //!   POSIX cksum and CRC-32 must be v55p's (`psload::b4::IMAGE`), a CRC per
 //!   512-byte sector is kept and checked again as the PS source reads it;
 //! - the folder `NN`: its first `.GDI` parsed (`discimg::gdi`), each track
-//!   file found (8.3 or long name) and sized (`psload::run6h::HDisc`);
+//!   file found (8.3 or long name) and sized (`psload::run6h::HDisc`); with
+//!   no `.GDI`, its first `.CDI` (a MIL-CD / CD-ROM image, B4 v1): the
+//!   descriptor at the file's end parsed (`discimg::cdi::parse_info`), every
+//!   track a range of that one file (`file_offset`, 2048 / 2336 / 2352 a
+//!   sector, Mode 1 or Mode 2 Form 1), served as a CD (`HDisc::cdi`);
 //! - the window: whole 2048-byte user-data sectors from the track files (a
-//!   2352 file: the 2048 bytes after the 16-byte header) in SRAM1.
+//!   2352 file: the 2048 bytes after the 16-byte header; a CDI track as
+//!   `HTrk::user_off`) in SRAM1.
 //!
 //! The SD lines (PA3..PA8) stay HSMCI from the mount to the stop: nothing in
 //! B4 puts them back to PIO while reads are still needed (B3 pitfall 2).
@@ -55,12 +60,14 @@ fn card() -> &'static mut Card {
     unsafe { &mut *core::ptr::addr_of_mut!(CARD) }
 }
 
-/// The disc and each track's file (first cluster, size), in SRAM1 (NOLOAD:
-/// written by `mount` before any use).
+/// The disc and each track's file (first cluster, size, the byte offset of
+/// the track's first stored sector: 0 for a GDI's own files, the CDI
+/// track's `file_offset`), in SRAM1 (NOLOAD: written by `mount` before any
+/// use).
 #[link_section = ".sram1"]
 static mut HD: h::HDisc = h::HDISC0;
 #[link_section = ".sram1"]
-static mut FILES: [(u32, u32); h::NTRK_H] = [(0, 0); h::NTRK_H];
+static mut FILES: [(u32, u32, u32); h::NTRK_H] = [(0, 0, 0); h::NTRK_H];
 pub fn disc() -> &'static h::HDisc {
     unsafe { &*core::ptr::addr_of!(HD) }
 }
@@ -77,7 +84,7 @@ fn read_block(lba: u32, buf: &mut [u8; 512]) -> bool {
 pub async fn mount(dir: u8) -> Result<(), u8> {
     unsafe {
         HD = h::HDISC0;
-        FILES = [(0, 0); h::NTRK_H];
+        FILES = [(0, 0, 0); h::NTRK_H];
     }
     let cd = pio(0).pdsr.read().bits() & (1 << 1) != 0;
     SD_ON.store(true, Relaxed);
@@ -234,7 +241,7 @@ impl discimg::TrackSink for Sink {
             .filter(|e| !e.is_dir);
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
-        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 } };
+        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 }, ..h::HTRK0 };
         info!(
             "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} file={=str}",
             tk.no,
@@ -253,7 +260,7 @@ impl discimg::TrackSink for Sink {
         let hd = unsafe { &mut *core::ptr::addr_of_mut!(HD) };
         let i = hd.nt as usize;
         match hd.push(tk) {
-            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size) },
+            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size, 0) },
             Err(r) => self.r = r,
         }
         Ok(())
@@ -272,28 +279,34 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
         return Err(t::ESC_DIR);
     };
     let mut ge: Option<fat::Entry> = None;
-    let mut cdi = false;
+    let mut ce: Option<fat::Entry> = None;
     walk_dir(g, d.first_cluster, |e| {
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
+        let ent = || {
             let rd16 = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]) as u32;
             let mut short = [0u8; 11];
             short.copy_from_slice(&e[..11]);
-            ge = Some(fat::Entry {
+            fat::Entry {
                 first_cluster: rd16(0x14) << 16 | rd16(0x1A),
                 size: u32::from_le_bytes([e[0x1C], e[0x1D], e[0x1E], e[0x1F]]),
                 is_dir: false,
                 short,
-            });
+            }
+        };
+        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
+            ge = Some(ent());
             return false;
         }
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") {
-            cdi = true;
+        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") && ce.is_none() {
+            ce = Some(ent());
         }
         true
     });
     let Some(ge) = ge else {
-        info!("PF b4 gdi r=2 dir={=u8} cdi={=bool} (no .GDI; MIL-CD / CDI is not in B4 v0)", dir, cdi);
-        return Err(t::ESC_GDI);
+        let Some(ce) = ce else {
+            info!("PF b4 gdi r=2 dir={=u8} (no .GDI, no .CDI)", dir);
+            return Err(t::ESC_GDI);
+        };
+        return cdi(g, dir, &ce);
     };
     // The text into the window (free: nothing is served yet).
     let text = win_bytes();
@@ -333,8 +346,140 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
         hd.boot_lba(),
         hd.leadout_lba()
     );
+    super::prev::set(t::P_DISC, dir as u32 | (hd.nt as u32) << 16);
     if r != 0 {
         return Err(if sink.r == h::GDI_MISSING { t::ESC_TRK } else { t::ESC_GDI });
+    }
+    Ok(())
+}
+
+// ---- a CDI (MIL-CD / CD-ROM) -----------------------------------------------------------------------
+
+/// The CDI's tracks into the disc, each a range of the one file.
+struct CdiSink {
+    cl: u32,
+    size: u32,
+    r: u8,
+    n: u8,
+}
+impl discimg::TrackSink for CdiSink {
+    type Error = ();
+    fn cdi_header(&mut self, desc_len: u32, sessions: u8) {
+        info!("PF b4 cdi desc={=u32} ses={=u8}", desc_len, sessions);
+        // The boot track is known at the end (`parse_info`'s result).
+        unsafe { HD = h::hdisc_cdi(sessions, 0) };
+    }
+    fn clear(&mut self) {
+        self.n = 0;
+    }
+    fn push(&mut self, d: &discimg::TrackDesc) -> Result<(), ()> {
+        self.n = self.n.saturating_add(1);
+        let tk = h::HTrk::cd(d.number, d.ctrl, d.sector_size, d.start_lba, d.sector_count, d.mode, d.session);
+        let end = d.file_offset as u64 + d.sector_count as u64 * d.sector_size as u64;
+        let fits = end <= self.size as u64;
+        info!(
+            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found=true size={=u32} count={=u32} mode={=u8} ses={=u8} off={=u32} fits={=bool}",
+            tk.no,
+            tk.lba,
+            tk.ctrl,
+            tk.ss,
+            self.size,
+            tk.count,
+            d.mode,
+            d.session,
+            d.file_offset,
+            fits
+        );
+        if self.r != h::GDI_OK {
+            return Ok(());
+        }
+        if !fits {
+            self.r = h::GDI_RANGE;
+            return Ok(());
+        }
+        let hd = unsafe { &mut *core::ptr::addr_of_mut!(HD) };
+        let i = hd.nt as usize;
+        match hd.push(tk) {
+            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (self.cl, self.size, d.file_offset) },
+            Err(r) => self.r = r,
+        }
+        Ok(())
+    }
+}
+
+/// The CDI `ce` of folder `dir`: mapped, its descriptor parsed, the disc
+/// checked (the boot track is data). Logged as `PF b4 gdi .. cdi=true` (the
+/// line psmodel reads) after the `PF b4 cdi` / `trk` lines.
+fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
+    let ext = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    EXT_CL.store(u32::MAX, Relaxed);
+    ext.clear();
+    let mapped = fat::map_extents(g, ce, ext).is_ok();
+    if mapped {
+        EXT_CL.store(ce.first_cluster, Relaxed);
+    }
+    let mut buf = [0u8; 512];
+    let size = ce.size;
+    let read_at = |off: u32, out: &mut [u8]| -> Result<(), ()> {
+        if !mapped || off as u64 + out.len() as u64 > size as u64 {
+            return Err(());
+        }
+        let mut o = 0usize;
+        while o < out.len() {
+            let at = off + o as u32;
+            let (lba, _, _) = fat::locate(ext, at & !511).ok_or(())?;
+            if !read_block(lba, &mut buf) {
+                return Err(());
+            }
+            let a = (at % 512) as usize;
+            let m = (512 - a).min(out.len() - o);
+            out[o..o + m].copy_from_slice(&buf[a..a + m]);
+            o += m;
+        }
+        Ok(())
+    };
+    let mut sink = CdiSink { cl: ce.first_cluster, size, r: h::GDI_OK, n: 0 };
+    let res = discimg::cdi::parse_info(size, read_at, &mut sink);
+    let (parsed, ses, boot_no) = match res {
+        Ok(i) => (true, i.sessions, i.boot_track),
+        Err(_) => (false, 0, 0),
+    };
+    if parsed {
+        unsafe { (*core::ptr::addr_of_mut!(HD)).boot_no = boot_no };
+    }
+    let hd = disc();
+    let r = if !mapped {
+        4
+    } else if !parsed || !hd.cdi {
+        3
+    } else if sink.r != h::GDI_OK {
+        10 + sink.r
+    } else if hd.check() != h::GDI_OK {
+        10 + h::GDI_EMPTY
+    } else {
+        0
+    };
+    info!(
+        "PF b4 gdi r={=u8} dir={=u8} cdi=true size={=u32} ext={=u8} ntrk={=u8} nt={=u8} ses={=u8} boot_trk={=u8} boot={=u32} lead={=u32} fmt=0x{=u8:02x}",
+        r,
+        dir,
+        size,
+        ext.len() as u8,
+        sink.n,
+        hd.nt,
+        ses,
+        boot_no,
+        hd.boot_lba(),
+        hd.leadout_lba(),
+        hd.fmt()
+    );
+    super::prev::set(t::P_DISC, dir as u32 | 1 << 8 | (hd.nt as u32) << 16);
+    if r != 0 {
+        if !parsed {
+            // A bad descriptor must not leave a half-built disc behind.
+            unsafe { HD = h::HDISC0 };
+        }
+        return Err(t::ESC_GDI);
     }
     Ok(())
 }
@@ -398,8 +543,9 @@ const WIN_WORDS: usize = (h::WIN_SECTORS * h::SECTOR_WORDS) as usize;
 static mut WIN: [u16; WIN_WORDS] = [0; WIN_WORDS];
 static WIN_FAD: AtomicU32 = AtomicU32::new(0);
 static WIN_N: AtomicU32 = AtomicU32::new(0);
-/// The track whose extents are mapped (`u32::MAX`: none).
-static EXT_TRK: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The first cluster of the file whose extents are mapped (`u32::MAX`:
+/// none; a CDI's tracks share one).
+static EXT_CL: AtomicU32 = AtomicU32::new(u32::MAX);
 static mut TEXT: Vec<Extent, 32> = Vec::new();
 /// SD read time (cycles) since the last `take_sd_us`.
 static SD_CYC: AtomicU32 = AtomicU32::new(0);
@@ -433,16 +579,17 @@ fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
     let Some((ti, off)) = h::locate(hd, fad) else { return false };
     let Some(g) = card().geom.as_ref() else { return false };
     let ext = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
-    if EXT_TRK.load(Relaxed) != ti as u32 {
-        EXT_TRK.store(u32::MAX, Relaxed);
-        let (cl, size) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
+    let (cl, size, base) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
+    if EXT_CL.load(Relaxed) != cl {
+        EXT_CL.store(u32::MAX, Relaxed);
         let e = fat::Entry { first_cluster: cl, size, is_dir: false, short: [b' '; 11] };
         ext.clear();
         if fat::map_extents(g, &e, ext).is_err() {
             return false;
         }
-        EXT_TRK.store(ti as u32, Relaxed);
+        EXT_CL.store(cl, Relaxed);
     }
+    let off = base + off;
     let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, 2048) };
     let blk = unsafe { &mut *core::ptr::addr_of_mut!(BLK) };
     let mut o = 0usize;
