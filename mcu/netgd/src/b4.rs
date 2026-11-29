@@ -338,8 +338,9 @@ pub fn fault_stop() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    prev::end(t::END_PANIC, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
+    // R14 / bus first, then the record (review b4v1).
     trip(t::AB_TRIP);
+    prev::end(t::END_PANIC, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
     cortex_m::interrupt::disable();
     match info.location() {
         Some(l) => error!("PF b4 panic at {=str}:{=u32}; R14 / bus / FPGA released", l.file(), l.line()),
