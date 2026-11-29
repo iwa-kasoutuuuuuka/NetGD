@@ -2961,10 +2961,10 @@ class Run6e(unittest.TestCase):
         self.assertEqual(psmodel.parse_table_r6e()["npkt"], 64)
         self.assertTrue(psmodel.variant_ok_e2(0))
         t6 = psmodel.parse_table_r6()
-        for v in (1 << 4, 3 << 20, 1 << 12, 1 << 17):
+        for v in (1 << 4, 3 << 20, 1 << 12):
             self.assertTrue(psmodel.variant_ok_e2(v))
             self.assertFalse(psmodel.variant_ok_r6(t6, v), "an E1 build refuses E2 bits")
-        for v in (2 << 12, 6 << 8, 4 << 20, 1 << 18, 1 << 24):
+        for v in (2 << 12, 6 << 8, 4 << 20, 1 << 17, 1 << 18, 1 << 24):
             self.assertFalse(psmodel.variant_ok_e2(v), hex(v))
         # The sector pattern, the TOC of D3's HD area (as the Rust host test).
         b = psmodel.sector_bytes_e2(150)
@@ -2973,7 +2973,7 @@ class Run6e(unittest.TestCase):
         toc = d3.reply("toc", [0x14, 1] + [0] * 10)
         self.assertEqual(toc[8:12], [0x41, 0x00, 0xB0, 0x5E])
         self.assertEqual(toc[396:408], [0x41, 3, 0, 0, 0x41, 3, 0, 0, 0x41, 0x00, 0xB8, 0x2E])
-        self.assertEqual(psmodel.DrvE2(0).reply("mode", [0x11] + [0] * 11)[10:], list(b"NETGD   E2 v0.1 261129"))
+        self.assertEqual(psmodel.DrvE2(0).reply("mode", [0x11] + [0] * 11)[10:], list(b"NETGD   Rev 5.00E21129"))
 
     def test_default_cd_flow_stops_at_0x71(self):
         rc, out = self.run_r6(log_r6e(BIOS_CD))

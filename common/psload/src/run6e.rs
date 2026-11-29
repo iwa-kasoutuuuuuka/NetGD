@@ -139,9 +139,11 @@ pub const MODE_SET: usize = 10;
 pub const MODE_INIT: [u8; MODE_SET] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 8];
 /// REQ_MODE bytes 10..31: drive name, firmware version, date (D-2: NetGD's
 /// own strings, never the stock ones).
-pub const MODE_ID: [u8; 22] = *b"NETGD   E2 v0.1 261129";
+/// Bytes 18..25 are the version field the BIOS checks (F1, trace §7:
+/// "Rev", a space, a digit >= '5'); the number is NetGD's own (user OK
+/// 2026-11-29). 26..31: NetGD tag and date.
+pub const MODE_ID: [u8; 22] = *b"NETGD   Rev 5.00E21129";
 pub const MODE_LEN: usize = 32;
-pub const MODE_PRODUCT: &[u8; 12] = b"CD-ROM DRIVE";
 const _: () = assert!(MODE_SET + MODE_ID.len() == MODE_LEN);
 
 /// What the drive remembers between commands.
@@ -164,8 +166,6 @@ pub struct Drv {
     pub seen: u8,
     /// Sectors sent in all.
     pub nsec: u16,
-    /// [`VAR_E2_PRODUCT`].
-    pub prod: bool,
 }
 pub const SEEN_TOC: u8 = 1;
 pub const SEEN_70: u8 = 2;
@@ -183,7 +183,6 @@ pub const fn drv_new(v: u32) -> Drv {
         t_tur0: 0,
         seen: 0,
         nsec: 0,
-        prod: v & VAR_E2_PRODUCT != 0,
     }
 }
 pub const fn disc(d: &Drv) -> &'static Disc {
@@ -233,6 +232,11 @@ pub const GEN_MODE: u8 = 2;
 pub const GEN_SENSE: u8 = 3;
 pub const GEN_TOC: u8 = 4;
 pub const GEN_SES: u8 = 5;
+/// GET_SCD: format 0 = 100 bytes (4 header + 96 raw P-W, all 0), else 14
+/// (Q); audio status 0x15 (none), no subcode data of our own.
+pub const GEN_SCD: u8 = 6;
+pub const SCD_LEN0: u16 = 100;
+pub const SCD_LENQ: u16 = 14;
 pub const REPLY_MAX: usize = 408;
 
 /// What the firmware does with one command.
@@ -281,6 +285,7 @@ pub const OP_CD_SEEK: u8 = 0x21;
 pub const OP_CD_SCAN: u8 = 0x22;
 pub const OP_CD_READ: u8 = 0x30;
 pub const OP_CD_READ2: u8 = 0x31;
+pub const OP_GET_SCD: u8 = 0x40;
 pub const OP_SYS70: u8 = 0x70;
 pub const OP_SYS71: u8 = 0x71;
 pub const ATA_SET_FEATURES: u8 = 0xEF;
@@ -437,6 +442,7 @@ fn plan0(d: &mut Drv, v: u32, cmd: u8, feat: u8, bc: u16, p: &[u8; 12], now: u32
             d.drv = DRIVE_PAUSE;
             GOOD
         }
+        OP_GET_SCD => fixed(GEN_SCD, if p[1] & 0xF == 0 { SCD_LEN0 } else { SCD_LENQ }, be16(p[3], p[4]), bc),
         OP_CD_READ | OP_CD_READ2 => read(d, v, feat, bc, p),
         OP_SYS70 => GOOD,
         OP_SYS71 => {
@@ -578,9 +584,6 @@ pub fn reply(d: &Drv, gen: u8, p: &[u8; 12], o: &mut [u8; REPLY_MAX]) -> usize {
         GEN_MODE => {
             o[..MODE_SET].copy_from_slice(&d.mode);
             o[MODE_SET..MODE_LEN].copy_from_slice(&MODE_ID);
-            if d.prod {
-                o[18..30].copy_from_slice(MODE_PRODUCT);
-            }
             MODE_LEN
         }
         GEN_SENSE => {
@@ -590,6 +593,13 @@ pub fn reply(d: &Drv, gen: u8, p: &[u8; 12], o: &mut [u8; REPLY_MAX]) -> usize {
         GEN_TOC => {
             toc(disc(d), p[1], o);
             REPLY_MAX
+        }
+        GEN_SCD => {
+            let n = if p[1] & 0xF == 0 { SCD_LEN0 } else { SCD_LENQ };
+            o[..n as usize].fill(0);
+            o[1] = 0x15;
+            o[3] = n as u8;
+            n as usize
         }
         _ => {
             ses(d, p[2], o);

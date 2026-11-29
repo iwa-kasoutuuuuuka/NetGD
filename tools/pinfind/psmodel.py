@@ -4605,9 +4605,9 @@ MAX_SECTORS_E2 = 16
 NOTREADY_MS_E2 = 1000
 E2_DRAIN_US = 100_000
 MODE_INIT_E2 = [0] * 9 + [8]
-MODE_ID_E2 = b"NETGD   E2 v0.1 261129"
+MODE_ID_E2 = b"NETGD   Rev 5.00E21129"
 SECTOR_TAG_E2 = b"NETGD E2 SECTOR "
-VAR_KNOWN_E2 = 0x0073FF33
+VAR_KNOWN_E2 = 0x0071FF33
 TM_AUDIO, TM_MODE1, TM_MODE2 = 0, 1, 2
 # Tracks: (no, fad, len, mode, session).
 DISCS_E2 = [
@@ -4644,7 +4644,7 @@ def parse_table_r6e(path=TABLE_R6E):
         text = f.read()
     with open(TABLE_R6, encoding="utf-8") as f:
         t6 = f.read()
-    for pat in (r'pub const MODE_ID: \[u8; 22\] = \*b"NETGD   E2 v0\.1 261129";',
+    for pat in (r'pub const MODE_ID: \[u8; 22\] = \*b"NETGD   Rev 5\.00E21129";',
                 r'pub const SECTOR_TAG: \[u8; 16\] = \*b"NETGD E2 SECTOR ";',
                 r"pub const MODE_INIT: \[u8; MODE_SET\] = \[0, 0, 0, 0, 0, 0, 0, 0, 0, 8\];",
                 r"pub const NPKT_E2: usize = 64;", r"pub const MAX_SECTORS: u32 = 16;",
@@ -4653,8 +4653,8 @@ def parse_table_r6e(path=TABLE_R6E):
                 r"trk\(3, 45150, 2000, TM_MODE1, 2\)", r"trk\(1, 150, 4500, TM_AUDIO, 1\)"):
         if not re.search(pat, text):
             raise ValueError(f"{path}: '{pat}' not found (update psmodel)")
-    if "VAR_KNOWN_E2 == 0x0073_FF33" not in t6:
-        raise ValueError(f"{TABLE_R6}: VAR_KNOWN_E2 is not 0x0073_FF33 (update psmodel)")
+    if "VAR_KNOWN_E2 == 0x0071_FF33" not in t6:
+        raise ValueError(f"{TABLE_R6}: VAR_KNOWN_E2 is not 0x0071_FF33 (update psmodel)")
     return {"npkt": NPKT_E2}
 
 
@@ -4708,7 +4708,6 @@ class DrvE2:
         self.t_tur0 = 0
         self.seen = set()
         self.nsec = 0
-        self.prod = bool(v & (1 << 17))
 
     def secnr_lo(self):
         return self.dk["fmt"] | self.drv
@@ -4783,6 +4782,8 @@ class DrvE2:
         if op == 0x21:
             self.drv = 1
             return GOOD_E2
+        if op == 0x40:
+            return self.cut("scd", 0, min(p[3] << 8 | p[4], 100 if p[1] & 0xF == 0 else 14), bc)
         if op in (0x30, 0x31):
             return self.read(f, feat, bc, p)
         if op == 0x70:
@@ -4842,13 +4843,15 @@ class DrvE2:
                 ca, no = 0x41, (prev[-1][0] if prev else 1)
             return [self.drv, dk["fmt"] | 0x0F, ca, no, 1] + b24_e2(self.head) + [0, 0]
         if gen == "mode":
-            m = self.mode + list(MODE_ID_E2)
-            if self.prod:
-                m[18:30] = list(b"CD-ROM DRIVE")
-            return m
+            return self.mode + list(MODE_ID_E2)
         if gen == "sense":
             k, a, q = self.sense
             return [0xF0, 0, k & 0x0F, 0, 0, 0, 0, 0, a, q]
+        if gen == "scd":
+            n = 100 if p[1] & 0xF == 0 else 14
+            o = [0] * n
+            o[1], o[3] = 0x15, n
+            return o
         if gen == "toc":
             o = [0xFF] * 408
             area = p[1] & 1

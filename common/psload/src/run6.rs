@@ -426,9 +426,8 @@ pub const VAR_E2_SETMODE_STOP: u32 = 1 << 15;
 /// Bit 16: a DMA read is answered CHECK 5/24/00 (and E2 goes on) instead of
 /// stopping. DMARQ is never driven either way.
 pub const VAR_E2_DMA_CHECK: u32 = 1 << 16;
-/// Bit 17: REQ_MODE bytes 18..29 = the generic product word "CD-ROM DRIVE"
-/// (user OK 2026-11-29); vendor / version / date stay NetGD's own.
-pub const VAR_E2_PRODUCT: u32 = 1 << 17;
+/// (Bit 17 was "CD-ROM DRIVE" at REQ_MODE 18..29 in run6f1; gone: it
+/// overwrote the version field the BIOS checks.)
 /// Bits 22:20, the fake disc: 0 D1 CD-ROM (default), 1 D0 audio CD, 2 D2
 /// MIL-CD-like (two sessions), 3 D3 GD-like, 7 D7 no disc; 4..6 reserved.
 /// (Bit 17, the stock REQ_MODE name of the plan, is gone: D-2 = our own.)
@@ -442,9 +441,8 @@ pub const VAR_KNOWN_E2: u32 = VAR_OBS_MASK
     | VAR_E2_UNK_CHECK
     | VAR_E2_SETMODE_STOP
     | VAR_E2_DMA_CHECK
-    | VAR_E2_PRODUCT
     | VAR_E2_DISC_MASK;
-const _: () = assert!(VAR_KNOWN_E2 == 0x0073_FF33 && VAR_KNOWN_E2 & VAR_KNOWN == VAR_KNOWN);
+const _: () = assert!(VAR_KNOWN_E2 == 0x0071_FF33 && VAR_KNOWN_E2 & VAR_KNOWN == VAR_KNOWN);
 pub const fn var_tur(v: u32) -> u8 {
     ((v & VAR_E2_TUR_MASK) >> VAR_E2_TUR_SHIFT) as u8
 }
