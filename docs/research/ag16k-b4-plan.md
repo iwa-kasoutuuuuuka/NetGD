@@ -201,8 +201,7 @@ SRAM1：.sram1 12,548 B + .b4keep 256 B。カードの書き込みの関数は�
 ### 12.5 実行の手順（PowerShell 5.1、§7 と同じ `$P`）
 
 1. b4v1（12、GDI）：§7 と同じ。電源投入で起動したら、**プローブを差し直さずに** `probe-rs read @P b32 0x20083F00 64` で記録を読む（RTT がなくても結果が分かる）。リセットが起きても次の起動の `PF b4 prev` / `PF b4 run` と記録 2 に残る。
-2. b4v1-d01（01、GDmenu）：`probe-rs download @P --verify --binary-format elf ...4v1-d01.elf`、GPBR4 = 0、電源投入。期待：セガのロゴ → GDmenu のメニュー。記録の語 8 が `0x0002_0101`（フォルダ 1、CDI、2 トラック）、旗 bit 10・11、終わり 0。
-3. b4v1-d13（dcload）：**カードにフォルダ 13 を作り `H:\DC
-etgd-images\cd_dcload\dcload-ip.cdi` を写す（メインのセッションの作業）**。期待：dcload-ip の画面（IP の表示）。
+2. b4v1-d01（01、GDmenu）：`probe-rs download @P --verify --binary-format elf H:\OpenGDEmu-b4\tools\pinfind\out\b4v1-d01.elf`、GPBR4 = 0、電源投入。期待：セガのロゴ → GDmenu のメニュー。記録の語 8 が `0x0002_0101`（フォルダ 1、CDI、2 トラック）、旗 bit 10・11、終わり 0。
+3. b4v1-d13（dcload）：**カードにフォルダ 13 を作り `H:\DC\netgd-images\cd_dcload\dcload-ip.cdi` を写す（メインのセッションの作業）**。期待：dcload-ip の画面（IP の表示）。
 4. どれも、だめなら記録を読み、`psmodel.py --b4-prev` と `--b4 --log` を見る。戻りは §9。
 
