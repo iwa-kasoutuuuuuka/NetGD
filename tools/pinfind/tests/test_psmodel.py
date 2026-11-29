@@ -2849,5 +2849,217 @@ class Run6b(unittest.TestCase):
         self.assertIn("FAIL E0b: r6b end line", out)
 
 
+# ---- E2 (ps-run6e) ----------------------------------------------------------------------------------
+
+def e2_cmd(op, *b, feat=0, bc=0xEB14, cmd=0xA0):
+    """One BIOS command: (command, features, byte count, the 12 packet bytes)."""
+    return (cmd, feat, bc, ([op] + list(b) + [0] * 12)[:12])
+
+
+def e2_read(fad, cnt, fl=0x20, feat=0):
+    return e2_cmd(0x30, fl, fad >> 16 & 0xFF, fad >> 8 & 0xFF, fad & 0xFF, 0, 0, 0, cnt >> 16 & 0xFF,
+                  cnt >> 8 & 0xFF, cnt & 0xFF, feat=feat)
+
+
+def log_r6e(cmds, var=0, x_over=None, ab=0):
+    """A synthetic ps-run6e log: the firmware's records made by the Python
+    model itself (psmodel.DrvE2) for the BIOS commands `cmds`; x_over(k, x)
+    -> x edits a PF e2 x record (a firmware that answered otherwise)."""
+    j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
+    d = psmodel.DrvE2(var)
+    secnr0 = 0x1400 | d.secnr_lo()
+    recs, xs, nstat, stop = [], [], 0, 0
+    for k, (cmd, feat, bc, p) in enumerate(cmds):
+        seq = k + 1
+        t = 822 + 100 * k
+        pk = [p[2 * i] | p[2 * i + 1] << 8 for i in range(6)] if cmd == 0xA0 else []
+        rec = {"t": t, "tok": 0x8000 | seq << 8, "w": [cmd | feat << 8, 1, (bc & 0xFF) << 8 | d.secnr_lo(), bc >> 8, 0],
+               "pk": pk, "ans": 0, "s1a": 0, "hwa": 0x8000 | seq << 8, "irq_us": 0, "c24": 0}
+        a = d.plan(cmd, feat, bc, p, t)
+        x = {"a": psmodel.act_code_e2(a), "why": 0, "st": 0, "rt": 0, "blk": 0, "n": 0, "ck": 0, "crc": 0,
+             "hd": [0] * 5, "irq": 0, "sec": 0, "push_us": 0, "drain_us": 0, "rds": 0}
+        if a[0] == "stop":
+            x["why"] = a[1]
+            recs.append(rec)
+            xs.append(x)
+            stop = 4
+            break
+        x["st"] = 1 | 4 | 8
+        rec["ans"] = 1
+        sent = 0
+        if a[0] in ("good", "check"):
+            x["ck"] = a[2] << 24 | d.sense[0] << 16 | d.sense[1] << 8 | d.sense[2]
+        else:
+            x["st"] |= 2
+            rec["ans"] = 3
+        if a[0] in ("in", "read"):
+            want = psmodel.data_in_e2(d, a, p)
+            x.update({"n": len(want), "crc": psmodel.zlib.crc32(want), "hd": (psmodel.words_le(want) + [0] * 5)[:5],
+                      "blk": (len(want) + 2047) // 2048, "rds": len(want) // 2,
+                      "push_us": 130000 if a[0] == "read" else 25000, "drain_us": 300})
+            nstat += x["blk"]
+            sent = x["blk"] if a[0] == "read" else 0
+        if a[0] == "out":
+            n = (a[2] + 1) // 2 * 2
+            x.update({"n": n, "blk": 1, "hd": [0x0102 * (i + 1) for i in range(n // 2)] + [0] * (5 - n // 2)})
+            nstat += 1
+        nstat += 1
+        d.after(a, p, sent)
+        x["sec"] = (bc & 0xFF) << 8 | d.secnr_lo()
+        x["irq"] = 40
+        rec["s1a"] = 0x8050 | seq << 9
+        rec["irq_us"] = 40
+        rec["c24"] = 0x0301
+        recs.append(rec)
+        xs.append(x)
+    for k, x in enumerate(xs):
+        if x_over:
+            xs[k] = x_over(k, x)
+    nref = 5
+    v_obs = 2000 if var & 3 == 1 else 11500
+    text = log_r6(cmds="none", refs=nref,
+                  ref_over=lambda k, rec: {**rec, "intrq": nstat if k else 0, "lv2": 0x8032 | (rec["lv2"] & 0x1C00)},
+                  caps=[(0x6F, 0x00A0)] + [(0x61, w) for w in recs[0]["pk"][:3]] if recs and recs[0]["pk"] else [],
+                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10},
+                  epre={"secnr": f"0x{secnr0:04x}"},
+                  tests={"stage": 3, "ab": ab, "ncmd": 0, "done": 255 if not ab else 127})
+    text = text.replace("PF r6 cfg stage=0", "PF r6 cfg stage=3").replace(
+        "e0a_ms=8000 obs_ms=2000 nwt=35 secnr=0x1407 grp=0x0010",
+        f"e0a_ms=12000 obs_ms={v_obs} nwt=35 secnr=0x{secnr0:04x} grp=0x0032 var=0x{var:08x}")
+    L = [f"[INFO ] PF var=0x{var:08x}"]
+    for ln in text.splitlines():
+        if "PF r6 end " in ln:
+            for k, r in enumerate(recs):
+                L.append(f"[INFO ] PF r6b pkt k={k} t={r['t']} tok=0x{r['tok']:04x} tries=1 w=[{j(r['w'])}] "
+                         f"lvl=6 pk=[{j(r['pk'])}] pu=0x00 lend=0 s1=0x00d0 ans={r['ans']} s1a=0x{r['s1a']:04x} "
+                         f"hwa=0x{r['hwa']:04x} irq_us={r['irq_us']} c24=0x{r['c24']:04x} rt=0x00")
+            L.append(f"[INFO ] PF r6b end stop={stop} n={len(recs)} nstat={nstat} drop=0 t0=800 "
+                     f"t_last={recs[-1]['t'] if recs else 0} max=64")
+            for k, x in enumerate(xs):
+                L.append(f"[INFO ] PF e2 x k={k} a={x['a']} why={x['why']} st=0x{x['st']:02x} rt=0x{x['rt']:02x} "
+                         f"blk={x['blk']} n={x['n']} ck=0x{x['ck']:08x} crc=0x{x['crc']:08x} hd=[{j(x['hd'])}] "
+                         f"irq={x['irq']} sec=0x{x['sec']:04x} push_us={x['push_us']} drain_us={x['drain_us']} "
+                         f"rds={x['rds']}")
+            why = xs[-1]["why"] if stop else 0
+            L.append(f"[INFO ] PF e2 sum var=0x{var:08x} d={d.dk['d']} n={len(xs)} why={why} "
+                     f"k={len(xs) - 1 if stop else 0} nsec={d.nsec} secnr=0x{0x1400 | d.secnr_lo():04x} "
+                     f"head={d.head} seen=0x00 ntur={d.ntur}")
+        L.append(ln)
+    return "\n".join(L)
+
+
+# A plausible BIOS order for a CD (plan section 2.1; not yet seen on hardware).
+BIOS_CD = [e2_cmd(0x00), e2_cmd(0x10, 0, 0, 0, 10), e2_cmd(0x11, 0, 0, 0, 10), e2_cmd(0x11, 0, 18, 0, 8),
+           e2_cmd(0x14, 0, 0, 0x01, 0x98), e2_cmd(0x15, 0, 0, 0, 6), e2_cmd(0x15, 0, 1, 0, 6), e2_cmd(0x70),
+           e2_cmd(0x71, 0, 0, 0, 0x0A)]
+
+
+class Run6e(unittest.TestCase):
+    run_r6 = Run6.run_r6
+
+    def test_model_matches_rust_constants(self):
+        self.assertEqual(psmodel.parse_table_r6e()["npkt"], 64)
+        self.assertTrue(psmodel.variant_ok_e2(0))
+        t6 = psmodel.parse_table_r6()
+        for v in (1 << 4, 3 << 20, 1 << 12):
+            self.assertTrue(psmodel.variant_ok_e2(v))
+            self.assertFalse(psmodel.variant_ok_r6(t6, v), "an E1 build refuses E2 bits")
+        for v in (2 << 12, 6 << 8, 4 << 20, 1 << 17, 1 << 24):
+            self.assertFalse(psmodel.variant_ok_e2(v), hex(v))
+        # The sector pattern, the TOC of D3's HD area (as the Rust host test).
+        b = psmodel.sector_bytes_e2(150)
+        self.assertEqual((b[:16], b[16:20], b[20], len(b)), (b"NETGD E2 SECTOR ", bytes([0, 0, 0, 150]), 170, 2048))
+        d3 = psmodel.DrvE2(3 << 20)
+        toc = d3.reply("toc", [0x14, 1] + [0] * 10)
+        self.assertEqual(toc[8:12], [0x41, 0x00, 0xB0, 0x5E])
+        self.assertEqual(toc[396:408], [0x41, 3, 0, 0, 0x41, 3, 0, 0, 0x41, 0x00, 0xB8, 0x2E])
+        self.assertEqual(psmodel.DrvE2(0).reply("mode", [0x11] + [0] * 11)[10:], list(b"NETGD   E2 v0.1 261129"))
+
+    def test_default_cd_flow_stops_at_0x71(self):
+        rc, out = self.run_r6(log_r6e(BIOS_CD))
+        self.assertEqual(rc, 0, out[-4000:])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("PASS r6 cfg (stage E2, 35 write words, SECNR 0x1412, group 4 + 1 + 5", out)
+        self.assertIn("PASS E-pre: SECNR 0x1412 (the disc, ready) and ERROR 0 read back", out)
+        self.assertIn("PASS r6 variant 0x00000000 (E2: D1, first TUR A GOOD", out)
+        self.assertIn("PASS E2 command 0 (0x00 TEST_UNIT at 822 ms): answered as the table says (GOOD)", out)
+        self.assertIn("PASS E2 command 4 (0x14 GET_TOC at 1222 ms): 408 bytes sent, CRC-32 and first words as the "
+                      "model", out)
+        self.assertIn("PASS E2 command 8 (0x71 SYS_0x71 (security) at 1622 ms): answered as the table says (stop "
+                      "(0x71", out)
+        self.assertIn("INFO E2 M1: a disc-only command came (GET_TOC / REQ_SES / 0x70 / 0x71 / CD_READ): yes", out)
+        self.assertIn("M1 yes, M2 no", out)
+        self.assertIn("INFO E2 M2: a PIO CD_READ sector read and completed: no", out)
+        self.assertIn("PASS E2: INTRQ rises (0x17) between the STATUS posts taken", out)
+        self.assertIn("stop: E2: a command recorded and not answered (stop and log) (0x71", out)
+
+    def test_pio_read_after_0x71_rejected(self):
+        v = 1 << 12
+        cmds = BIOS_CD[:-1] + [e2_cmd(0x71, 0, 0, 0, 0x0A), e2_cmd(0x13, 0, 0, 0, 10), e2_read(150, 16)]
+        rc, out = self.run_r6(log_r6e(cmds, var=v))
+        self.assertEqual(rc, 0, out[-4000:])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("answered as the table says (CHECK err 0x50)", out)
+        self.assertIn("sense 5/20/00 kept", out)
+        self.assertIn("PASS E2 command 10 (0x30 CD_READ at 1822 ms): 32768 bytes sent, CRC-32 and first words as "
+                      "the model", out)
+        self.assertIn("PASS E2 command 10 (0x30 CD_READ at 1822 ms): 16 block(s) drained", out)
+        self.assertIn("PASS E2 command 10 (0x30 CD_READ at 1822 ms): SECNR low byte = the drive (0x11)", out)
+        self.assertIn("INFO E2 M2: a PIO CD_READ sector read and completed: yes", out)
+        self.assertIn("PASS E2: sum = the model (sectors, head, SECNR): nsec 16 (model 16), head 166", out)
+        self.assertIn("M2 yes", out)
+
+    def test_wrong_crc_and_length(self):
+        bad = lambda k, x: {**x, "crc": x["crc"] ^ 1} if k == 4 else x  # noqa: E731
+        rc, out = self.run_r6(log_r6e(BIOS_CD, x_over=bad))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 4 (0x14 GET_TOC at 1222 ms): 408 bytes sent, CRC-32", out)
+        # An odd REQ_STAT window: 9 bytes padded to 10 (the byte count is even).
+        cmds = [e2_cmd(0x00), e2_cmd(0x10, 0, 1, 0, 9)]
+        rc, out = self.run_r6(log_r6e(cmds))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("PASS E2 command 1 (0x10 REQ_STAT at 922 ms): 10 bytes sent", out)
+        rc, out = self.run_r6(log_r6e(cmds, x_over=lambda k, x: {**x, "n": 9} if k == 1 else x))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 1 (0x10 REQ_STAT at 922 ms): 10 bytes sent", out)
+
+    def test_dma_read_stops(self):
+        rc, out = self.run_r6(log_r6e([e2_cmd(0x00), e2_cmd(0x14, 0, 0, 1, 0x98), e2_read(150, 7, feat=1)]))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("answered as the table says (stop (a DMA read (E3)))", out)
+        self.assertIn("INFO E2 command 2 (0x30 CD_READ at 1022 ms): DMA read: FAD 150, 7 sector(s)", out)
+
+    def test_block_left_undrained(self):
+        cmds = [e2_cmd(0x00), e2_read(150, 2)]
+
+        def bad(k, x):
+            return {**x, "st": 0x03, "blk": 1, "rds": 1024, "n": 2048, "drain_us": 100010} if k == 1 else x
+        rc, out = self.run_r6(log_r6e(cmds, x_over=bad, ab=59))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 1 (0x30 CD_READ at 922 ms): every step", out)
+        self.assertIn("FAIL tests: no abort: ab=59 (E2: a block not drained in 100 ms)", out)
+
+    def test_gd_disc_first_tur_unit_attention(self):
+        v = 3 << 20 | 1 << 4
+        cmds = [e2_cmd(0x00), e2_cmd(0x13, 0, 0, 0, 10), e2_cmd(0x00), e2_cmd(0x14, 1, 0, 1, 0x98),
+                e2_read(45150, 7, fl=0x24)]
+        rc, out = self.run_r6(log_r6e(cmds, var=v))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("SECNR 0x1482", out)
+        self.assertIn("PASS E2 command 0 (0x00 TEST_UNIT at 822 ms): answered as the table says (CHECK err 0x60)", out)
+        self.assertIn("sense 6/28/00 kept", out)
+        self.assertIn("SECNR low byte = the drive (0x81)", out)
+        # The model's boot area for D3 is 45150: a read elsewhere is a WARN.
+        rc, out = self.run_r6(log_r6e(cmds[:4] + [e2_read(45200, 1, fl=0x24)], var=v))
+        self.assertIn("WARN E2 command 4 (0x30 CD_READ at 1222 ms): CD_READ start: FAD 45200", out)
+
+    def test_firmware_answered_otherwise(self):
+        # The firmware stopped where the table says answer: FAIL.
+        rc, out = self.run_r6(log_r6e(BIOS_CD[:3], x_over=lambda k, x: {**x, "a": 0, "why": 1} if k == 2 else x))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 2 (0x11 REQ_MODE at 1022 ms): answered as the table says", out)
+
+
 if __name__ == "__main__":
     unittest.main()

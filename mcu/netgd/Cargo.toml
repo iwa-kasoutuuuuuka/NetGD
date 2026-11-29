@@ -294,6 +294,15 @@ ps-run6b = ["ps-run6"]
 # it. DMARQ never.
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6c
 ps-run6c = ["ps-run6b"]
+# Run E stage E2 (pinfind_run6e.rs, psload::run6e; plan
+# ag16k-ps-plan-runE2.md): E1's groups and write path, "disc present" from
+# the first TEST UNIT READY (SECNR set before the groups), every PACKET
+# answered from a table: REQ_STAT / REQ_MODE / REQ_ERROR / GET_TOC /
+# REQ_SES by PIO data-in, SET_MODE data-out, CD_READ by PIO one sector a
+# DRQ block (max 16, generated contents), 0x71 / unknown / DMA read
+# stop-and-log. Fake disc and policies from the GPBR2 variant. DMARQ never.
+#   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6e,ps-v55s
+ps-run6e = ["ps-run6c"]
 # The ps-run4 family with the v55s image instead of v55g (ep2c5 a7975427:
 # synchronised, glitch-filtered MCU port; same pins and g1gate). An image
 # selector only: combine with ps-run4 / ps-run6*, e.g. the E1 build

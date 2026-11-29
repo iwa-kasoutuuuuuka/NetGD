@@ -72,8 +72,13 @@ impl Pkt {
     }
 }
 
+/// Commands answered at most (E0b / E1: `NPKT_B`; E2: `run6e::NPKT_E2`).
+#[cfg(not(feature = "ps-run6e"))]
+const NPKT: usize = t::NPKT_B;
+#[cfg(feature = "ps-run6e")]
+const NPKT: usize = psload::run6e::NPKT_E2;
 /// One record more than the answers: the command that ended E0b.
-const NREC: usize = t::NPKT_B + 1;
+const NREC: usize = NPKT + 1;
 
 struct B {
     n: u8,
@@ -113,6 +118,9 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
     to_core()?;
     get().t0 = ms(r);
     let mut seq_last = 0xFFu8;
+    // E2: a command recorded and not answered (`serve` true) stops taking
+    // commands; the loop goes on (refresh, SRST) for `E2_STOP_OBS_MS`.
+    let mut t_stop: Option<u32> = None;
     loop {
         cortex_m::asm::delay(C_SERVICE);
         check()?;
@@ -128,7 +136,7 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
         }
         super::ev::e0a_secnr()?;
         let seq = t::cmd_seq(hw);
-        if hw & t::HW_CMD_PEND != 0 && seq != seq_last {
+        if hw & t::HW_CMD_PEND != 0 && seq != seq_last && t_stop.is_none() {
             seq_last = seq;
             let k = get().n as usize;
             take_b(r, hw, k)?;
@@ -139,8 +147,10 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
                 b.t_last = b.p[k].t;
                 (b.p[k].w[0] & 0xFF, (b.p[k].pk[0] & 0xFF) as u8)
             };
-            let stop = if k >= t::NPKT_B {
+            let stop = if k >= NPKT {
                 Some(t::BSTOP_MAX)
+            } else if cfg!(feature = "ps-run6e") {
+                None // E2: its table decides (`e2::serve`)
             } else if cmd0 != t::PACKET as u16 {
                 Some(t::BSTOP_NONPKT)
             } else if !t::pkt_no_data(op) && !e1_serves(op) {
@@ -152,7 +162,15 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
                 get().stop = st;
                 break;
             }
-            serve(r, k, op)?;
+            if serve(r, k, op)? {
+                get().stop = t::BSTOP_E2;
+                t_stop = Some(ms(r));
+            }
+            if cfg!(feature = "ps-run6e") {
+                // E2: the observation runs from the end of the answer (a
+                // 16-sector read takes ~2 s).
+                get().t_last = ms(r);
+            }
         }
         let now = ms(r);
         if t::refresh_due(now, r.t_ref) {
@@ -164,8 +182,17 @@ pub(super) fn run(r: &mut Res) -> Result<(), u8> {
         }
         let now = ms(r);
         let b = get();
-        if (b.n > 0 && now.wrapping_sub(b.t_last) >= t::obs_ms(crate::pinfind::variant())) || now.wrapping_sub(b.t0) >= t::E0A_MS {
+        if let Some(ts) = t_stop {
+            if now.wrapping_sub(ts) >= E2_STOP_OBS {
+                break;
+            }
+        } else if (b.n > 0 && now.wrapping_sub(b.t_last) >= t::obs_ms(crate::pinfind::variant()))
+            || now.wrapping_sub(b.t0) >= t::E0A_MS
+        {
             b.stop = t::BSTOP_TIME;
+            break;
+        }
+        if now.wrapping_sub(b.t0) >= t::E0A_MS {
             break;
         }
     }
@@ -374,9 +401,13 @@ pub(super) fn log() {
         b.ndrop,
         b.t0,
         b.t_last,
-        t::NPKT_B as u8
+        NPKT as u8
     );
-    gap(); #[cfg(feature = "ps-run6c")] e1_log();
+    gap();
+    #[cfg(all(feature = "ps-run6c", not(feature = "ps-run6e")))]
+    e1_log();
+    #[cfg(feature = "ps-run6e")]
+    e2::log();
 }
 
 // ---- E1 (ps-run6c): REQUEST SENSE served by PIO data-in --------------------------------------------
@@ -394,29 +425,45 @@ pub(super) fn log() {
 // exchange (the next pass takes it). Every write read back and retried
 // once (`PF r6b pkt rt=`), NBS high (s11). `PF r6c sns`.
 
+/// E2's observation after a stop (unused before E2).
+#[cfg(feature = "ps-run6e")]
+const E2_STOP_OBS: u32 = psload::run6e::E2_STOP_OBS_MS;
+#[cfg(not(feature = "ps-run6e"))]
+const E2_STOP_OBS: u32 = 0;
+
 #[cfg(not(feature = "ps-run6c"))]
 #[inline(always)]
 fn e1_serves(_op: u8) -> bool {
     false
 }
+/// Answer record `k`; true = E2 recorded it without an answer and stops.
 #[cfg(not(feature = "ps-run6c"))]
 #[inline(always)]
-fn serve(r: &mut Res, k: usize, _op: u8) -> Result<(), u8> {
-    answer(r, k)
+fn serve(r: &mut Res, k: usize, _op: u8) -> Result<bool, u8> {
+    answer(r, k).map(|()| false)
 }
 
 #[cfg(feature = "ps-run6c")]
 fn e1_serves(op: u8) -> bool {
     op == t::REQ_SENSE_OP
 }
-#[cfg(feature = "ps-run6c")]
-fn serve(r: &mut Res, k: usize, op: u8) -> Result<(), u8> {
+#[cfg(all(feature = "ps-run6c", not(feature = "ps-run6e")))]
+fn serve(r: &mut Res, k: usize, op: u8) -> Result<bool, u8> {
     if op == t::REQ_SENSE_OP {
         sense(r, k)
     } else {
         answer(r, k)
     }
+    .map(|()| false)
 }
+#[cfg(feature = "ps-run6e")]
+#[inline(always)]
+fn serve(r: &mut Res, k: usize, _op: u8) -> Result<bool, u8> {
+    e2::serve(r, k)
+}
+#[cfg(feature = "ps-run6e")]
+#[path = "pinfind_run6e.rs"]
+pub(super) mod e2;
 
 /// One REQUEST SENSE exchange: `st` bits 1 acked, 2 staged, 4 data-in
 /// STATUS taken, 8 its INTRQ down, 16 drained, 32 completion taken, 64 its

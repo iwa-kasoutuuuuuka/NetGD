@@ -13,3 +13,8 @@ ps-slow = []
 
 [dependencies]
 defmt = { version = "0.3", optional = true }
+
+[dev-dependencies]
+# Host tests only: E2's own replies are checked byte for byte against the
+# main firmware's builders (never linked into the firmware).
+discimg = { path = "../discimg" }

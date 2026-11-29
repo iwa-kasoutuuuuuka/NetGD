@@ -534,6 +534,7 @@ fn snap(w: &mut [u16; t::NSNAP_W]) -> Result<(), u8> {
     }
     r.done |= 8;
     #[cfg(feature = "ps-run6d")] return diag::run(r); // ps-run6d: the write-path diagnostic instead of E-pre / E0a
+    #[cfg(feature = "ps-run6e")] e0b::e2::init(); // the drive state from the variant, before SECNR is written
     epre(r)?;
     r.epre_ok = true;
     r.done |= t::DONE_EPRE;
@@ -635,12 +636,12 @@ fn epre(r: &mut Res) -> Result<(), u8> {
         return fail(t::AB_IRQ);
     }
 
-    // SECNR (NO DISC) and ERROR 0.
-    cwr(r, t::SL_SECNR, t::SECNR_WORD, true)?;
+    // SECNR (NO DISC; E2: the variant's disc, ready) and ERROR 0.
+    cwr(r, t::SL_SECNR, secnr6(), true)?;
     r.ep.secnr = crd(t::SL_SECNR)?;
     cwr(r, t::SL_ERROR, 0, true)?; // ACC_CWR_EPRE: slot 3 is no E0a write (ACC_CWR stopped here with ab 54)
     r.ep.err = crd(t::SL_ERROR)?;
-    if r.ep.secnr != t::SECNR_WORD || r.ep.err != 0 {
+    if r.ep.secnr != secnr6() || r.ep.err != 0 {
         return fail(t::AB_WTEST);
     }
 
@@ -841,9 +842,9 @@ fn srst(r: &mut Res) -> Result<(), u8> {
         check()?;
         hw = crd(t::SL_HW)?;
     }
-    cwr(r, t::SL_SECNR, t::SECNR_WORD, false)?;
+    cwr(r, t::SL_SECNR, secnr6(), false)?;
     r.srst_secnr = crd(t::SL_SECNR)?;
-    if r.srst_secnr != t::SECNR_WORD {
+    if r.srst_secnr != secnr6() {
         return fail(t::AB_SECNR);
     }
     let hw = crd(t::SL_HW)?;
@@ -980,7 +981,7 @@ pub fn log_results() {
         t::E0A_MS,
         t::obs_ms(super::variant()),
         t::NWT as u8,
-        t::SECNR_WORD,
+        secnr_cfg(),
         t::grp_want(STG),
         super::variant()
     );
@@ -1477,7 +1478,7 @@ mod ev {
         let v = get();
         v.nk = v.nk.wrapping_add(1);
         let s6 = crd(t::SL_SECNR)?;
-        if s6 & 0xFF == t::DRIVE_NODISC as u16 {
+        if s6 & 0xFF == super::secnr6() & 0xFF {
             return Ok(());
         }
         let hw = crd(t::SL_HW)?;
@@ -1536,8 +1537,33 @@ fn cfree() -> Result<u16, u8> {
 const STG: u8 = t::STAGE;
 #[cfg(all(feature = "ps-run6b", not(feature = "ps-run6c")))]
 const STG: u8 = t::STAGE_B;
-#[cfg(feature = "ps-run6c")]
+#[cfg(all(feature = "ps-run6c", not(feature = "ps-run6e")))]
 const STG: u8 = t::STAGE_C;
+#[cfg(feature = "ps-run6e")]
+const STG: u8 = t::E2;
+/// The SECNR word (slot 6) E-pre, a reset and the service check use: NO
+/// DISC 0x1407, or E2's drive (the variant's disc, its current status).
+#[cfg(not(feature = "ps-run6e"))]
+#[inline(always)]
+fn secnr6() -> u16 {
+    t::SECNR_WORD
+}
+#[cfg(feature = "ps-run6e")]
+#[inline(always)]
+fn secnr6() -> u16 {
+    e0b::e2::secnr_word()
+}
+/// The SECNR `PF r6 cfg` shows: the one E-pre wrote.
+#[cfg(not(feature = "ps-run6e"))]
+#[inline(always)]
+fn secnr_cfg() -> u16 {
+    t::SECNR_WORD
+}
+#[cfg(feature = "ps-run6e")]
+#[inline(always)]
+fn secnr_cfg() -> u16 {
+    e0b::e2::secnr_start()
+}
 #[cfg(not(feature = "ps-run6b"))]
 const GRP_CMDS6: [u8; 1] = t::GRP_CMDS;
 #[cfg(all(feature = "ps-run6b", not(feature = "ps-run6c")))]

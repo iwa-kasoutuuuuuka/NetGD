@@ -95,6 +95,7 @@ import csv
 import os
 import re
 import sys
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -4411,6 +4412,7 @@ def parse_log_r6(text):
                               "us": int(g[12]), "restored": tf(g[13])}
             break
     s["d"] = parse_log_r6d(text)
+    s["e2"] = parse_log_e2(text)
     out["r6"] = s
     return out
 
@@ -4472,7 +4474,8 @@ NPKT_R6B = 8
 NODATA_R6B = {0x00, 0x20, 0x21, 0x22}
 BSTOP_R6B = {0: "time (2 s after the last command, or 8 s)", 1: "8 packets answered, the next one ended E0b",
              2: "a command that is not PACKET (recorded, not answered)",
-             3: "a packet with a data phase (recorded, not answered: E1)"}
+             3: "a packet with a data phase (recorded, not answered: E1)",
+             4: "E2: a command recorded and not answered (stop and log)"}
 ANS_R6B = {0: "not answered", 1: "CHECK taken",
            2: "a newer command came (seen at the ack: nothing answered; or the STATUS dropped)",
            3: "REQUEST SENSE served (E1 data-in)"}
@@ -4588,6 +4591,491 @@ def check_e0b(add, info, warn, s, ran, pkts, bend):
 
 
 
+# ---- E2 (ps-run6e): the table-driven PIO responder (psload::run6e, mirrored) ------------------------
+#
+# A second implementation of psload::run6e in Python: the fake discs, the drive state, the plan of
+# every command, the replies, the sector pattern. check_e2 replays the logged packets through it and
+# compares what the firmware says it sent (byte count, CRC-32, first words) with what it should
+# have. parse_table_r6e checks the shared constants against run6e.rs.
+
+TABLE_R6E = os.path.join(REPO, "common", "psload", "src", "run6e.rs")
+STAGE_E2 = 3
+NPKT_E2 = 64
+MAX_SECTORS_E2 = 16
+NOTREADY_MS_E2 = 1000
+E2_DRAIN_US = 100_000
+MODE_INIT_E2 = [0] * 9 + [8]
+MODE_ID_E2 = b"NETGD   E2 v0.1 261129"
+SECTOR_TAG_E2 = b"NETGD E2 SECTOR "
+VAR_KNOWN_E2 = 0x0071FF33
+TM_AUDIO, TM_MODE1, TM_MODE2 = 0, 1, 2
+# Tracks: (no, fad, len, mode, session).
+DISCS_E2 = [
+    {"d": 0, "fmt": 0x00, "t": [(1, 150, 4500, TM_AUDIO, 1)], "nses": 1, "hd": 0},
+    {"d": 1, "fmt": 0x10, "t": [(1, 150, 1000, TM_MODE1, 1)], "nses": 1, "hd": 0},
+    {"d": 2, "fmt": 0x20, "t": [(1, 150, 300, TM_AUDIO, 1), (2, 11850, 1000, TM_MODE2, 2)], "nses": 2, "hd": 0},
+    {"d": 3, "fmt": 0x80, "t": [(1, 150, 300, TM_MODE1, 1), (2, 750, 300, TM_AUDIO, 1), (3, 45150, 2000, TM_MODE1, 2)],
+     "nses": 2, "hd": 45150},
+    {"d": 7, "fmt": 0x00, "t": [], "nses": 0, "hd": 0},
+]
+# The CD_READ start the boot-area rule predicts for each disc.
+BOOT_E2 = {1: 150, 2: 11850, 3: 45150}
+WHY_E2 = {0: "none", 1: "unknown opcode", 2: "0x71 (security, D-1: never answered with data)",
+          3: "a DMA read (E3)", 4: "a CD_READ form not served (MSF / raw / type / audio / byte count)",
+          5: "a CD_READ outside the data track", 6: "a CD_READ of more than 16 sectors",
+          7: "SET_MODE (variant bit 15)", 8: "IDENTIFY PACKET DEVICE (D-3)", 9: "64 commands",
+          10: "the variant's stop stage", 11: "an ATA command (not SET FEATURES / IDENTIFY)"}
+ACT_E2 = {0: "stop", 1: "GOOD", 2: "CHECK", 3: "data-in", 4: "PIO read", 5: "data-out"}
+TUR_E2 = {0: "A GOOD", 1: "B UA 6/28 then GOOD", 2: "C UA 6/29 then GOOD", 3: "D NOT READY 1 s, 6/28, GOOD"}
+STAGE_NAME_E2 = {0: "none", 1: "before the first data phase", 2: "after GET_TOC", 3: "after 0x70",
+                 4: "at CD_READ", 5: "after the first sector"}
+# Commands that come only with a disc (milestone M1).
+DISC_OPS_E2 = {0x14, 0x15, 0x70, 0x71, 0x30, 0x31}
+AB_R6.update({58: "E2: a block's pushes (read FIFO level / 400 ms)", 59: "E2: a block not drained in 100 ms",
+              60: "E2: SET_MODE data-out words", 61: "E2: table guard (firmware bug)",
+              62: "E2: SECNR rewrite did not read back"})
+OPCODE_R6.update({0xEF: "SET_FEATURES (ATA)", 0xA1: "IDENTIFY_PACKET (ATA)"})
+GOOD_E2 = ("good", 0, 0x50)
+
+
+def parse_table_r6e(path=TABLE_R6E):
+    """run6e.rs / run6.rs: the constants this mirror depends on."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    with open(TABLE_R6, encoding="utf-8") as f:
+        t6 = f.read()
+    for pat in (r'pub const MODE_ID: \[u8; 22\] = \*b"NETGD   E2 v0\.1 261129";',
+                r'pub const SECTOR_TAG: \[u8; 16\] = \*b"NETGD E2 SECTOR ";',
+                r"pub const MODE_INIT: \[u8; MODE_SET\] = \[0, 0, 0, 0, 0, 0, 0, 0, 0, 8\];",
+                r"pub const NPKT_E2: usize = 64;", r"pub const MAX_SECTORS: u32 = 16;",
+                r"pub const NOTREADY_MS: u32 = 1_000;", r"pub const E2_DRAIN_MS: u32 = 100;",
+                r"trk\(1, 150, 1000, TM_MODE1, 1\)", r"trk\(2, 11850, 1000, TM_MODE2, 2\)",
+                r"trk\(3, 45150, 2000, TM_MODE1, 2\)", r"trk\(1, 150, 4500, TM_AUDIO, 1\)"):
+        if not re.search(pat, text):
+            raise ValueError(f"{path}: '{pat}' not found (update psmodel)")
+    if "VAR_KNOWN_E2 == 0x0071_FF33" not in t6:
+        raise ValueError(f"{TABLE_R6}: VAR_KNOWN_E2 is not 0x0071_FF33 (update psmodel)")
+    return {"npkt": NPKT_E2}
+
+
+def var_e2(v):
+    return {"obs": v & 3, "tur": v >> 4 & 3, "stage": v >> 8 & 0xF, "sec": v >> 12 & 3, "unk": v >> 14 & 1,
+            "setmode_stop": v >> 15 & 1, "dma": v >> 16 & 1, "disc": v >> 20 & 7}
+
+
+def variant_ok_e2(v):
+    f = var_e2(v)
+    return (v & ~VAR_KNOWN_E2 & 0xFFFFFFFF == 0 and f["obs"] <= 1 and f["stage"] <= 5 and f["sec"] <= 1
+            and (f["disc"] <= 3 or f["disc"] == 7))
+
+
+def disc_idx_e2(v):
+    return {0: 1, 1: 0, 2: 2, 3: 3}.get(var_e2(v)["disc"], 4)
+
+
+def variant_desc_e2(v):
+    if not variant_ok_e2(v):
+        return f"{v:#010x} (unknown bits: ps-run6e refuses it)"
+    f = var_e2(v)
+    d = DISCS_E2[disc_idx_e2(v)]["d"]
+    parts = [f"D{d}", f"first TUR {TUR_E2[f['tur']]}", f"stop stage {STAGE_NAME_E2[f['stage']]}",
+             "0x71 " + ("CHECK 5/20/00" if f["sec"] else "stop"), "unknown " + ("CHECK" if f["unk"] else "stop"),
+             "SET_MODE " + ("stop" if f["setmode_stop"] else "accept"), "DMA read " + ("CHECK" if f["dma"] else "stop"),
+             f"observe {2000 if f['obs'] else 11500} ms"]
+    return f"{v:#010x} (E2: " + ", ".join(parts) + (", default" if v == 0 else "") + ")"
+
+
+def ctl_e2(t):
+    return (0 if t[3] == TM_AUDIO else 4) << 4 | 1
+
+
+def b24_e2(x):
+    return [x >> 16 & 0xFF, x >> 8 & 0xFF, x & 0xFF]
+
+
+class DrvE2:
+    """psload::run6e::Drv and its functions (plan, after, reply)."""
+
+    def __init__(self, v):
+        self.v = v
+        self.di = disc_idx_e2(v)
+        self.dk = DISCS_E2[self.di]
+        self.drv = 7 if self.di == 4 else 2
+        self.head = 150
+        self.sense = (0, 0, 0)
+        self.mode = list(MODE_INIT_E2)
+        self.ntur = 0
+        self.t_tur0 = 0
+        self.seen = set()
+        self.nsec = 0
+
+    def secnr_lo(self):
+        return self.dk["fmt"] | self.drv
+
+    def check(self, key, asc, ascq):
+        self.sense = (key, asc, ascq)
+        return ("check", key << 4, 0x11)
+
+    def track_at(self, fad):
+        return next((t for t in self.dk["t"] if t[1] <= fad < t[1] + t[2]), None)
+
+    def plan(self, cmd, feat, bc, p, now):
+        f = var_e2(self.v)
+        rd = cmd == PACKET_R6 and p[0] in (0x30, 0x31)
+        if (f["stage"] == 2 and "toc" in self.seen) or (f["stage"] == 3 and "70" in self.seen) or (
+                f["stage"] == 4 and rd):
+            return ("stop", 10)
+        a = self.plan0(cmd, feat, bc, p, now, f)
+        if f["stage"] == 1 and a[0] in ("in", "read", "out"):
+            return ("stop", 10)
+        return a
+
+    @staticmethod
+    def cut(gen, off, n, bc):
+        n = min(n, bc) if bc else n
+        return GOOD_E2 if n == 0 else ("in", gen, off, n)
+
+    def window(self, gen, size, off, ln, bc):
+        if ln == 0:
+            return GOOD_E2
+        if off + ln > size:
+            return self.check(5, 0x24, 0)
+        return self.cut(gen, off, ln, bc)
+
+    def plan0(self, cmd, feat, bc, p, now, f):
+        if cmd != PACKET_R6:
+            return {0xEF: ("good", 0, 0x50, "ata"), 0xA1: ("stop", 8)}.get(cmd, ("stop", 11))
+        op = p[0]
+        if self.di == 4 and op != 0x13:
+            return self.check(2, 0x3A, 0)
+        if op == 0x00:
+            if self.ntur == 0:
+                self.t_tur0 = now
+            self.ntur += 1
+            if f["tur"] == 3 and (now - self.t_tur0) & 0xFFFFFFFF < NOTREADY_MS_E2:
+                return self.check(2, 4, 1)
+            if f["tur"] and "ua" not in self.seen:
+                self.seen.add("ua")
+                return self.check(6, 0x29 if f["tur"] == 2 else 0x28, 0)
+            return GOOD_E2
+        if op == 0x10:
+            return self.window("stat", 10, p[2], p[4], bc)
+        if op == 0x11:
+            return self.window("mode", 32, p[2], p[4], bc)
+        if op == 0x12:
+            if f["setmode_stop"]:
+                return ("stop", 7)
+            if p[4] == 0:
+                return GOOD_E2
+            if p[2] + p[4] > 10:
+                return self.check(5, 0x24, 0)
+            return ("out", p[2], p[4])
+        if op == 0x13:
+            return self.cut("sense", 0, min(p[4], 10), bc)
+        if op == 0x14:
+            return self.cut("toc", 0, min(p[3] << 8 | p[4], 408), bc)
+        if op == 0x15:
+            return self.check(5, 0x24, 0) if p[2] > self.dk["nses"] else self.cut("ses", 0, min(p[4], 6), bc)
+        if op in (0x20, 0x22):
+            self.drv = 3
+            return GOOD_E2
+        if op == 0x21:
+            self.drv = 1
+            return GOOD_E2
+        if op in (0x30, 0x31):
+            return self.read(f, feat, bc, p)
+        if op == 0x70:
+            return GOOD_E2
+        if op == 0x71:
+            return self.check(5, 0x20, 0) if f["sec"] == 1 else ("stop", 2)
+        return self.check(5, 0x20, 0) if f["unk"] else ("stop", 1)
+
+    def read(self, f, feat, bc, p):
+        if feat & 1:
+            return self.check(5, 0x24, 0) if f["dma"] else ("stop", 3)
+        fl = p[1]
+        fad = p[2] << 16 | p[3] << 8 | p[4]
+        cnt = p[8] << 16 | p[9] << 8 | p[10]
+        if cnt == 0:
+            return GOOD_E2
+        if fl & 1 or fl & 0xF0 != 0x20 or (bc and bc < 2048):
+            return ("stop", 4)
+        if cnt > MAX_SECTORS_E2:
+            return ("stop", 6)
+        t = self.track_at(fad)
+        if t is None or fad + cnt > t[1] + t[2]:
+            return ("stop", 5)
+        if t[3] == TM_AUDIO:
+            return ("stop", 4)
+        want = {0: t[3], 2: TM_MODE1, 4: TM_MODE2}.get(fl >> 1 & 7)
+        if want is None:
+            return ("stop", 4)
+        if want != t[3]:
+            return self.check(5, 0x64, 0)
+        return ("read", fad, cnt)
+
+    def after(self, a, p, sent):
+        if a[0] == "in" and a[1] == "sense":
+            self.sense = (0, 0, 0)
+        elif a[0] == "in" and a[1] == "toc":
+            self.seen.add("toc")
+        elif a[0] == "read":
+            self.head = a[1] + sent
+            self.drv = 1
+            self.nsec += sent
+        elif a == GOOD_E2 and p[0] == 0x70:
+            self.seen.add("70")
+
+    def leadout(self):
+        t = self.dk["t"]
+        return t[-1][1] + t[-1][2] if t else 0
+
+    def reply(self, gen, p):
+        dk = self.dk
+        if gen == "stat":
+            t = self.track_at(self.head)
+            if t:
+                ca, no = ctl_e2(t), t[0]
+            else:
+                prev = [x for x in dk["t"] if x[1] <= self.head]
+                ca, no = 0x41, (prev[-1][0] if prev else 1)
+            return [self.drv, dk["fmt"] | 0x0F, ca, no, 1] + b24_e2(self.head) + [0, 0]
+        if gen == "mode":
+            return self.mode + list(MODE_ID_E2)
+        if gen == "sense":
+            k, a, q = self.sense
+            return [0xF0, 0, k & 0x0F, 0, 0, 0, 0, 0, a, q]
+        if gen == "toc":
+            o = [0xFF] * 408
+            area = p[1] & 1
+            sel = [t for t in dk["t"] if not dk["hd"] or (t[1] >= dk["hd"]) == bool(area)]
+            for t in sel:
+                o[(t[0] - 1) * 4:(t[0] - 1) * 4 + 4] = [ctl_e2(t)] + b24_e2(t[1])
+            if sel:
+                f, la = sel[0], sel[-1]
+                o[396:408] = [ctl_e2(f), f[0], 0, 0, ctl_e2(la), la[0], 0, 0, ctl_e2(la)] + b24_e2(la[1] + la[2])
+            return o
+        o = [self.drv, 0, 0, 0, 0, 0]
+        if p[2] == 0:
+            o[2:6] = [dk["nses"]] + b24_e2(self.leadout())
+        else:
+            t = next((x for x in dk["t"] if x[4] == p[2]), None)
+            if t:
+                o[2:6] = [t[0]] + b24_e2(t[1])
+        return o
+
+
+def sector_bytes_e2(fad):
+    """psload::run6e::sector_byte for one 2048-byte sector."""
+    return SECTOR_TAG_E2 + fad.to_bytes(4, "big") + bytes((i + fad) & 0xFF for i in range(20, 2048))
+
+
+def data_in_e2(d, a, p, blocks=None):
+    """The bytes a data-in act pushes (an odd tail padded 0): In -> the
+    reply window, Read -> the sectors (the first `blocks` only)."""
+    if a[0] == "read":
+        n = a[2] if blocks is None else blocks
+        return b"".join(sector_bytes_e2(a[1] + i) for i in range(n))
+    full = d.reply(a[1], p)
+    _, _, off, n = a
+    return bytes(full[off:off + n]) + b"\0" * (n & 1)
+
+
+def words_le(b):
+    return [b[i] | b[i + 1] << 8 for i in range(0, len(b) - 1, 2)]
+
+
+SE2 = {
+    "x": re.compile(rf"PF e2 x k={_N} a={_N} why={_N} st={_X} rt={_X} blk={_N} n={_N} ck={_X} crc={_X} hd={_L} "
+                    rf"irq={_N} sec={_X} push_us={_N} drain_us={_N} rds={_N}"),
+    "sum": re.compile(rf"PF e2 sum var={_X} d={_N} n={_N} why={_N} k={_N} nsec={_N} secnr={_X} head={_N} "
+                      rf"seen={_X} ntur={_N}"),
+}
+
+
+def parse_log_e2(text):
+    out = {"x": {}, "sum": None}
+    hx = lambda x: int(x, 16)  # noqa: E731
+    for line in text.splitlines():
+        m = SE2["x"].search(line)
+        if m:
+            g = m.groups()
+            out["x"][int(g[0])] = {"a": int(g[1]), "why": int(g[2]), "st": hx(g[3]), "rt": hx(g[4]),
+                                   "blk": int(g[5]), "n": int(g[6]), "ck": hx(g[7]), "crc": hx(g[8]),
+                                   "hd": ints(g[9]), "irq": int(g[10]), "sec": hx(g[11]), "push_us": int(g[12]),
+                                   "drain_us": int(g[13]), "rds": int(g[14])}
+            continue
+        m = SE2["sum"].search(line)
+        if m:
+            g = m.groups()
+            out["sum"] = {"var": hx(g[0]), "d": int(g[1]), "n": int(g[2]), "why": int(g[3]), "k": int(g[4]),
+                          "nsec": int(g[5]), "secnr": hx(g[6]), "head": int(g[7]), "seen": hx(g[8]),
+                          "ntur": int(g[9])}
+    return out
+
+
+def act_code_e2(a):
+    return {"stop": 0, "good": 1, "check": 2, "in": 3, "read": 4, "out": 5}[a[0]]
+
+
+def act_text_e2(a):
+    if a[0] == "stop":
+        return f"stop ({WHY_E2.get(a[1], '?')})"
+    if a[0] in ("good", "check"):
+        return "GOOD" if a[0] == "good" else f"CHECK err {a[1]:#04x}"
+    if a[0] == "in":
+        return f"data-in {a[1]} [{a[2]}:{a[2] + a[3]}]"
+    if a[0] == "read":
+        return f"PIO read FAD {a[1]} x{a[2]}"
+    return f"data-out [{a[1]}:{a[1] + a[2]}]"
+
+
+# run6e::XS_*: ack, data, completion posted, its INTRQ down, dropped, stopped after a block.
+XS_E2 = {"ack": 1, "data": 2, "done": 4, "irq": 8, "drop": 16, "stop": 32}
+
+
+def check_e2(add, info, warn, s, ran, pkts, bend, var):
+    """E2: replay every logged command through the Python model: each
+    answer as the table says (act, stop reason), the data sent (bytes,
+    CRC-32, first words), every step of the exchange, SECNR, the INTRQ
+    count; the flow; milestones M1 / M2."""
+    if not ran:
+        return
+    if not bend:
+        add("E2: r6b end line", False, "no PF r6b end line")
+        return
+    e2 = s.get("e2") or {"x": {}, "sum": None}
+    sm = e2["sum"]
+    add("E2: e2 sum line", sm is not None, "no PF e2 sum line" if sm is None else
+        f"D{sm['d']}, {sm['n']} record(s), why {sm['why']} ({WHY_E2.get(sm['why'], '?')})")
+    if var is None:
+        var = sm["var"] if sm else 0
+    add(f"E2: variant {variant_desc_e2(var)}", variant_ok_e2(var) and (sm is None or sm["var"] == var),
+        "" if sm is None or sm["var"] == var else f"sum var {sm['var']:#010x}")
+    add("E2: every command logged", len(pkts) == bend["n"] and sorted(s["bpkt"]) == list(range(bend["n"])),
+        f"{len(pkts)} of {bend['n']}")
+    d = DrvE2(var)
+    flow, m1, m2, posts = [], False, False, 0
+    prev_op, rep, stopped = None, 0, False
+    for k, pr in enumerate(pkts):
+        x = e2["x"].get(k)
+        cmd = pr["w"][0] & 0xFF
+        feat = pr["w"][0] >> 8
+        bc = (pr["w"][2] >> 8) | (pr["w"][3] & 0xFF) << 8
+        p = (pkt_bytes(pr["pk"]) + [0] * 12)[:12] if pr["pk"] else [0] * 12
+        name = opcode_name(p[0]) if cmd == PACKET_R6 else opcode_name(cmd)
+        tag = f"E2 command {k} ({name} at {pr['t']} ms)"
+        if stopped:
+            add(f"{tag}: no command taken after a stop", False, "")
+            continue
+        if k >= NPKT_E2:
+            info(tag, "the 65th command: E2's budget, recorded and not answered")
+            flow.append(f"{name} budget stop")
+            continue
+        if x is None:
+            add(f"{tag}: PF e2 x record", False, "missing")
+            continue
+        a = d.plan(cmd, feat, bc, p, pr["t"])
+        add(f"{tag}: answered as the table says ({act_text_e2(a)})",
+            x["a"] == act_code_e2(a) and x["why"] == (a[1] if a[0] == "stop" else x["why"]),
+            f"firmware a={x['a']} ({ACT_E2.get(x['a'], '?')}) why={x['why']}")
+        info(f"{tag}: packet", f"bytes {' '.join(f'{b:02x}' for b in p)}, features {feat:#04x} (DMA {feat & 1}), "
+             f"byte count {bc}" if cmd == PACKET_R6 else f"ATA command {cmd:#04x}, features {feat:#04x}")
+        if cmd == PACKET_R6 and p[0] == prev_op:
+            rep += 1
+            if rep == 2:
+                warn(f"{tag}: the same opcode a third time in a row", "the BIOS may dislike the answer before")
+        else:
+            prev_op, rep = (p[0] if cmd == PACKET_R6 else None), 0
+        if cmd == PACKET_R6 and p[0] in DISC_OPS_E2 and d.di != 4:
+            m1 = True
+        if a[0] == "stop":
+            stopped = True
+            flow.append(f"{name} STOP ({WHY_E2.get(a[1], '?')})")
+            if a[1] == 2:
+                info(f"{tag}: 0x71 length field", f"bytes 3..4 = {p[3] << 8 | p[4]}")
+            if a[1] == 3:
+                info(f"{tag}: DMA read", f"FAD {p[2] << 16 | p[3] << 8 | p[4]}, {p[8] << 16 | p[9] << 8 | p[10]} "
+                     "sector(s): the boot area by DMA (E3)")
+            continue
+        data = a[0] in ("in", "read", "out")
+        full = XS_E2["ack"] | (XS_E2["data"] if data else 0) | XS_E2["done"] | XS_E2["irq"]
+        st = x["st"]
+        if st & XS_E2["drop"]:
+            warn(f"{tag}: a newer command or a reset ended the exchange", f"st={st:#04x}")
+        elif st & XS_E2["stop"]:
+            info(f"{tag}: stopped after the first sector (stop stage 5)", f"st={st:#04x}")
+            stopped = True
+        else:
+            add(f"{tag}: every step (ack, data, completion, INTRQ)", st == full, f"st={st:#04x} want {full:#04x}")
+        if a[0] in ("good", "check"):
+            sk = d.sense[0] << 16 | d.sense[1] << 8 | d.sense[2]
+            add(f"{tag}: STATUS {a[2]:#04x}" + (f", sense {d.sense[0]}/{d.sense[1]:02x}/{d.sense[2]:02x} kept"
+                                                if a[0] == "check" else ""),
+                x["ck"] >> 24 == a[2] and (a[0] == "good" or x["ck"] & 0xFFFFFF == sk), f"ck={x['ck']:#010x}")
+        sent = 0
+        if a[0] in ("in", "read") and (st & XS_E2["data"] or st & XS_E2["stop"]):
+            want = data_in_e2(d, a, p, x["blk"] if a[0] == "read" else None)
+            add(f"{tag}: {len(want)} bytes sent, CRC-32 and first words as the model",
+                x["n"] == len(want) and x["crc"] == zlib.crc32(want) and x["hd"][:min(5, len(want) // 2)]
+                == words_le(want)[:5],
+                f"n={x['n']} (want {len(want)}) crc={x['crc']:#010x} (want {zlib.crc32(want):#010x}) hd={x['hd']}")
+            nw = len(want) // 2
+            add(f"{tag}: the host read every word (slot 25 = {nw}) and drained each block in 100 ms",
+                x["rds"] == nw and x["drain_us"] <= E2_DRAIN_US, f"rds={x['rds']} drain {x['drain_us']} us")
+            if not st & XS_E2["stop"]:
+                nblk = (len(want) + 2047) // 2048
+                add(f"{tag}: {nblk} block(s) drained", x["blk"] == nblk, f"blk={x['blk']}")
+            info(f"{tag}: data", " ".join(f"{b:02x}" for b in want[:16]) + (" ..." if len(want) > 16 else "")
+                 + f"; push {x['push_us']} us max a block")
+            posts += x["blk"]
+            if a[0] == "read":
+                sent = x["blk"]
+                m2 = m2 or (x["blk"] >= 1 and st & XS_E2["irq"] != 0)
+                exp = BOOT_E2.get(d.dk["d"])
+                if exp is not None and a[1] != exp:
+                    warn(f"{tag}: CD_READ start", f"FAD {a[1]}, the boot-area rule says {exp}")
+        if a[0] == "out" and st & XS_E2["data"]:
+            n = (a[2] + 1) // 2 * 2
+            add(f"{tag}: data-out {n} bytes taken", x["n"] == n and x["blk"] == 1, f"n={x['n']}")
+            b = b"".join(w.to_bytes(2, "little") for w in x["hd"][:n // 2])
+            info(f"{tag}: SET_MODE data", " ".join(f"{c:02x}" for c in b))
+            off = a[1]
+            d.mode[off:off + a[2]] = list(b[:a[2]])
+            d.mode = d.mode[:10]
+            posts += 1
+        if st & XS_E2["done"]:
+            posts += 1
+        if not st & XS_E2["drop"]:
+            d.after(a, p, sent)
+        if st & XS_E2["done"]:
+            add(f"{tag}: SECNR low byte = the drive ({d.secnr_lo():#04x})", x["sec"] & 0xFF == d.secnr_lo(),
+                f"slot 6 {x['sec']:#06x}")
+            add(f"{tag}: INTRQ down within 20 ms", st & XS_E2["irq"] != 0 and x["irq"] <= INTRQ_MAX_US_R6B,
+                f"{x['irq']} us")
+        flow.append(f"{name} {act_text_e2(a)} @{pr['t']}")
+    if pkts and not stopped and bend["stop"] == 0:
+        warn("E2: after the last answer the BIOS sent nothing more", f"last: {flow[-1] if flow else '-'}")
+    if len(pkts) > 1 and all(pr["pk"] and pr["pk"][0] & 0xFF == 0 for pr in pkts):
+        warn("E2: only TEST UNIT READY", f"{len(pkts)} TURs: the BIOS did not take the disc")
+    if not pkts:
+        warn("E2: no command from the BIOS", "groups 4 + 1 + 5 on, no command came")
+    info("E2: flow", "; ".join(flow) or "no command")
+    (info if m1 or d.di == 4 else warn)("E2 M1: a disc-only command came (GET_TOC / REQ_SES / 0x70 / 0x71 / CD_READ)",
+                                       "D7 (no disc): not expected" if d.di == 4 else ("yes" if m1 else "no"))
+    info("E2 M2: a PIO CD_READ sector read and completed", "yes" if m2 else "no")
+    if sm:
+        add("E2: sum = the model (sectors, head, SECNR)",
+            sm["nsec"] == d.nsec and sm["head"] == d.head and sm["secnr"] & 0xFF == d.secnr_lo(),
+            f"nsec {sm['nsec']} (model {d.nsec}), head {sm['head']} (model {d.head}), secnr {sm['secnr']:#06x}")
+        if bend["stop"] == 4:
+            info("E2: stop", f"command {sm['k']}: {WHY_E2.get(sm['why'], '?')}")
+    fin = s.get("fin") or {}
+    if fin:
+        add("E2: INTRQ rises (0x17) between the STATUS posts taken and the STATUS / INTRQ writes made",
+            posts <= fin[0x17] <= bend["nstat"], f"0x17 {fin[0x17]}, taken {posts}, writes {bend['nstat']}")
+
+
 def ab_name_r6(ab):
     return f"ab={ab} ({AB_R6.get(ab, '?')})"
 
@@ -4613,13 +5101,22 @@ def check_r6(attempts, tab, tab6, log):
     s = log["r6"]
     ts = s.get("tests") or {}
     c = s.get("cfg")
-    e1 = c is not None and c["stage"] == STAGE_E1
-    e0b = c is not None and c["stage"] in (STAGE_E0B, STAGE_E1)
+    e2 = c is not None and c["stage"] == STAGE_E2
+    e1 = c is not None and c["stage"] in (STAGE_E1, STAGE_E2)
+    e0b = c is not None and c["stage"] in (STAGE_E0B, STAGE_E1, STAGE_E2)
     grp_want = GRP4_R6 | GRP1_R6 | (GRP5_R6 if e1 else 0) if e0b else GRP4_R6
     stg = c["stage"] if e0b else tab6["stage"]
-    add(f"r6 cfg (stage {'E1' if e1 else 'E0b' if e0b else 'E0a'}, 35 write words, SECNR 0x1407, group "
+    sname = "E2" if e2 else "E1" if e1 else "E0b" if e0b else "E0a"
+    var = c.get("var") if c is not None else None
+    if var is None:
+        var = s.get("var")
+    # E2: SECNR is the variant's disc, ready (psload::run6e::secnr_word), not NO DISC.
+    if e2:
+        parse_table_r6e()
+    secnr_want = (0x1400 | DrvE2(var or 0).secnr_lo()) if e2 else SECNR_R6
+    add(f"r6 cfg (stage {sname}, 35 write words, SECNR {secnr_want:#06x}, group "
         f"{'4 + 1 + 5' if e1 else '4 + 1' if e0b else '4'}, refresh 500 / 1500 ms)",
-        c is not None and c["stage"] == stg and c["nwt"] == tab6["nwt"] and c["secnr"] == SECNR_R6
+        c is not None and c["stage"] == stg and c["nwt"] == tab6["nwt"] and c["secnr"] == secnr_want
         and c["grp"] == grp_want and c["ref_ms"] == tab6["ref_ms"] and c["ref_max"] == tab6["ref_max"],
         "no r6 cfg line" if c is None else
         f"stage={c['stage']} nwt={c['nwt']} secnr={c['secnr']:#06x} grp={c['grp']:#06x} ref={c['ref_ms']}/"
@@ -4628,8 +5125,9 @@ def check_r6(attempts, tab, tab6, log):
     # r6 cfg var= with the observation it chose (obs_ms) and the cap (e0a_ms).
     if c is not None and c.get("var") is not None:
         v = c["var"]
-        add(f"r6 variant {variant_desc_r6(tab6, v)}",
-            variant_ok_r6(tab6, v) and c["obs_ms"] == obs_ms_r6(tab6, v) and c["e0a_ms"] == tab6["e0a_ms"]
+        add(f"r6 variant {variant_desc_e2(v) if e2 else variant_desc_r6(tab6, v)}",
+            (variant_ok_e2(v) if e2 else variant_ok_r6(tab6, v)) and c["obs_ms"] == obs_ms_r6(tab6, v)
+            and c["e0a_ms"] == tab6["e0a_ms"]
             and s.get("var", v) == v,
             f"cfg obs_ms={c['obs_ms']} (want {obs_ms_r6(tab6, v)}) e0a_ms={c['e0a_ms']} (want {tab6['e0a_ms']})"
             + ("" if s.get("var", v) == v else f"; PF var={s['var']:#010x} differs"))
@@ -4725,7 +5223,8 @@ def check_r6(attempts, tab, tab6, log):
                 f"high before={irq[0]} low after {irq[1]} us, high after {irq[2]} us, slot 0 {e['hwirq']:#06x}"
                 if len(irq) == 3 else f"irq={irq}")
             if irq and irq[1] != 0xFFFF:
-                add("E-pre: SECNR 0x1407 (NO DISC) and ERROR 0 read back", e["secnr"] == SECNR_R6 and e["err"] == 0,
+                add(f"E-pre: SECNR {secnr_want:#06x} ({'the disc, ready' if e2 else 'NO DISC'}) and ERROR 0 read back",
+                    e["secnr"] == secnr_want and e["err"] == 0,
                     f"slot 6 {e['secnr']:#06x}, slot 3 {e['err']:#06x}")
         if e["ok"] or e["s1"][1] == 0x50:
             add(f"E-pre: status 0x50 (DRDY|DSC) within {tab6['ready_ms']} ms of the reset release",
@@ -4804,7 +5303,9 @@ def check_r6(attempts, tab, tab6, log):
     # ---- the commands (E0b: its packet records)
     cmds = [s["bpkt"][k] for k in sorted(s["bpkt"])] if e0b else [s["cmd"][k] for k in sorted(s["cmd"])]
     pk_words = None
-    if e0b:
+    if e2:
+        check_e2(add, info, warn, s, ran_e0a, cmds, bend, var)
+    elif e0b:
         check_e0b(add, info, warn, s, ran_e0a, cmds, bend)
     elif ran_e0a and not cmds:
         warn("E0a: no command from the BIOS", "the core showed its status but no PACKET came")
@@ -4893,7 +5394,14 @@ def check_r6(attempts, tab, tab6, log):
             warn("end: BSY (0x80) left on DATA[7:0]", ENDB_R6[3] + f" (+{en['alt']})")
         else:
             info("end: BSY on DATA[7:0]", ENDB_R6.get(en["endb"], "?"))
-        if en["srst"]:
+        if en["srst"] and e2:
+            # The drive's status at that reset (standby / pause / play) with the disc's format nibble.
+            fmt = DrvE2(var or 0).dk["fmt"]
+            add("RESET_SEEN: SECNR (the drive) written again and read back",
+                en["secnr"] >> 8 == 0x14 and (en["secnr"] & 0xFF == 0x07 if fmt == 0 and DrvE2(var or 0).di == 4
+                                              else en["secnr"] & 0xF0 == fmt and en["secnr"] & 0x0F in (1, 2, 3)),
+                f"{en['srst']} reset(s), slot 6 {en['secnr']:#06x}")
+        elif en["srst"]:
             add("RESET_SEEN: SECNR 0x1407 written again and read back", en["secnr"] == SECNR_R6,
                 f"{en['srst']} reset(s), slot 6 {en['secnr']:#06x}")
         else:
@@ -4934,7 +5442,7 @@ def check_r6(attempts, tab, tab6, log):
             warn("tests: E0a ran to its end without a command", f"done={ts['done']}")
         else:
             add("tests: every stage ran (done = 255)", False, f"done={ts['done']}")
-        add(f"tests: stage {'E1' if e1 else 'E0b' if e0b else 'E0a'}", ts["stage"] == stg, f"stage={ts['stage']}")
+        add(f"tests: stage {sname}", ts["stage"] == stg, f"stage={ts['stage']}")
         add("tests: drive lines restored", ts["restored"], f"restored={ts['restored']}")
         info("tests", f"commands {ts['ncmd']}, refreshes {ts['nref']}, unstable re-reads {ts['unst']}, "
              f"{ts['us'] / 1e6:.2f} s, tb={ts['tb']}")
@@ -5275,7 +5783,7 @@ def main_run6(attempts, tab, tab6, log, strict=False):
     c6 = log["r6"].get("cfg") or {}
     v = c6.get("var", log["r6"].get("var"))
     if v is not None:
-        print(f"This run: variant {variant_desc_r6(tab6, v)}")
+        print(f"This run: variant {variant_desc_e2(v) if c6.get('stage') == STAGE_E2 else variant_desc_r6(tab6, v)}")
     res = check_r6(attempts, tab, tab6, log)
     for name, v, detail in res:
         print(f"{v:<4} {name}" + (f": {detail}" if detail else ""))
@@ -5290,6 +5798,20 @@ def main_run6(attempts, tab, tab6, log, strict=False):
               f"{verdict_r6d(a, (s['d'].get('end') or {}).get('ctr'))}")
         return 1 if strict and nfail else 0
     e = s.get("epre") or {}
+    if s.get("bend") and (s.get("cfg") or {}).get("stage") == STAGE_E2:
+        b = s["bend"]
+        sm = (s.get("e2") or {}).get("sum") or {}
+        ops = [opcode_name(c["pk"][0] & 0xFF) if c["pk"] else opcode_name(c["w"][0] & 0xFF)
+               for _, c in sorted(s["bpkt"].items())]
+        m1 = any("E2 M1" in n and d.endswith("yes") for n, _, d in res)
+        m2 = any("E2 M2" in n and d.endswith("yes") for n, _, d in res)
+        print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn; E-pre {'passed' if e.get('ok') else 'NOT passed'}, "
+              f"E2 D{sm.get('d', '?')} {len(ops)} command(s), {sm.get('nsec', 0)} sector(s), M1 {'yes' if m1 else 'no'}, "
+              f"M2 {'yes' if m2 else 'no'}, stop: "
+              f"{'64 commands answered' if b['stop'] == 1 else BSTOP_R6B.get(b['stop'], '?')}"
+              + (f" ({WHY_E2.get(sm.get('why'), '?')})" if b["stop"] == 4 else "") + "; commands: "
+              + (", ".join(ops) or "none"))
+        return 1 if strict and nfail else 0
     if s.get("bend"):
         b = s["bend"]
         ops = [opcode_name(c["pk"][0] & 0xFF) for _, c in sorted(s["bpkt"].items()) if c["pk"]]

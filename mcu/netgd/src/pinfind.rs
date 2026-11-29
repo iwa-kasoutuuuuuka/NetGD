@@ -222,7 +222,13 @@ pub fn variant() -> u32 {
 fn latch_variant() {
     let v = unsafe { core::ptr::read_volatile(GPBR2) };
     info!("PF var=0x{=u32:08x}", v);
-    if !psload::run6::variant_ok(v) {
+    // ps-run6e knows E2's fields too (psload::run6::VAR_KNOWN_E2); every
+    // other ps-run6 build refuses them.
+    #[cfg(feature = "ps-run6e")]
+    let ok = psload::run6::variant_ok_e2(v);
+    #[cfg(not(feature = "ps-run6e"))]
+    let ok = psload::run6::variant_ok(v);
+    if !ok {
         halt("variant: GPBR2 (0x400E1298) holds unknown bits; write a known variant (0 = default) and reset");
     }
     VARIANT.store(v, Ordering::Relaxed);

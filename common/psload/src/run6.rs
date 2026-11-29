@@ -36,6 +36,9 @@ pub const E0A: u8 = 0;
 pub const E0B: u8 = 1;
 /// E1: + DATA[15:8] (group 5), short PIO data-in. Not built.
 pub const E1: u8 = 2;
+/// E2 (`ps-run6e`, `psload::run6e`): E1's groups and writes, the
+/// table-driven PIO responder.
+pub const E2: u8 = 3;
 /// The one stage this build runs after E-pre.
 pub const STAGE: u8 = E0A;
 
@@ -189,8 +192,16 @@ pub const fn core_write_ok(a: u8, stage: u8, epre: bool) -> bool {
 /// The value of a core write: in E0a no STATUS write may carry bit 8
 /// (raise INTRQ), so "no INTRQ" holds by construction.
 pub const fn write_value_ok(a: u8, v: u16, stage: u8) -> bool {
-    !(stage == E0A && a == SL_STATUS && v & 0x0100 != 0)
+    !(stage == E0A && a == SL_STATUS && v & 0x0100 != 0) && (a != SL_XFER || v == XFER_OFF || v == XFER_PIO_RD)
 }
+/// Slot 19 (`ide_device.py` case 19, `ide.rs` `set_pio_flow_control`): the
+/// transfer mode, bits 8..12 the write mask of bits 0..4. Run E writes only
+/// the two values below: everything off, or PIO read flow control (bit 3:
+/// DRQ shown only while the read FIFO holds data, BSY between blocks). DMA
+/// mode (bits 0..1) is never written ([`write_value_ok`]).
+pub const SL_XFER: u8 = 19;
+pub const XFER_OFF: u16 = 0x0F00;
+pub const XFER_PIO_RD: u16 = 0x0F08;
 /// The access guard: is access `acc` of address `a` allowed in bus mode
 /// `mode` (the mode the firmware holds) for `stage`? A wrong mode is the
 /// dangerous mistake (a core slot 0x89 read in wrapper mode is a g1gate
@@ -382,6 +393,75 @@ pub const fn obs_ms(v: u32) -> u32 {
     }
 }
 const _: () = assert!(obs_ms(0) == OBS_MS && OBS_SHORT_MS <= OBS_MS && OBS_SHORT_MS < E0A_MS);
+
+/// E2 (`ps-run6e`, `psload::run6e`) adds these fields to bits 1:0 (plan
+/// `ag16k-ps-plan-runE2.md` §7, re-placed so that bits 1:0 keep their
+/// meaning and 0 is the default run: disc D1 CD-ROM, first TEST UNIT READY
+/// GOOD, no stop stage, stop at 0x71, stop at an unknown opcode, accept
+/// SET_MODE, stop at a DMA read). Only a `ps-run6e` build accepts them
+/// ([`variant_ok_e2`]); every other build refuses them ([`variant_ok`]).
+///
+/// Bits 5:4, the answer to the first TEST UNIT READY: 0 A GOOD, 1 B CHECK
+/// UNIT ATTENTION 6/28/00 then GOOD, 2 C 6/29/00 then GOOD, 3 D NOT READY
+/// 2/04/01 for [`run6e::NOTREADY_MS`](crate::run6e) after the first, then
+/// 6/28/00, then GOOD.
+pub const VAR_E2_TUR_SHIFT: u32 = 4;
+pub const VAR_E2_TUR_MASK: u32 = 0x3 << VAR_E2_TUR_SHIFT;
+/// Bits 11:8, the stop stage: 0 none, 1 before the first data phase, 2 at
+/// the command after a GET_TOC, 3 at the command after a 0x70, 4 at a
+/// CD_READ, 5 after the first sector of a CD_READ. 6..15 reserved.
+pub const VAR_E2_STAGE_SHIFT: u32 = 8;
+pub const VAR_E2_STAGE_MASK: u32 = 0xF << VAR_E2_STAGE_SHIFT;
+pub const VAR_E2_STAGE_MAX: u32 = 5;
+/// Bits 13:12, 0x71: 0 stop and log (D-1 default), 1 CHECK ILLEGAL
+/// REQUEST 5/20/00 and go on; 2 and 3 reserved (no third-party reply data
+/// is ever sent, D-1).
+pub const VAR_E2_SEC_SHIFT: u32 = 12;
+pub const VAR_E2_SEC_MASK: u32 = 0x3 << VAR_E2_SEC_SHIFT;
+/// Bit 14: an unknown opcode is answered CHECK 5/20/00 (and E2 goes on)
+/// instead of stopping.
+pub const VAR_E2_UNK_CHECK: u32 = 1 << 14;
+/// Bit 15: SET_MODE stops (default: its data-out is accepted and logged).
+pub const VAR_E2_SETMODE_STOP: u32 = 1 << 15;
+/// Bit 16: a DMA read is answered CHECK 5/24/00 (and E2 goes on) instead of
+/// stopping. DMARQ is never driven either way.
+pub const VAR_E2_DMA_CHECK: u32 = 1 << 16;
+/// Bits 22:20, the fake disc: 0 D1 CD-ROM (default), 1 D0 audio CD, 2 D2
+/// MIL-CD-like (two sessions), 3 D3 GD-like, 7 D7 no disc; 4..6 reserved.
+/// (Bit 17, the stock REQ_MODE name of the plan, is gone: D-2 = our own.)
+pub const VAR_E2_DISC_SHIFT: u32 = 20;
+pub const VAR_E2_DISC_MASK: u32 = 0x7 << VAR_E2_DISC_SHIFT;
+/// The bits a `ps-run6e` variant may set.
+pub const VAR_KNOWN_E2: u32 = VAR_OBS_MASK
+    | VAR_E2_TUR_MASK
+    | VAR_E2_STAGE_MASK
+    | VAR_E2_SEC_MASK
+    | VAR_E2_UNK_CHECK
+    | VAR_E2_SETMODE_STOP
+    | VAR_E2_DMA_CHECK
+    | VAR_E2_DISC_MASK;
+const _: () = assert!(VAR_KNOWN_E2 == 0x0071_FF33 && VAR_KNOWN_E2 & VAR_KNOWN == VAR_KNOWN);
+pub const fn var_tur(v: u32) -> u8 {
+    ((v & VAR_E2_TUR_MASK) >> VAR_E2_TUR_SHIFT) as u8
+}
+pub const fn var_stage(v: u32) -> u8 {
+    ((v & VAR_E2_STAGE_MASK) >> VAR_E2_STAGE_SHIFT) as u8
+}
+pub const fn var_sec(v: u32) -> u8 {
+    ((v & VAR_E2_SEC_MASK) >> VAR_E2_SEC_SHIFT) as u8
+}
+pub const fn var_disc(v: u32) -> u8 {
+    ((v & VAR_E2_DISC_MASK) >> VAR_E2_DISC_SHIFT) as u8
+}
+/// Is `v` a variant a `ps-run6e` build knows?
+pub const fn variant_ok_e2(v: u32) -> bool {
+    v & !VAR_KNOWN_E2 == 0
+        && v & VAR_OBS_MASK <= VAR_OBS_SHORT
+        && var_stage(v) as u32 <= VAR_E2_STAGE_MAX
+        && var_sec(v) <= 1
+        && (var_disc(v) <= 3 || var_disc(v) == 7)
+}
+const _: () = assert!(variant_ok_e2(0) && !variant_ok(1 << 4) && variant_ok_e2(1 << 4));
 /// The 6 packet words must be in the FIFO this long after COMMAND_PEND.
 pub const PKT_WAIT_MS: u32 = 50;
 /// E0b: INTRQ high at most this long (not used by E0a).
@@ -660,6 +740,10 @@ pub const BSTOP_TIME: u8 = 0;
 pub const BSTOP_MAX: u8 = 1;
 pub const BSTOP_NONPKT: u8 = 2;
 pub const BSTOP_DATA: u8 = 3;
+/// E2 (`ps-run6e`): a command recorded and not answered by the table
+/// (`PF e2 sum why=`, `run6e::WHY_*`); the loop watched on for
+/// `run6e::E2_STOP_OBS_MS`.
+pub const BSTOP_E2: u8 = 4;
 /// E0b answers (`PF r6b pkt ans=`): taken (no newer command), or a newer
 /// command was written meanwhile (slot 0's CMD_SEQ moved: the core dropped
 /// the STATUS write if it came first; the newer one is taken next pass).
