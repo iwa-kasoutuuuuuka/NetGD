@@ -3802,6 +3802,32 @@ class B4Prev(unittest.TestCase):
         log = "PF b4 prev w=[" + ", ".join(str(x) for x in w) + "]"
         self.assertEqual(psmodel.prev_words_b4(log), w)
 
+    def test_flash_page(self):
+        """b4v4's flash page (psload::b4::FR_*, indices pinned in tests/b4.rs flash_record)."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["AB_QUIESCE"], t["AB_AUTOQ"], t["FR_NW"]), (17, 18, 64))
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]], w[t["P_PHASE"]] = 1, 0x400, t["MARK_RUN"], 1
+        w[-1] = 0x4F39536B
+        tr = [0xFFFFFFFF] * 32
+        tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 3
+        tr[3] = 3 | 0 << 8 | 17 << 16 | 1 << 24
+        tr[4], tr[5], tr[6], tr[7], tr[8], tr[9], tr[10] = 61234, 0x2, 0x6, 0x0, 0x0, 0x100, 0x4C463442
+        page = w + tr
+        page[63] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in page[:63])) & 0xFFFFFFFF
+        r = dict(psmodel.decode_b4_flash(page))
+        self.assertIn("crc ok", r["flash trailer"])
+        self.assertIn("quiesce (button)", r["written because"])
+        self.assertEqual(r["flash seq (writes ever)"], "3")
+        self.assertIn("PA1=1", r["C-1 before nCONFIG low"])
+        self.assertIn("CONF_DONE=0", r["C-1 100 ms after"])
+        self.assertIn("idle high", r["button"])
+        txt = "0x0009ff00: " + " ".join(f"{x:08x}" for x in page)
+        self.assertEqual(psmodel.prev_words_b4(txt), page)
+        self.assertEqual(psmodel.main_b4_prev(t, page), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

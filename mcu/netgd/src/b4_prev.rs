@@ -114,6 +114,11 @@ pub fn boot(gpbr4: u32, gpbr5: u32) {
     info!("PF b4 prev new boot={=u32} rstc=0x{=u32:08x} at=0x{=u32:08x}", w[t::P_BOOT], rstc, at);
 }
 
+/// This boot's record as it stands (for the flash copy).
+pub fn current() -> [u32; t::P_NW] {
+    cortex_m::interrupt::free(|_| load(0))
+}
+
 pub fn phase(ph: u32, flags: u32) {
     with(|w| t::prev_phase(w, ph, flags));
 }

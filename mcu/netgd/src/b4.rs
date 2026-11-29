@@ -27,6 +27,8 @@
 mod bus;
 #[path = "b4_card.rs"]
 mod card;
+#[path = "b4_flash.rs"]
+mod flash;
 #[path = "b4_prev.rs"]
 mod prev;
 #[path = "b4_srv.rs"]
@@ -94,6 +96,38 @@ const DEFAULT_T2: bool = match option_env!("NETGD_B4_SMC") {
     },
     None => false,
 };
+/// `NETGD_B4_NOP=good|abrt` at build time: the answer to the MIL-CD's final
+/// ATA NOP (GPBR5's `HOST_NOP_ABRT` asks for ABRT too). Unset: GOOD (v5.5).
+const DEFAULT_NOP_ABRT: bool = match option_env!("NETGD_B4_NOP") {
+    Some(s) => match s.as_bytes() {
+        b"abrt" => true,
+        b"good" | b"" => false,
+        _ => panic!("NETGD_B4_NOP: good or abrt"),
+    },
+    None => false,
+};
+/// `NETGD_B4_AUTOQ_S=N` at build time (diagnostic builds): quiesce after N
+/// seconds without a CD_READ (0 / unset: never).
+pub(crate) const AUTOQ_S: u32 = match option_env!("NETGD_B4_AUTOQ_S") {
+    Some(s) => parse_u32(s.as_bytes()),
+    None => 0,
+};
+const fn parse_u32(b: &[u8]) -> u32 {
+    let mut v = 0u32;
+    let mut i = 0;
+    if b.len() > 4 {
+        panic!("NETGD_B4_AUTOQ_S: 0..9999");
+    }
+    while i < b.len() {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            panic!("NETGD_B4_AUTOQ_S: digits only");
+        }
+        v = v * 10 + (c - b'0') as u32;
+        i += 1;
+    }
+    v
+}
 
 pub(crate) fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
@@ -154,9 +188,70 @@ pub(crate) fn beat() {
     HB.store(TICKS.load(Relaxed), Relaxed);
 }
 
+// ---- A-8: the LED (PB18, v5.5's red LED; sweep 11 T1: on no FPGA ball, not
+// an SD line). Push-pull while a pattern runs (low = lit on v5.5; the other
+// polarity shows the same blinks inverted), an input with pull-up after.
+const LED_BIT: u32 = 1 << 18; // PB18
+static LED_KIND: AtomicU8 = AtomicU8::new(t::LED_OFF);
+static LED_N: AtomicU32 = AtomicU32::new(0);
+static LED_T0: AtomicU32 = AtomicU32::new(0);
+
+/// Start a pattern (any context).
+pub(crate) fn led(kind: u8, n: u32) {
+    LED_N.store(n, Relaxed);
+    LED_T0.store(TICKS.load(Relaxed), Relaxed);
+    LED_KIND.store(kind, Relaxed);
+    let p = pio(1);
+    unsafe {
+        p.sodr.write_with_zero(|w| w.bits(LED_BIT));
+        p.per.write_with_zero(|w| w.bits(LED_BIT));
+        p.mddr.write_with_zero(|w| w.bits(LED_BIT));
+        p.oer.write_with_zero(|w| w.bits(LED_BIT));
+    }
+}
+fn led_tick(now: u32) {
+    let kind = LED_KIND.load(Relaxed);
+    if kind == t::LED_OFF {
+        return;
+    }
+    let dt = now.wrapping_sub(LED_T0.load(Relaxed));
+    let p = pio(1);
+    if kind == t::LED_BOOT && dt >= 1_000 {
+        LED_KIND.store(t::LED_OFF, Relaxed);
+        unsafe {
+            p.odr.write_with_zero(|w| w.bits(LED_BIT));
+            p.puer.write_with_zero(|w| w.bits(LED_BIT));
+        }
+        return;
+    }
+    unsafe {
+        if t::led_lit(kind, LED_N.load(Relaxed), dt) {
+            p.codr.write_with_zero(|w| w.bits(LED_BIT));
+        } else {
+            p.sodr.write_with_zero(|w| w.bits(LED_BIT));
+        }
+    }
+}
+
+// ---- A-1: the button while serving ------------------------------------------------------------
+static mut BTN: t::Btn = t::Btn::new(0);
+static BTN_LOWS: AtomicU32 = AtomicU32::new(0);
+/// The service loop's look at PA20 (main context only): true once a press
+/// is debounced (the level differs from boot's idle level 5 x 10 ms).
+pub(crate) fn btn_poll(now: u32) -> bool {
+    let high = pio(0).pdsr.read().bits() & BTN_BIT != 0;
+    unsafe { (*core::ptr::addr_of_mut!(BTN)).poll(now, high) }
+}
+
+// ---- C-1: the warm boot's FPGA, unconfigured before the card ---------------------------------
+static C1: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// The SD pads and the card detect: PA1, PA3..PA8.
+const SD_PADS_A: u32 = 1 << 1 | 0x3F << 3;
+
 /// The SysTick hook: the PS load's limit and the service's heartbeat.
 fn on_tick() {
     let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    led_tick(t);
     if t >= DEADLINE.load(Relaxed) {
         trip(t::AB_TRIP);
     }
@@ -377,6 +472,41 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
         gpbr_write(t::GPBR_STATE, m);
     }
     prev::end(if why != t::ESC_NONE { t::END_ESC } else { t::END_STOP }, why, ab, TRIP_AB.load(Relaxed));
+    let quiesce = why == t::ESC_NONE && (ab == t::AB_QUIESCE || ab == t::AB_AUTOQ);
+    if why != t::ESC_NONE {
+        led(t::LED_ESC, why as u32);
+    } else if quiesce {
+        led(t::LED_QUIESCE, 0);
+    } else {
+        led(t::LED_STOP, 0);
+    }
+    // A-3: the flash copy, at the end of a boot attempt. Not for the escapes
+    // decided before the card (the marker, the button held: that is how the
+    // page is read back after a power cycle -- it must not be overwritten).
+    let readout = matches!(why, t::ESC_MARK_RUN | t::ESC_MARK_FAULT | t::ESC_BUTTON);
+    if !readout {
+        let fw = match (why, ab) {
+            (t::ESC_NONE, t::AB_QUIESCE) => t::FW_QUIESCE,
+            (t::ESC_NONE, t::AB_AUTOQ) => t::FW_AUTOQ,
+            (t::ESC_NONE, _) => t::FW_STOP,
+            _ => t::FW_ESC,
+        };
+        let bl = BTN_LOWS.load(Relaxed);
+        let idle_high = unsafe { (*core::ptr::addr_of!(BTN)).idle_high };
+        flash::save(
+            &prev::current(),
+            &[
+                (t::FR_WHY, fw | (why as u32) << 8 | (ab as u32) << 16),
+                (t::FR_T, ms()),
+                (t::FR_C1_A0, C1[0].load(Relaxed)),
+                (t::FR_C1_B0, C1[1].load(Relaxed)),
+                (t::FR_C1_A1, C1[2].load(Relaxed)),
+                (t::FR_C1_B1, C1[3].load(Relaxed)),
+                (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
+                (t::FR_GPBR4, mark.unwrap_or(gpbr_read(t::GPBR_STATE))),
+            ],
+        );
+    }
     let st = pio(1).pdsr.read().bits();
     info!(
         "PF b4 end esc={=u8} ab={=u8} trip={=u8} tripped={=bool} ncfg_low={=bool} cd={=bool} ns={=bool} gpbr4=0x{=u32:08x} t={=u32}",
@@ -392,6 +522,10 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
     );
     if why != t::ESC_NONE {
         error!("PF b4 escape: drove nothing on G1 (R14 released). Power off to retry.");
+    } else if quiesce {
+        info!(
+            "PF b4 quiesce idle: R14 released, bus / FPGA / SD off, GPBR4 = B4FL (a reset escapes), record 0x20083F00 + flash 0x9FF00; connect the probe now (no reset needed)"
+        );
     } else {
         error!("PF b4 stop: R14 released, bus and FPGA off, GPBR4 = B4FL (the next warm boot escapes). Power off.");
     }
@@ -411,8 +545,16 @@ pub async fn run() -> ! {
     let host = gpbr_read(t::GPBR_HOST);
     // The last run's summary first (it survives a reset without power loss).
     prev::boot(state, host);
+    flash::log_boot();
     let mut cfg = t::cfg(host, DEFAULT_DIR);
     cfg.t2 |= DEFAULT_T2;
+    cfg.nop_abrt |= DEFAULT_NOP_ABRT;
+    info!(
+        "PF b4 v4 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18",
+        if DEFAULT_NOP_ABRT { "abrt" } else { "good" },
+        AUTOQ_S,
+        t::FLASH_REC_ADDR
+    );
     info!(
         "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u8} def={=u8} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
         t::IMAGE.len as u32,
@@ -427,12 +569,14 @@ pub async fn run() -> ! {
         state,
         host
     );
-    if Pins.conf_done_high() {
+    let warm_cd = Pins.conf_done_high();
+    if warm_cd {
         // Only a warm reset can leave the FPGA configured: R14 is an input
         // since the reset (released), so g1gate drives nothing either way.
-        info!("PF b4 note: CONF_DONE high at boot (a warm reset); the load reconfigures");
+        info!("PF b4 note: CONF_DONE high at boot (a warm reset); C-1 unconfigures it before the card");
     }
     embassy_atsam3::systick::set_tick_hook(on_tick);
+    led(t::LED_BOOT, 0);
     // (b) the button: low on every sample.
     let mut lows = 0;
     for k in 0..t::BTN_SAMPLES {
@@ -442,11 +586,52 @@ pub async fn run() -> ! {
         }
         lows += (pio(0).pdsr.read().bits() & BTN_BIT == 0) as u32;
     }
+    BTN_LOWS.store(lows, Relaxed);
+    unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(lows) };
     let esc = t::escape_at_boot(state, t::button_held(lows));
-    info!("PF b4 boot btn_lows={=u32} esc={=u8}", lows, esc);
+    info!(
+        "PF b4 boot btn_lows={=u32} btn_idle={=str} pa20={=bool} esc={=u8}",
+        lows,
+        if t::Btn::new(lows).idle_high { "high (press = low)" } else { "low (press = high)" },
+        pio(0).pdsr.read().bits() & BTN_BIT != 0,
+        esc
+    );
     if esc != t::ESC_NONE {
         // The marker stays as it was (power-off or the host clears it).
         end(esc, 0, None);
+    }
+
+    // C-1: a warm boot (CONF_DONE high): nCONFIG low first (the stop paths'
+    // direction, the only line driven before the card), 100 ms, then the
+    // card. The pads before / after go to the log and the flash record.
+    if warm_cd {
+        let (a0, b0) = (pio(0).pdsr.read().bits(), pio(1).pdsr.read().bits());
+        NCONFIG_ARMED.store(true, Relaxed);
+        unsafe {
+            pio(0).codr.write_with_zero(|w| w.bits(NCONFIG_BIT));
+            pio(0).oer.write_with_zero(|w| w.bits(NCONFIG_BIT));
+        }
+        let t0 = ms();
+        while ms().wrapping_sub(t0) < 100 {}
+        let (a1, b1) = (pio(0).pdsr.read().bits(), pio(1).pdsr.read().bits());
+        for (i, v) in [a0, b0, a1, b1].into_iter().enumerate() {
+            C1[i].store(v, Relaxed);
+        }
+        info!(
+            "PF b4 c1 ncfg_low before: pa1={=bool} sd=0x{=u32:03x} cd={=bool} ns={=bool} after 100ms: pa1={=bool} sd=0x{=u32:03x} cd={=bool} ns={=bool} pioa=0x{=u32:08x}/0x{=u32:08x} piob=0x{=u32:08x}/0x{=u32:08x}",
+            a0 & 2 != 0,
+            a0 & SD_PADS_A,
+            b0 & CONF_DONE_BIT != 0,
+            b0 & NSTATUS_BIT != 0,
+            a1 & 2 != 0,
+            a1 & SD_PADS_A,
+            b1 & CONF_DONE_BIT != 0,
+            b1 & NSTATUS_BIT != 0,
+            a0,
+            a1,
+            b0,
+            b1
+        );
     }
 
     // (a) the card, the image, the GDI.

@@ -294,8 +294,28 @@ pub fn run() -> u8 {
     }
 }
 
+/// ms of the last CD_READ taken (or of the service start): auto-quiesce.
+static LAST_RD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A1: the button pressed while serving, or (diagnostic builds) no CD_READ
+/// for `AUTOQ_S` seconds: stop with `AB_QUIESCE` / `AB_AUTOQ` (the caller
+/// releases R14 first, as every stop).
+fn quiesce_check() -> R<()> {
+    let now = ms();
+    if super::btn_poll(now) {
+        info!("PF b4 quiesce btn t={=u32}", now);
+        return Err(t::AB_QUIESCE);
+    }
+    if t::autoq_due(now, LAST_RD.load(core::sync::atomic::Ordering::Relaxed), super::AUTOQ_S) {
+        info!("PF b4 quiesce auto s={=u32} t={=u32}", super::AUTOQ_S, now);
+        return Err(t::AB_AUTOQ);
+    }
+    Ok(())
+}
+
 fn run_inner() -> R<()> {
     let mut seq_last = 0xFFu8;
+    LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
     loop {
         cortex_m::asm::delay(cyc(t::SERVICE_US));
         check()?;
@@ -324,6 +344,7 @@ fn run_inner() -> R<()> {
                 serve(k, &p)?;
             }
         }
+        quiesce_check()?;
         let now = ms();
         if now.wrapping_sub(s().t_health) >= t::HEALTH_MS {
             health()?;
@@ -543,6 +564,9 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     {
         let (now, ntot) = (ms(), sv.ntot);
         let toc = cmd == e::PACKET && pk[0] == e::OP_GET_TOC;
+        if rd.is_some() {
+            LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+        }
         prev::with(|w| {
             w[t::P_LAST] = cmd as u32 | (pk[0] as u32) << 8 | (ntot & 0xFFFF) << 16;
             if toc {
@@ -1031,6 +1055,7 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
     info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
     let boot = card::disc().boot_lba() + 150;
     let (rs, pushed, ok, now) = (q[h::R_RES], q[h::R_PUSHED] / h::SECTOR_WORDS, matches!(res, Ok(true)), ms());
+    LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
     prev::with(|w| {
         if ok && t::is_ip_read(boot, fad) {
             t::prev_phase(w, 0, t::PF_IP);

@@ -593,3 +593,156 @@ pub const fn is_big_read(boot_fad: u32, fad: u32, cnt: u32) -> bool {
 pub const fn is_ip_read(boot_fad: u32, fad: u32) -> bool {
     fad >= boot_fad && fad < boot_fad + 16
 }
+
+// ---- b4v4: quiesce on demand (A-1) ---------------------------------------------------------------------
+
+/// `ab` of a quiesce (a stop the user or the diagnostic build asked for:
+/// R14 released first, as every stop, then a safe idle with RTT and the
+/// record readable): the board button pressed while serving, or
+/// `NETGD_B4_AUTOQ_S` seconds without a CD_READ.
+pub const AB_QUIESCE: u8 = 17;
+pub const AB_AUTOQ: u8 = 18;
+/// The button while serving: sampled every `BTN_GAP_MS`, pressed when it
+/// differs from the level seen idle at boot `BTN_SAMPLES` times in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Btn {
+    /// The idle level at boot (true = high; v5.5's button pulls low).
+    pub idle_high: bool,
+    pub t_last: u32,
+    pub run: u32,
+}
+impl Btn {
+    /// From the boot's samples: idle is the level most of them read (the
+    /// boot escapes when all 5 read low, so a run sees at most 4 lows).
+    pub const fn new(boot_lows: u32) -> Btn {
+        Btn { idle_high: boot_lows * 2 < BTN_SAMPLES, t_last: 0, run: 0 }
+    }
+    /// One look at the pad (`high` its level) at `now` ms: true once the
+    /// press is debounced. Looks closer than `BTN_GAP_MS` are ignored.
+    pub fn poll(&mut self, now: u32, high: bool) -> bool {
+        if now.wrapping_sub(self.t_last) < BTN_GAP_MS {
+            return false;
+        }
+        self.t_last = now;
+        if high != self.idle_high {
+            self.run += 1;
+        } else {
+            self.run = 0;
+        }
+        self.run >= BTN_SAMPLES
+    }
+}
+/// Auto-quiesce (diagnostic builds, `NETGD_B4_AUTOQ_S` > 0): `s` seconds
+/// with no CD_READ since `t_ref` (the last CD_READ, or the service start).
+pub const fn autoq_due(now: u32, t_ref: u32, s: u32) -> bool {
+    s != 0 && now.wrapping_sub(t_ref) >= s.saturating_mul(1000)
+}
+
+// ---- b4v4: the boot record in the MCU's flash (A-3) ----------------------------------------------------
+
+/// The last page of the ATSAM3U2E's flash (128 KB at 0x80000, 256 B
+/// pages, one plane: EEFC0). The firmware image must end below it (checked
+/// at run time against the linker's end of flash data; b4 is ~54 KB).
+/// Written with EEFC0 "erase page and write page" (EWP) only: never EA, the
+/// GPNVM bits or the lock bits. `probe-rs download` erases only the pages
+/// it writes, so the page survives reflashing a smaller image.
+pub const FLASH_REC_ADDR: u32 = 0x0009_FF00;
+pub const FLASH_BASE: u32 = 0x0008_0000;
+pub const FLASH_PAGE: u32 = 256;
+pub const FLASH_PAGE_NO: u32 = (FLASH_REC_ADDR - FLASH_BASE) / FLASH_PAGE;
+const _: () = assert!(FLASH_REC_ADDR + FLASH_PAGE == FLASH_BASE + 0x2_0000 && FLASH_PAGE_NO == 511);
+/// Words in the page: 0..31 this boot's record (`P_*`, sealed), then the
+/// trailer `FR_*`, the last word a CRC-32 of words 0..63.
+pub const FR_NW: usize = 64;
+pub const FR_MAGIC_W: u32 = u32::from_le_bytes(*b"B4FS");
+pub const FR_MAGIC: usize = 32;
+/// Layout version | words << 16.
+pub const FR_VER: usize = 33;
+pub const FR_VER_W: u32 = 1 | (FR_NW as u32) << 16;
+/// Writes ever (the page's last valid seq + 1, 1 on a blank page).
+pub const FR_SEQ: usize = 34;
+/// Why: `FW_*` | esc << 8 | ab << 16 | writes this boot << 24.
+pub const FR_WHY: usize = 35;
+/// ms since boot at the write.
+pub const FR_T: usize = 36;
+/// C-1 (a warm boot with CONF_DONE high): PIOA / PIOB PDSR before nCONFIG
+/// was driven low, and 100 ms after (0 when CONF_DONE was low at boot).
+pub const FR_C1_A0: usize = 37;
+pub const FR_C1_B0: usize = 38;
+pub const FR_C1_A1: usize = 39;
+pub const FR_C1_B1: usize = 40;
+/// The button: boot lows | idle level high << 8 | seen pressed << 9.
+pub const FR_BTN: usize = 41;
+/// GPBR4 at the write.
+pub const FR_GPBR4: usize = 42;
+pub const FR_CRC: usize = FR_NW - 1;
+/// `FR_WHY` bits 7:0.
+pub const FW_ESC: u32 = 1;
+pub const FW_STOP: u32 = 2;
+pub const FW_QUIESCE: u32 = 3;
+pub const FW_AUTOQ: u32 = 4;
+/// At most this many page writes in one boot (an endurance bound: the page
+/// is good for ~10k cycles).
+pub const FR_MAX_PER_BOOT: u32 = 3;
+
+pub fn fr_crc(w: &[u32; FR_NW]) -> u32 {
+    let mut c = b1::CRC_INIT;
+    for x in &w[..FR_CRC] {
+        c = b1::crc32_update(c, &x.to_le_bytes());
+    }
+    b1::crc32_finish(c)
+}
+/// The page's seq if it holds a valid record (magic, layout, CRC).
+pub fn fr_check(w: &[u32; FR_NW]) -> Option<u32> {
+    (w[FR_MAGIC] == FR_MAGIC_W && w[FR_VER] == FR_VER_W && w[FR_CRC] == fr_crc(w)).then_some(w[FR_SEQ])
+}
+/// The page to write: `rec` (this boot's record), the next seq after `old`,
+/// the trailer words given as (index, value) (`FR_WHY` .. `FR_GPBR4`), the
+/// rest of the trailer 0xFFFF_FFFF (erased), sealed.
+pub fn fr_build(old: &[u32; FR_NW], rec: &[u32; P_NW], extra: &[(usize, u32)]) -> [u32; FR_NW] {
+    let mut w = [0xFFFF_FFFFu32; FR_NW];
+    w[..P_NW].copy_from_slice(rec);
+    w[FR_MAGIC] = FR_MAGIC_W;
+    w[FR_VER] = FR_VER_W;
+    w[FR_SEQ] = fr_check(old).map_or(1, |s| s.wrapping_add(1).max(1));
+    for &(i, v) in extra {
+        if i > FR_SEQ && i < FR_CRC {
+            w[i] = v;
+        }
+    }
+    w[FR_CRC] = fr_crc(&w);
+    w
+}
+/// The EEFC command word: FKEY 0x5A, the page, the command.
+pub const EEFC_FKEY: u32 = 0x5A << 24;
+pub const EEFC_EWP: u32 = 0x03;
+pub const fn eefc_fcr(page: u32, cmd: u32) -> u32 {
+    EEFC_FKEY | (page & 0xFFFF) << 8 | (cmd & 0xFF)
+}
+const _: () = assert!(eefc_fcr(FLASH_PAGE_NO, EEFC_EWP) == 0x5A01_FF03);
+/// The image may share no byte with the record's page.
+pub const fn fr_page_free(image_end: u32) -> bool {
+    image_end <= FLASH_REC_ADDR
+}
+
+// ---- b4v4: the LED (A-8; PB18 as v5.5, sweep 11 T1: on no FPGA ball) ----------------------------------
+
+/// The LED pattern at `t` ms into it: (lit). `LED_BOOT`: 3 blinks once.
+/// An escape: `n` blinks every 3 s. Quiesce: 1 Hz. A stop: 5 Hz.
+pub const LED_OFF: u8 = 0;
+pub const LED_BOOT: u8 = 1;
+pub const LED_ESC: u8 = 2;
+pub const LED_QUIESCE: u8 = 3;
+pub const LED_STOP: u8 = 4;
+pub const fn led_lit(kind: u8, n: u32, t: u32) -> bool {
+    match kind {
+        LED_BOOT => t < 3 * 300 && t % 300 < 150,
+        LED_ESC => {
+            let p = t % 3000;
+            p < n * 300 && p % 300 < 150
+        }
+        LED_QUIESCE => t % 1000 < 500,
+        LED_STOP => t % 200 < 100,
+        _ => false,
+    }
+}

@@ -222,3 +222,84 @@ fn big_read() {
     assert!(is_big_read(11_852, 0x04F9B4, 1990));
     assert!(is_ip_read(boot, boot + 15) && !is_ip_read(boot, boot + 16));
 }
+
+// ---- b4v4 --------------------------------------------------------------------------------------------
+
+#[test]
+fn button_debounce_either_polarity() {
+    // Idle high (v5.5's pull-down button): 5 lows 10 ms apart.
+    let mut b = Btn::new(0);
+    assert!(b.idle_high);
+    let mut t = 100;
+    for k in 0..BTN_SAMPLES {
+        assert_eq!(b.poll(t, false), k + 1 == BTN_SAMPLES, "k {k}");
+        // Looks closer than the gap do not count.
+        assert!(!b.poll(t + 1, false) || k + 1 == BTN_SAMPLES);
+        t += BTN_GAP_MS;
+    }
+    // A bounce resets the run.
+    let mut b = Btn::new(0);
+    assert!(!b.poll(100, false) && !b.poll(110, false) && !b.poll(120, true));
+    for k in 0..BTN_SAMPLES {
+        assert_eq!(b.poll(130 + k * 10, false), k + 1 == BTN_SAMPLES);
+    }
+    // Idle low at boot (4 lows of 5 is no escape): pressed = high.
+    let mut b = Btn::new(4);
+    assert!(!b.idle_high);
+    assert!(!(0..BTN_SAMPLES).any(|k| b.poll(100 + k * 10, false)));
+    assert!((0..BTN_SAMPLES).map(|k| b.poll(200 + k * 10, true)).last().unwrap());
+    // Idle ms wrap.
+    let mut b = Btn::new(0);
+    b.t_last = u32::MAX - 5;
+    assert!(!b.poll(u32::MAX - 2, false) && b.run == 0);
+    assert!(!b.poll(6, false) && b.run == 1);
+}
+
+#[test]
+fn autoq() {
+    assert!(!autoq_due(100_000, 0, 0));
+    assert!(!autoq_due(19_999, 0, 20));
+    assert!(autoq_due(20_000, 0, 20));
+    assert!(autoq_due(5, u32::MAX - 19_994, 20));
+    assert_eq!((AB_QUIESCE, AB_AUTOQ), (17, 18));
+    assert!(AB_QUIESCE > AB_PIO);
+}
+
+#[test]
+fn flash_record() {
+    assert_eq!(FLASH_PAGE_NO, 511);
+    assert_eq!(eefc_fcr(511, EEFC_EWP), 0x5A01_FF03);
+    assert!(fr_page_free(0x0008_0000 + 54 * 1024) && fr_page_free(FLASH_REC_ADDR) && !fr_page_free(FLASH_REC_ADDR + 4));
+    let blank = [0xFFFF_FFFFu32; FR_NW];
+    assert_eq!(fr_check(&blank), None);
+    let rec = prev_new(&[0; P_NW], 0x0300, MARK_RUN, 0);
+    let w = fr_build(&blank, &rec, &[(FR_WHY, FW_QUIESCE | (AB_QUIESCE as u32) << 16 | 1 << 24), (FR_T, 1234), (FR_CRC, 7), (FR_SEQ, 99)]);
+    assert_eq!(fr_check(&w), Some(1));
+    assert_eq!(&w[..P_NW], &rec[..]);
+    assert_eq!(prev_check(&rec), (true, true));
+    assert_eq!((w[FR_WHY] & 0xFF, w[FR_T], w[FR_C1_A0]), (FW_QUIESCE, 1234, 0xFFFF_FFFF));
+    let w2 = fr_build(&w, &rec, &[]);
+    assert_eq!(fr_check(&w2), Some(2));
+    let mut bad = w2;
+    bad[FR_T] ^= 1;
+    assert_eq!(fr_check(&bad), None);
+    assert_eq!(fr_check(&fr_build(&bad, &rec, &[])), Some(1));
+    // The trailer fits after the record, before the CRC; psmodel's
+    // decode_b4_flash reads these indices.
+    assert!(P_NW == FR_MAGIC && FR_GPBR4 < FR_CRC);
+    assert_eq!(
+        (FR_MAGIC, FR_VER, FR_SEQ, FR_WHY, FR_T, FR_C1_A0, FR_C1_B0, FR_C1_A1, FR_C1_B1, FR_BTN, FR_GPBR4, FR_CRC),
+        (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 63)
+    );
+}
+
+#[test]
+fn led_patterns() {
+    let blinks = |k: u8, n: u32, span: u32| (1..span).filter(|&t| led_lit(k, n, t) && !led_lit(k, n, t - 1)).count();
+    assert_eq!(blinks(LED_BOOT, 0, 5_000), 2); // t = 0 is lit already: 3 with it
+    assert!(led_lit(LED_BOOT, 0, 0) && !led_lit(LED_BOOT, 0, 2_000));
+    assert_eq!(blinks(LED_ESC, 4, 3_000), 3);
+    assert_eq!(blinks(LED_QUIESCE, 0, 3_000), 2);
+    assert_eq!(blinks(LED_STOP, 0, 1_000), 4);
+    assert!(!(0..10_000).any(|t| led_lit(LED_OFF, 0, t)));
+}

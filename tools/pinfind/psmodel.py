@@ -6774,7 +6774,9 @@ AB_B4 = {1: "g1gate_p fault (a ball's collision)", 2: "R14 / the groups lost", 3
          7: "a core write did not take", 8: "the heartbeat (the service hung)", 9: "SRST",
          10: "a core reset without RESET_SEEN", 11: "DMACKn low / DMARQ high outside a data phase",
          12: "the FIFO level rose in a DMA drain", 13: "tripped", 14: "a packet's words did not count",
-         15: "a SET_MODE data-out did not count", 16: "a PIO data-in push did not land"}
+         15: "a SET_MODE data-out did not count", 16: "a PIO data-in push did not land",
+         17: "quiesce: the board button pressed while serving (b4v4)",
+         18: "auto-quiesce: no CD_READ for NETGD_B4_AUTOQ_S seconds (b4v4 diagnostic)"}
 
 
 def parse_table_b4(path=TABLE_B4):
@@ -6906,11 +6908,50 @@ def decode_b4_prev(t, w):
     return r
 
 
+FR_MAGIC_B4 = int.from_bytes(b"B4FS", "little")
+FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce"}
+
+
+def decode_b4_flash(w):
+    """[(field, text)] of b4v4's flash trailer (psload::b4::FR_*, words 32..63 of the page at 0x9FF00)."""
+    import zlib
+    crc = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in w[:63])) & 0xFFFFFFFF
+    why = w[35]
+    r = [("flash trailer", f"magic {'ok' if w[32] == FR_MAGIC_B4 else 'BAD'}, layout 0x{w[33]:08x}, "
+                           f"crc {'ok' if crc == w[63] else 'BAD'} (0x{w[63]:08x} / 0x{crc:08x})"),
+         ("flash seq (writes ever)", str(w[34])),
+         ("written because", f"{FW_B4.get(why & 0xFF, why & 0xFF)}; esc={why >> 8 & 0xFF} "
+                             f"{ESC_B4.get(why >> 8 & 0xFF, '')}; ab={why >> 16 & 0xFF} {AB_B4.get(why >> 16 & 0xFF, '')}; "
+                             f"write {why >> 24} of this boot"),
+         ("written at (ms since boot)", str(w[36]))]
+    a0, b0, a1, b1 = w[37], w[38], w[39], w[40]
+    if (a0, b0, a1, b1) == (0, 0, 0, 0):
+        r.append(("C-1 (warm boot)", "not run (CONF_DONE low at boot)"))
+    else:
+        pads = lambda a: f"PA1={a >> 1 & 1} PA3..8=0x{a >> 3 & 0x3F:02x}"
+        r.append(("C-1 before nCONFIG low", f"{pads(a0)} CONF_DONE={b0 >> 1 & 1} nSTATUS={b0 >> 2 & 1}"))
+        r.append(("C-1 100 ms after", f"{pads(a1)} CONF_DONE={b1 >> 1 & 1} nSTATUS={b1 >> 2 & 1}"))
+    bt = w[41]
+    r.append(("button", f"boot lows {bt & 0xFF}, idle {'high' if bt >> 8 & 1 else 'low'}, "
+                        f"pressed while serving {'yes' if bt >> 9 & 1 else 'no'}"))
+    r.append(("GPBR4 at the write", f"0x{w[42]:08x}"))
+    return r
+
+
 def main_b4_prev(t, words):
     nw = t["P_NW"]
     print(f"B4 persistent summary (psload::b4::PREV_ADDR 0x{t['PREV_ADDR']:08x}, {nw} words; "
           f"the last run kept at 0x{t['PREV_ADDR'] + 4 * nw:08x})")
     parts = [("this boot's record (PREV_ADDR)", words[:nw])]
+    if len(words) >= 2 * nw and words[nw] == FR_MAGIC_B4:
+        # b4v4's flash page (0x9FF00): the record, then the trailer.
+        print("(the words are the flash copy at 0x0009FF00: record + trailer)")
+        print("flash record (this boot's record when it was written)")
+        for k, v in decode_b4_prev(t, words[:nw]):
+            print(f"  {k:24s} {v}")
+        for k, v in decode_b4_flash(words[:2 * nw]):
+            print(f"  {k:24s} {v}")
+        return 0
     if len(words) >= 2 * nw:
         parts.append(("the last run kept (PREV_RUN_ADDR: the last record past the card mount)", words[nw:2 * nw]))
     for title, w in parts:
@@ -6994,7 +7035,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "c1", "flash", "quiesce"):
             info(f"PF b4 {tag}", rest)
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))
@@ -7065,7 +7106,10 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
     if lg["panic"]:
         add("no panic", False, lg["panic"])
     st = lg["stop"]
-    if st:
+    if st and st.get("ab") in (17, 18):
+        info("the service quiesced (b4v4: R14 released, then idle)",
+             f"ab={st.get('ab')} ({AB_B4.get(st.get('ab'), '?')}), t={st.get('t')} ms")
+    elif st:
         add("the service did not stop", False,
             f"ab={st.get('ab')} ({AB_B4.get(st.get('ab'), '?')}), trip={st.get('trip')}, t={st.get('t')} ms")
     elif not esc:
