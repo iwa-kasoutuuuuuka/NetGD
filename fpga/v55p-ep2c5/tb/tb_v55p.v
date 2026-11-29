@@ -31,8 +31,11 @@
 //    256-word back-to-back slot-9 write burst per phase. Every push is
 //    checked at the FIFO's write port (exactly one per write, the written
 //    value, in order), every read value against the model;
+//  * a group enable without R14 is refused; enables given while DC_RSTn
+//    is low are kept (nothing driven) and take effect when it rises;
 //  * groups 1..6 on (wrapper commands at the SMC timing): INTRQ / DMARQ /
-//    IORDY / audio driven, DATA only inside host reads;
+//    IORDY / audio driven, DATA only inside host reads; the old engine
+//    commands (ball / mode / N / long / ARM / STOP) change nothing;
 //  * DC_RSTn pulses (2 us, 30 ns): everything off at once, groups kept,
 //    back by themselves after the rise; a host read drives DATA again;
 //  * groups still on 2 ms later (the 2.8 s run is -DLONG);
@@ -353,9 +356,25 @@ module tb;
 `endif
 
         // ---------------------------------------------------- groups --
+`ifndef LONG
+        // a group enable with R14 released is refused
+        wcmd(8'hB9);
+        G_MASTERn = 0;
+        #500;
+        if (dut.gate.grp_en !== 6'd0 || oe !== 24'd0) fail("group enable taken without R14");
+        // enables given while DC_RSTn is low are kept and take effect
+        // when it rises
+        DC_RSTn = 0;
+        #200;
+        wcmd(8'hB9); wcmd(8'hBA); wcmd(8'hBB); wcmd(8'hBC); wcmd(8'hBD); wcmd(8'hBE);
+        if (dut.gate.grp_en !== 6'h3F) fail("group enables refused while DC_RSTn low");
+        if (oe !== 24'd0) fail("driven while DC_RSTn low");
+        DC_RSTn = 1;
+`else
         G_MASTERn = 0;
         #200;
         wcmd(8'hB9); wcmd(8'hBA); wcmd(8'hBB); wcmd(8'hBC); wcmd(8'hBD); wcmd(8'hBE);
+`endif
         wread(8'h1A, rv);
         if ((rv & 16'h007E) !== 16'h007E) begin fail("groups not all on"); $display("  0x1A %h", rv); end
         wread(8'h1B, rv);
@@ -367,6 +386,14 @@ module tb;
         host_rd_status(hv);
         if (^hv === 1'bx) begin fail("host status read: DATA not driven"); $display("  %h", hv); end
         if (DC_DATA !== 16'hzzzz) fail("DATA driven after the host read");
+        // the old engine commands do nothing: ball 1, mode 2, N, ARM, STOP
+        wcmd(8'h81); wcmd(8'hA2); wcmd(8'hC3); wcmd(8'hAB); wcmd(8'hB0);
+        wait_oe(M_NODATA, "after engine commands");
+        wread(8'h02, rv);
+        if ((rv & 16'hF00F) !== 16'd0) begin fail("status: engine bits"); $display("  %h", rv); end
+        wread(8'h0C, rv); if (rv !== 16'd0) fail("0x0C (engine timer) not 0");
+        wcmd(8'hB1);
+        wait_oe(M_NODATA, "after 0xB1");
 
         // --------------------------------------------------- DC_RSTn --
         DC_RSTn = 0;
@@ -385,7 +412,7 @@ module tb;
         wread(8'h02, rv);
         if (rv[10] !== 1'b1) fail("status: DC_RSTn fall not seen");
         wread(8'h16, rv);
-        if (rv !== 16'd2) begin fail("DC_RSTn fall count"); $display("  %0d", rv); end
+        if (rv !== 16'd3) begin fail("DC_RSTn fall count"); $display("  %0d", rv); end
         // still on 2 ms later (the >2.8 s run is -DLONG)
         #2000000;
         wait_oe(M_NODATA, "2 ms later");
