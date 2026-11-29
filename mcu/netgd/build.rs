@@ -203,12 +203,17 @@ fn main() {
 
     // `census` never configures the FPGA: embed nothing, whatever is there.
     let census = std::env::var_os("CARGO_FEATURE_CENSUS").is_some();
+    // `ps-b1` reads its bitstream (v55s) from the SD card: embed nothing.
+    let b1 = std::env::var_os("CARGO_FEATURE_PS_B1").is_some();
+    if b1 {
+        b1_rtt();
+    }
     println!("cargo:rerun-if-env-changed=DEFMT_LOG");
     if census && std::env::var("DEFMT_LOG").as_deref() == Ok("off") {
         println!("cargo:warning=census: DEFMT_LOG=off drops every log line, and the census's only output is its RTT log; build without it");
     }
     let raw = match std::fs::read(rbf) {
-        _ if census => None,
+        _ if census || b1 => None,
         Ok(raw) => Some(raw),
         Err(e) if v60 && e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => panic!("cannot read {rbf}: {e} -- build the FPGA project first"),
@@ -240,6 +245,10 @@ fn main() {
         }
         None if census => {
             println!("cargo:warning=census: no FPGA bitstream embedded (the census never configures the FPGA)");
+            (Vec::new(), 0)
+        }
+        None if b1 => {
+            println!("cargo:warning=ps-b1: no FPGA bitstream embedded (v55s comes from NETGD.BIT on the SD card)");
             (Vec::new(), 0)
         }
         None => {
@@ -616,6 +625,19 @@ fn cyc7_prefix(out_dir: &Path) {
 const SWEEP9_RTT_MIN: usize = 4096;
 
 /// `ps-sweep9`: refuse a build whose RTT buffer cannot hold the run's log.
+/// `ps-b1`: the run logs ~3 KB in bursts; refuse the 1 KB default buffer,
+/// and DEFMT_LOG=off (the log is the run's only output).
+fn b1_rtt() {
+    println!("cargo:rerun-if-env-changed=DEFMT_RTT_BUFFER_SIZE");
+    let v = std::env::var("DEFMT_RTT_BUFFER_SIZE").unwrap_or_default();
+    let n: usize = v.trim().parse().unwrap_or(0);
+    assert!(n >= SWEEP9_RTT_MIN, "ps-b1: set DEFMT_RTT_BUFFER_SIZE={SWEEP9_RTT_MIN} (or more); got {v:?}");
+    assert!(
+        std::env::var("DEFMT_LOG").as_deref() != Ok("off"),
+        "ps-b1: DEFMT_LOG=off drops the run's only output; build without it"
+    );
+}
+
 fn sweep9_rtt() {
     println!("cargo:rerun-if-env-changed=DEFMT_RTT_BUFFER_SIZE");
     let v = std::env::var("DEFMT_RTT_BUFFER_SIZE").unwrap_or_default();
@@ -1071,6 +1093,7 @@ fn select_linker_script(out_dir: &Path) {
     // The pin-finder reports over RTT only, and is small: keep its logging.
     if part == "sam3u2e"
         && std::env::var_os("CARGO_FEATURE_PINFIND").is_none()
+        && std::env::var_os("CARGO_FEATURE_PS_B1").is_none()
         && std::env::var("DEFMT_LOG").as_deref() != Ok("off")
     {
         println!(

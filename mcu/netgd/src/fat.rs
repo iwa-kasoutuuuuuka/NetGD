@@ -131,7 +131,7 @@ pub fn probe() -> Option<Geometry> {
 /// a chain walk costs a read only when it crosses into another sector and a
 /// static of these is all zeroes. A caller that reuses `buf` for something
 /// else sets it back to 0.
-fn fat_next(g: &Geometry, cluster: u32, cached: &mut u32, buf: &mut [u8; 512]) -> Result<Option<u32>, ()> {
+pub(crate) fn fat_next(g: &Geometry, cluster: u32, cached: &mut u32, buf: &mut [u8; 512]) -> Result<Option<u32>, ()> {
     let sector = cluster / 128;
     if sector >= g.sectors_per_fat || cluster < 2 || cluster - 2 >= g.clusters {
         return Err(());

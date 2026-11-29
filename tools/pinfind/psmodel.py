@@ -16,6 +16,7 @@ drop, compare with a run's log.
     python tools/pinfind/psmodel.py --sweep 10 [--model] [--log s10.txt]   # sweep 10 (pull-up code: ball per line)
     python tools/pinfind/psmodel.py --sweep 11 [--strict] [--log s11.txt]  # sweep 11 (scan core tests T0..T3)
     python tools/pinfind/psmodel.py --sweep 12 [--strict] [--log s12.txt]  # sweep 12 (Run A: scan2 v0..v2, B4 verdict)
+    python tools/pinfind/psmodel.py --b1 [--strict] [--rbf v55s.rbf] [--gdi 01-copy] [--log b1.txt]  # boot phase B1
 
 Sweep 4 (docs/research/ag16k-ps-plan-sweep4.md): the table is read from
 common/psload/src/sweep4.rs (golden file tools/pinfind/tests/sweep4_golden.txt)
@@ -6022,6 +6023,457 @@ def main_run6(attempts, tab, tab6, log, strict=False):
     return 1 if strict and nfail else 0
 
 
+# ---- ps-b1: boot phase B1 (docs/research/ag16k-b1-plan.md, psload/src/b1.rs) ----------------
+
+TABLE_B1 = os.path.join(REPO, "common", "psload", "src", "b1.rs")
+# psload::sweep8 / sweep9 result codes the B1 load reports (r=, rc=, xc=).
+FR_DONE_B1 = 1
+RS_OK_B1 = 1
+EXTRA_B1 = 512
+# g1gate status bits (psload::run4).
+ST_ARMED_B1, ST_DRIVING_B1, ST_FAULT_B1, ST_MASTER_B1 = 1 << 0, 1 << 1, 1 << 4, 1 << 5
+ST_WRAP_B1, ST_RSTN_B1, ST_ALIVE_B1, ST_CORE_RUN_B1 = 1 << 6, 1 << 7, 1 << 8, 1 << 9
+ID_WORD_B1, VERSION_B1, CORE_ID_B1 = 0x5C55, 0x0001, 0xC0DE
+END_B1 = {0: "ok", 1: "not armed", 2: "variant", 3: "SD", 4: "FAT", 5: "no NETGD.BIT", 6: "NETGD.BIT not v55s",
+          7: "PS", 8: "bus", 9: "time limit", 10: "bus lines not inputs at boot"}
+BUS_AB_B1 = {0: "none", 1: "trip", 2: "guard", 3: "setup", 4: "PCK0", 5: "wrapper words", 6: "core_run",
+             7: "core", 8: "write", 9: "group enabled"}
+
+
+def parse_table_b1(path=TABLE_B1):
+    """b1.rs: the constants psmodel --b1 mirrors."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+
+    def num(name, ty="u32"):
+        m = re.search(rf"pub const {name}: {ty} = (0x[0-9A-Fa-f_]+|[0-9_]+);", text)
+        if not m:
+            raise ValueError(f"{path}: no {name}")
+        return int(m.group(1).replace("_", ""), 0)
+
+    t = {"crc": num("IMAGE_CRC32"), "sd_hz": num("SD_HZ"), "sd_hz_fast": num("SD_HZ_FAST"),
+         "nstage": num("NSTAGE", "usize"), "nsmc": num("NSMC", "usize"), "ntrk": num("NTRK", "usize"),
+         "trk_sectors": num("TRK_SECTORS"), "bb_push": num("BB_PUSH"), "smc_push": num("SMC_PUSH"),
+         "dma_chunk": num("DMA_CHUNK"), "rate_blocks": num("RATE_BLOCKS"), "how_bb": num("HOW_BB", "u8"),
+         "mck_mhz": num("MCK_MHZ"), "setup_ns": num("V55S_SETUP_NS"), "pulse_ns": num("V55S_PULSE_NS"),
+         "gap_ns": num("V55S_GAP_NS"), "rd_ns": num("V55S_RD_VALID_NS"), "rd_margin": num("RD_MARGIN_NS"),
+         "ncs_hold": num("NCS_HOLD_MIN", "u8")}
+    if num("VAR_PS_MASK") != 0x7 or num("VAR_SMC_SHIFT") != 4:
+        raise ValueError(f"{path}: the variant's PS / SMC fields moved (update psmodel)")
+    m = re.search(r"pub const STAGE_NOPS: \[\[u32; 3\]; NSTAGE\] = \[(.*?)\];", text)
+    if not m:
+        raise ValueError(f"{path}: no STAGE_NOPS")
+    t["nops"] = [[int(x) for x in g.split(",")] for g in re.findall(r"\[([0-9, ]+)\]", m.group(1))]
+    t["smc"] = [dict(zip(("setup", "pulse", "ncs_pulse", "cycle", "tdf"), map(int, g))) for g in re.findall(
+        r"SmcTiming \{ setup: (\d+), pulse: (\d+), ncs_pulse: (\d+), cycle: (\d+), tdf: (\d+) \}", text)]
+    for name, bit in (("VAR_SD_FAST", 3), ("VAR_NO_SMC", 6), ("VAR_PS_ONLY", 7), ("VAR_NO_DMAC", 8)):
+        if not re.search(rf"pub const {name}: u32 = 1 << {bit};", text):
+            raise ValueError(f"{path}: {name} is not bit {bit} (update psmodel)")
+    if not re.search(r"pub const VAR_SMC_MASK: u32 = 0x3 << VAR_SMC_SHIFT;", text):
+        raise ValueError(f"{path}: VAR_SMC_MASK changed (update psmodel)")
+    if not re.search(r"pub const IMAGE: Image = run4::V55S;", text):
+        raise ValueError(f"{path}: IMAGE is not run4::V55S (update psmodel)")
+    if not re.search(r"pub const DMA_PUSH: u32 = 8 \* DMA_CHUNK;", text):
+        raise ValueError(f"{path}: DMA_PUSH changed (update psmodel)")
+    if len(t["nops"]) != t["nstage"] or len(t["smc"]) != t["nsmc"]:
+        raise ValueError(f"{path}: STAGE_NOPS / SMC do not match NSTAGE / NSMC")
+    t["dma_push"] = 8 * t["dma_chunk"]
+    t["var_known"] = 0x1FF
+    t["img"] = parse_table_r4()["imgs"]["v55s"]
+    t["wrap_addrs"] = [0x00, 0x01, 0x02] + [0x30 + k for k in range(16)] + [0x00]
+    return t
+
+
+def variant_ok_b1(t, v):
+    return (v & ~t["var_known"]) == 0 and (v & 7) < t["nstage"] and ((v >> 4) & 3) < t["nsmc"]
+
+
+def variant_desc_b1(t, v):
+    return (f"0x{v:08x}: PS stages 0..{v & 7}, SD {'24' if v & 8 else '12'} MHz, "
+            + ("no SMC" if v & 0x40 else f"SMC T0..T{(v >> 4) & 3}" + ("" if v & 0x100 else " + DMAC"))
+            + (", PS only (no bus test)" if v & 0x80 else ""))
+
+
+def ns_b1(t, cycles):
+    return cycles * 1000 // t["mck_mhz"]
+
+
+def smc_ok_b1(t, s):
+    """psload::b1::timing_ok, independently: v55s.v's port and the register ranges."""
+    def ns(c):
+        return ns_b1(t, c)
+    return (s["setup"] < 32 and s["pulse"] < 64 and s["ncs_pulse"] < 64 and s["cycle"] < 128 and s["tdf"] <= 15
+            and ns(s["setup"]) >= t["setup_ns"] and ns(s["pulse"]) >= t["pulse_ns"]
+            and ns(s["pulse"]) >= t["rd_ns"] + t["rd_margin"] and s["cycle"] > s["setup"] + s["pulse"]
+            and ns(s["cycle"] - s["pulse"]) >= t["gap_ns"]
+            and s["setup"] + s["pulse"] + t["ncs_hold"] <= s["ncs_pulse"] < s["cycle"])
+
+
+def wrap_expect_b1(a):
+    if a == 0x00:
+        return ID_WORD_B1
+    if a == 0x01:
+        return VERSION_B1
+    if 0x30 <= a <= 0x3F:
+        return 1 << (a & 15)
+    return None
+
+
+def st_ok_b1(st, run):
+    must = ST_ALIVE_B1 | ST_WRAP_B1 | (ST_CORE_RUN_B1 if run else 0)
+    never = ST_MASTER_B1 | ST_FAULT_B1 | ST_DRIVING_B1 | ST_ARMED_B1 | (0 if run else ST_CORE_RUN_B1)
+    return st & must == must and st & never == 0
+
+
+def posix_cksum_b1(d):
+    def step(crc, b):
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+        return crc
+    crc = 0
+    for b in d:
+        crc = step(crc, b)
+    n = len(d)
+    while n:
+        crc = step(crc, n & 0xFF)
+        n >>= 8
+    return ~crc & 0xFFFFFFFF
+
+
+def _kv_b1(s):
+    """'a=1 b=0x10 c=[1, 2] d=true e=name' -> dict (ints, lists, bools, strings)."""
+    out = {}
+    for k, v in re.findall(r"(\w+)=(\[[^\]]*\]|\S+)", s):
+        if k in ("name", "file"):
+            out[k] = v
+        elif v.startswith("["):
+            out[k] = [int(x, 0) for x in re.findall(r"-?(?:0x[0-9A-Fa-f]+|[0-9]+)", v)]
+        elif v in ("true", "false"):
+            out[k] = v == "true"
+        elif re.fullmatch(r"-?[0-9]+", v):
+            out[k] = int(v)
+        elif re.fullmatch(r"0x[0-9A-Fa-f]+", v):
+            out[k] = int(v, 16)
+        else:
+            out[k] = v
+    return out
+
+
+B1_LINE_RE = re.compile(r"PF b1 (\w+) (.*?)\s*$")
+B1_VAR_RE = re.compile(r"PF var=0x([0-9A-Fa-f]+)")
+B1_ARMED_RE = re.compile(r"PF armed: GPBR3 was PFGO")
+B1_STOP_RE = re.compile(r"PF stop: (.*?)\. ")
+B1_ONE = ("cfg", "var", "cd", "sd", "fat", "bit", "rate", "gdi", "stages", "bus", "end")
+
+
+def parse_log_b1(text):
+    """The PF b1 lines of one run."""
+    lg = {"var": None, "armed": False, "vardec": None, "dirs": [], "ndirs": None, "trk": [], "sec": {}, "ps": [],
+          "pre": None, "wrap": [], "pass": [], "speed": [], "stop": None, "guard": []}
+    for k in B1_ONE:
+        lg.setdefault(k, None)
+    for line in text.splitlines():
+        if B1_ARMED_RE.search(line):
+            lg["armed"] = True
+            continue
+        m = B1_STOP_RE.search(line)
+        if m:
+            lg["stop"] = m.group(1)
+            continue
+        m = B1_LINE_RE.search(line)
+        if not m:
+            m = B1_VAR_RE.search(line)
+            if m:
+                lg["var"] = int(m.group(1), 16)
+            continue
+        tag, rest = m.groups()
+        if tag == "ps" and rest.startswith("guard"):
+            lg["guard"].append(rest)
+            continue
+        kv = _kv_b1(rest)
+        if tag == "var":
+            lg["vardec"] = kv
+        elif tag in B1_ONE:
+            lg[tag] = kv
+        elif tag == "dir":
+            lg["dirs"].append(kv)
+        elif tag == "dirs":
+            lg["ndirs"] = kv
+        elif tag == "trk":
+            lg["trk"].append(kv)
+        elif tag == "sec":
+            lg["sec"].setdefault(kv.get("n"), {})[kv.get("i")] = kv
+        elif tag == "ps":
+            lg["ps"].append(kv)
+        elif tag == "pre":
+            lg["pre"] = kv.get("w")
+        elif tag in ("wrap", "pass", "speed"):
+            lg[tag].append(kv)
+    return lg
+
+
+def gdi_expect_b1(gdi_dir, trk, n_sec):
+    """CRC-32 of the first raw sectors of a track file in the local copy of
+    folder 01 (`gdi_dir`): {i: crc}, or None if the file is not there."""
+    name = trk.get("file")
+    if not name or not os.path.isdir(gdi_dir):
+        return None
+    lower = {f.lower(): f for f in os.listdir(gdi_dir)}
+    if name.lower() not in lower:
+        return None
+    ss = trk["ss"]
+    out = {}
+    with open(os.path.join(gdi_dir, lower[name.lower()]), "rb") as f:
+        for i in range(n_sec):
+            d = f.read(ss)
+            if len(d) < ss:
+                break
+            out[i] = zlib.crc32(d) & 0xFFFFFFFF
+    return out
+
+
+def check_b1(t, lg, rbf=None, gdi_dir=None):
+    """[(name, PASS / FAIL / WARN / INFO, detail)]."""
+    res = []
+
+    def add(name, ok, detail=""):
+        res.append((name, "PASS" if ok else "FAIL", detail))
+
+    def warn(name, detail=""):
+        res.append((name, "WARN", detail))
+
+    def info(name, detail=""):
+        res.append((name, "INFO", detail))
+
+    def judged(on, name, ok, detail=""):
+        """A check that only counts with DC_RSTn high (else a warning)."""
+        if on:
+            add(name, ok, detail)
+        elif not ok:
+            warn(name + " (not judged: DC_RSTn low)", detail)
+
+    img = t["img"]
+    # The table on its own.
+    for k, s in enumerate(t["smc"]):
+        add(f"table: SMC T{k} meets v55s.v ({ns_b1(t, s['setup'])} ns setup, {ns_b1(t, s['pulse'])} ns strobe, "
+            f"{ns_b1(t, s['cycle'] - s['pulse'])} ns gap, {ns_b1(t, s['cycle'])} ns cycle)", smc_ok_b1(t, s))
+    add("table: PS stage 0 is the harness's ps-slow bit time (12/12/25)", t["nops"][0] == [12, 12, 25])
+    if rbf:
+        with open(rbf, "rb") as f:
+            d = f.read()
+        crc = zlib.crc32(d) & 0xFFFFFFFF
+        add(f"rbf {os.path.basename(rbf)} is the v55s image (len {len(d)}, CRC-32 0x{crc:08x})",
+            len(d) == img["len"] and crc == t["crc"] and posix_cksum_b1(d) == img["cksum"])
+    if lg is None:
+        return res
+
+    c = lg["cfg"] or {}
+    add("cfg line (image len / cksum / CRC-32 / done clock as psload::b1)",
+        c.get("len") == img["len"] and c.get("ck") == img["cksum"] and c.get("crc") == t["crc"]
+        and c.get("done") == img["done_clk"])
+    v = lg["var"]
+    add("arm consumed (GPBR3 PFGO -> PFRN)", lg["armed"])
+    add("variant known", v is not None and variant_ok_b1(t, v),
+        variant_desc_b1(t, v) if v is not None else "no PF var= line")
+    if v is None:
+        v = 0
+    vd = lg["vardec"] or {}
+    if vd:
+        add("variant decoded as psmodel decodes it",
+            vd.get("ps_max") == v & 7 and vd.get("smc_max") == (v >> 4) & 3 and vd.get("no_smc") == bool(v & 0x40)
+            and vd.get("ps_only") == bool(v & 0x80) and vd.get("no_dmac") == bool(v & 0x100)
+            and vd.get("sd_hz") == (t["sd_hz_fast"] if v & 8 else t["sd_hz"]))
+    end = lg["end"] or {}
+    # (a) the card
+    if lg["cd"] is not None:
+        info("card detect PA1", f"level {'high' if lg['cd'].get('pa1') else 'low'} "
+             "(which level means 'inserted' is not known yet)")
+    sd = lg["sd"]
+    if sd is None:
+        add("SD init", False, "no PF b1 sd line")
+    else:
+        add("SD init (CMD0 .. CMD7, SDHC / SDXC)", sd.get("r") == 0 and sd.get("hc") is True,
+            f"rca=0x{sd.get('rca', 0):04x}, {sd.get('blocks', 0) * 512 // 1_000_000} MB, CID "
+            + " ".join(f"{x:08x}" for x in sd.get("cid", [])))
+        add("SD 4-bit at the variant's clock",
+            sd.get("bus4") is True and 0 < sd.get("hz", 0) <= (t["sd_hz_fast"] if v & 8 else t["sd_hz"]),
+            f"{sd.get('hz', 0)} Hz")
+    if lg["fat"] is not None:
+        add("FAT32 volume", lg["fat"].get("r") == 0, f"{lg['fat'].get('spc')} blocks a cluster")
+    if lg["ndirs"] is not None:
+        names = ", ".join(str(e.get("name")) for e in lg["dirs"])
+        add("root directory listed", lg["ndirs"].get("ok") is True, f"{lg['ndirs'].get('n')} entries: {names}")
+    b = lg["bit"]
+    if b is not None:
+        add("NETGD.BIT found, mapped, read", b.get("found") is True and b.get("mapped") is True
+            and b.get("read") is True, f"size {b.get('size')}, {b.get('ext')} run(s), {b.get('us')} us")
+        add("NETGD.BIT is v55s (length, POSIX cksum, CRC-32)",
+            b.get("ok") is True and b.get("size") == img["len"] and b.get("ck") == img["cksum"]
+            and b.get("crc") == t["crc"], f"CRC-32 0x{b.get('crc', 0):08x}")
+    r = lg["rate"]
+    if r is not None:
+        add("SD read rate test: no read error / CRC mismatch",
+            r.get("bad") == 0 and r.get("blocks") == t["rate_blocks"], f"{r.get('kbs')} KB/s (CMD17, one block at a time)")
+    g = lg["gdi"]
+    if g is not None:
+        if g.get("r") == 0:
+            info("GDI in 01", f"{g.get('name')} {g.get('size')} B, {g.get('ntrk')} track(s), "
+                 f"CRC-32 0x{g.get('crc', 0):08x}")
+        else:
+            warn("GDI in 01", {1: "no folder 01", 2: "no .GDI in 01", 3: "unreadable / did not parse"}.get(g.get("r"), "?"))
+    for tr in lg["trk"]:
+        secs = lg["sec"].get(tr.get("n"), {})
+        nok = sum(1 for s in secs.values() if s.get("r") == 0)
+        add(f"track {tr.get('n')} ({tr.get('file')}, {tr.get('ss')} B sectors, LBA {tr.get('lba')}) read",
+            tr.get("found") is True and nok > 0, f"{nok} sector CRC(s)")
+        if gdi_dir and tr.get("found"):
+            want = gdi_expect_b1(gdi_dir, tr, t["trk_sectors"])
+            if want is None:
+                warn(f"track {tr.get('n')} against {gdi_dir}", "file not in the local copy")
+            else:
+                got = {i: s.get("crc") for i, s in secs.items() if s.get("r") == 0}
+                diff = sorted(i for i in got if want.get(i) != got[i])
+                add(f"track {tr.get('n')}: first {len(got)} sector CRC(s) = the local copy's", bool(got) and not diff,
+                    f"differ at {diff}" if diff else "")
+    # (b) the PS stages
+    ps = lg["ps"]
+    pmax = v & 7
+    ok_ks = []
+    for j, p in enumerate(ps):
+        k = p.get("k")
+        good = (p.get("r") == FR_DONE_B1 and p.get("dok") is True and p.get("rc") == RS_OK_B1
+                and p.get("xc") == RS_OK_B1 and p.get("extra") == EXTRA_B1 and p.get("tripped") is False
+                and abs(p.get("clk", 0) - img["done_clk"]) <= 8)
+        last = j == len(ps) - 1 and lg["bus"] is not None
+        nsb = p.get("ns_bit") or 0
+        add(f"PS k={k} nops={p.get('nops')}" + (" (the bus test's load)" if last else "")
+            + ": CONF_DONE at the predicted clock, the rest + 512 clocks with nSTATUS high", good and p.get("ok") is True,
+            f"clk {p.get('clk')} (pred {img['done_clk']}), {p.get('ms')} ms, {nsb} ns/bit"
+            + (f" (~{1_000_000 // nsb} kHz DCLK)" if nsb else "") + f", SD reads {p.get('rd_us')} us")
+        if good != (p.get("ok") is True):
+            warn(f"PS k={k}: the firmware's ok= disagrees with psmodel")
+        post = p.get("post", [])
+        if post and post[-1] != 0:
+            warn(f"PS k={k}: status lines after nCONFIG low", f"post={post} (expect nSTATUS and CONF_DONE low)")
+        if good and not last:
+            ok_ks.append(k)
+    st = lg["stages"]
+    if st is not None:
+        want_best = -1
+        for k in range(pmax + 1):
+            if k in ok_ks:
+                want_best = k
+            else:
+                break
+        add("PS stages run up to the variant's maximum or the first failure",
+            st.get("max") == pmax and st.get("best") == want_best, f"best stage {st.get('best')} of 0..{pmax}")
+        speeds = [p.get("ns_bit") for p in ps[:len(ok_ks)] if p.get("ns_bit")]
+        if any(b2 >= b1 for b1, b2 in zip(speeds, speeds[1:])):
+            warn("PS: bit time did not fall stage by stage", str(speeds))
+    if lg["guard"]:
+        warn("PS guard", "; ".join(lg["guard"]))
+    # (c) the bus
+    bus = lg["bus"]
+    if v & 0x80:
+        add("no bus test (ps-only variant)", bus is None)
+    elif bus is not None:
+        rstn = bus.get("rstn") is True
+        add("bus test ran to its end", bus.get("ran") is True and bus.get("ab") == 0,
+            f"ab={BUS_AB_B1.get(bus.get('ab'), bus.get('ab'))}")
+        add("g1gate before: alive, wrapper mode, R14 NOT held, no core_run", st_ok_b1(bus.get("st0", 0), False),
+            f"0x{bus.get('st0', 0):04x}")
+        add("g1gate after 0xB4: core_run, R14 still not held", st_ok_b1(bus.get("st_run", 0), True),
+            f"0x{bus.get('st_run', 0):04x}")
+        if bus.get("st_end", 0xFFFF) != 0xFFFF:
+            add("g1gate at the end: core_run off (0xB5, 0xB2), R14 not held, no fault",
+                bus.get("st_end", 0) & (ST_CORE_RUN_B1 | ST_MASTER_B1 | ST_FAULT_B1) == 0, f"0x{bus.get('st_end'):04x}")
+        if not rstn:
+            warn("DC_RSTn low at the start", "the Dreamcast is off or in reset: the core is held in reset; "
+                 "core results not judged")
+        pre = lg["pre"] or []
+        add("wrapper words before core_run (ID, version, walking 1)",
+            len(pre) == len(t["wrap_addrs"]) and all(wrap_expect_b1(a) is None or pre[i] == wrap_expect_b1(a)
+                                                     for i, a in enumerate(t["wrap_addrs"])), str(pre))
+        bbw = None
+        for j, p in enumerate(lg["pass"]):
+            how = p.get("how")
+            bb = how == t["how_bb"]
+            tag = ("bit-banged" if j == 0 else "bit-banged fallback") if bb else f"SMC T{how}"
+            w = lg["wrap"][j].get("w") if j < len(lg["wrap"]) else None
+            if bb and bbw is None:
+                bbw = w
+            bad = p.get("bad", 0)
+            add(f"{tag}: wrapper words (ID 0x5C55, version, walking 1), status, no group enabled",
+                bad & 0x83 == 0 and p.get("grp", 0) & 0x7E == 0, f"bad=0x{bad:04x}")
+            judged(rstn, f"{tag}: core ID 0xC0DE on dev0 / dev1, slot-4 write test {p.get('nwt')}/35",
+                   bad & 0x0C == 0 and p.get("id0") == CORE_ID_B1 and p.get("id1") == CORE_ID_B1
+                   and p.get("nwt") == 35 and p.get("wt_bad") == 0,
+                   f"first bad word {p.get('wt_k')} read 0x{p.get('wt_got', 0):04x}" if p.get("wt_bad")
+                   else f"core ready {p.get('rdy')} ms")
+            n = p.get("n", 0)
+            if n:
+                judged(rstn, f"{tag}: read FIFO level 0 -> {n} after {n} pushes", p.get("lv") == [0, n], f"lv={p.get('lv')}")
+            if p.get("dn"):
+                judged(rstn, f"{tag}: DMAC fill, level 0 -> {p.get('dn')}", p.get("dlv") == [0, p.get("dn")],
+                       f"dlv={p.get('dlv')}")
+            if not bb and bbw is not None and w is not None:
+                same = len(w) == len(bbw) and all(w[i] == bbw[i] for i in range(len(w)) if i != 2)
+                add(f"{tag}: the same wrapper words as bit-banged", same and bad & 0x40 == 0)
+            hw, hr = p.get("hwr", [0, 0]), p.get("hrst", [0, 0])
+            if len(hw) == 2 and hw[0] != hw[1] or len(hr) == 2 and hr[0] != hr[1]:
+                warn(f"{tag}: Dreamcast activity during the pass", f"writes {hw}, DC_RSTn falls {hr}")
+        # Speeds.
+        base = next((s for s in lg["speed"] if s.get("how") == t["how_bb"]), None)
+        for j, s in enumerate(lg["speed"]):
+            how = s.get("how")
+            tag = ("bit-banged" if j == 0 else "bit-banged fallback") if how == t["how_bb"] else f"SMC T{how}"
+            x = ""
+            if base and how != t["how_bb"] and base.get("push_wps"):
+                x = f" ({s.get('push_wps', 0) / base['push_wps']:.0f}x the bit-banged pushes)"
+            info(f"speed {tag}", f"wrapper reads {s.get('wrap_wps')} w/s, slot-4 write+read {s.get('wt_wps')} w/s, "
+                 f"FIFO pushes {s.get('push_wps')} w/s" + (f", DMAC {s.get('dma_wps')} w/s" if s.get("dma_wps") else "") + x)
+        smax = -1 if v & 0x40 else (v >> 4) & 3
+        best = bus.get("smc_best")
+        fb = bus.get("fallback")
+        if smax >= 0 and bus.get("ab") == 0:
+            if best == smax:
+                add(f"SMC: every timing T0..T{smax} matched the bit-banged bus", fb == 0)
+            else:
+                warn(f"SMC: stopped after T{best}" if best >= 0 else "SMC: T0 already failed",
+                     {1: "fallback: the bit-banged bus still works", 2: "fallback: the bit-banged bus ALSO failed"}.get(fb, "?"))
+                add("SMC fallback: the bit-banged bus still works", fb == 1)
+    elif lg["stages"] is not None and end.get("why") != 0:
+        add("bus test", False, "no PF b1 bus line")
+    if end:
+        add("end: the run's own verdict", end.get("why") == 0,
+            END_B1.get(end.get("why"), str(end.get("why"))) + (f" ({lg['stop']})" if lg["stop"] else ""))
+        add("end: nCONFIG low (FPGA in reset), CONF_DONE low, bus lines as at boot, no trip",
+            end.get("ncfg_low") is True and end.get("cd") is False and end.get("restored") is True
+            and end.get("tripped") is False)
+    else:
+        add("end line", False, "no PF b1 end line")
+    return res
+
+
+def main_b1(t, lg, rbf=None, gdi_dir=None, strict=False):
+    img = t["img"]
+    print(f"B1 (ps-b1): NETGD.BIT = v55s ({img['len']} B, cksum {img['cksum']}, CRC-32 0x{t['crc']:08x}, sha256 "
+          f"{img['sha256'][:8]}), CONF_DONE at clock {img['done_clk']}; PS stages "
+          + ", ".join(f"{k}:{'/'.join(map(str, n))}" for k, n in enumerate(t["nops"]))
+          + "; SMC " + ", ".join(f"T{k} {ns_b1(t, s['cycle'])} ns" for k, s in enumerate(t["smc"])))
+    if lg is not None and lg["var"] is not None:
+        print("This run: variant " + variant_desc_b1(t, lg["var"]))
+    res = check_b1(t, lg, rbf, gdi_dir)
+    for name, verdict, detail in res:
+        print(f"{verdict:<4} {name}" + (f": {detail}" if detail else ""))
+    nfail = sum(v == "FAIL" for _, v, _ in res)
+    npass = sum(v == "PASS" for _, v, _ in res)
+    nwarn = sum(v == "WARN" for _, v, _ in res)
+    print(f"summary: {npass} pass, {nfail} fail, {nwarn} warn")
+    return 1 if strict and nfail else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--real", default=REAL)
@@ -6065,6 +6517,12 @@ def main(argv=None):
                     help="Run E (ps-run6, stages E-pre and E0a; a ps-run6d log is judged by its PF r6d lines): the v55g load, the core checks and the write path "
                          "of E-pre, the group-4 refreshes, the PACKET command and its 12 bytes, the captures "
                          "(exit 1 with --strict on any fail)")
+    ap.add_argument("--b1", action="store_true",
+                    help="boot phase B1 (ps-b1): the SD card, NETGD.BIT, the PS stages and the bus test (bit-banged vs "
+                         "SMC), pass / fail per check (exit 1 with --strict on any fail); --rbf: the file copied to "
+                         "the card as NETGD.BIT, --gdi: the local copy of the card's folder 01")
+    ap.add_argument("--rbf", help="--b1: the file copied to the card as NETGD.BIT (checked against psload::b1)")
+    ap.add_argument("--gdi", help="--b1: the local copy of folder 01 (each logged track's first sector CRCs)")
     ap.add_argument("--scan-csv", default=SCAN_CSV, help="sweep 11: ep2c5_scan.csv (ball of each raw index)")
     ap.add_argument("--win-log2", type=int, default=G_WIN_LOG2_12,
                     help="sweep 12: the g1x window the log must show (28; 14 for logs built from tb_scan2.v)")
@@ -6078,6 +6536,12 @@ def main(argv=None):
 
 
 def main_run(args):
+    if args.b1:
+        lg = None
+        if args.log:
+            with open(args.log, encoding="utf-8", errors="replace") as f:
+                lg = parse_log_b1(select_run(f.read()))
+        return main_b1(parse_table_b1(), lg, args.rbf, args.gdi, args.strict)
     if args.run6:
         log = None
         if args.log:

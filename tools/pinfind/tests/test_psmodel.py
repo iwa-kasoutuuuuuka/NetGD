@@ -55,8 +55,10 @@ stage-0 header as docs/research/ag16k-ps-runs-20261124.md lists it (.bin
 view) and whose rest is a fixed pattern with short zero runs.
 """
 import os
+import re
 import sys
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
@@ -3186,6 +3188,267 @@ class Run6g(unittest.TestCase):
         self.assertEqual(rc, 0, out[-3000:])
         self.assertIn("answered as the table says (stop (a DMA read (E3)))", out)
         self.assertIn("M3 no", out)
+
+
+B1_FW = os.path.join(HERE, "..", "..", "..", "mcu", "netgd", "src", "b1.rs")
+B1_RBF = os.path.join(psmodel.REPO, "..", "OpenGDEmu-ep2c5", "out-ci", "v55s-run1", "v55s-ep2c5-rbf", "v55s.rbf")
+B1_WALK = [1 << k for k in range(16)]
+B1_WRAP = [0x5C55, 1, 0x03C0] + B1_WALK + [0x5C55]
+
+
+def b1_pass(how, n, dn=0, bad=0, lv=None, dlv=None, wt_bad=0, wrap=None, hwr=(3, 3)):
+    lv = lv if lv is not None else [0, n]
+    dlv = dlv if dlv is not None else ([0, dn] if dn else [65535, 65535])
+    w = wrap or B1_WRAP
+    return [
+        f"[INFO ] PF b1 wrap how={how} w=[{', '.join(map(str, w))}]",
+        f"[INFO ] PF b1 pass how={how} bad=0x{bad:04x} ab=0 grp=0x8000 id0=0xc0de id1=0xc0de hw=0x8000 rdy=175 "
+        f"nwt=35 wt_bad={wt_bad} wt_k={255 if not wt_bad else 7} wt_got=0x0000 lv=[{lv[0]}, {lv[1]}] n={n} "
+        f"dlv=[{dlv[0]}, {dlv[1]}] dn={dn} hwr=[{hwr[0]}, {hwr[1]}] hrst=[0, 0]",
+        f"[INFO ] PF b1 speed how={how} wrap_us=400 wrap_wps=50000 wt_us=9000 wt_wps=7777 push_us=100 "
+        f"push_wps={4000 if how == 255 else 2000000} dma_us=0 dma_wps={2900000 if dn else 0}",
+    ]
+
+
+def b1_log(var=0x24, stages=None, best=None, passes=None, bus=None, end_why=0, bit_crc=0xafef43f9,
+           smc_best=2, fallback=0, rstn=True, extra_lines=()):
+    stages = stages if stages is not None else [(k, True) for k in range((var & 7) + 1)]
+    if best is None:
+        best = max([k for k, ok in stages if ok] or [-1])
+    nops = [[12, 12, 25], [6, 6, 12], [3, 3, 6], [1, 1, 2], [0, 0, 0]]
+    lines = [
+        "[INFO ] CPU Booted!!!",
+        "[INFO ] PF b1 cfg len=87019 ck=3296333318 crc=0xafef43f9 done=696135 tol=8 nstage=5 nsmc=3 sd_hz=12000000 limit_ms=120000",
+        f"[INFO ] PF var=0x{var:08x}",
+        "[INFO ] PF armed: GPBR3 was PFGO, now PFRN (0x4e524650); one run",
+        f"[INFO ] PF b1 var ps_max={var & 7} sd_hz={24000000 if var & 8 else 12000000} smc_max={(var >> 4) & 3} "
+        f"no_smc={'true' if var & 0x40 else 'false'} ps_only={'true' if var & 0x80 else 'false'} "
+        f"no_dmac={'true' if var & 0x100 else 'false'}",
+        "[INFO ] PF b1 wait ms=2000 lines=1",
+        "[INFO ] PF b1 cd pa1=false",
+        "[INFO ] PF b1 sd r=0 hc=true rca=0xaaaa blocks=15523840 bus4=true hz=12000000 ms=180 "
+        "cid=[1, 2, 3, 4] csd=[5, 6, 7, 8]",
+        "[INFO ] PF b1 fat r=0 fat=8222 spf=15138 data=38498 spc=64 root=2 clusters=241946",
+        "[INFO ] PF b1 dir i=0 name=NETGD.BIT size=87019 dir=false attr=0x20",
+        "[INFO ] PF b1 dir i=1 name=01 size=0 dir=true attr=0x10",
+        "[INFO ] PF b1 dirs n=2 ok=true",
+        f"[INFO ] PF b1 bit found=true size=87019 ext=1 mapped=true read=true ck=3296333318 crc=0x{bit_crc:08x} us=40000 "
+        f"ok={'true' if bit_crc == 0xafef43f9 else 'false'}",
+        "[INFO ] PF b1 rate blocks=2048 us=500000 kbs=2097 bad=0",
+        "[INFO ] PF b1 gdi r=0 name=DISC.GDI size=80 crc=0x12345678 ntrk=3",
+        "[INFO ] PF b1 trk n=1 lba=0 ctrl=4 ss=2352 found=true size=705600 ext=1 file=track01.bin",
+        "[INFO ] PF b1 sec n=1 i=0 r=0 crc=0x0000beef",
+        "[INFO ] PF b1 sec n=1 i=1 r=0 crc=0x0000cafe",
+    ]
+    if bit_crc != 0xafef43f9:
+        lines += [f"[INFO ] PF b1 end why=6 tripped=false ncfg_low=false cd=false ns=true restored=true",
+                  "[ERROR] PF stop: SD: NETGD.BIT is not the v55s image. PA23/PA24/PA25 all inputs, nothing driven. Power off."]
+        return "\n".join(lines) + "\n"
+    ns = [2600, 1500, 900, 400, 160]
+    for k, ok in stages:
+        lines.append(f"[INFO ] PF b1 ps k={k} nops=[{', '.join(map(str, nops[k]))}] r={1 if ok else 2} "
+                     f"clk={696135 if ok else 12000} pred=696135 dok={'true' if ok else 'false'} bytes=87016 pad=0 "
+                     f"stop=3 rest={21 if ok else 0} rc={1 if ok else 0} extra={512 if ok else 0} xc={1 if ok else 0} "
+                     f"hold_us=3000 meas={'true' if ok else 'false'} ms=1900 rd_us=30000 ns_bit={ns[k]} post=[0, 0, 0, 0] "
+                     f"tripped=false ok={'true' if ok else 'false'}")
+    lines.append(f"[INFO ] PF b1 stages max={var & 7} best={best}")
+    if not var & 0x80 and best >= 0:
+        lines.append(f"[INFO ] PF b1 ps k={best} nops=[{', '.join(map(str, nops[best]))}] r=1 clk=696135 pred=696135 "
+                     f"dok=true bytes=87016 pad=0 stop=3 rest=21 rc=1 extra=512 xc=1 hold_us=3000 meas=true ms=4000 "
+                     f"rd_us=30000 ns_bit={ns[best]} post=[0, 0, 0, 0] tripped=false ok=true")
+        if passes is None:
+            passes = [b1_pass(255, 64)]
+            if not var & 0x40:
+                for k in range(smc_best + 1):
+                    passes.append(b1_pass(k, 4080, 0 if var & 0x100 else 4080))
+        st0 = 0x01C0 if rstn else 0x0140
+        lines.append(bus or f"[INFO ] PF b1 bus ran=true ab=0 st0=0x{st0:04x} st_run=0x{st0 | 0x200:04x} st_end=0x{st0:04x} "
+                     f"rstn={'true' if rstn else 'false'} npass={len(passes)} smc_best={smc_best if not var & 0x40 else -1} "
+                     f"fallback={fallback} dma={'false' if var & 0x140 else 'true'}")
+        lines.append(f"[INFO ] PF b1 pre w=[{', '.join(map(str, [0x5C55, 1, 0x01C0] + B1_WALK + [0x5C55]))}]")
+        for p in passes:
+            lines += p
+    lines += list(extra_lines)
+    lines.append(f"[INFO ] PF b1 end why={end_why} tripped=false ncfg_low=true cd=false ns=false restored=true")
+    lines.append("[ERROR] PF stop: done. DCLK/DATA0 inputs, FPGA held in reset (nCONFIG low). Power off.")
+    return "\n".join(lines) + "\n"
+
+
+class B1(unittest.TestCase):
+    def run_b1(self, text, extra=(), strict=True):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+            f.write(text)
+            path = f.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = psmodel.main(["--b1", "--log", path] + list(extra) + (["--strict"] if strict else []))
+            return rc, buf.getvalue()
+        finally:
+            os.unlink(path)
+
+    def test_table(self):
+        t = psmodel.parse_table_b1()
+        self.assertEqual(t["crc"], 0xAFEF43F9)
+        self.assertEqual(t["img"]["len"], 87019)
+        self.assertEqual(t["img"]["done_clk"], 696135)
+        self.assertEqual(t["nops"][0], [12, 12, 25])
+        self.assertEqual(len(t["smc"]), 3)
+        for s in t["smc"]:
+            self.assertTrue(psmodel.smc_ok_b1(t, s), s)
+        # The independent model refuses what v55s.v cannot take.
+        s0 = dict(t["smc"][0])
+        self.assertFalse(psmodel.smc_ok_b1(t, dict(s0, setup=9)))
+        self.assertFalse(psmodel.smc_ok_b1(t, dict(s0, pulse=13)))
+        self.assertFalse(psmodel.smc_ok_b1(t, dict(s0, cycle=s0["pulse"] + 15, ncs_pulse=s0["pulse"] + 14, setup=0)))
+        for v in (0, 0x24, 0x1EC, 4, 0x40, 0x80):
+            self.assertTrue(psmodel.variant_ok_b1(t, v), hex(v))
+        for v in (5, 0x30, 1 << 9):
+            self.assertFalse(psmodel.variant_ok_b1(t, v), hex(v))
+        self.assertTrue(psmodel.st_ok_b1(0x01C0, False))
+        self.assertFalse(psmodel.st_ok_b1(0x01E0, False), "R14 held")
+        self.assertTrue(psmodel.st_ok_b1(0x03C0, True))
+        self.assertEqual(psmodel.posix_cksum_b1(b"123456789"), 930766865)
+
+    def test_rbf(self):
+        if not os.path.exists(B1_RBF):
+            self.skipTest("v55s.rbf not here")
+        rc, out = self.run_b1(b1_log(), ["--rbf", B1_RBF])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS rbf v55s.rbf is the v55s image", out)
+
+    def test_firmware_lines_carry_the_keys(self):
+        """Every PF b1 format string of the firmware, with sample values,
+        parses to the keys psmodel reads."""
+        with open(B1_FW, encoding="utf-8") as f:
+            src = f.read()
+        fmts = {}
+        for tag, f in re.findall(r'"PF b1 (\w+) ([^"]*)"', src):
+            fmts[tag] = fmts.get(tag, "") + " " + f
+        need = {
+            "cfg": {"len", "ck", "crc", "done"}, "var": {"ps_max", "sd_hz", "smc_max", "no_smc", "ps_only", "no_dmac"},
+            "cd": {"pa1"}, "sd": {"r", "hc", "rca", "blocks", "bus4", "hz", "cid", "csd"},
+            "fat": {"r", "spc"}, "dir": {"name", "size", "dir"}, "dirs": {"n", "ok"},
+            "bit": {"found", "size", "ext", "mapped", "read", "ck", "crc", "us", "ok"},
+            "rate": {"blocks", "kbs", "bad"}, "gdi": {"r", "name", "size", "crc", "ntrk"},
+            "trk": {"n", "lba", "ss", "found", "size", "file"}, "sec": {"n", "i", "r"},
+            "ps": {"k", "nops", "r", "clk", "dok", "rc", "extra", "xc", "ms", "rd_us", "ns_bit", "post", "tripped", "ok"},
+            "stages": {"max", "best"}, "bus": {"ran", "ab", "st0", "st_run", "st_end", "rstn", "smc_best", "fallback"},
+            "pre": {"w"}, "wrap": {"how", "w"},
+            "pass": {"how", "bad", "grp", "id0", "id1", "rdy", "nwt", "wt_bad", "lv", "n", "dlv", "dn", "hwr", "hrst"},
+            "speed": {"how", "wrap_wps", "wt_wps", "push_wps", "dma_wps"},
+            "end": {"why", "tripped", "ncfg_low", "cd", "restored"},
+        }
+        for tag, keys in need.items():
+            self.assertIn(tag, fmts, tag)
+            sample = re.sub(r"\{=\[[^}]*\]\}", "[1, 2]", fmts[tag])
+            sample = re.sub(r"\{=bool\}", "true", sample)
+            sample = re.sub(r"\{=str\}", "name", sample)
+            sample = re.sub(r"\{=[^}]*\}", "1", sample)
+            kv = psmodel._kv_b1(sample)
+            self.assertTrue(keys <= set(kv), f"{tag}: {keys - set(kv)}")
+
+    def test_good_run(self):
+        rc, out = self.run_b1(b1_log())
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("FAIL", out)
+        self.assertIn("This run: variant 0x00000024: PS stages 0..4, SD 12 MHz, SMC T0..T2 + DMAC", out)
+        self.assertIn("PASS NETGD.BIT is v55s (length, POSIX cksum, CRC-32)", out)
+        self.assertIn("PASS PS stages run up to the variant's maximum or the first failure: best stage 4 of 0..4", out)
+        self.assertIn("PASS PS k=4 nops=[0, 0, 0] (the bus test's load)", out)
+        self.assertIn("PASS SMC T2: DMAC fill, level 0 -> 4080", out)
+        self.assertIn("PASS SMC: every timing T0..T2 matched the bit-banged bus", out)
+        self.assertIn("(500x the bit-banged pushes)", out)
+        self.assertIn("PASS end: the run's own verdict: ok (done)", out)
+        self.assertIn("PASS root directory listed: 2 entries: NETGD.BIT, 01", out)
+
+    def test_stage_failure_stops_the_climb(self):
+        rc, out = self.run_b1(b1_log(stages=[(0, True), (1, True), (2, False)]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL PS k=2 nops=[3, 3, 6]", out)
+        self.assertIn("PASS PS stages run up to the variant's maximum or the first failure: best stage 1 of 0..4", out)
+        self.assertIn("PASS PS k=1 nops=[6, 6, 12] (the bus test's load)", out)
+
+    def test_wrong_best_is_caught(self):
+        rc, out = self.run_b1(b1_log(stages=[(0, True), (1, True), (2, False)], best=2))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL PS stages run up to the variant's maximum", out)
+
+    def test_wrong_bitstream(self):
+        rc, out = self.run_b1(b1_log(bit_crc=0x12345678))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL NETGD.BIT is v55s", out)
+        self.assertIn("FAIL end: the run's own verdict: NETGD.BIT not v55s", out)
+
+    def test_smc_mismatch_and_fallback(self):
+        bad_wrap = list(B1_WRAP)
+        bad_wrap[3 + 5] = 0
+        passes = [b1_pass(255, 64), b1_pass(0, 4080, 4080), b1_pass(1, 4080, 4080, bad=0x41, wrap=bad_wrap),
+                  b1_pass(255, 0)]
+        rc, out = self.run_b1(b1_log(passes=passes, smc_best=0, fallback=1))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL SMC T1: wrapper words", out)
+        self.assertIn("FAIL SMC T1: the same wrapper words as bit-banged", out)
+        self.assertIn("WARN SMC: stopped after T0: fallback: the bit-banged bus still works", out)
+        self.assertIn("PASS SMC fallback: the bit-banged bus still works", out)
+        self.assertIn("bit-banged fallback", out)
+
+    def test_fifo_and_write_test(self):
+        passes = [b1_pass(255, 64), b1_pass(0, 4080, 4080, bad=0x18, lv=[0, 4079], wt_bad=1)]
+        rc, out = self.run_b1(b1_log(var=0x04, passes=passes, smc_best=-1, fallback=1))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL SMC T0: core ID 0xC0DE on dev0 / dev1, slot-4 write test 35/35: first bad word 7", out)
+        self.assertIn("FAIL SMC T0: read FIFO level 0 -> 4080 after 4080 pushes: lv=[0, 4079]", out)
+
+    def test_dc_off_is_not_judged(self):
+        passes = [b1_pass(255, 64, lv=[0, 0]), b1_pass(0, 4080, 4080, lv=[0, 0], dlv=[0, 0])]
+        rc, out = self.run_b1(b1_log(var=0x04, passes=passes, smc_best=0, rstn=False))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN DC_RSTn low at the start", out)
+        self.assertIn("WARN bit-banged: read FIFO level 0 -> 64 after 64 pushes (not judged: DC_RSTn low)", out)
+
+    def test_r14_held_fails(self):
+        bus = ("[INFO ] PF b1 bus ran=true ab=0 st0=0x01e0 st_run=0x03e0 st_end=0x01c0 rstn=true npass=4 "
+               "smc_best=2 fallback=0 dma=true")
+        rc, out = self.run_b1(b1_log(bus=bus))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL g1gate before: alive, wrapper mode, R14 NOT held, no core_run: 0x01e0", out)
+
+    def test_ps_only_and_no_smc(self):
+        rc, out = self.run_b1(b1_log(var=0x84))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS no bus test (ps-only variant)", out)
+        rc, out = self.run_b1(b1_log(var=0x44, smc_best=-1))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("SMC T0:", out)
+        self.assertNotIn("SMC: every timing", out)
+
+    def test_gdi_copy(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sec0 = bytes(range(256)) * 9 + bytes(48)
+            sec1 = bytes([7]) * 2352
+            with open(os.path.join(d, "Track01.bin"), "wb") as f:
+                f.write(sec0 + sec1)
+            c0, c1 = zlib.crc32(sec0), zlib.crc32(sec1)
+            log = b1_log().replace("crc=0x0000beef", f"crc=0x{c0:08x}").replace("crc=0x0000cafe", f"crc=0x{c1:08x}")
+            rc, out = self.run_b1(log, ["--gdi", d])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("PASS track 1: first 2 sector CRC(s) = the local copy's", out)
+            rc, out = self.run_b1(log.replace(f"crc=0x{c1:08x}", "crc=0x00000001"), ["--gdi", d])
+            self.assertEqual(rc, 1)
+            self.assertIn("FAIL track 1: first 2 sector CRC(s) = the local copy's: differ at [1]", out)
+
+    def test_refused_arm(self):
+        text = ("[INFO ] CPU Booted!!!\n[ERROR] PF not armed (GPBR3=0x00000000): write PFGO over SWD and reset\n"
+                "[INFO ] PF b1 end why=1 tripped=false ncfg_low=false cd=false ns=true restored=true\n")
+        rc, out = self.run_b1(text)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL arm consumed", out)
+        self.assertIn("FAIL end: the run's own verdict: not armed", out)
 
 
 if __name__ == "__main__":
