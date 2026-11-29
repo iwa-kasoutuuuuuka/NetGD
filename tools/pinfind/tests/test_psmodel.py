@@ -2861,12 +2861,15 @@ def e2_read(fad, cnt, fl=0x20, feat=0):
                   cnt >> 8 & 0xFF, cnt & 0xFF, feat=feat)
 
 
-def log_r6e(cmds, var=0, x_over=None, ab=0):
+def log_r6e(cmds, var=0, x_over=None, ab=0, g=False, q_over=None, dmack=None):
     """A synthetic ps-run6e log: the firmware's records made by the Python
     model itself (psmodel.DrvE2) for the BIOS commands `cmds`; x_over(k, x)
-    -> x edits a PF e2 x record (a firmware that answered otherwise)."""
+    -> x edits a PF e2 x record (a firmware that answered otherwise).
+    g: a ps-run6g log (stage 4, DMA reads served, PF e3 lines); q_over(i, q)
+    -> q edits a PF e3 d record; dmack(nw) -> the DMACK falls of a read."""
     j = lambda xs: ", ".join(str(x) for x in xs)  # noqa: E731
-    d = psmodel.DrvE2(var)
+    d = psmodel.DrvE2(var, g)
+    qs, falls = [], 0
     secnr0 = 0x1400 | d.secnr_lo()
     recs, xs, nstat, stop = [], [], 0, 0
     for k, (cmd, feat, bc, p) in enumerate(cmds):
@@ -2892,6 +2895,23 @@ def log_r6e(cmds, var=0, x_over=None, ab=0):
         else:
             x["st"] |= 2
             rec["ans"] = 3
+        if a[0] == "dma":
+            want = psmodel.data_in_e2(d, a, p)
+            nw = a[2] * 1024
+            ch = psmodel.chunks_g(nw)
+            n15 = dmack(nw) if dmack else nw // 16
+            q = dict.fromkeys(psmodel.Q_G, 0)
+            q.update({"k": k, "st": 0x3F, "fad": a[1], "cnt": a[2], "pre": ch[0], "pushed": nw, "lv0": ch[0],
+                      "fill_us": 260 * ch[0], "first_us": 900, "empty_us": 260 * (nw - ch[0]) + 2000, "done_us": 1400,
+                      "d15a": falls, "d15b": falls + n15, "tarm": t + 5, "tend": t + 60, "h24a": 0x0301,
+                      "h24b": 0x0901, "nchunk": len(ch)})
+            falls += n15
+            d.nserved += 1
+            d.ndone += 1
+            qs.append(q)
+            x.update({"n": len(want), "crc": psmodel.zlib.crc32(want), "hd": (psmodel.words_le(want) + [0] * 5)[:5],
+                      "blk": a[2], "rds": 0, "push_us": q["fill_us"], "drain_us": q["empty_us"]})
+            sent = a[2]
         if a[0] in ("in", "read"):
             want = psmodel.data_in_e2(d, a, p)
             x.update({"n": len(want), "crc": psmodel.zlib.crc32(want), "hd": (psmodel.words_le(want) + [0] * 5)[:5],
@@ -2915,15 +2935,26 @@ def log_r6e(cmds, var=0, x_over=None, ab=0):
     for k, x in enumerate(xs):
         if x_over:
             xs[k] = x_over(k, x)
+    for i, q in enumerate(qs):
+        if q_over:
+            qs[i] = q_over(i, q)
     nref = 5
     v_obs = 2000 if var & 3 == 1 else 11500
-    text = log_r6(cmds="none", refs=nref,
-                  ref_over=lambda k, rec: {**rec, "intrq": nstat if k else 0, "lv2": 0x8032 | (rec["lv2"] & 0x1C00)},
+    stage = 4 if g else 3
+
+    def ref_g(k, rec):
+        rec = {**rec, "intrq": nstat if k else 0, "lv2": 0x8032 | (rec["lv2"] & 0x1C00)}
+        done = [q for q in qs if q["tend"] < rec["t"]]
+        if done:
+            # After a data phase: its falls, group 2 still expiring (bit 2).
+            rec.update({"dmack": done[-1]["d15b"], "lv2": rec["lv2"] | 4})
+        return rec
+    text = log_r6(cmds="none", refs=nref, ref_over=ref_g,
                   caps=[(0x6F, 0x00A0)] + [(0x61, w) for w in recs[0]["pk"][:3]] if recs and recs[0]["pk"] else [],
-                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10},
+                  fin={0x17: nstat, 0x1A: 0x8000 | 4 << 10, 0x15: falls},
                   epre={"secnr": f"0x{secnr0:04x}"},
-                  tests={"stage": 3, "ab": ab, "ncmd": 0, "done": 255 if not ab else 127})
-    text = text.replace("PF r6 cfg stage=0", "PF r6 cfg stage=3").replace(
+                  tests={"stage": stage, "ab": ab, "ncmd": 0, "done": 255 if not ab else 127})
+    text = text.replace("PF r6 cfg stage=0", f"PF r6 cfg stage={stage}").replace(
         "e0a_ms=8000 obs_ms=2000 nwt=35 secnr=0x1407 grp=0x0010",
         f"e0a_ms=12000 obs_ms={v_obs} nwt=35 secnr=0x{secnr0:04x} grp=0x0032 var=0x{var:08x}")
     L = [f"[INFO ] PF var=0x{var:08x}"]
@@ -2944,6 +2975,10 @@ def log_r6e(cmds, var=0, x_over=None, ab=0):
             L.append(f"[INFO ] PF e2 sum var=0x{var:08x} d={d.dk['d']} n={len(xs)} why={why} "
                      f"k={len(xs) - 1 if stop else 0} nsec={d.nsec} secnr=0x{0x1400 | d.secnr_lo():04x} "
                      f"head={d.head} seen=0x00 ntur={d.ntur}")
+            if g:
+                for q in qs:
+                    L.append(f"[INFO ] PF e3 d w=[{j(q[f] for f in psmodel.Q_G)}]")
+                L.append(f"[INFO ] PF e3 sum w=[{len(qs)}, {len(qs)}, 0, {var >> 19 & 1}]")
         L.append(ln)
     return "\n".join(L)
 
@@ -3059,6 +3094,98 @@ class Run6e(unittest.TestCase):
         rc, out = self.run_r6(log_r6e(BIOS_CD[:3], x_over=lambda k, x: {**x, "a": 0, "why": 1} if k == 2 else x))
         self.assertEqual(rc, 1)
         self.assertIn("FAIL E2 command 2 (0x11 REQ_MODE at 1022 ms): answered as the table says", out)
+
+
+# run6f2 (2026-11-29, variant 0x00301000, D3): the init set, then the GD boot read by DMA.
+RUN6F2_BIOS = [e2_cmd(0x00), e2_cmd(0x11, 0, 0x12, 0, 8), e2_cmd(0x00), e2_cmd(0x70, 0x1F), e2_cmd(0x00),
+               e2_cmd(0x71, 0x1F, bc=0x400), e2_cmd(0x13, 0, 0, 0, 10), e2_cmd(0x14, 0, 0, 1, 0x98, bc=408),
+               e2_cmd(0x14, 1, 0, 1, 0x98, bc=408),
+               e2_cmd(0x30, 0x24, 0x00, 0xB0, 0x5E, 0, 0, 0, 0, 0, 7, feat=1, bc=408)]
+RUN6F2_VAR = 0x00301000
+
+
+class Run6g(unittest.TestCase):
+    run_r6 = Run6.run_r6
+
+    def test_model_matches_rust_constants(self):
+        self.assertEqual(psmodel.parse_table_r6g()["ndma"], 4)
+        for v in (0, 1 << 18, 1 << 19, 6 << 8, RUN6F2_VAR):
+            self.assertTrue(psmodel.variant_ok_g(v), hex(v))
+        for v in (7 << 8, 1 << 17, 1 << 23):
+            self.assertFalse(psmodel.variant_ok_g(v), hex(v))
+        self.assertFalse(psmodel.variant_ok_e2(1 << 18) or psmodel.variant_ok_e2(6 << 8))
+        self.assertEqual(psmodel.chunks_g(7 * 1024), [4080, 3088])
+        self.assertEqual(psmodel.chunks_g(3 * 1024), [3072])
+        d = psmodel.DrvE2(RUN6F2_VAR, True)
+        c, f, bc, p = RUN6F2_BIOS[-1]
+        self.assertEqual(d.plan(c, f, bc, p, 2000), ("dma", 45150, 7))
+        self.assertEqual(psmodel.DrvE2(RUN6F2_VAR | 1 << 18, True).plan(c, f, bc, p, 2000), ("stop", 3))
+        self.assertEqual(psmodel.DrvE2(RUN6F2_VAR).plan(c, f, bc, p, 2000), ("stop", 3))
+        d.nserved = 4
+        self.assertEqual(d.plan(c, f, bc, p, 2000), ("stop", 12))
+
+    def test_run6f2_boot_read_by_dma(self):
+        rc, out = self.run_r6(log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR, g=True))
+        self.assertEqual(rc, 0, out[-5000:])
+        self.assertNotIn("FAIL", out)
+        self.assertIn("PASS r6 cfg (stage E3", out)
+        self.assertIn("PASS r6 variant 0x00301000 (E3: D3", out)
+        self.assertIn("DMA read by G1 DMA (E3)", out)
+        tag = "E2 command 9 (0x30 CD_READ at 1722 ms)"
+        self.assertIn(f"PASS {tag}: answered as the table says (DMA read FAD 45150 x7)", out)
+        self.assertIn(f"PASS {tag}: E3 every step", out)
+        self.assertIn(f"PASS {tag}: E3 7168 words pushed in 2 chunk(s)", out)
+        self.assertIn(f"PASS {tag}: 14336 bytes sent by DMA, CRC-32 and first words as the model", out)
+        self.assertIn(f"PASS {tag}: DMACK falls (0x15) = words / 16 (448", out)
+        self.assertIn(f"PASS {tag}: completion STATUS within 5000 us", out)
+        self.assertIn(f"PASS {tag}: SECNR low byte = the drive (0x81)", out)
+        self.assertIn("INFO E3 M3: a DMA CD_READ drained by Holly's G1 DMA and completed (INTRQ down): yes", out)
+        self.assertIn("PASS E0a: every refresh healthy", out)
+        self.assertIn("PASS final: no DC_RSTn fall, DMACK falls = the last data phase's", out)
+        self.assertIn("M3 yes", out)
+
+    def test_dmack_count_differs_is_warn(self):
+        rc, out = self.run_r6(log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR, g=True, dmack=lambda nw: nw // 32))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("WARN E2 command 9 (0x30 CD_READ at 1722 ms): DMACK falls (0x15) = words / 16 (448", out)
+
+    def test_dma_never_started(self):
+        q = lambda i, q: {**q, "st": 0x03, "pushed": 4080, "d15b": q["d15a"]}  # noqa: E731
+        x = lambda k, x: {**x, "st": 0x01, "n": 0, "blk": 0} if k == 9 else x  # noqa: E731
+        rc, out = self.run_r6(log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR, g=True, q_over=q, x_over=x, ab=64,
+                                      dmack=lambda nw: 0))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 9 (0x30 CD_READ at 1722 ms): E3 every step", out)
+        self.assertIn("FAIL tests: no abort: ab=64 (E3: no word left the FIFO in 300 ms)", out)
+        self.assertIn("E3 M3: a DMA CD_READ drained by Holly's G1 DMA and completed (INTRQ down): no", out)
+
+    def test_late_completion_and_pio_reads(self):
+        q = lambda i, q: {**q, "done_us": 120000, "h25b": 4}  # noqa: E731
+        x = lambda k, x: {**x, "rds": 4} if k == 9 else x  # noqa: E731
+        rc, out = self.run_r6(log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR, g=True, q_over=q, x_over=x))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E2 command 9 (0x30 CD_READ at 1722 ms): completion STATUS within 5000 us", out)
+        self.assertIn("FAIL E2 command 9 (0x30 CD_READ at 1722 ms): no PIO Data read in the DMA read", out)
+
+    def test_dmack_outside_the_data_phase_fails(self):
+        # A fall after the data phase (the last refresh shows one more).
+        import re
+        text = log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR, g=True)
+
+        def bump(m):
+            w = [int(x) for x in m.group(2).split(", ")]
+            w[5] += 1
+            return m.group(1) + ", ".join(str(x) for x in w) + "]"
+        text = re.sub(r"(PF r6 ref k=4 w=\[)([^\]]*)\]", bump, text)
+        rc, out = self.run_r6(text)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL E0a: every refresh healthy (status 0x03e0, no DC_RSTn fall, DMACK falls only in a data "
+                      "phase", out)
+        # The E2 fall-back (bit 18): the DMA read stops as in E2.
+        rc, out = self.run_r6(log_r6e(RUN6F2_BIOS, var=RUN6F2_VAR | 1 << 18, g=True))
+        self.assertEqual(rc, 0, out[-3000:])
+        self.assertIn("answered as the table says (stop (a DMA read (E3)))", out)
+        self.assertIn("M3 no", out)
 
 
 if __name__ == "__main__":

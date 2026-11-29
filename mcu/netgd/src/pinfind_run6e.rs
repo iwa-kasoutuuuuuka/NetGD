@@ -133,12 +133,20 @@ pub(super) fn serve(r: &mut Res, k: usize) -> Result<bool, u8> {
         (p.tok, p.w[0] as u8, (p.w[0] >> 8) as u8, (p.w[2] >> 8) | (p.w[3] & 0xFF) << 8, pk)
     };
     let now = ms(r);
+    #[cfg(not(feature = "ps-run6g"))]
     let a = e::plan(&mut s2().d, v, cmd, feat, bc, &pk, now);
+    // E3: a DMA CD_READ comes back as a read with `e3::is_dma()` set.
+    #[cfg(feature = "ps-run6g")]
+    let a = e3::plan(&mut s2().d, v, cmd, feat, bc, &pk, now);
     if !e::act_ok(&a) {
         return fail(e::AB_E2_TAB);
     }
     let mut x = X0;
     x.a = e::act_code(&a);
+    #[cfg(feature = "ps-run6g")]
+    if e3::is_dma() {
+        x.a = psload::run6g::ACT_DMA;
+    }
     if let e::Act::Done { st, .. } = a {
         let sn = s2().d.sense;
         x.ck = (st as u32) << 24 | (sn[0] as u32) << 16 | (sn[1] as u32) << 8 | sn[2] as u32;
@@ -210,6 +218,13 @@ fn xchg(r: &mut Res, k: usize, tok: u16, v: u32, a: &e::Act, pk: &[u8; 12], x: &
             data_in(r, tok, v, Src::Buf(off, n), n as u32, x)?
         }
         e::Act::Read { fad, cnt } => {
+            #[cfg(feature = "ps-run6g")]
+            let o = if e3::is_dma() {
+                e3::dma(r, k, tok, fad, cnt, x)?
+            } else {
+                data_in(r, tok, v, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?
+            };
+            #[cfg(not(feature = "ps-run6g"))]
             let o = data_in(r, tok, v, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?;
             sent = x.blk as u32;
             o
@@ -253,6 +268,8 @@ fn xchg(r: &mut Res, k: usize, tok: u16, v: u32, a: &e::Act, pk: &[u8; 12], x: &
     let st0 = crd(t::SL_HOSTRD)? & 0xFF;
     let c0 = s11::now(r.tb);
     let (s1, newer) = post(r, tok, st, st0, &mut x.rt)?;
+    #[cfg(feature = "ps-run6g")]
+    e3::posted(r);
     get().p[k].s1a = s1;
     if newer {
         return dropped(k, x);
@@ -453,4 +470,10 @@ pub(super) fn log() {
         d.seen,
         d.ntur
     );
+    #[cfg(feature = "ps-run6g")]
+    e3::log();
 }
+
+#[cfg(feature = "ps-run6g")]
+#[path = "pinfind_run6g.rs"]
+mod e3;
