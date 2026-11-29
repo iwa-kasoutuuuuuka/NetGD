@@ -85,7 +85,21 @@ pub fn disc() -> &'static h::HDisc {
 }
 
 fn read_block(lba: u32, buf: &mut [u8; 512]) -> bool {
+    sd_on();
     unsafe { hsmci::read_block(lba, buf) }.is_ok()
+}
+
+/// The SD lines back to HSMCI (peripheral A; `hsmci::init` set ABSR and
+/// [`sd_off`] leaves it alone) before every read. `fpga_off` calls
+/// [`sd_off`] on every exit of a load step, including the gate's probes
+/// before the v55s load, so without this the NETGD.BIT stream read nothing
+/// (HW 2026-11-29 b3-12b: `PF r4 load r=4 bytes=0`, after the mount had
+/// read and checked the same sectors).
+#[inline(always)]
+fn sd_on() {
+    if !SD_ON.swap(true, Relaxed) {
+        unsafe { pio(0).pdr.write_with_zero(|w| w.bits(SD_PINS)) };
+    }
 }
 
 /// Why the mount stopped (`PF b3 mnt r=`, then `halt`).
@@ -456,6 +470,9 @@ pub fn take_sd_us() -> u32 {
 
 /// Sector `fad`'s 2048 bytes into `dst` (1024 words), from its track file.
 fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
+    // Before `fat::map_extents` too: its FAT reads use fat.rs's own
+    // `read_block`, which does not call [`sd_on`].
+    sd_on();
     let hd = disc();
     let Some((ti, off)) = h::locate(hd, fad) else { return false };
     let Some(g) = card().geom.as_ref() else { return false };
