@@ -455,3 +455,71 @@ python tools/pinfind/psmodel.py --run6 --log run6e-1.log
 - 0x16、0x40 は表にない扱い（止める）。17 セクタ以上の CD_READ は答えずに止める。型の不一致は CHECK 5/64/00。
 - 小さな応答も含めて、データ入力は全部スロット 19 の PIO 読み出しのフロー制御つき（E1 の REQUEST SENSE はなしで通った）。
 - ab 58〜62 は E2 のもの（58 積み込み、59 読み残し、60 データ出力、61 表の番人、62 SECNR の読み戻し）。E3 の計画の ab 60〜64 は番号を付け直す必要がある。
+
+## 18. E3 の実行（ps-run6g、DMA の CD_READ を G1 DMA で返す、2026-11-29）
+
+計画は `ag16k-ps-plan-runE3-dma.md`。ここは実装（build/pinfind-e3、stage0 の f37276b6 の上）と実行の手順。ハードウェアではまだ動かしていない。
+
+- **ビルド**: `cd mcu/netgd && DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features ps-run6g,ps-v55s`（ps-run6g は ps-run6e を含む）。ELF は `tools/pinfind/out/run6g0.elf`（コミットしない）。フラッシュ 122,740 / 122,880 B（空き 140 B）。
+- **純粋な部分**: `common/psload/src/run6g.rs`（変数のビット、DMA の CD_READ の計画 `plan_g`、データ相の許可リスト、更新の規則、塊の大きさ、バイト数、ab 63〜69、`PF e3 d` の語の並び）。ホストテスト `common/psload/tests/run6g.rs`（run6f2 の CDB そのものを含む）。psmodel は同じものを Python で持つ（`parse_table_r6g` が定数を照合）。
+- **ファーム**: `mcu/netgd/src/pinfind_run6g.rs`（E2 の子）。E2 の表はそのまま。DMA の CD_READ だけが E3 の道に入る。
+
+### 18.1 E3 の流れ
+
+1. E2 の表で計画する。0x30 で FEATURES のビット 0 が 1、かつ bit 18 = 0 のとき、E2 の読み込みの検査（停止段階、形、範囲、トラック、型、16 セクタまで）を DMA ビットを消して通し、PIO の読み込みになるものを DMA の読み込みにする。**PACKET のバイト数（BIOS が前の GET_TOC の 408 を残している）は見ない**（DMA では長さは Holly の G1 DMA が決める）。0x31 の DMA は E2 のとおり止める。1 回の実行で DMA の読み込みは 4 回まで（5 回目は止める、why=12）。
+2. 番号つき ack、STATUS 0xD0（番号つき）、read FIFO が空。
+3. **塊**: 最大 4080 語（255 バースト。3 セクタ以下なら全部）を DMA を切ったまま積む。1 語ずつスロット 10 で数える（E2 と同じ。落ちた語は長いタイミングで 1 回やり直し、2 回入ったら ab 63）。256 語ごとに更新とホストの確認。
+4. 最初の塊のあとだけ: バイト数 = 全体（偶数、0xFFFE 以下）、IRR 0x02、ERROR 0、STATUS 0xD0（INTRQ なし）。続けてデータ相を開く: グループ 2（0xBA）を含む更新（0x1A でグループ 1 / 2 / 4 / 5 を確認）。
+5. スロット 19 = 0x0F01（DMA、デバイス → ホスト。読み戻し、だめなら ab 69）。コアは FIFO に 16 語あるたびに DMARQ を出す。語数を読む（2 つの見本がそろわない読みは飛ばす）。64 回ごとにホストの確認（新しいコマンド / SRST: DMA を切り、完了なし、E2 に戻る。2 回目は ab 68）と更新（グループ 2 も読み直す）。
+   - 最初の塊が 300 ms 動かない: ab 64。動いたあと 300 ms 止まる、または最初の積み込みから 6.6 s: ab 65。DMA 中に語数が増えるのが 2 回続く: ab 66。
+   - 語数 0 が 2 回続けば塊は出た。残りがあればスロット 19 = 0（DMARQ が下がり、Holly はバーストの間で待つ）にして 3 へ。
+6. 全部出たら: スロット 19 = 0（読み戻し）、ラッパで 0x15（DMACK の立ち下がり）を読み、これを以後の許容値にする。DMACKn が High、DMARQ のパッド（0x19 bit 1）が Low（ab 43 / 67）。バイト数 = 渡したバイト。
+7. E2 の完了: SECNR（一時停止）、IRR 0x03、ERROR 0、STATUS 0x50 + INTRQ（番号つき）、INTRQ は 50 ms 以内に下がる。
+8. グループ 2 はデータ相のあと更新しない。約 2.8 s で自分から切れる（それまで DMARQ は Low に駆動）。更新はデータ相の外ではビット 2 を見ない。データ相の外で DMACK の立ち下がりが増える、DMACKn が Low、DMARQ のパッドが High なら止める（ab 43 / 67）。0xBA とスロット 19 の DMA の値はデータ相の間だけ許可リストに入る（`psload::run6g::access_ok_g` / `write_value_ok_g`）。
+
+### 18.2 バリアントの語（ps-run6g は E2 の語 + 次のもの）
+
+| ビット | 意味 |
+|---|---|
+| 18 | 1 = DMA の CD_READ を E2 のとおりに扱う（止める、bit 16 なら CHECK）。DMARQ は出さない |
+| 19 | 1 = E3 の FIFO の積み込みを速いタイミング（settle 2 µs / NWE 1 µs）で。どの語もスロット 10 で数えるので、入らなかった語は長いタイミングでやり直す（`nslow`） |
+| 11:8 = 6 | DMA の読み込みが出しきったあとの最初のコマンドで止める（記録だけ） |
+
+ps-run6e は bits 18 / 19 と段階 6 を拒否する（何も駆動せずに止まる）。
+
+### 18.3 実行の手順（PowerShell 5.1）
+
+```powershell
+$P = '--chip','ATSAM3U2E','--protocol','swd','--speed','100'
+$E = 'H:\OpenGDEmu-e3\tools\pinfind\out\run6g0.elf'
+probe-rs download @P --verify --binary-format elf $E                                     # 最初の 1 回だけ
+probe-rs write @P b32 0x400E1298 0x00301000                                              # バリアント（毎回）
+probe-rs write @P b32 0x400E129C 0x4F474650; if ($?) { probe-rs reset @P }               # arm + リセット
+probe-rs attach @P $E | Tee-Object -FilePath run6g-1.log                                 # PF r6 cfg stage=4 ... / PF e3 d / PF e3 sum
+probe-rs read @P b32 0x400E1298 1                                                        # 0 を期待
+python tools/pinfind/psmodel.py --run6 --log run6g-1.log --strict
+```
+
+### 18.4 試す順（各回はバリアントの語だけを変える）
+
+1. `0x00301000` E3-1: D3（GD 風）、0x71 を CHECK、DMA で返す。run6f2 と同じ流れなら、2 回目の初期化の組のあと `30 24 00 b0 5e … 07`（FAD 45150、7 セクタ = 4080 + 3088 語の 2 塊）が DMA で出るはず。M3 = その読み込みが出しきって完了の INTRQ が下がる。
+2. `0x00301600` E3-2: 同じで、最初の DMA 読み込みのあとの次のコマンドで止める（BIOS が次に何を送るかだけを見る）。
+3. `0x00381000` E3-3: 1 と同じで速い積み込み（bit 19）。1 回目で語の時間（`fill_us / pre`、run6f1 の 257 µs/語の見込み）と Holly が塊の間で待つかがわかってから。
+4. 比較用: `0x00341000`（bit 18: E2 と同じく DMA の CD_READ で止める）。
+- D1 / D2（CD）は GET_TOC のあと黙る（run6f2）ので、まだ試さない。
+
+### 18.5 見ること
+
+- `PF r6 cfg stage=4 ... grp=0x0032 var=`。psmodel: `r6 variant ... (E3: D3 ... DMA read by G1 DMA (E3))`。
+- DMA の読み込みごと（`E2 command k (0x30 CD_READ ...)`）: `answered as the table says (DMA read FAD 45150 x7)`、`E3 every step`、`7168 words pushed in 2 chunk(s)`、`14336 bytes sent by DMA, CRC-32 and first words as the model`、`no PIO Data read`、`DMACK falls (0x15) = words / 16 (448)`（違えば WARN: Holly がバーストごとに DMACK を放さない）、`completion STATUS within 5000 us`、`E3 timing`（積み込みの µs/語、最初の語が出るまで、空になるまで、データ相の時刻）、`host reads in the data phase`（AltStatus / Status の数）。
+- `E3 M3: ... yes`、`E0a: every refresh healthy (... DMACK falls only in a data phase ...)`、`final: ... DMACK falls = the last data phase's`。
+- テレビ（ユーザーに聞く）: 中身は E2 の合成パターン（IP.BIN ではない）なので起動しないはず。メニューのまま、ロゴに戻る、CD プレーヤー、黒い、固まる。
+
+### 18.6 計画（runE3-dma）から変えたところ
+
+- **積み込みは塊ごとに DMA を切って行う**（計画は「4088 語を先に詰め、残りは空きを見ながら足す」）。どの語もスロット 10 で数えられ（Holly が同時に取らない）、塊の大きさは 16 語の倍数（4080）。遅い積み込み（約 0.26 ms/語）では、計画の形でも FIFO はすぐ空になり Holly はバーストの間で待つので、待ち方は変わらない。コードも小さい。
+- **E3-pre の 35 語の速い書き込み試験はやめた**（フラッシュ）。速いタイミングは bit 19 で選び、どの積み込みも数えて確かめる（入らなければ長いタイミングでやり直し、2 回入れば ab 63）。既定は長いタイミング。
+- ab は 63〜69（E2 の 58〜62 のあと）: 63 積み込み、64 始まらない、65 止まる / 6.6 s、66 DMA 中に語数が増える、67 データ相の外で DMARQ が High、68 ホストがデータ相を 2 回終わらせた、69 スロット 19 の読み戻し。計画の 57（積み込みの抜けを CHECK で返す）はせず、ab 63 で止める。
+- バイト数（PACKET の上限）は DMA では見ない（run6f2: 408 が残っていた）。
+- **フラッシュを空けるため（ps-run6g だけ）**: `halt` の理由の文字列を defmt の intern に（約 1 KB）、AG16K の頭 1 KB の表との照合（`check_head`。`precheck_armed` が全体の長さと cksum を見ている）をやめた、E-pre の不一致の証拠（`PF r6 ev` の w / e は 0）と E0a の `PF r6 cmd`、`PF r6 rt` をなくした、E3 の記録は 1 行の語の並び。ps-run6e の像は同じ大きさ（122,324 B）で、違いは 47 バイト（panic の位置の行番号と並び、defmt の文字列番号の入れ替え、refresh の中の独立した 2 命令の順）。
+- 空きは 140 B しかない。これ以上足すなら、ゲートの AG16K / stage-0 の流れを切り詰めるか、リンカの領域（このビルドは 0x80000 から 128 KB）を使うかを決める必要がある。
