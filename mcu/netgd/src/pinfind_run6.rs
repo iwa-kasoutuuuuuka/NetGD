@@ -734,8 +734,8 @@ fn refresh(r: &mut Res, first: bool) -> Result<(), u8> {
     for k in 0..6 {
         w[2 + k] = wlive(t::W_ALT + k as u8, 0)?;
     }
-    w[8] = wrd(t::W_VALID_LO)?;
-    w[9] = wrd(t::W_VALID_HI)?;
+    w[8] = wlive(t::W_VALID_LO, 0)?;
+    w[9] = wlive(t::W_VALID_HI, 0)?;
     w[10] = wrd(t::W_LV2)?;
     w[11..15].copy_from_slice(&r.core);
     // only DMACKn (15) and the INTRQ pad (0) are judged
