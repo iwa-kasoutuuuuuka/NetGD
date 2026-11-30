@@ -48,7 +48,9 @@ SECTIONS
    * INSERT note below; before b4v2 Reset did zero it): it survives an MCU
    * reset without power loss. Empty (discarded) in every other build. If .sram1
    * ever grows into it, the link fails with an overlap. */
-  .b4keep 0x20083F00 (NOLOAD) : ALIGN(4)
+  /* Fixed at 0x20083F00 only when non-empty (b4): an empty .b4keep sits
+   * behind .sram1 so the other builds keep all of SRAM1 (ps-run6h needs it). */
+  .b4keep MAX(., 0x20083F00) (NOLOAD) : ALIGN(4)
   {
     KEEP(*(.b4keep .b4keep.*));
   } > sram1
@@ -75,3 +77,4 @@ SECTIONS
  * .sram1/.nfc is zeroed by the runtime any more (it never was on purpose:
  * every user writes before it reads, cdda::init zeroes RING). */
 ASSERT(__ebss <= ORIGIN(RAM) + LENGTH(RAM), "__ebss is outside SRAM0: a section inserted after .bss moved it (Reset would zero up to it)");
+ASSERT(SIZEOF(.b4keep) == 0 || ADDR(.b4keep) == 0x20083F00, ".b4keep must sit at psload::b4::PREV_ADDR (0x20083F00): .sram1 grew into it");
