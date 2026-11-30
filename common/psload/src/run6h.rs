@@ -120,6 +120,12 @@ const _: () = {
 /// when it has a Mode 2 track, else D1 (CD-ROM, 0x1_): the format nibble
 /// is what sends the BIOS down the CD path (F2 §8.2; GD 0x80 the GD path).
 /// TOC, REQ_SES, REQ_STAT and CD_READ stay [`plan_h`]'s.
+/// B5v4: [`eff_variant`] with E2's D7 (no disc, SECNR 0x07): a `0x52` step
+/// that landed on a folder whose image does not mount ([`plan_h`] answers
+/// NOT READY / MEDIUM NOT PRESENT but for REQ_ERROR and `0x52`).
+pub const fn eff_variant_empty(v: u32) -> u32 {
+    (eff_variant(v) & !(7 << VAR_E2_DISC_SHIFT)) | 7 << VAR_E2_DISC_SHIFT
+}
 pub fn eff_variant_hd(v: u32, hd: &HDisc) -> u32 {
     let e = eff_variant(v);
     if !hd.cdi {
@@ -291,11 +297,14 @@ impl HDisc {
         Ok(())
     }
     /// A GD: 3 tracks or more, track 3 data (the HD area's first). A CDI:
-    /// a track, and the boot track a data track.
+    /// a track, and the boot track a data track; B5v4: or no data track at
+    /// all (an audio CD: stock mounts folder 11's audio-only CDI, SECNR
+    /// format 1, LOG R148 / R150).
     pub fn check(&self) -> u8 {
         if self.cdi {
             match self.tracks().iter().find(|t| t.no == self.boot_no) {
                 Some(t) if t.data() => GDI_OK,
+                _ if self.nt != 0 && !self.tracks().iter().any(|t| t.data()) => GDI_OK,
                 _ => GDI_EMPTY,
             }
         } else if self.nt < 3 {
@@ -627,6 +636,12 @@ pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc
         || (stg == 4 && rdop)
     {
         return HAct::E2(Act::Stop(WHY_STAGE));
+    }
+    // B5v4: an empty folder (D7): NOT READY / MEDIUM NOT PRESENT for every
+    // packet but REQ_ERROR and `0x52` (E2's D7 rule, before the GDI's own
+    // TOC / REQ_SES / CD_READ answers).
+    if pkt && d.di as usize == D7_IDX && op != OP_REQ_ERROR && op != OP_GDEMU {
+        return HAct::E2(check(d, SENSE_NOT_READY, ASC_NO_MEDIUM, 0));
     }
     let a = if !pkt {
         match cmd {

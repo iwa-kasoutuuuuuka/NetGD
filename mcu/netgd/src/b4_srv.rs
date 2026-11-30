@@ -725,12 +725,17 @@ fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool, p:
 /// numbered folder with a `.GDI` / `.CDI`); the same folder: nothing to do;
 /// else `remount`, the variant (NOP per disc type) and the drive state
 /// (`drv_new`: the new disc's format, standby, sense cleared) rebuilt, SECNR
-/// written by the completion. A folder that does not parse: the previous one
-/// mounted again and CHECK 5/24/00 (that failing too leaves an empty disc,
-/// logged). Read only; the heartbeat beats around the card reads.
+/// written by the completion. B5v4 (b5-5: folder 11's audio-only CDI did
+/// not mount, the position stayed on 10 and GDmenu stepped ~1000 times): a
+/// step (`52 81`) whose folder does not mount moves there anyway as an
+/// empty drive (E2's D7, SECNR 0x07, GOOD), so the next step goes on and
+/// GDmenu reaches the wrap to its own folder. A mount (`52 82 n`) that does
+/// not mount: the previous disc again (or the empty drive it was) and CHECK
+/// 5/24/00, as before. Read only; the heartbeat beats around the card reads.
 fn gdemu_switch(g: h::Gd) -> e::Act {
     let sv = s();
     let cur = card::cur_dir();
+    let was_empty = card::is_empty();
     beat();
     let tgt = h::gd_target(g, cur, sv.cfg.dir, |n| {
         beat();
@@ -742,32 +747,49 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
         info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=none", gd_code(g), cur);
         return e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0);
     };
-    if n == cur {
+    if n == cur && !was_empty {
         info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=same", gd_code(g), cur);
         return e::GOOD;
     }
+    let step = !matches!(g, h::Gd::Mount(_));
     let t0 = ms();
     let r = card::remount(n);
     beat();
     let ok = r.is_ok();
+    let mut empty = false;
     if !ok {
-        let back = card::remount(cur);
-        beat();
-        if back.is_err() {
-            error!("PF b4 gd remount {=u8} failed and {=u8} too: no disc", n, cur);
+        tr().rm_fail(n, card::last_r());
+        if step || was_empty && n == cur {
+            // B5v4: the step lands on it, an empty drive.
+            card::set_empty(n);
+            empty = true;
+        } else if was_empty {
+            card::set_empty(cur);
+            empty = true;
+        } else {
+            let back = card::remount(cur);
+            beat();
+            if back.is_err() {
+                error!("PF b4 gd remount {=u8} failed and {=u8} too: no disc", n, cur);
+                card::set_empty(cur);
+                empty = true;
+            }
         }
     }
     sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP, card::disc().cdi);
-    sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
+    let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
+    sv.d = e::drv_new(ev);
     sv.ndone = 0;
     sv.ngd = sv.ngd.saturating_add(1);
     tr().sw_ms = ms().wrapping_sub(t0);
     info!(
-        "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
+        "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
         gd_code(g),
         cur,
         n,
         ok,
+        empty,
+        card::last_r(),
         ms().wrapping_sub(t0),
         card::disc().cdi,
         card::disc().nt,
@@ -775,7 +797,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
         secnr()
     );
     prev::with(|w| w[t::P_GD] = card::cur_dir() as u32 | (sv.ngd as u32) << 8 | (sv.ngd_bad as u32) << 20);
-    if ok {
+    if ok || step {
         e::GOOD
     } else {
         e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0)

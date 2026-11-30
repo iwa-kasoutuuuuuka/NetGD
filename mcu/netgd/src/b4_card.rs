@@ -73,6 +73,31 @@ static mut FILES: [(u32, u32, u32); h::NTRK_H] = [(0, 0, 0); h::NTRK_H];
 pub fn disc() -> &'static h::HDisc {
     unsafe { &*core::ptr::addr_of!(HD) }
 }
+/// B5v4: the last `gdi` / `cdi` result code (the `PF b4 gdi r=` value: 1 no
+/// folder, 2 no image, 3 parse, 4 not mapped, 10 + `GDI_*`; 0 ok).
+static LAST_R: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn last_r() -> u8 {
+    LAST_R.load(Relaxed)
+}
+/// B5v4: the folder served holds no disc that mounts (a `0x52` step landed
+/// on it): `HD` empty.
+static EMPTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn is_empty() -> bool {
+    EMPTY.load(Relaxed)
+}
+/// B5v4: serve folder `dir` as an empty drive (its image did not mount):
+/// nothing mapped, no tracks, the position moved there (so the next `0x52`
+/// step goes on from it, as a GDEMU shows an empty folder).
+pub fn set_empty(dir: u8) {
+    win_reset();
+    EXT_CL.store(u32::MAX, Relaxed);
+    unsafe {
+        HD = h::HDISC0;
+        FILES = [(0, 0, 0); h::NTRK_H];
+    }
+    CUR_DIR.store(dir, Relaxed);
+    EMPTY.store(true, Relaxed);
+}
 
 fn read_block(lba: u32, buf: &mut [u8; 512]) -> bool {
     if !SD_ON.load(Relaxed) {
@@ -196,6 +221,7 @@ pub fn remount(dir: u8) -> Result<(), u8> {
     let r = gdi(&g, dir);
     if r.is_ok() {
         CUR_DIR.store(dir, Relaxed);
+        EMPTY.store(false, Relaxed);
     }
     r
 }
@@ -347,6 +373,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
     let mut buf = [0u8; 512];
     let folder = ShortFileName::create_from_str(fname).unwrap();
     let Some(d) = fat::find_in_dir(g, g.root_cluster, &folder, &mut buf).filter(|e| e.is_dir) else {
+        LAST_R.store(1, Relaxed);
         info!("PF b4 gdi r=1 dir={=u8} (no folder)", dir);
         return Err(t::ESC_DIR);
     };
@@ -375,6 +402,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
     });
     let Some(ge) = ge else {
         let Some(ce) = ce else {
+            LAST_R.store(2, Relaxed);
             info!("PF b4 gdi r=2 dir={=u8} (no .GDI, no .CDI)", dir);
             return Err(t::ESC_GDI);
         };
@@ -407,6 +435,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
     } else {
         0
     };
+    LAST_R.store(r, Relaxed);
     let hd = disc();
     info!(
         "PF b4 gdi r={=u8} dir={=u8} size={=u32} ntrk={=u8} nt={=u8} boot={=u32} lead={=u32}",
@@ -531,6 +560,7 @@ fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
     } else {
         0
     };
+    LAST_R.store(r, Relaxed);
     info!(
         "PF b4 gdi r={=u8} dir={=u8} cdi=true size={=u32} ext={=u8} ntrk={=u8} nt={=u8} ses={=u8} boot_trk={=u8} boot={=u32} lead={=u32} fmt=0x{=u8:02x}",
         r,

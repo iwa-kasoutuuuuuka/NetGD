@@ -316,3 +316,40 @@ fn gdemu_targets() {
     }
     assert_eq!(seen, [2, 5, 12]);
 }
+
+/// B5v4: an audio-only CDI mounts (stock mounts folder 11, SECNR format 1);
+/// a CDI with data whose boot track is not data still does not.
+#[test]
+fn cdi_audio_only_mounts() {
+    let mut a = hdisc_cdi(1, 1);
+    assert_eq!(a.check(), GDI_EMPTY);
+    a.push(HTrk::cd(1, 0, 2352, 0, 302, psload::run6e::TM_AUDIO, 1)).unwrap();
+    a.push(HTrk::cd(2, 0, 2352, 452, 402, psload::run6e::TM_AUDIO, 1)).unwrap();
+    assert_eq!(a.check(), GDI_OK);
+    assert_eq!(a.fmt(), 0x10);
+    let mut b = hdisc_cdi(2, 1);
+    b.push(HTrk::cd(1, 0, 2352, 0, 302, psload::run6e::TM_AUDIO, 1)).unwrap();
+    b.push(HTrk::cd(2, 4, 2336, 11702, 4000, psload::run6e::TM_MODE2, 2)).unwrap();
+    assert_eq!(b.check(), GDI_EMPTY);
+}
+
+/// B5v4: a `0x52` step onto a folder that does not mount serves an empty
+/// drive: SECNR 0x07, NOT READY / MEDIUM NOT PRESENT for every packet but
+/// REQ_ERROR and `0x52` (which keeps stepping).
+#[test]
+fn empty_folder_drive() {
+    let hd = HDISC0;
+    let v = VH_GDEMU;
+    let mut d = drv_new(eff_variant_empty(v));
+    assert_eq!(secnr_word(&d), 0x1407);
+    for op in [0x00u8, 0x11, 0x14, 0x15, 0x30, 0x70, 0x71] {
+        let a = plan_h(&mut d, &hd, v, 0, PACKET, 0, 0x198, &pkt(&[op]), 0);
+        assert_eq!(a, HAct::E2(Act::Done { err: SENSE_NOT_READY << 4, st: ST_CHECK, ata: false }), "op {op:#x}");
+        assert_eq!(d.sense, [SENSE_NOT_READY, ASC_NO_MEDIUM, 0]);
+    }
+    assert!(matches!(plan_h(&mut d, &hd, v, 0, PACKET, 0, 10, &pkt(&[0x13, 0, 0, 0, 10]), 0), HAct::E2(Act::In { .. })));
+    assert_eq!(plan_h(&mut d, &hd, v, 0, PACKET, 0, 0, &pkt(&[0x52, 0x81, 0x55]), 0), HAct::Gdemu(Gd::Next));
+    assert_eq!(plan_h(&mut d, &hd, v, 0, PACKET, 0, 0, &pkt(&[0x52, 0x82, 0x01]), 0), HAct::Gdemu(Gd::Mount(1)));
+    // ATA commands as before.
+    assert!(matches!(plan_h(&mut d, &hd, v, 0, 0xEF, 0, 0, &[0; 12], 0), HAct::E2(Act::Done { ata: true, .. })));
+}

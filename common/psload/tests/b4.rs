@@ -348,8 +348,10 @@ fn flash_trace() {
     tr.cmd(false, 0x00, 0, TK_ATAERR, 4, 0, 1);
     tr.sw_ms = 70_000;
     tr.irq_race();
-    let w = tr.pack(180, NOP_AUTO);
-    assert_eq!(w[TR_HDR], 0x7DB0_00B4);
+    tr.rm_fail(11, 11);
+    tr.rm_fail(11, 11);
+    let w = tr.pack(600, NOP_AUTO);
+    assert_eq!(w[TR_HDR], 0x7EB0_1258);
     assert_eq!(tr_unentry(w[TR_AFTER]), (true, 0x52, 0x00, dt_code(1_000_000), TK_PIO, 4));
     // A CHECK: the ASC in byte 1, the time in byte 2.
     assert_eq!(tr_unentry(w[TR_AFTER + 1]), (true, 0x71, 0x20, dt_code(45), TK_CHECK, 5));
@@ -358,10 +360,11 @@ fn flash_trace() {
     // The ring, oldest first: ten GET_SCDs, then the NOP abort.
     assert!((0..10).all(|i| tr_unentry(w[TR_RING + i]).1 == 0x40));
     assert_eq!(tr_unentry(w[TR_RING + 10]), (false, 0, 0, 1, TK_ATAERR, 4));
-    assert_eq!(w[TR_C52], 1 | 20 << 24);
+    // B5v3: GET_SCD is no longer counted; byte 3 = the last failed folder.
+    assert_eq!(w[TR_C52], 1 | 11 << 24);
     assert_eq!(w[TR_COPS], 1);
-    assert_eq!(w[TR_CN], 25);
-    assert_eq!(w[TR_TW], 0xFFFF | 1 << 16 | 1 << 24);
+    assert_eq!(w[TR_CN], 25 | 2 << 8);
+    assert_eq!(w[TR_TW], 0xFFFF | 1 << 16 | 11 << 24);
 
     // Into the page: CRC holds, an older page (no trace) stays ours.
     let blank = [0xFFFF_FFFFu32; FR_NW];
@@ -370,7 +373,7 @@ fn flash_trace() {
     assert!(fr_check(&old).is_some() && !fr_has_trace(&old));
     let mut ex = [(0usize, 0u32); 8 + TR_NW];
     ex[..8].copy_from_slice(&[(FR_WHY, FW_AUTOQ), (FR_T, 1), (FR_C1_A0, 0), (FR_C1_B0, 0), (FR_C1_A1, 0), (FR_C1_B1, 0), (FR_BTN, 0), (FR_GPBR4, 0)]);
-    ex[8..].copy_from_slice(&tr.extra(180, NOP_AUTO));
+    ex[8..].copy_from_slice(&tr.extra(600, NOP_AUTO));
     let pg = fr_build(&old, &rec, &ex);
     assert_eq!(fr_check(&pg), Some(2));
     assert!(fr_has_trace(&pg));
@@ -379,12 +382,14 @@ fn flash_trace() {
     let mut v1 = pg;
     v1[FR_TR] = TR_MAGIC_V1 << 24;
     assert!(fr_has_trace(&v1));
+    v1[FR_TR] = TR_MAGIC_V2 << 24;
+    assert!(fr_has_trace(&v1));
 
     // A short boot: the ring holds what came, the rest stays erased.
     let mut t2 = Trace::new();
     t2.cmd(false, 0xEF, 0, TK_GOOD, 0, 0, 0);
     let w2 = t2.pack(0, NOP_ABRT);
-    assert_eq!(w2[TR_HDR], 0x7D12_0000);
+    assert_eq!(w2[TR_HDR], 0x7E12_0000);
     assert_eq!(w2[TR_RING], tr_entry(false, 0xEF, 0, 0, TK_GOOD, 0));
     assert!(w2[TR_AFTER..TR_RING].iter().chain(&w2[TR_RING + 1..TR_C52]).all(|&x| x == u32::MAX));
     assert_eq!(w2[TR_CN], 0);

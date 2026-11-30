@@ -801,27 +801,37 @@ pub const TR_NW: usize = 1 + TR_NAFTER + TR_NRING + 4;
 const _: () = assert!(FR_TR == FR_GPBR4 + 1 && FR_TR + TR_NW == FR_CRC);
 /// Word offsets inside the trace (add [`FR_TR`] for the page).
 /// Header: [`TR_MAGIC`] << 24 | ring entries << 20 | the build's NOP
-/// default (`NOP_*`) << 16 | the build's `NETGD_B4_AUTOQ_S` (16 bits).
+/// default (`NOP_*`) << 16 | B5v3 (magic 0x7E): the INTRQ races ([`TR_TW`]
+/// in B5v2; 4 bits, saturating) << 12 | the build's `NETGD_B4_AUTOQ_S` (12
+/// bits; B5v2 16).
 pub const TR_HDR: usize = 0;
 pub const TR_AFTER: usize = 1;
 pub const TR_RING: usize = TR_AFTER + TR_NAFTER;
-/// 0x52 00 | 0x52 81 << 8 | 0x52 82 << 16 | GET_SCD 0x40 << 24 (packets of
-/// the whole boot, each saturating at 255).
+/// 0x52 00 | 0x52 81 << 8 | 0x52 82 << 16 (packets of the whole boot, each
+/// saturating at 255) | B5v3 (magic 0x7E): the folder of the last `0x52`
+/// remount that failed << 24 (0: none; B5v2 had the GET_SCD count here).
 pub const TR_C52: usize = TR_RING + TR_NRING;
 /// TUR 0x00 | REQ_STAT 0x10 << 8 | REQ_ERROR 0x13 << 16 | GET_TOC 0x14 << 24
 /// (packets of the whole boot, saturating at 255).
 pub const TR_COPS: usize = TR_C52 + 1;
-/// Entries offered to the after window (events included; 16 bits) | PIO
-/// CD_READs of the boot << 16 (16 bits).
+/// Entries offered to the after window (events included; 8 bits,
+/// saturating) | `0x52` remounts that failed << 8 (8 bits, saturating) | PIO
+/// CD_READs of the boot << 16 (16 bits). (B5v2: the entries had 16 bits.)
 pub const TR_CN: usize = TR_C52 + 2;
 /// B5v2: the ms the last `0x52` switch took (its remount; 16 bits,
 /// saturating) | completions the host answered at once (a newer command
 /// right after the status write, [`ND_POSTED`]; 8 bits) << 16 | INTRQ
 /// races: a hand-raised INTRQ ([`late_irq`]) that a Command write overtook,
-/// taken back (8 bits) << 24.
+/// taken back (8 bits) << 24. B5v3: byte 3 is the last failed remount's
+/// reason (`b4_card.rs` `gdi` / `cdi` r: 1 no folder, 2 no image, 3 parse,
+/// 4 not mapped (a CDI in more than 32 pieces), 10 + `GDI_*`); the INTRQ
+/// races moved to the header (bits 15..12, saturating at 15).
 pub const TR_TW: usize = TR_C52 + 3;
 const _: () = assert!(TR_TW + 1 == TR_NW);
-pub const TR_MAGIC: u32 = 0x7D;
+pub const TR_MAGIC: u32 = 0x7E;
+/// B5v2's magic (the GET_SCD count, 16-bit after count, INTRQ races in
+/// [`TR_TW`]; psmodel decodes all three).
+pub const TR_MAGIC_V2: u32 = 0x7D;
 /// B5v1's magic (12 after, 4 ring, no timing word; psmodel decodes both).
 pub const TR_MAGIC_V1: u32 = 0x7C;
 /// An entry: op (the ATA command, or the packet's opcode) | byte 1 << 8
@@ -947,6 +957,10 @@ pub struct Trace {
     pub sw_ms: u32,
     pub n_posted: u8,
     pub n_irq_race: u8,
+    /// B5v3: `0x52` remounts that failed, the last one's folder and reason.
+    pub n_rmfail: u8,
+    pub rmfail_dir: u8,
+    pub rmfail_r: u8,
 }
 impl Trace {
     pub const fn new() -> Trace {
@@ -962,6 +976,9 @@ impl Trace {
             sw_ms: 0,
             n_posted: 0,
             n_irq_race: 0,
+            n_rmfail: 0,
+            rmfail_dir: 0,
+            rmfail_r: 0,
         }
     }
     /// The first big read ended.
@@ -991,7 +1008,6 @@ impl Trace {
                 (0x52, 0x00) => inc(&mut self.c52[0]),
                 (0x52, 0x81) => inc(&mut self.c52[1]),
                 (0x52, 0x82) => inc(&mut self.c52[2]),
-                (0x40, _) => inc(&mut self.c52[3]),
                 (0x00, _) => inc(&mut self.cops[0]),
                 (0x10, _) => inc(&mut self.cops[1]),
                 (0x13, _) => inc(&mut self.cops[2]),
@@ -1011,6 +1027,12 @@ impl Trace {
     pub fn event(&mut self, code: u8, dt: u8) {
         self.push(tr_entry(false, code, 0, dt, TK_EVENT, 0));
     }
+    /// B5v3: a `0x52` remount of `dir` failed (`r`: the parser's reason).
+    pub fn rm_fail(&mut self, dir: u8, r: u8) {
+        self.n_rmfail = self.n_rmfail.saturating_add(1);
+        self.rmfail_dir = dir;
+        self.rmfail_r = r;
+    }
     /// A hand-raised INTRQ taken back (a Command write overtook it).
     pub fn irq_race(&mut self) {
         self.n_irq_race = self.n_irq_race.saturating_add(1);
@@ -1020,7 +1042,9 @@ impl Trace {
     pub fn pack(&self, autoq_s: u32, nop_def: u8) -> [u32; TR_NW] {
         let mut w = [0xFFFF_FFFFu32; TR_NW];
         let nring = (self.n_all as usize).min(TR_NRING);
-        w[TR_HDR] = TR_MAGIC << 24 | (nring as u32) << 20 | ((nop_def & 0xF) as u32) << 16 | autoq_s.min(0xFFFF);
+        w[TR_HDR] = TR_MAGIC << 24 | (nring as u32) << 20 | ((nop_def & 0xF) as u32) << 16
+            | (self.n_irq_race.min(15) as u32) << 12
+            | autoq_s.min(0xFFF);
         let na = (self.n_after as usize).min(TR_NAFTER);
         w[TR_AFTER..TR_AFTER + na].copy_from_slice(&self.after[..na]);
         for i in 0..nring {
@@ -1028,10 +1052,10 @@ impl Trace {
             let j = (self.n_all as usize - nring + i) % TR_NRING;
             w[TR_RING + i] = self.ring[j];
         }
-        w[TR_C52] = u32::from_le_bytes(self.c52);
+        w[TR_C52] = u32::from_le_bytes([self.c52[0], self.c52[1], self.c52[2], self.rmfail_dir]);
         w[TR_COPS] = u32::from_le_bytes(self.cops);
-        w[TR_CN] = self.n_after.min(0xFFFF) | self.npio.min(0xFFFF) << 16;
-        w[TR_TW] = self.sw_ms.min(0xFFFF) | (self.n_posted as u32) << 16 | (self.n_irq_race as u32) << 24;
+        w[TR_CN] = self.n_after.min(0xFF) | (self.n_rmfail as u32) << 8 | self.npio.min(0xFFFF) << 16;
+        w[TR_TW] = self.sw_ms.min(0xFFFF) | (self.n_posted as u32) << 16 | (self.rmfail_r as u32) << 24;
         w
     }
     /// The (index, value) pairs of [`fr_build`]'s `extra` for the page.
@@ -1052,7 +1076,7 @@ impl Default for Trace {
 /// The page holds a trace (an older page has 0xFFFF_FFFF at [`FR_TR`];
 /// B5v1's layout counts too).
 pub const fn fr_has_trace(w: &[u32; FR_NW]) -> bool {
-    w[FR_TR] >> 24 == TR_MAGIC || w[FR_TR] >> 24 == TR_MAGIC_V1
+    w[FR_TR] >> 24 == TR_MAGIC || w[FR_TR] >> 24 == TR_MAGIC_V2 || w[FR_TR] >> 24 == TR_MAGIC_V1
 }
 
 /// B5v2: the late-INTRQ rule of a status post (`b4_srv.rs` `post`, B3's

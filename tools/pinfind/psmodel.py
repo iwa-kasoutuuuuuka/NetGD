@@ -6955,6 +6955,13 @@ def decode_b4_flash(w):
 FR_TR_B4 = 43
 TR_MAGIC_B4 = 0x7C
 TR_MAGIC_B4V2 = 0x7D
+# B5v3 (magic 0x7E, b5v4 builds): the B5v2 layout but header bits 15..12 = INTRQ races (AUTOQ 12 bits),
+# word 16 byte 3 = the last failed 0x52 remount's folder (was GET_SCD), word 18 = after count (8 bits) |
+# failed remounts << 8 | PIO CD_READs << 16, word 19 byte 3 = that failure's reason (b4_card gdi / cdi r).
+TR_MAGIC_B4V3 = 0x7E
+RMFAIL_R_B4 = {1: "no folder", 2: "no .GDI / .CDI", 3: "parse error", 4: "CDI not mapped (> 32 pieces)",
+               11: "no usable track (GDI_EMPTY)", 12: "too many tracks", 13: "track order", 14: "sector size",
+               15: "track number", 16: "track file missing", 17: "FAD range"}
 GD_OPS_B4 = {0x00: "TUR", 0x10: "REQ_STAT", 0x11: "REQ_MODE", 0x12: "SET_MODE", 0x13: "REQ_ERROR",
              0x14: "GET_TOC", 0x15: "REQ_SES", 0x16: "CD_OPEN", 0x20: "CD_PLAY", 0x21: "CD_SEEK",
              0x22: "CD_SCAN", 0x30: "CD_READ", 0x31: "CD_READ2", 0x40: "GET_SCD", 0x52: "GDEMU",
@@ -7031,31 +7038,38 @@ def decode_b4_trace(w):
         return []
     tr = w[FR_TR_B4:63]
     hdr = tr[0]
-    if hdr >> 24 not in (TR_MAGIC_B4, TR_MAGIC_B4V2):
+    if hdr >> 24 not in (TR_MAGIC_B4, TR_MAGIC_B4V2, TR_MAGIC_B4V3):
         return [("command trace", "none (an older page: words 43..62 are 0x%08x ...)" % hdr)]
-    v2 = hdr >> 24 == TR_MAGIC_B4V2
+    v3 = hdr >> 24 == TR_MAGIC_B4V3
+    v2 = hdr >> 24 == TR_MAGIC_B4V2 or v3
     nafter, nring_max = (4, 11) if v2 else (12, 4)
     ring0 = 1 + nafter
     cw = ring0 + nring_max
     nring = hdr >> 20 & 0xF
     nop = hdr >> 16 & 0xF
-    r = [("build", f"NETGD_B4_AUTOQ_S={hdr & 0xFFFF} ({'off' if hdr & 0xFFFF == 0 else 'auto-quiesce on'}), "
-                   f"NETGD_B4_NOP={NOP_DEF_B4.get(nop, nop)}; trace {'B5v2' if v2 else 'B5v1'}")]
+    aq = hdr & (0xFFF if v3 else 0xFFFF)
+    r = [("build", f"NETGD_B4_AUTOQ_S={aq} ({'off' if aq == 0 else 'auto-quiesce on'}), "
+                   f"NETGD_B4_NOP={NOP_DEF_B4.get(nop, nop)}; trace {'B5v3' if v3 else 'B5v2' if v2 else 'B5v1'}")]
     c52, cops, cn = tr[cw], tr[cw + 1], tr[cw + 2]
-    n_after, npio = cn & 0xFFFF, cn >> 16
+    n_after, npio = (cn & 0xFF, cn >> 16) if v3 else (cn & 0xFFFF, cn >> 16)
     b = lambda x, i: x >> (8 * i) & 0xFF
     sat = lambda v: f"{v}{'+' if v == 255 else ''}"
     r.append(("0x52 counts", f"52 00 (version) {sat(b(c52, 0))}, 52 81 (step) {sat(b(c52, 1))}, "
                              f"52 82 (mount) {sat(b(c52, 2))}"))
-    r.append(("op counts", f"GET_SCD 0x40 {sat(b(c52, 3))}, TUR {sat(b(cops, 0))}, REQ_STAT {sat(b(cops, 1))}, "
+    scd = "" if v3 else f"GET_SCD 0x40 {sat(b(c52, 3))}, "
+    r.append(("op counts", f"{scd}TUR {sat(b(cops, 0))}, REQ_STAT {sat(b(cops, 1))}, "
                            f"REQ_ERROR {sat(b(cops, 2))}, GET_TOC {sat(b(cops, 3))}, PIO CD_READs {npio}"))
     if v2:
         tw = tr[cw + 3]
         r.append(("last 0x52 switch", f"{tw & 0xFFFF} ms (remount){'+' if tw & 0xFFFF == 0xFFFF else ''}"))
-        r.append(("post races", f"host answered at once {sat(b(tw, 2))}, hand-raised INTRQ taken back "
-                                f"{sat(b(tw, 3))}"))
+        races = (f"{hdr >> 12 & 0xF}{'+' if hdr >> 12 & 0xF == 15 else ''}" if v3 else sat(b(tw, 3)))
+        r.append(("post races", f"host answered at once {sat(b(tw, 2))}, hand-raised INTRQ taken back {races}"))
+    if v3:
+        nf, fd, fr = b(cn, 1), b(c52, 3), b(tw, 3)
+        r.append(("0x52 remount failures", f"{sat(nf)}" + (f"; the last: folder {fd:02d}, r={fr} "
+                                                           f"({RMFAIL_R_B4.get(fr, '?')})" if nf else "")))
     na = min(n_after, nafter)
-    r.append(("after the big read", f"{n_after} entries (the first {na} below)" if n_after else
+    r.append(("after the big read", f"{sat(n_after) if v3 else n_after} entries (the first {na} below)" if n_after else
               "nothing (no command after the first big DMA read, or it never ended / never came)"))
     for i in range(na):
         r.append((f"  after[{i}]", f"0x{tr[1 + i]:08x} {tr_entry_b4(tr[1 + i], v2)}"))
