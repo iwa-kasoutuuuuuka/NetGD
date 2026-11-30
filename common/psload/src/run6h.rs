@@ -549,19 +549,37 @@ fn gdemu(d: &mut Drv, bc: u16, p: &[u8; 12]) -> HAct {
 pub const GD_DIR_MAX: u8 = 99;
 /// The folder `0x52` switches to, from the folders with an image
 /// (`has(n)`, asked lazily: each answer reads the card), the one served
-/// (`cur`) and the boot folder (`dir0`). `Mount(n)`: `n` if it has an image
-/// (0 = `dir0`), else None (the command is refused, the disc stays). `Next`
+/// (`cur`) and the boot folder (`dir0`). `Mount(n)`: the n-th folder with
+/// an image, ascending (B5v5; 0 = `dir0`), else None (the command is
+/// refused, the disc stays). `Next`
 /// / `Prev`: the nearest numbered folder with an image after / before `cur`,
 /// wrapping; `cur` itself when it is the only one; None when none has.
 pub fn gd_target(g: Gd, cur: u8, dir0: u8, mut has: impl FnMut(u8) -> bool) -> Option<u8> {
     match g {
-        Gd::Mount(n) => {
-            let n = if n == 0 { dir0 as u16 } else { n };
-            if n >= 1 && n <= GD_DIR_MAX as u16 && has(n as u8) {
-                Some(n as u8)
+        // B5v5 (HW b5-7): `52 82 n` is the n-th image of the list (1-based,
+        // ascending folders with an image, the order and skipping of the
+        // steps), not the folder number; 0 = the boot folder `dir0`.
+        Gd::Mount(0) => {
+            if dir0 >= 1 && dir0 <= GD_DIR_MAX && has(dir0) {
+                Some(dir0)
             } else {
                 None
             }
+        }
+        Gd::Mount(n) => {
+            if n > GD_DIR_MAX as u16 {
+                return None;
+            }
+            let mut k = 0u16;
+            for f in 1..=GD_DIR_MAX {
+                if has(f) {
+                    k += 1;
+                    if k == n {
+                        return Some(f);
+                    }
+                }
+            }
+            None
         }
         Gd::Next | Gd::Prev => {
             let m = GD_DIR_MAX as u32;

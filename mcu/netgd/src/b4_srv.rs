@@ -730,7 +730,8 @@ fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool, p:
 /// step (`52 81`) whose folder does not mount moves there anyway as an
 /// empty drive (E2's D7, SECNR 0x07, GOOD), so the next step goes on and
 /// GDmenu reaches the wrap to its own folder. A mount (`52 82 n`) that does
-/// not mount: the previous disc again (or the empty drive it was) and CHECK
+/// not mount (B5v5: n is the n-th image of the list, `gd_target`): the
+/// previous disc again (or the empty drive it was) and CHECK
 /// 5/24/00, as before. Read only; the heartbeat beats around the card reads.
 fn gdemu_switch(g: h::Gd) -> e::Act {
     let sv = s();

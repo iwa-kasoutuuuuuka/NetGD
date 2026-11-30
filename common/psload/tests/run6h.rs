@@ -293,10 +293,26 @@ fn gdemu_menu_command() {
 fn gdemu_targets() {
     let set = [1u8, 2, 5, 12];
     let has = |n: u8| set.contains(&n);
-    assert_eq!(gd_target(Gd::Mount(5), 1, 1, has), Some(5));
+    // B5v5: 52 82 n = the n-th image (1-based, ascending), 0 = the boot folder.
+    assert_eq!(gd_target(Gd::Mount(1), 5, 1, has), Some(1));
+    assert_eq!(gd_target(Gd::Mount(3), 1, 1, has), Some(5));
+    assert_eq!(gd_target(Gd::Mount(4), 1, 1, has), Some(12));
+    assert_eq!(gd_target(Gd::Mount(5), 1, 1, has), None);
     assert_eq!(gd_target(Gd::Mount(0), 5, 1, has), Some(1));
-    assert_eq!(gd_target(Gd::Mount(3), 1, 1, has), None);
+    assert_eq!(gd_target(Gd::Mount(0), 5, 3, has), None);
+    assert_eq!(gd_target(Gd::Mount(99), 1, 1, |_| true), Some(99));
     assert_eq!(gd_target(Gd::Mount(100), 1, 1, |_| true), None);
+    // b5-7's card: 01..06, 08..12 (07 empty): list row 11 is folder 12, and
+    // stepping visits the rows in the same order.
+    let card = |n: u8| (1..=12).contains(&n) && n != 7;
+    assert_eq!(gd_target(Gd::Mount(11), 1, 1, card), Some(12));
+    assert_eq!(gd_target(Gd::Mount(7), 1, 1, card), Some(8));
+    let mut cur = 1u8;
+    for row in 2..=11u16 {
+        cur = gd_target(Gd::Next, cur, 1, card).unwrap();
+        assert_eq!(gd_target(Gd::Mount(row), 1, 1, card), Some(cur));
+    }
+    assert_eq!(gd_target(Gd::Next, cur, 1, card), Some(1));
     assert_eq!(gd_target(Gd::Next, 1, 1, has), Some(2));
     assert_eq!(gd_target(Gd::Next, 2, 1, has), Some(5));
     assert_eq!(gd_target(Gd::Next, 12, 1, has), Some(1));
