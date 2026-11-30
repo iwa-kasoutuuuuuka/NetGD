@@ -74,11 +74,11 @@ fn card() -> &'static mut Card {
     unsafe { &mut *core::ptr::addr_of_mut!(CARD) }
 }
 
-/// The disc and each track's file (first cluster, size), in SRAM1 beside
-/// CD_READ_BUF (NOLOAD: written by `mount` before any use).
+/// The disc in SRAM1 beside CD_READ_BUF (NOLOAD: written by `mount`
+/// before any use). Each track's file (first cluster, size) lives in SRAM0
+/// since B5 grew HDisc by 4 B and ps-run6h's .sram1 no longer fit 16 KB.
 #[link_section = ".sram1"]
 static mut HD: h::HDisc = h::HDISC0;
-#[link_section = ".sram1"]
 static mut FILES: [(u32, u32); h::NTRK_H] = [(0, 0); h::NTRK_H];
 pub fn disc() -> &'static h::HDisc {
     unsafe { &*core::ptr::addr_of!(HD) }
