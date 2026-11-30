@@ -300,21 +300,25 @@ pub fn mode() -> u8 {
 }
 
 /// Wrapper commands B4 may issue: 0xB2 release, 0xB3 clear, 0xB4 core_run,
-/// 0xB8 groups off, 0xB9 INTRQ, 0xBA DMARQ, 0xBC / 0xBD DATA. Never 0xB0 /
-/// 0xB1 / 0xBB (IORDY) / 0xBE (audio) or the old engine's 0x40..0xAF /
-/// 0xC0.. (no-ops in g1gate_p, still refused).
+/// 0xB8 groups off, 0xB9 INTRQ, 0xBA DMARQ, 0xBC / 0xBD DATA; B6: 0xBE
+/// (group 6, the five audio balls: at the first accepted CD_PLAY). Never
+/// 0xB0 / 0xB1 / 0xBB (IORDY) or the old engine's 0x40..0xAF / 0xC0..
+/// (no-ops in g1gate_p, still refused).
 pub const fn cmd_ok(a: u8) -> bool {
-    matches!(a, 0xB2 | 0xB3 | 0xB4 | 0xB8 | 0xB9 | 0xBA | 0xBC | 0xBD)
+    matches!(a, 0xB2 | 0xB3 | 0xB4 | 0xB8 | 0xB9 | 0xBA | 0xBC | 0xBD | psload::cdda::C_AUDIO_ON)
 }
-/// Core slots B4 reads (dev0 0..=27, dev1's HW / ID).
+/// Core slots B4 reads (dev0 0..=27, dev1's HW / ID; B6: the CD-DA block's
+/// status 29 and FIFO level 30).
 const fn core_read_ok(a: u8) -> bool {
-    a <= 27 || a == r6::DEV1 || a == r6::DEV1_ID
+    a <= 27 || a == psload::cdda::SL_CTRL || a == psload::cdda::SL_LEVEL || a == r6::DEV1 || a == r6::DEV1_ID
 }
 /// Core slots B4 writes: HW (acks, RESET_SEEN clear), STATUS, ERROR, IRR,
-/// SECNR / byte count low, LBA_HIGH / byte count high, FIFO, INTRQ, XFER.
+/// SECNR / byte count low, LBA_HIGH / byte count high, FIFO, INTRQ, XFER;
+/// B6: the CD-DA block's control 29 and sample push 31.
 const fn core_write_ok(a: u8) -> bool {
-    matches!(a, 0 | 1 | 3 | 5 | 6 | 7 | 9 | 13 | 19)
+    matches!(a, 0 | 1 | 3 | 5 | 6 | 7 | 9 | 13 | 19 | 29 | 31)
 }
+const _: () = assert!(psload::cdda::SL_CTRL == 29 && psload::cdda::SL_PUSH == 31 && psload::cdda::SL_LEVEL == 30);
 
 #[inline(always)]
 fn live() -> Result<(), u8> {

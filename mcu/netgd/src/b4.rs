@@ -23,6 +23,8 @@
 //! writes GPBR4 = `B4FL` and halts with RTT readable (`fpga_off`).
 //! Logged as `PF b4 ...` (psmodel `--b4`).
 
+#[path = "b4_cdda.rs"]
+mod au;
 #[path = "b4_bus.rs"]
 mod bus;
 #[path = "b4_card.rs"]

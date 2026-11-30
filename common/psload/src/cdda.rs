@@ -1,0 +1,478 @@
+//! `cdda` (B6, build `b6v0`): CD-DA for the `b4` firmware, the pure part.
+//!
+//! How the audio reaches the Dreamcast: the v5.5 core inside v55p (the
+//! Amaranth `OpenGDEMUCore`, `fpga/amaranth/hw/cdda.py`) already holds the
+//! GD-ROM's serial audio output: a 768-word sample FIFO fed by the MCU
+//! through core slots 29 (control / status), 30 (FIFO level) and 31 (sample
+//! push, one little-endian 16-bit word per write, left then right, as a raw
+//! 2352-byte sector holds them), serialised at 44.1 kHz onto SCK / LRCK /
+//! SDAT with CDCLK (33.8688 MHz from the audio PLL) and EMPH. In v55p those
+//! five balls sit behind g1gate_p's group 6 (`0xBE`), which B4 / B5 never
+//! enabled. No FPGA change and no new `NETGD.BIT` are needed: the firmware
+//! enables group 6 at the first CD_PLAY and pushes the samples.
+//!
+//! Here: the play state ([`Play`]: start / end FAD, repeats, the byte
+//! position of the sector going out), the commands that own it (CD_PLAY
+//! 0x20 by FAD / MSF / resume, CD_SEEK 0x21 to a FAD / MSF, stop, pause,
+//! CD_SCAN 0x22), the stream walk the firmware's producer and consumer share
+//! ([`step`], [`src`]), and the replies that change with the state:
+//! REQ_STAT (the position, the PLAY / PAUSE status, the repeat nibble),
+//! REQ_SES byte 0 and GET_SCD (audio status 0x11..0x15, the Q data of the
+//! position; byte-for-byte `discimg::atapi::get_scd_reply`, host tests).
+//!
+//! The packet forms follow flycast's `gdromv3.cpp` (the drive the real BIOS
+//! talks to in emulation): CD_PLAY parameter type 1 = FAD, 2 = MSF (binary
+//! minutes / seconds / frames), 7 = resume a pause; bytes 2..4 the start,
+//! 8..10 the end (exclusive, 0 = the lead-out), byte 6 low nibble the
+//! repeat count (15 = forever). "Play by track" is the BIOS's own syscall:
+//! it looks the tracks up in the TOC and sends a FAD play. CD_SEEK type 1 /
+//! 2 = position (pauses), 3 = stop (standby, the head home at FAD 150), 4 =
+//! pause. A data read (CD_READ), a disc switch, DEVICE RESET and a host
+//! reset end the play (standby), as flycast's CD_READ does.
+//!
+//! While no CD-DA is (or was) active ([`Au::Standby`]) every reply is
+//! exactly B4 / B5's (`run6h::reply_h`, HW-proven boots): GET_SCD keeps E2's
+//! zeroed Q with audio status 0x15.
+
+use crate::run6h::{self as h, Act, Drv, HAct, HDisc, HTrk};
+
+/// A raw audio sector.
+pub const SEC: u32 = 2352;
+/// The repeat count meaning "forever".
+pub const REP_FOREVER: u8 = 15;
+/// A play of at most this many sectors (keeps a lap's bytes in a u32; a GD's
+/// lead-out is FAD 549300).
+pub const MAX_PLAY_SECTORS: u32 = 1_000_000;
+const _: () = assert!(MAX_PLAY_SECTORS as u64 * SEC as u64 <= u32::MAX as u64);
+
+/// CD_PLAY / CD_SEEK parameter types.
+pub const PT_FAD: u8 = 1;
+pub const PT_MSF: u8 = 2;
+pub const PT_STOP: u8 = 3;
+pub const PT_PAUSE: u8 = 4;
+pub const PT_RESUME: u8 = 7;
+
+/// The CD-DA player state (the order of `discimg::atapi::AudioState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Au {
+    /// Nothing started (or stopped: CD_SEEK 3, a read, a switch, a reset).
+    Standby,
+    Playing,
+    Paused,
+    /// The end reached with no repeat left: PAUSE, the last sector held.
+    Finished,
+    /// A card read failed mid-play: PAUSE, audio status 0x14.
+    Error,
+}
+
+/// GET_SCD byte 1.
+pub const fn audio_status(a: Au) -> u8 {
+    match a {
+        Au::Playing => 0x11,
+        Au::Paused => 0x12,
+        Au::Finished => 0x13,
+        Au::Error => 0x14,
+        Au::Standby => 0x15,
+    }
+}
+
+/// The play: laps of `[start, end)`, `rep` repeats still owed after the
+/// current lap ([`REP_FOREVER`] never runs out), `out` bytes of the current
+/// lap gone out to the Dreamcast (the consumer's position).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Play {
+    pub au: Au,
+    pub start: u32,
+    pub end: u32,
+    pub rep: u8,
+    pub out: u32,
+}
+pub const PLAY0: Play = Play { au: Au::Standby, start: 150, end: 151, rep: 0, out: 0 };
+
+impl Play {
+    /// Bytes in one lap.
+    pub const fn lap(&self) -> u32 {
+        (self.end - self.start) * SEC
+    }
+    /// The whole play has gone out.
+    pub const fn done(&self) -> bool {
+        self.rep == 0 && self.out >= self.lap()
+    }
+    /// The sector REQ_STAT / GET_SCD report: the one going out (or held by a
+    /// pause), the last one once finished.
+    pub const fn fad(&self) -> u32 {
+        let f = self.start + self.out / SEC;
+        if f >= self.end {
+            self.end - 1
+        } else {
+            f
+        }
+    }
+    /// CD-DA is (or was, until a stop) active: the replies change.
+    pub const fn active(&self) -> bool {
+        !matches!(self.au, Au::Standby)
+    }
+}
+
+/// Advance a stream position (`rep` repeats owed, `off` bytes into the lap
+/// of `lap` bytes) by `n` bytes. At a lap's end with a repeat owed the
+/// position wraps to 0 of the next lap (a forever play skips whole laps at
+/// once); with none it stops at `lap`. Returns the bytes advanced (less than
+/// `n` only when the play ended).
+pub fn step(rep: &mut u8, off: &mut u32, lap: u32, n: u32) -> u32 {
+    if lap == 0 {
+        return 0;
+    }
+    let mut n = n;
+    let mut done = 0u32;
+    loop {
+        let room = lap - (*off).min(lap);
+        if n < room {
+            *off += n;
+            return done.wrapping_add(n);
+        }
+        n -= room;
+        done = done.wrapping_add(room);
+        *off = lap;
+        if *rep == 0 {
+            return done;
+        }
+        if *rep == REP_FOREVER {
+            let k = n / lap;
+            done = done.wrapping_add(k.wrapping_mul(lap));
+            n %= lap;
+        } else {
+            *rep -= 1;
+        }
+        *off = 0;
+    }
+}
+
+/// A track the stream can take samples from: audio, raw 2352-byte sectors.
+pub const fn is_audio(t: &HTrk) -> bool {
+    !t.data() && t.ss as u32 == SEC
+}
+
+/// The next piece of the stream at byte `off` of a lap from `start` of `lap`
+/// bytes (`off < lap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Src {
+    /// `n` bytes of silence: no audio track holds the sector (a data track,
+    /// a gap between tracks, a pregap). Never past the sector or the lap.
+    Zero(u32),
+    /// `n` bytes of track `ti`'s file from byte `foff` (from the track's
+    /// first stored sector; a CDI's `file_offset` is the firmware's to add).
+    /// Never past the track or the lap.
+    File { ti: usize, foff: u32, n: u32 },
+}
+pub fn src(hd: &HDisc, start: u32, lap: u32, off: u32) -> Src {
+    let fad = start + off / SEC;
+    let inner = off % SEC;
+    let lap_rest = lap - off.min(lap);
+    match hd.index_at(fad) {
+        Some(i) if is_audio(&hd.t[i]) => {
+            let t = &hd.t[i];
+            let trk_rest = (t.end_fad() - fad) * SEC - inner;
+            Src::File { ti: i, foff: (fad - t.fad()) * SEC + inner, n: lap_rest.min(trk_rest) }
+        }
+        _ => Src::Zero(lap_rest.min(SEC - inner)),
+    }
+}
+
+// ---- the commands ----------------------------------------------------------------------------------
+
+pub const OP_CD_PLAY: u8 = h::OP_CD_PLAY;
+pub const OP_CD_SEEK: u8 = h::OP_CD_SEEK;
+pub const OP_CD_SCAN: u8 = h::OP_CD_SCAN;
+pub const OP_GET_SCD: u8 = h::OP_GET_SCD;
+
+/// A CD_PLAY / CD_SEEK address: FAD (24-bit BE) or binary MSF.
+pub const fn addr(b0: u8, b1: u8, b2: u8, msf: bool) -> u32 {
+    if msf {
+        (b0 as u32 * 60 + b1 as u32) * 75 + b2 as u32
+    } else {
+        (b0 as u32) << 16 | (b1 as u32) << 8 | b2 as u32
+    }
+}
+
+/// What the firmware does to the sample stream after a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ev {
+    None,
+    /// A new play from `Play::start` / `out` 0 (group 6 on if not yet).
+    Start,
+    /// Go on from the paused position.
+    Resume,
+    /// Output off, the queue dropped, the position kept (pause, seek).
+    Pause,
+    /// Output off, the queue dropped (stop).
+    Stop,
+}
+
+/// The plan of a command this module owns (CD_PLAY, CD_SEEK, CD_SCAN on a
+/// disc; None for every other command and for the empty drive, whose
+/// answers stay `run6h::plan_h`'s). The caller has brought `pl.out` up to
+/// date first (a pause keeps the sector going out now).
+pub fn plan_au(pl: &mut Play, d: &mut Drv, hd: &HDisc, cmd: u8, p: &[u8; 12]) -> Option<(HAct, Ev)> {
+    if cmd != h::PACKET || d.di as usize == h::D7_IDX {
+        return None;
+    }
+    let bad = |d: &mut Drv, asc: u8| (HAct::E2(h::check(d, h::SENSE_ILLEGAL, asc, 0)), Ev::None);
+    let good = HAct::E2(h::GOOD);
+    let pt = p[1] & 7;
+    let r = match p[0] {
+        OP_CD_PLAY => match pt {
+            PT_FAD | PT_MSF => {
+                let msf = pt == PT_MSF;
+                let lead = hd.leadout_lba() + 150;
+                let start = addr(p[2], p[3], p[4], msf);
+                let e = addr(p[8], p[9], p[10], msf);
+                let end = if e == 0 || e > lead { lead } else { e };
+                if start >= lead {
+                    bad(d, h::ASC_RANGE)
+                } else if start >= end || end - start > MAX_PLAY_SECTORS {
+                    bad(d, h::ASC_BAD_FIELD)
+                } else {
+                    *pl = Play { au: Au::Playing, start, end, rep: p[6] & 0xF, out: 0 };
+                    d.drv = h::DRIVE_PLAY;
+                    (good, Ev::Start)
+                }
+            }
+            PT_RESUME => {
+                if pl.au == Au::Paused && !pl.done() {
+                    pl.au = Au::Playing;
+                    d.drv = h::DRIVE_PLAY;
+                    (good, Ev::Resume)
+                } else {
+                    (good, Ev::None)
+                }
+            }
+            _ => bad(d, h::ASC_BAD_FIELD),
+        },
+        OP_CD_SEEK => match pt {
+            PT_FAD | PT_MSF => {
+                let fad = addr(p[2], p[3], p[4], pt == PT_MSF);
+                let was = pl.active();
+                d.drv = h::DRIVE_PAUSE;
+                if was && fad < pl.end {
+                    // The paused position moves there; a resume plays on to
+                    // the old end (flycast: StartAddr = CurrAddr = fad).
+                    pl.au = Au::Paused;
+                    pl.start = fad;
+                    pl.out = 0;
+                    (good, Ev::Pause)
+                } else {
+                    pl.au = Au::Standby;
+                    d.head = fad;
+                    (good, if was { Ev::Stop } else { Ev::None })
+                }
+            }
+            PT_STOP => {
+                let was = pl.active();
+                pl.au = Au::Standby;
+                d.head = 150;
+                d.drv = h::DRIVE_STANDBY;
+                (good, if was { Ev::Stop } else { Ev::None })
+            }
+            PT_PAUSE => {
+                d.drv = h::DRIVE_PAUSE;
+                if pl.au == Au::Playing {
+                    pl.au = Au::Paused;
+                    (good, Ev::Pause)
+                } else {
+                    (good, Ev::None)
+                }
+            }
+            _ => bad(d, h::ASC_BAD_FIELD),
+        },
+        // flycast: unhandled, answered GOOD; the play goes on.
+        OP_CD_SCAN => (good, Ev::None),
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// Acts that end a play before they run (a data read, a disc switch, DEVICE
+/// RESET): the firmware stops the stream ([`Ev::Stop`]) and the state goes
+/// to standby ([`stop`]).
+pub const fn stops(a: &HAct) -> bool {
+    matches!(a, HAct::Dma { .. } | HAct::E2(Act::Read { .. }) | HAct::DevReset | HAct::Gdemu(_))
+}
+/// The play ended by a read, a switch, a reset: standby; a drive left at
+/// PLAY pauses (a read that completes pauses at its end anyway,
+/// `run6e::after`; one cut short, a DEVICE RESET, a host reset must not
+/// leave SECNR at PLAY). True if a play was active (the firmware halts the
+/// stream).
+pub fn stop(pl: &mut Play, d: &mut Drv) -> bool {
+    let was = pl.active();
+    pl.au = Au::Standby;
+    if d.drv == h::DRIVE_PLAY {
+        d.drv = h::DRIVE_PAUSE;
+    }
+    was
+}
+/// The firmware saw the last byte go out: PAUSE at the last sector.
+pub fn finish(pl: &mut Play, d: &mut Drv) {
+    pl.au = Au::Finished;
+    pl.out = pl.lap();
+    pl.rep = 0;
+    d.drv = h::DRIVE_PAUSE;
+    d.head = pl.fad();
+}
+/// A card read failed mid-play: PAUSE, the position held.
+pub fn fail(pl: &mut Play, d: &mut Drv) {
+    pl.au = Au::Error;
+    d.drv = h::DRIVE_PAUSE;
+    d.head = pl.fad();
+}
+
+// ---- the replies -----------------------------------------------------------------------------------
+
+/// Reply `gen` for packet `p`: `run6h::reply_h`'s while standby; with CD-DA
+/// active the head is the play's position, REQ_STAT's low nibble of byte 1
+/// the repeats owed while playing, GET_SCD the Q of the position.
+pub fn reply_c(pl: &Play, d: &Drv, hd: &HDisc, gen: u8, p: &[u8; 12], o: &mut [u8; h::REPLY_MAX]) -> usize {
+    if !pl.active() {
+        return h::reply_h(d, hd, gen, p, o);
+    }
+    if gen == h::GEN_SCD {
+        return scd(pl.au, pl.fad(), hd, p[1] & 0xF, o);
+    }
+    let mut d2 = *d;
+    d2.head = pl.fad();
+    let n = h::reply_h(&d2, hd, gen, p, o);
+    if gen == h::GEN_STAT && pl.au == Au::Playing {
+        o[1] = hd.fmt() | pl.rep & 0xF;
+    }
+    n
+}
+
+/// `discimg::atapi::head_track` over the disc: the track holding `fad`, else
+/// the next one, else the last.
+pub fn head_track(hd: &HDisc, fad: u32) -> Option<&HTrk> {
+    let next = || hd.tracks().iter().find(|t| t.fad() > fad).or_else(|| hd.tracks().last());
+    if fad < 150 {
+        return next();
+    }
+    let lba = fad - 150;
+    match hd.tracks().iter().rfind(|t| t.lba <= lba) {
+        Some(t) if lba - t.lba < t.count => Some(t),
+        _ => next(),
+    }
+}
+/// `discimg::atapi::PREGAP_SECTORS`.
+pub const PREGAP: u32 = 150;
+/// `discimg::atapi::SCD_REL_OUTSIDE`.
+pub const REL_OUTSIDE: u32 = 0x07_D67C;
+/// `discimg::atapi::head_on`.
+pub const fn head_on(t: &HTrk, fad: u32) -> bool {
+    let s = t.fad();
+    (fad >= s && fad - s < t.count) || (fad < s && s - fad <= PREGAP)
+}
+/// `discimg::atapi::head_index_rel`.
+pub const fn index_rel(t: &HTrk, fad: u32) -> (u8, u32) {
+    let s = t.fad();
+    if fad >= s && fad - s < t.count {
+        (1, fad - s)
+    } else if fad < s && s - fad <= PREGAP {
+        (0, s - fad)
+    } else {
+        (1, REL_OUTSIDE)
+    }
+}
+const fn bcd(n: u32) -> u8 {
+    ((n / 10) << 4 | n % 10) as u8
+}
+fn put24(o: &mut [u8], x: u32) {
+    o[0] = (x >> 16) as u8;
+    o[1] = (x >> 8) as u8;
+    o[2] = x as u8;
+}
+fn put_msf(o: &mut [u8], b: u32) {
+    o[0] = bcd(b / 4500);
+    o[1] = bcd(b % 4500 / 75);
+    o[2] = bcd(b % 75);
+}
+/// GET_SCD (`discimg::atapi::get_scd_reply` with a head at `fad`): format 0
+/// the 100-byte raw form (the Q bits in bit 6, CRC-CCITT), any other the
+/// 14-byte Q form (E2's length rule: only format 0 is 100 bytes).
+pub fn scd(au: Au, fad: u32, hd: &HDisc, format: u8, o: &mut [u8]) -> usize {
+    let mut q = [0u8; 12];
+    let mut rel = 0;
+    q[2] = 1;
+    match head_track(hd, fad) {
+        Some(t) => {
+            q[0] = if head_on(t, fad) { t.ctrl << 4 | 1 } else { 0x41 };
+            q[1] = bcd(t.no as u32);
+            (q[2], rel) = index_rel(t, fad);
+        }
+        None => q[0] = 0x41,
+    }
+    let n = if format == 0 { h::SCD_LEN0 } else { h::SCD_LENQ } as usize;
+    o[..n].fill(0);
+    o[1] = audio_status(au);
+    o[3] = n as u8;
+    if n == h::SCD_LENQ as usize {
+        o[4..7].copy_from_slice(&q[..3]);
+        put24(&mut o[7..10], rel);
+        put24(&mut o[11..14], fad);
+        return n;
+    }
+    put_msf(&mut q[3..6], rel);
+    put_msf(&mut q[7..10], fad);
+    let mut crc: u16 = 0;
+    for i in 0..12 {
+        if i == 10 {
+            let c = !crc;
+            q[10] = (c >> 8) as u8;
+            q[11] = c as u8;
+        }
+        for bit in 0..8 {
+            let b = (q[i] >> (7 - bit)) & 1;
+            let top = (crc >> 15) & 1;
+            crc = (crc << 1) ^ if top ^ b as u16 != 0 { 0x1021 } else { 0 };
+            o[4 + i * 8 + bit] = b << 6;
+        }
+    }
+    n
+}
+
+// ---- the firmware's numbers --------------------------------------------------------------------------
+
+/// Core slots (primary device, `fpga/amaranth/hw/cdda.py`).
+pub const SL_CTRL: u8 = 29;
+pub const SL_LEVEL: u8 = 30;
+pub const SL_PUSH: u8 = 31;
+pub const CTRL_ENABLE: u16 = 0x01;
+pub const CTRL_CLEAR_UF: u16 = 0x02;
+pub const CTRL_FLUSH: u16 = 0x04;
+/// The FPGA's sample FIFO (words) and the fill the firmware tops it up to
+/// (slack for the serialiser's prefetch and a stale level read).
+pub const FIFO_WORDS: u32 = 768;
+pub const FILL_WORDS: u32 = FIFO_WORDS - 8;
+/// The MCU ring (NFC SRAM on the 2E): 23 ms of audio.
+pub const RING_BYTES: u32 = 4096;
+/// Blocks read in one pump at most; a second only while the FIFO is below
+/// half (a start, a resume, a slow read before).
+pub const PUMP_BLOCKS: u32 = 2;
+pub const LOW_WORDS: u32 = FIFO_WORDS / 2;
+/// The pump runs at most once a ms (the FIFO holds 8.7 ms).
+pub const PUMP_MS: u32 = 1;
+/// g1gate_p's audio group (wrapper command, 0x1A / 0x1B bit).
+pub const C_AUDIO_ON: u8 = 0xBE;
+pub const GRP_AUDIO: u16 = 1 << 6;
+const _: () = {
+    assert!(RING_BYTES.is_power_of_two() && RING_BYTES >= 2 * 512);
+    assert!(FILL_WORDS < FIFO_WORDS && LOW_WORDS < FILL_WORDS);
+    assert!(C_AUDIO_ON == 0xB8 + 6);
+};
+
+/// Bytes the Dreamcast has taken since a (re)start: pushed bytes minus the
+/// FIFO's words (the serialiser's prefetched pair counts as gone).
+pub const fn consumed(pushed: u32, level_words: u32) -> u32 {
+    pushed.wrapping_sub(level_words.wrapping_mul(2))
+}
+/// A resume / restart position: whole stereo frames (L / R stay in step).
+pub const fn frame_floor(off: u32) -> u32 {
+    off & !3
+}

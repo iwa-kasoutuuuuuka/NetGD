@@ -33,12 +33,14 @@
 //! per command, one `PF b4 r` per DMA read (B3's `PF b3 r` record), `PF b4
 //! rstn`, `PF b4 sum` every `SUM_MS`, `PF b4 stop` (psmodel `--b4`).
 
+use super::au;
 use super::bus::{self, cmd, cpop, crd, cwr, level, to_core, to_wrap, wlive};
 use super::card;
 use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
+use psload::cdda as c;
 use psload::run4 as r4;
 use psload::run6 as r6;
 use psload::run6e as e;
@@ -136,15 +138,95 @@ fn count(i: usize, n: u32) {
     *c = c.saturating_add(n);
 }
 
-/// The heartbeat, then: tripped?
+/// The heartbeat, then: tripped? B6: while CD-DA plays, the pump (at most
+/// once a ms; every wait of the service calls this).
 #[inline(always)]
 fn check() -> R<()> {
     beat();
     if tripped() {
-        Err(t::AB_TRIP)
-    } else {
-        Ok(())
+        return Err(t::AB_TRIP);
     }
+    if au::active() {
+        au_pump()?;
+    }
+    Ok(())
+}
+
+/// B6: one pump round (not in a DMA data phase: no play then anyway); the
+/// end of a play or a card error sets the drive to PAUSE and SECNR at once
+/// (games poll it). A play keeps the auto-quiesce away like a read.
+#[inline(never)]
+fn au_pump() -> R<()> {
+    let sv = s();
+    if sv.dphase {
+        return Ok(());
+    }
+    match au::pump()? {
+        au::Out::None => {}
+        au::Out::Finished => {
+            c::finish(au::play_mut(), &mut sv.d);
+            secnr_now()?;
+        }
+        au::Out::Failed => {
+            c::fail(au::play_mut(), &mut sv.d);
+            count(t::C_NSDERR, 1);
+            secnr_now()?;
+        }
+    }
+    LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// B6: what a command did to the stream (before its exchange: the host
+/// waits on BSY; a play's first samples go out while the completion is
+/// posted).
+fn au_event(ev: c::Ev) -> R<()> {
+    match ev {
+        c::Ev::None => return Ok(()),
+        c::Ev::Start | c::Ev::Resume => {
+            audio_on()?;
+            au::restart()?;
+        }
+        c::Ev::Pause | c::Ev::Stop => au::halt()?,
+    }
+    let pl = *au::play();
+    info!(
+        "PF b4 au ev={=u8} au={=u8} start={=u32} end={=u32} rep={=u8} fad={=u32} t={=u32}",
+        ev as u8,
+        pl.au as u8,
+        pl.start,
+        pl.end,
+        pl.rep,
+        pl.fad(),
+        ms()
+    );
+    Ok(())
+}
+
+/// SECNR's low byte to the drive's state now (the byte count byte kept).
+fn secnr_now() -> R<()> {
+    let s6 = crd(r6::SL_SECNR)?;
+    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | e::secnr_lo(&s().d) as u16, 0x00FF)
+}
+
+/// B6: group 6 (the audio balls) on, once, checked (it stays until a stop
+/// releases R14), and the CD-DA block quiet (output off, FIFO empty).
+fn audio_on() -> R<()> {
+    if au::grp() {
+        return Ok(());
+    }
+    to_wrap()?;
+    cmd(c::C_AUDIO_ON)?;
+    let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
+    if !t::grp_ok_pa(lv2, s().dmarq, true) {
+        info!("PF b4 hl audio lv2=0x{=u16:04x}", lv2);
+        return Err(t::AB_MASTER);
+    }
+    au::set_grp();
+    to_core()?;
+    cwr(c::SL_CTRL, c::CTRL_CLEAR_UF | c::CTRL_FLUSH)?;
+    info!("PF b4 au grp lv2=0x{=u16:04x} t={=u32}", lv2, ms());
+    Ok(())
 }
 #[inline(never)]
 fn us_since(c0: u32) -> u32 {
@@ -392,6 +474,10 @@ fn srst() -> R<()> {
         }
         hw = crd(r6::SL_HW)?;
     }
+    // B6: a reset ends a play (the core's reset emptied its FIFO too).
+    if c::stop(au::play_mut(), &mut s().d) {
+        au_event(c::Ev::Stop)?;
+    }
     wr_check(r6::SL_SECNR, secnr(), 0xFFFF)?;
     let hw = crd(r6::SL_HW)?;
     cwr(r6::SL_HW, r6::clear_reset_seen_word(hw))?;
@@ -439,7 +525,7 @@ fn health() -> R<()> {
         sv.t_rst = now;
     }
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
-    if !t::grp_ok_p(lv2, sv.dmarq) {
+    if !t::grp_ok_pa(lv2, sv.dmarq, au::grp()) {
         info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2, st);
         return Err(t::AB_MASTER);
     }
@@ -556,7 +642,22 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     let feat = (p.w[0] >> 8) as u8;
     let bc = (p.w[2] >> 8) | (p.w[3] & 0xFF) << 8;
     let disc = card::disc();
-    let mut ha = h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms());
+    // B6: the play's position first (a pause keeps the sector going out
+    // now); CD_PLAY / CD_SEEK / CD_SCAN are `psload::cdda`'s, the rest
+    // plan_h's; a read, a switch, DEVICE RESET end a play before they run.
+    au::sync()?;
+    let mut ev = c::Ev::None;
+    let mut ha = match c::plan_au(au::play_mut(), &mut sv.d, disc, cmd, &pk) {
+        Some((a, v)) => {
+            ev = v;
+            a
+        }
+        None => h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms()),
+    };
+    if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
+        ev = c::Ev::Stop;
+    }
+    au_event(ev)?;
     if !h::act_ok_h(&ha) || matches!(ha, h::HAct::E2(e::Act::Stop(_))) {
         // Never from B4's variant on a GDI (a stop is a harness stage); a
         // CHECK 5/24/00 rather than a command left BSY.
@@ -937,7 +1038,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     let mut sent = 0u32;
     let ok = match (*a, dma) {
         (e::Act::In { gen, off, n }, _) => {
-            h::reply_h(&sv.d, card::disc(), gen, pk, &mut sv.buf);
+            c::reply_c(au::play(), &sv.d, card::disc(), gen, pk, &mut sv.buf);
             data_in(tok, Src::Buf(off, n), n as u32, x)?
         }
         (e::Act::Read { fad, .. }, Some(cnt)) => {
@@ -1212,7 +1313,7 @@ fn dmarq_on() -> R<()> {
     to_wrap()?;
     cmd(g::C_DMARQ_ON)?;
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
-    if !t::grp_ok_p(lv2, true) {
+    if !t::grp_ok_pa(lv2, true, au::grp()) {
         info!("PF b4 hl dmarq lv2=0x{=u16:04x}", lv2);
         return Err(t::AB_MASTER);
     }
@@ -1469,6 +1570,7 @@ pub fn log_sum() {
         sv.d.head,
         &sv.c[..]
     );
+    au::log_sum();
 }
 /// Which mode the bus was in, for the stop line.
 pub fn in_dphase() -> bool {

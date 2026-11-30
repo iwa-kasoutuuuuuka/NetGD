@@ -330,7 +330,13 @@ pub const ACT_ALLOW: u16 = 0x0080;
 pub const GRP_BASE: u16 = 1 << 1 | 1 << 4 | 1 << 5;
 pub const GRP_DMARQ: u16 = 1 << 2;
 pub const fn grp_ok_p(lv2: u16, dmarq: bool) -> bool {
-    lv2 & LV2_GRP == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 }
+    grp_ok_pa(lv2, dmarq, false)
+}
+/// B6: group 6 (the five audio balls, `crate::cdda::GRP_AUDIO`) from the
+/// first accepted CD_PLAY on; it stays until the stop releases R14.
+pub const fn grp_ok_pa(lv2: u16, dmarq: bool, audio: bool) -> bool {
+    lv2 & LV2_GRP
+        == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 } | if audio { crate::cdda::GRP_AUDIO } else { 0 }
 }
 
 // ---- timing -------------------------------------------------------------------------------------------
