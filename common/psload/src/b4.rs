@@ -1065,7 +1065,12 @@ pub const fn fr_has_trace(w: &[u32; FR_NW]) -> bool {
 /// never read Status: B5v1 read the number first and could raise INTRQ
 /// into the next command's CDB phase (b5-2: a REQ_ERROR right after 0x71's
 /// CHECK whose data-in the host never drained).
-/// A count saturated at 0xFF tells nothing: no INTRQ by hand then.
+/// B5v3: a count saturated at 0xFF is judged as B5v1 did (equal: INTRQ by
+/// hand). B5v2 refused it; b5-3 (BIOS menu, no record) came with that
+/// rule, so only the provable race (the command number changed) refuses.
+/// The BIOS reads Status about once a command and polls AltStatus (F0 §2),
+/// and every Command write zeroes the count, so 0xFF is not expected; a
+/// spurious INTRQ after a read Status is what B5v1 did and GDmenu booted.
 pub const fn late_irq(st_took: bool, intrq: bool, hostrd: u16, st0: u16, seq_same: bool) -> bool {
-    st_took && !intrq && hostrd == st0 && st0 != 0xFF && seq_same
+    st_took && !intrq && hostrd == st0 && seq_same
 }

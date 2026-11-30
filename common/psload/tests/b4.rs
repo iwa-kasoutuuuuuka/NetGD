@@ -424,7 +424,9 @@ fn late_irq_rule() {
     assert!(!late_irq(true, false, 0, 0, false));
     // The status write did not take: never by hand.
     assert!(!late_irq(false, false, 0, 0, true));
-    // The Status-read count saturated (0xFF): it cannot tell.
-    assert!(!late_irq(true, false, 0xFF, 0xFF, true));
+    // B5v3: a saturated Status-read count (0xFF) is judged as B5v1 did.
+    assert!(late_irq(true, false, 0xFF, 0xFF, true));
     assert!(late_irq(true, false, 0xFE, 0xFE, true));
+    // ... but a newer command still refuses, saturated or not.
+    assert!(!late_irq(true, false, 0xFF, 0xFF, false));
 }

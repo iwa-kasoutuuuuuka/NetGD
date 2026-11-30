@@ -856,7 +856,8 @@ fn post(tok: u16, stv: u8, st0: u16, rt: &mut u8) -> R<(u16, bool)> {
     // B5v2: INTRQ by hand only on reads taken in `t::late_irq`'s order, the
     // command number last (a Command write clears INTRQ and the Status-read
     // count together: B5v1 could raise INTRQ into the next command's CDB
-    // phase, b5-2's REQ_ERROR after 0x71).
+    // phase, b5-2's REQ_ERROR after 0x71). B5v3: a saturated Status-read
+    // count is judged as B5v1 did; only a changed number refuses.
     let took = s1 & 0xFF == stv as u16;
     if took && i0 == 0 {
         let hr = crd(r6::SL_HOSTRD)? & 0xFF;
