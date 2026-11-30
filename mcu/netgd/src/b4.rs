@@ -596,9 +596,31 @@ pub async fn run() -> ! {
         }
         lows += (pio(0).pdsr.read().bits() & BTN_BIT == 0) as u32;
     }
-    BTN_LOWS.store(lows, Relaxed);
-    unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(lows) };
-    let esc = t::escape_at_boot(state, t::button_held(lows));
+    // b5v6: on HW (b5-9) PA20 read low on all 5 samples in the first 40 ms
+    // of a power-on with nobody pressing (a false esc=3 -> no drive, the
+    // BIOS menu). A held button (the escape is held ~3 s) is still low at
+    // BTN_RECHECK_MS: only then is it held. The normal boot is not delayed.
+    let mut held = t::button_held(lows);
+    let mut idle_lows = lows;
+    let mut bl = lows;
+    if held {
+        while ms() < t::BTN_RECHECK_MS {}
+        let mut lows2 = 0;
+        for k in 0..t::BTN_SAMPLES {
+            if k != 0 {
+                let t0 = ms();
+                while ms().wrapping_sub(t0) < t::BTN_GAP_MS {}
+            }
+            lows2 += (pio(0).pdsr.read().bits() & BTN_BIT == 0) as u32;
+        }
+        held = t::button_held(lows2);
+        idle_lows = lows2;
+        bl = t::btn_rec(lows, lows2);
+        info!("PF b4 boot btn recheck lows={=u32} lows2={=u32} held={=bool}", lows, lows2, held);
+    }
+    BTN_LOWS.store(bl, Relaxed);
+    unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
+    let esc = t::escape_at_boot(state, held);
     info!(
         "PF b4 boot btn_lows={=u32} btn_idle={=str} pa20={=bool} esc={=u8}",
         lows,

@@ -249,6 +249,15 @@ pub const BTN_GAP_MS: u32 = 10;
 pub const fn button_held(lows: u32) -> bool {
     lows >= BTN_SAMPLES
 }
+/// b5v6: a boot that read the button held samples it again at this many ms
+/// since boot; held only when both read held (HW b5-9: a false hold in the
+/// first 40 ms of a power-on).
+pub const BTN_RECHECK_MS: u32 = 1000;
+/// The record's boot-lows byte after a recheck: bit 7 set, the first
+/// samples' lows in bits 3..0, the recheck's in bits 6..4.
+pub const fn btn_rec(lows: u32, lows2: u32) -> u32 {
+    0x80 | (lows2 & 7) << 4 | (lows & 0xF)
+}
 
 // ---- g1gate_p's health ------------------------------------------------------------------------------
 

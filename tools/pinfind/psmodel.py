@@ -6942,7 +6942,9 @@ def decode_b4_flash(w):
         r.append(("C-1 before nCONFIG low", f"{pads(a0)} CONF_DONE={b0 >> 1 & 1} nSTATUS={b0 >> 2 & 1}"))
         r.append(("C-1 100 ms after", f"{pads(a1)} CONF_DONE={b1 >> 1 & 1} nSTATUS={b1 >> 2 & 1}"))
     bt = w[41]
-    r.append(("button", f"boot lows {bt & 0xFF}, idle {'high' if bt >> 8 & 1 else 'low'}, "
+    bl = bt & 0xFF
+    bls = f"{bl & 0xF} (rechecked at 1 s: lows {bl >> 4 & 7})" if bl & 0x80 else f"{bl}"
+    r.append(("button", f"boot lows {bls}, idle {'high' if bt >> 8 & 1 else 'low'}, "
                         f"pressed while serving {'yes' if bt >> 9 & 1 else 'no'}"))
     r.append(("GPBR4 at the write", f"0x{w[42]:08x}"))
     return r

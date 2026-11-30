@@ -435,3 +435,11 @@ fn late_irq_rule() {
     // ... but a newer command still refuses, saturated or not.
     assert!(!late_irq(true, false, 0xFF, 0xFF, false));
 }
+
+#[test]
+fn btn_recheck_byte() {
+    assert_eq!(btn_rec(5, 0), 0x85);
+    assert_eq!(btn_rec(5, 5), 0xD5);
+    assert!(btn_rec(5, 5) <= 0xFF);
+    assert!(BTN_RECHECK_MS >= 500 && BTN_RECHECK_MS < 3000);
+}
