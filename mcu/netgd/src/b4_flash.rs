@@ -1,0 +1,150 @@
+//! `b4` v4 (A-3, user OK 2026-11-29): a copy of the boot record in the last
+//! page of the MCU's flash (`psload::b4::FLASH_REC_ADDR` = 0x9FF00, page
+//! 511 of the ATSAM3U2E's single 128 KB plane), so it survives a power
+//! cycle. Read it over SWD after powering on with the button held (escape
+//! (b): nothing driven, nothing written):
+//! `probe-rs read @P b32 0x9FF00 64`, decoded by `psmodel.py --b4-prev`.
+//!
+//! Rules: only EEFC0's EWP (erase page + write page) on that one page --
+//! never EA, never the GPNVM or lock bits. Written only at the end of a boot
+//! attempt (an escape after the card checks, a stop, a quiesce), after R14,
+//! the bus and the FPGA are released; never from panic / HardFault / the
+//! SysTick trip. At most `FR_MAX_PER_BOOT` writes a boot. Refused when the
+//! image could reach the page (the end of flash data from the linker) or
+//! when the page holds anything but 0xFF or a B4 flash record (it is not
+//! ours). The command runs from SRAM with interrupts off (the plane cannot
+//! be read while it programs); FWS is raised to the maximum around it.
+
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use defmt::{info, warn};
+use psload::b4 as t;
+
+const EEFC_FMR: *mut u32 = 0x400E_0800 as *mut u32;
+const EEFC_FCR: *mut u32 = 0x400E_0804 as *mut u32;
+const EEFC_FSR: *const u32 = 0x400E_0808 as *const u32;
+const FSR_FRDY: u32 = 1;
+const FSR_FCMDE: u32 = 1 << 1;
+const FSR_FLOCKE: u32 = 1 << 2;
+
+static WRITES: AtomicU32 = AtomicU32::new(0);
+
+extern "C" {
+    static __sidata: u32;
+    static __sdata: u32;
+    static __edata: u32;
+}
+
+/// The end of what the image puts in flash: .data's load image is the last
+/// FLASH output of cortex-m-rt's script (`.flash1` is empty in `b4`: the
+/// bitstream is on the card; checked with nm for each ELF).
+fn image_end() -> u32 {
+    let li = core::ptr::addr_of!(__sidata) as u32;
+    let n = core::ptr::addr_of!(__edata) as u32 - core::ptr::addr_of!(__sdata) as u32;
+    li + n
+}
+
+/// From SRAM (`.data`, copied by Reset): the command, then wait for FRDY.
+/// Nothing in here touches the flash (no calls; checked in the disassembly).
+/// If FRDY never came the core would spin here, which is a safe idle too
+/// (R14 and the bus are released before any write).
+#[inline(never)]
+#[link_section = ".data.b4flash"]
+unsafe extern "C" fn eefc_cmd_ram(fcr: u32) -> u32 {
+    write_volatile(EEFC_FCR, fcr);
+    loop {
+        let s = read_volatile(EEFC_FSR);
+        if s & FSR_FRDY != 0 {
+            return s;
+        }
+    }
+}
+
+fn page() -> [u32; t::FR_NW] {
+    let p = t::FLASH_REC_ADDR as *const u32;
+    let mut w = [0u32; t::FR_NW];
+    for (i, x) in w.iter_mut().enumerate() {
+        *x = unsafe { read_volatile(p.add(i)) };
+    }
+    w
+}
+
+/// The page now (for the boot log): its seq if it holds a valid record.
+pub fn log_boot() {
+    let w = page();
+    let end = image_end();
+    match t::fr_check(&w) {
+        Some(seq) => info!(
+            "PF b4 flash rec seq={=u32} why=0x{=u32:08x} t={=u32} boot={=u32} end=0x{=u32:08x} image_end=0x{=u32:08x}",
+            seq,
+            w[t::FR_WHY],
+            w[t::FR_T],
+            w[t::P_BOOT],
+            w[t::P_END],
+            end
+        ),
+        None => info!(
+            "PF b4 flash rec none (blank={=bool}) image_end=0x{=u32:08x}",
+            w.iter().all(|&x| x == u32::MAX),
+            end
+        ),
+    }
+}
+
+/// Write `rec` (this boot's record) and the trailer `extra` to the page.
+/// Call only with R14 / bus / FPGA released. Logs `PF b4 flash w ...`.
+pub fn save(rec: &[u32; t::P_NW], extra: &[(usize, u32)]) {
+    let n = WRITES.load(Relaxed);
+    if n >= t::FR_MAX_PER_BOOT {
+        warn!("PF b4 flash w skipped (already {=u32} this boot)", n);
+        return;
+    }
+    let end = image_end();
+    if !t::fr_page_free(end) {
+        warn!("PF b4 flash w refused: image_end=0x{=u32:08x} reaches the page", end);
+        return;
+    }
+    let old = page();
+    if t::fr_check(&old).is_none() && !old.iter().all(|&x| x == u32::MAX) {
+        warn!("PF b4 flash w refused: the page is neither blank nor a B4 record (not ours)");
+        return;
+    }
+    WRITES.store(n + 1, Relaxed);
+    // The trailer (8) and the B5v1 trace (`t::TR_NW`), with room to spare.
+    let mut ex = [(0usize, 0u32); 32];
+    let k = extra.len().min(ex.len());
+    ex[..k].copy_from_slice(&extra[..k]);
+    // FR_WHY's top byte: the writes this boot (this one included).
+    for e in ex[..k].iter_mut() {
+        if e.0 == t::FR_WHY {
+            e.1 = (e.1 & 0x00FF_FFFF) | (n + 1) << 24;
+        }
+    }
+    let w = t::fr_build(&old, rec, &ex[..k]);
+    let fsr = cortex_m::interrupt::free(|_| unsafe {
+        while read_volatile(EEFC_FSR) & FSR_FRDY == 0 {}
+        let fmr = read_volatile(EEFC_FMR);
+        write_volatile(EEFC_FMR, (fmr & !(0xF << 8)) | 0xF << 8);
+        // The latch buffer: the whole page, word by word.
+        let p = t::FLASH_REC_ADDR as *mut u32;
+        for (i, &x) in w.iter().enumerate() {
+            write_volatile(p.add(i), x);
+        }
+        cortex_m::asm::dsb();
+        let s = eefc_cmd_ram(t::eefc_fcr(t::FLASH_PAGE_NO, t::EEFC_EWP));
+        write_volatile(EEFC_FMR, fmr);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        s
+    });
+    let back = page();
+    info!(
+        "PF b4 flash w seq={=u32} fsr=0x{=u32:x} cmde={=bool} locke={=bool} verify={=bool} n={=u32}",
+        w[t::FR_SEQ],
+        fsr,
+        fsr & FSR_FCMDE != 0,
+        fsr & FSR_FLOCKE != 0,
+        back == w,
+        n + 1
+    );
+}

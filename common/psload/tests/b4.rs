@@ -172,3 +172,274 @@ fn counter_layout() {
         assert_eq!(k, i);
     }
 }
+
+#[test]
+fn prev_record() {
+    let junk = [0xA5A5_A5A5u32; P_NW];
+    assert_eq!(prev_check(&junk), (false, false));
+    let mut w = prev_new(&junk, 0x0000_0400, MARK_RUN, 0);
+    assert_eq!(prev_check(&w), (true, true));
+    assert_eq!(w[P_BOOT], 1);
+    assert_eq!(w[P_PHASE], PH_BOOT);
+    prev_phase(&mut w, PH_UP, PF_TOC);
+    prev_phase(&mut w, PH_CARD, PF_IP);
+    assert_eq!(w[P_PHASE], PH_UP | PF_TOC | PF_IP);
+    // Unsealed: the CRC no longer holds.
+    assert_eq!(prev_check(&w), (true, false));
+    prev_seal(&mut w);
+    assert_eq!(prev_check(&w), (true, true));
+    prev_end(&mut w, END_STOP, 0, 13, 8);
+    prev_end(&mut w, END_ESC, 4, 0, 0);
+    assert_eq!(w[P_END], 13 << 8 | 8 << 16 | END_STOP << 24);
+    prev_seal(&mut w);
+    let w2 = prev_new(&w, 0, 0, 0);
+    assert_eq!(w2[P_BOOT], 2);
+    assert_eq!(w2[P_END], 0);
+    // A torn record restarts the count.
+    let mut t = w2;
+    t[P_NCMD] = 5;
+    assert_eq!(prev_new(&t, 0, 0, 0)[P_BOOT], 1);
+    // The same CRC as zlib (psmodel.py --b4-prev, tests/test_psmodel.py B4Prev).
+    assert_eq!(prev_new(&junk, 0x0000_0400, MARK_RUN, 0)[P_CRC], 0x4F39_536B);
+    assert_eq!((PREV_ADDR, PREV_RUN_ADDR), (0x2008_3F00, 0x2008_3F80));
+    // The last run is kept only past the card mount.
+    assert!(!prev_keep(&w2));
+    let mut r = w2;
+    prev_phase(&mut r, PH_CARD, 0);
+    assert!(!prev_keep(&r));
+    prev_seal(&mut r);
+    assert!(prev_keep(&r));
+    assert_eq!(PREV_MAGIC, 0x5650_3442);
+}
+
+#[test]
+fn big_read() {
+    let boot = 45_150;
+    assert!(!is_big_read(boot, boot, 7));
+    assert!(!is_big_read(boot, boot + 7, 9));
+    assert!(!is_big_read(boot, boot + 16, 1));
+    assert!(is_big_read(boot, 500_000, 207));
+    assert!(is_big_read(11_852, 0x04F9B4, 1990));
+    assert!(is_ip_read(boot, boot + 15) && !is_ip_read(boot, boot + 16));
+}
+
+// ---- b4v4 --------------------------------------------------------------------------------------------
+
+#[test]
+fn button_debounce_either_polarity() {
+    // Idle high (v5.5's pull-down button): 5 lows 10 ms apart.
+    let mut b = Btn::new(0);
+    assert!(b.idle_high);
+    let mut t = 100;
+    for k in 0..BTN_SAMPLES {
+        assert_eq!(b.poll(t, false), k + 1 == BTN_SAMPLES, "k {k}");
+        // Looks closer than the gap do not count.
+        assert!(!b.poll(t + 1, false) || k + 1 == BTN_SAMPLES);
+        t += BTN_GAP_MS;
+    }
+    // A bounce resets the run.
+    let mut b = Btn::new(0);
+    assert!(!b.poll(100, false) && !b.poll(110, false) && !b.poll(120, true));
+    for k in 0..BTN_SAMPLES {
+        assert_eq!(b.poll(130 + k * 10, false), k + 1 == BTN_SAMPLES);
+    }
+    // Idle low at boot (4 lows of 5 is no escape): pressed = high.
+    let mut b = Btn::new(4);
+    assert!(!b.idle_high);
+    assert!(!(0..BTN_SAMPLES).any(|k| b.poll(100 + k * 10, false)));
+    assert!((0..BTN_SAMPLES).map(|k| b.poll(200 + k * 10, true)).last().unwrap());
+    // Idle ms wrap.
+    let mut b = Btn::new(0);
+    b.t_last = u32::MAX - 5;
+    assert!(!b.poll(u32::MAX - 2, false) && b.run == 0);
+    assert!(!b.poll(6, false) && b.run == 1);
+}
+
+#[test]
+fn autoq() {
+    assert!(!autoq_due(100_000, 0, 0));
+    assert!(!autoq_due(19_999, 0, 20));
+    assert!(autoq_due(20_000, 0, 20));
+    assert!(autoq_due(5, u32::MAX - 19_994, 20));
+    assert_eq!((AB_QUIESCE, AB_AUTOQ), (17, 18));
+    assert!(AB_QUIESCE > AB_PIO);
+}
+
+#[test]
+fn flash_record() {
+    assert_eq!(FLASH_PAGE_NO, 511);
+    assert_eq!(eefc_fcr(511, EEFC_EWP), 0x5A01_FF03);
+    assert!(fr_page_free(0x0008_0000 + 54 * 1024) && fr_page_free(FLASH_REC_ADDR) && !fr_page_free(FLASH_REC_ADDR + 4));
+    let blank = [0xFFFF_FFFFu32; FR_NW];
+    assert_eq!(fr_check(&blank), None);
+    let rec = prev_new(&[0; P_NW], 0x0300, MARK_RUN, 0);
+    let w = fr_build(&blank, &rec, &[(FR_WHY, FW_QUIESCE | (AB_QUIESCE as u32) << 16 | 1 << 24), (FR_T, 1234), (FR_CRC, 7), (FR_SEQ, 99)]);
+    assert_eq!(fr_check(&w), Some(1));
+    assert_eq!(&w[..P_NW], &rec[..]);
+    assert_eq!(prev_check(&rec), (true, true));
+    assert_eq!((w[FR_WHY] & 0xFF, w[FR_T], w[FR_C1_A0]), (FW_QUIESCE, 1234, 0xFFFF_FFFF));
+    let w2 = fr_build(&w, &rec, &[]);
+    assert_eq!(fr_check(&w2), Some(2));
+    let mut bad = w2;
+    bad[FR_T] ^= 1;
+    assert_eq!(fr_check(&bad), None);
+    assert_eq!(fr_check(&fr_build(&bad, &rec, &[])), Some(1));
+    // The trailer fits after the record, before the CRC; psmodel's
+    // decode_b4_flash reads these indices.
+    assert!(P_NW == FR_MAGIC && FR_GPBR4 < FR_CRC);
+    assert_eq!(
+        (FR_MAGIC, FR_VER, FR_SEQ, FR_WHY, FR_T, FR_C1_A0, FR_C1_B0, FR_C1_A1, FR_C1_B1, FR_BTN, FR_GPBR4, FR_CRC),
+        (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 63)
+    );
+}
+
+#[test]
+fn led_patterns() {
+    let blinks = |k: u8, n: u32, span: u32| (1..span).filter(|&t| led_lit(k, n, t) && !led_lit(k, n, t - 1)).count();
+    assert_eq!(blinks(LED_BOOT, 0, 5_000), 2); // t = 0 is lit already: 3 with it
+    assert!(led_lit(LED_BOOT, 0, 0) && !led_lit(LED_BOOT, 0, 2_000));
+    assert_eq!(blinks(LED_ESC, 4, 3_000), 3);
+    assert_eq!(blinks(LED_QUIESCE, 0, 3_000), 2);
+    assert_eq!(blinks(LED_STOP, 0, 1_000), 4);
+    assert!(!(0..10_000).any(|t| led_lit(LED_OFF, 0, t)));
+}
+
+/// B5: NOP per disc type, the GDEMU command on, the auto-quiesce floor.
+#[test]
+fn b5_variant_and_autoq() {
+    let c0 = cfg(0, 1);
+    let ch = cfg(HOST_MAGIC | HOST_NOP_ABRT, 1);
+    assert_eq!(plan_var_disc(&c0, NOP_AUTO, true), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&c0, NOP_AUTO, false), run6h::VH_GDEMU);
+    assert_eq!(plan_var_disc(&c0, NOP_GOOD, true), run6h::VH_GDEMU);
+    assert_eq!(plan_var_disc(&c0, NOP_ABRT, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&ch, NOP_GOOD, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    for v in [plan_var_disc(&c0, NOP_AUTO, true), plan_var_disc(&c0, NOP_AUTO, false)] {
+        assert!(run6h::variant_ok_h(v));
+    }
+    assert!(autoq_ok(0) && autoq_ok(90) && autoq_ok(180));
+    assert!(!autoq_ok(20) && !autoq_ok(89));
+}
+
+/// B5v1 / B5v2: the command trace in the flash page's free words.
+#[test]
+fn flash_trace() {
+    assert_eq!((FR_TR, TR_NW, FR_TR + TR_NW), (43, 20, FR_CRC));
+    assert_eq!((TR_AFTER, TR_RING, TR_C52, TR_COPS, TR_CN, TR_TW), (1, 5, 16, 17, 18, 19));
+    assert_eq!([len_class(0), len_class(1), len_class(2), len_class(3), len_class(10)], [0, 1, 2, 3, 5]);
+    assert_eq!([len_class(2048), len_class(2049), len_class(8192), len_class(8193), len_class(u32::MAX)], [12, 13, 14, 15, 15]);
+    let e = tr_entry(true, 0x52, 0x81, 0x55, TK_GOOD, 0);
+    assert_eq!(e, 0x8055_8152);
+    assert_eq!(tr_unentry(e), (true, 0x52, 0x81, 0x55, TK_GOOD, 0));
+    assert_eq!(tr_unentry(tr_entry(false, 0x00, 0, 0, TK_ATAERR, 4)), (false, 0, 0, 0, TK_ATAERR, 4));
+
+    let mut tr = Trace::new();
+    // Before the big read: ring and counters only.
+    tr.cmd(true, 0x00, 0, TK_GOOD, 0, 0, 3);
+    tr.cmd(true, 0x30, 0x20, TK_DMA, len_class(292 * 2048), 0, dt_code(40));
+    tr.arm();
+    tr.cmd(true, 0x52, 0x00, TK_PIO, len_class(8), 0, dt_code(1_000_000));
+    tr.cmd(true, 0x71, 0x1F, TK_CHECK, 5, 0x20, dt_code(45));
+    tr.event(TE_SRST, DT_MAX);
+    tr.cmd(true, 0x70, 0x1F, TK_NODONE, ND_POSTED, 0, 4);
+    for _ in 0..20 {
+        tr.cmd(true, 0x40, 0x01, TK_PIO, len_class(14), 0, 0x30);
+    }
+    tr.cmd(false, 0x00, 0, TK_ATAERR, 4, 0, 1);
+    tr.sw_ms = 70_000;
+    tr.irq_race();
+    tr.rm_fail(11, 11);
+    tr.rm_fail(11, 11);
+    let w = tr.pack(600, NOP_AUTO);
+    assert_eq!(w[TR_HDR], 0x7EB0_1258);
+    assert_eq!(tr_unentry(w[TR_AFTER]), (true, 0x52, 0x00, dt_code(1_000_000), TK_PIO, 4));
+    // A CHECK: the ASC in byte 1, the time in byte 2.
+    assert_eq!(tr_unentry(w[TR_AFTER + 1]), (true, 0x71, 0x20, dt_code(45), TK_CHECK, 5));
+    assert_eq!(tr_unentry(w[TR_AFTER + 2]), (false, TE_SRST, 0, DT_MAX, TK_EVENT, 0));
+    assert_eq!(tr_unentry(w[TR_AFTER + 3]), (true, 0x70, 0x1F, 4, TK_NODONE, ND_POSTED));
+    // The ring, oldest first: ten GET_SCDs, then the NOP abort.
+    assert!((0..10).all(|i| tr_unentry(w[TR_RING + i]).1 == 0x40));
+    assert_eq!(tr_unentry(w[TR_RING + 10]), (false, 0, 0, 1, TK_ATAERR, 4));
+    // B5v3: GET_SCD is no longer counted; byte 3 = the last failed folder.
+    assert_eq!(w[TR_C52], 1 | 11 << 24);
+    assert_eq!(w[TR_COPS], 1);
+    assert_eq!(w[TR_CN], 25 | 2 << 8);
+    assert_eq!(w[TR_TW], 0xFFFF | 1 << 16 | 11 << 24);
+
+    // Into the page: CRC holds, an older page (no trace) stays ours.
+    let blank = [0xFFFF_FFFFu32; FR_NW];
+    let rec = prev_new(&[0; P_NW], 0x0300, MARK_RUN, 0);
+    let old = fr_build(&blank, &rec, &[(FR_WHY, FW_AUTOQ)]);
+    assert!(fr_check(&old).is_some() && !fr_has_trace(&old));
+    let mut ex = [(0usize, 0u32); 8 + TR_NW];
+    ex[..8].copy_from_slice(&[(FR_WHY, FW_AUTOQ), (FR_T, 1), (FR_C1_A0, 0), (FR_C1_B0, 0), (FR_C1_A1, 0), (FR_C1_B1, 0), (FR_BTN, 0), (FR_GPBR4, 0)]);
+    ex[8..].copy_from_slice(&tr.extra(600, NOP_AUTO));
+    let pg = fr_build(&old, &rec, &ex);
+    assert_eq!(fr_check(&pg), Some(2));
+    assert!(fr_has_trace(&pg));
+    assert_eq!(&pg[FR_TR..FR_CRC], &w[..]);
+    // A B5v1 page still counts as a trace.
+    let mut v1 = pg;
+    v1[FR_TR] = TR_MAGIC_V1 << 24;
+    assert!(fr_has_trace(&v1));
+    v1[FR_TR] = TR_MAGIC_V2 << 24;
+    assert!(fr_has_trace(&v1));
+
+    // A short boot: the ring holds what came, the rest stays erased.
+    let mut t2 = Trace::new();
+    t2.cmd(false, 0xEF, 0, TK_GOOD, 0, 0, 0);
+    let w2 = t2.pack(0, NOP_ABRT);
+    assert_eq!(w2[TR_HDR], 0x7E12_0000);
+    assert_eq!(w2[TR_RING], tr_entry(false, 0xEF, 0, 0, TK_GOOD, 0));
+    assert!(w2[TR_AFTER..TR_RING].iter().chain(&w2[TR_RING + 1..TR_C52]).all(|&x| x == u32::MAX));
+    assert_eq!(w2[TR_CN], 0);
+    assert_eq!(w2[TR_TW], 0);
+}
+
+/// B5v2: the entry time code.
+#[test]
+fn trace_dt_code() {
+    assert_eq!([dt_code(0), dt_code(8), dt_code(40), dt_code(127)], [0, 1, 5, 15]);
+    // Monotonic, and the decoded time within 1/16 below the true one.
+    let mut last = 0u8;
+    for us in (0..5_000_000u32).step_by(997) {
+        let c = dt_code(us);
+        assert!(c >= last, "us {us}");
+        last = c;
+        if c != DT_MAX {
+            let lo = dt_us(c);
+            assert!(lo <= us && us - lo <= us / 16 + DT_UNIT_US, "us {us} code {c:#x} lo {lo}");
+        }
+    }
+    assert_eq!([dt_code(4_063_232), dt_code(4_300_000)], [DT_MAX, DT_MAX]);
+    assert!(dt_code(4_063_231) < DT_MAX);
+}
+
+/// B5v2: the late-INTRQ rule (b5-2's REQ_ERROR after 0x71: a host that read
+/// Status and wrote its next command between the post's reads).
+#[test]
+fn late_irq_rule() {
+    // The status took, INTRQ low, no Status read, same command: raise.
+    assert!(late_irq(true, false, 0, 0, true));
+    // INTRQ up, or the host read Status: no.
+    assert!(!late_irq(true, true, 0, 0, true));
+    assert!(!late_irq(true, false, 1, 0, true));
+    // A newer command (its Command write cleared INTRQ and reset the count
+    // to 0 = st0): the number decides, read after the other two.
+    assert!(!late_irq(true, false, 0, 0, false));
+    // The status write did not take: never by hand.
+    assert!(!late_irq(false, false, 0, 0, true));
+    // B5v3: a saturated Status-read count (0xFF) is judged as B5v1 did.
+    assert!(late_irq(true, false, 0xFF, 0xFF, true));
+    assert!(late_irq(true, false, 0xFE, 0xFE, true));
+    // ... but a newer command still refuses, saturated or not.
+    assert!(!late_irq(true, false, 0xFF, 0xFF, false));
+}
+
+#[test]
+fn btn_recheck_byte() {
+    assert_eq!(btn_rec(5, 0), 0x85);
+    assert_eq!(btn_rec(5, 5), 0xD5);
+    assert!(btn_rec(5, 5) <= 0xFF);
+    assert!(BTN_RECHECK_MS >= 500 && BTN_RECHECK_MS < 3000);
+}

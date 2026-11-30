@@ -303,3 +303,49 @@ CD (dcload-ip.cdi): 電源投入の組は TOC 領域 0 まで (領域 1 なし)�
 5. ATA: 0xEF × 2 は電源投入と「ドライブがあとから現れた」とき (T3 で 12.2 s) に来る。0x08 SOFT RESET は 10 s の打ち切りのとき、0x00 NOP は MIL-CD の打ち切りのとき。
 
 材料 (パッチした `gdromv3.cpp`、`main.cpp`、`mkgd_compact.py`、`isogen.py`、記録) はスクラッチの `fcb\` と `b0\` にだけある。
+
+## 10. B-2: 電源投入から約 1.5 s でドライブが現れる形 (2026-11-29)
+
+`ag16k-b4-alternatives.md` の B-2。§0 の試験ビルドを `H:\DC\netgd-flycast\` (ローカル、リポジトリの外) に写し、NOP の答え方 (GOOD 0x50 / ABRT 0x51・ERROR 0x04 / 何も返さない)、b4 の TOC・REQ_SES を返させる切り替え、読んだセクタのハッシュの記録を足した。BIOS は前と同じ置き場所から読むだけ。答えはハーネスの答え (§9、b4 と同じ: GOOD 0x50、"Rev 5.00"、0x71 CHECK 5/20/00)。電源投入から 1500 ms まで「ドライブがない」(レジスタの読み 0xFF、または 0x00)。
+
+### 10.1 結果
+
+| イメージ | 1.5 s の形 | NOP | 結果 |
+|---|---|---|---|
+| gd_b0hello | 読み 0xFF | (来ない) | **自動で起動** (VRAM にカラーバーと "NETGD B0 BOOT OK")。実機の b4v0 と同じ |
+| gd_b0hello | 読み 0x00 | (来ない) | 自動で起動。ただし 12.2 s に 0xEF × 2 から初期化をやり直す |
+| dcload-ip.cdi | 0xFF | flycast のまま (CHECK) / ABRT 0x51 | 自動で起動 (dcload-ip 2.0.3 の画面) |
+| dcload-ip.cdi | 0xFF | **GOOD 0x50** / 何も返さない | **起動しない** (画面は黒のまま、40 s までコマンドなし) |
+| GDmenu_v0.6.cdi | 0xFF | ABRT | 1ST_READ を読み、GDmenu が自分で初期化の組と opcode 0x52 (CHECK 5/20/00) を送る (GDmenu は PVR で描くので画は見ていない) |
+| GDmenu_v0.6.cdi | 0xFF | **GOOD 0x50** | **止まる** (NOP のあとコマンドなし) |
+| 上の CDI 2 本、b4 の TOC / REQ_SES を返させた | 0xFF | ABRT / GOOD | flycast 自身の答えのときとまったく同じ (ABRT で起動、GOOD で止まる) |
+
+- 0xFF の形では、BIOS は 255 ms の確かめで BSY を見て待ち、1500.0 ms にドライブが現れると 0xEF なしで TUR から始める。0x00 の形では 0xEF が捨てられ、12.2 s に 0xEF × 2 からやり直す。どちらも起動する。
+- GD (電源投入、ハーネスの答え): 1500 ms に TUR〜TOC 領域 1 の組、11.22 s から同じ組、11.48 s から CD_READ FAD 45150 × 7、45157 × 9、PVD、ルート、1ST_READ (99 セクタを DMA 1 回)。§9.2 と同じ。
+
+### 10.2 MIL-CD の BIOS の順序 (dcload-ip / GDmenu、1.5 s の形)
+
+1. 1500 ms: TUR → REQ_MODE (0x12、8 B) → TUR → 0x70 → TUR → 0x71 (CHECK 5/20/00) → REQUEST SENSE (10 B) → GET_TOC 領域 0 (408 B)。SECNR 0x22 (待機、XA)。
+2. 11.22 s から同じ組 (約 17 ms ごと) のあと REQ_SES 0、REQ_SES 2 (REQ_SES 1 は来ない)。
+3. CD_READ はすべて `30 28 …` (データだけ、Mode 2 Form 1)、features 0x01 (DMA)、FAD 指定:
+   - dcload: 11852 × 7 (DMA 1 回 14336 B)、11859 × 9 (18432 B)、11868 × 1 (PVD)、178 × 1 (ルート、セッション 1)、181 × 12 (1ST_READ): **32 B の DMA が 747 回** (23904 B、要求 24576 B の途中)。
+   - GDmenu: 12025 × 7、12032 × 9、12041 × 1、178 × 1、181 × 292: **32 B の DMA が 18679 回** (597728 B、要求 598016 B の途中)。
+4. ファイルの長さを読んだら **ATA 0x00 NOP** で打ち切る (dcload 14.92 s、GDmenu 15.07 s)。
+5. BIOS は NOP の終わりに STATUS を読み、ERR (bit 0) が立っていれば ERROR を読んで先へ進む。**GOOD 0x50 だと ERROR を読まずに BIOS の中の待ちのループに入り、そのまま止まる** (何も返さないときも同じ)。flycast の元の答え (CHECK、ERROR に ABRT) と b4 の bit 16 (0x51、ERROR 0x04) はどちらも通る。
+
+### 10.3 b4 の CDI の答えとの違い (`psload::run6h`、b4_card.rs と同じ組み立てで計算)
+
+| 項目 | flycast | b4 | 起動への影響 |
+|---|---|---|---|
+| SECNR | 0x22 | 0x22 (`secnr_word` 0x1422) | 同じ |
+| GET_TOC の T1 / T2 | 41/150、41/11852 (GDmenu 41/12025) | 同じ | — |
+| GET_TOC のリードアウト (byte 405..407) | dcload 12153、GDmenu 12326 | **+1** (12154、12327 = 最後のトラックの終わり) | なし (b4 の値を返させても起動) |
+| REQ_SES 0 | 2 セッション、12153 / 12326 | **+1** (12154 / 12327) | なし |
+| REQ_SES 2 | トラック 2、11852 / 12025 | 同じ | — |
+| REQ_SES 0 の byte 0 | 状態 (0x02) | `d.drv` | 試していない (flycast の状態で返させた) |
+| CD_READ のセクタの中身 | — | dcload 30 セクタ、GDmenu 310 セクタ、全部のハッシュが一致 (セッション 1 の 178 / 181〜 も) | — |
+| **ATA NOP** | CHECK + ABRT | **既定 GOOD 0x50** | **GOOD では起動しない。MIL-CD には bit 16 (ABRT) が要る** |
+| GDmenu の 0x52 | CHECK 5/20/00 | 未知の opcode は CHECK 5/20/00 | 同じ |
+
+- 結論: flycast では、b4 の CDI の答えで変えるべきところは **NOP の既定だけ** (GOOD → ABRT)。TOC・REQ_SES のリードアウトの 1 の違いは BIOS の起動に効かない。`ide.rs` の「v5.5 の実機では ABRT で BIOS がくり返した」とは逆なので、実機の b4v4 でどちらかを確かめること (CDI のフォルダは bit 16 を立てるのがよい見込み)。
+- b4 の DMA は MIL-CD で 1 回の CD_READ の中の **32 B の G1 DMA の連続** (747 / 18679 回) と、要求の途中の NOP の打ち切りを受けられること。

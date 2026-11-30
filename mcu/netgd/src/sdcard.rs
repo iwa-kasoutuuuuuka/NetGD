@@ -111,6 +111,254 @@ pub async fn init() -> Result<CardInfo, InitError> {
     r
 }
 
+/// `b4`: the delay before each retry of [`init_recover`] (ms). B4 v3: the
+/// schedule now spans ~5.7 s (B1 waited 2 s and the B3 harness 10 s after a
+/// reset before their first `init`, and both mounted after every SWD reset;
+/// B4 v1 gave up after 1.2 s).
+#[cfg(feature = "b4")]
+const RECOVER_MS: [u64; 6] = [20, 100, 300, 800, 1500, 3000];
+/// `b4`: the attempts of [`init_recover`] at most.
+#[cfg(feature = "b4")]
+pub const RECOVER_TRIES: u8 = RECOVER_MS.len() as u8 + 1;
+
+/// `b4`: [`init`], retried for a card that is still powered from an earlier
+/// boot (an MCU reset without power loss: the card stays in transfer state,
+/// 4-bit, maybe mid-block). HW 2026-11-29 (§42): CMD0 then CMD8 timed out
+/// on such a card. Before each retry (B4 v3): the host's state logged
+/// ([`hostdiag::log_fail`]: HSMCI SR / MR / SDCR, the pad levels of PA1 and
+/// PA3..PA8), the HSMCI hard-reset ([`hostdiag::hard_reset`]: its PMC clock
+/// off and on, then `hsmci::init` from scratch with the MCK the PMC
+/// registers say, pins re-muxed), CMD12 (stop a transfer the card may still
+/// be in) and CMD7 with RCA 0 (deselect), both ignored, a growing wait,
+/// four rounds of 74+ clocks and a CMD0; then `init` from the top (its own
+/// clocks, CMD0, CMD8 ...). Returns the last result and the attempts made
+/// (1 = the first `init` worked). Other builds keep `init` as it was.
+#[cfg(feature = "b4")]
+pub async fn init_recover() -> (Result<CardInfo, InitError>, u8) {
+    let mut r = init().await;
+    let mut n = 1u8;
+    for &ms in RECOVER_MS.iter() {
+        let Err(e) = r else { break };
+        warn!("SD init attempt {} failed: {}; retrying after {} ms", n, e, ms);
+        hostdiag::log_fail(n);
+        unsafe { hostdiag::hard_reset() };
+        let _ = cmd(12, 0, Response::Short, false, true);
+        let _ = cmd(7, 0, Response::None, false, false);
+        pause(Duration::from_millis(ms)).await;
+        for _ in 0..4 {
+            unsafe { hsmci::send_init_clocks() };
+        }
+        let _ = cmd(0, 0, Response::None, true, false);
+        pause(Duration::from_millis(2)).await;
+        n += 1;
+        r = init().await;
+    }
+    if r.is_err() {
+        hostdiag::log_fail(n);
+    }
+    (r, n)
+}
+
+/// `b4` (B4 v3): what the host side looked like, for a warm-reset SD
+/// failure (HW 2026-11-29: after `probe-rs reset`, CMD8 timed out on every
+/// attempt with PA1 high; the B3 harness and B1 mounted after the same
+/// resets, 10 s / 2 s later). Raw addresses (SAM3U4E datasheet; the same as
+/// the PAC's): nothing here writes a register except [`hard_reset`].
+#[cfg(feature = "b4")]
+pub mod hostdiag {
+    use core::ptr::{read_volatile as rd, write_volatile as wr};
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use defmt::{info, warn};
+    use embassy_atsam3::hsmci;
+
+    pub const RSTC_SR: u32 = 0x400E_1204;
+    const PMC_PCER0: u32 = 0x400E_0410;
+    const PMC_PCDR0: u32 = 0x400E_0414;
+    const PMC_PCSR0: u32 = 0x400E_0418;
+    const CKGR_MOR: u32 = 0x400E_0420;
+    const CKGR_MCFR: u32 = 0x400E_0424;
+    const CKGR_PLLAR: u32 = 0x400E_0428;
+    const PMC_MCKR: u32 = 0x400E_0430;
+    const PMC_SR: u32 = 0x400E_0468;
+    const HSMCI_MR: u32 = 0x4000_0004;
+    const HSMCI_SDCR: u32 = 0x4000_000C;
+    const HSMCI_SR: u32 = 0x4000_0040;
+    const HSMCI_DMA: u32 = 0x4000_0050;
+    const HSMCI_CFG: u32 = 0x4000_0054;
+    const PIOA_PSR: u32 = 0x400E_0C08;
+    const PIOA_OSR: u32 = 0x400E_0C18;
+    const PIOA_PDSR: u32 = 0x400E_0C3C;
+    const PIOA_PUSR: u32 = 0x400E_0C68;
+    const PIOA_ABSR: u32 = 0x400E_0C70;
+    const DMAC_CHSR: u32 = 0x400B_0030;
+    const PID_HSMCI: u32 = 1 << 17;
+    /// PA1 (card detect) and PA3..PA8 (CLK, CMD, DAT0..3).
+    pub const SD_MASK: u32 = 0x1FA;
+
+    fn r(a: u32) -> u32 {
+        unsafe { rd(a as *const u32) }
+    }
+
+    const Z: AtomicU32 = AtomicU32::new(0);
+    /// [`capture_early`]: RSTC_SR, PMC_MCKR, CKGR_PLLAR, PMC_PCSR0,
+    /// PIOA_PSR, PIOA_ABSR, PIOA_PUSR, PIOA_OSR, HSMCI_MR, HSMCI_SDCR,
+    /// HSMCI_DMA, DMAC_CHSR, PIOA_PDSR.
+    static EARLY: [AtomicU32; 13] = [Z; 13];
+
+    /// First thing in `main`, before `embassy_atsam3::init`: whatever the
+    /// reset left. A reset that also reset the peripherals leaves PMC_MCKR
+    /// = 1 (main RC), PCSR0 = 0, PSR all ones, ABSR 0, HSMCI_MR 0; anything
+    /// else says the last run's state survived it. (HSMCI / DMAC registers
+    /// read with their clock off may read 0 whatever they hold: see PCSR0.)
+    pub fn capture_early() {
+        let v = [
+            r(RSTC_SR),
+            r(PMC_MCKR),
+            r(CKGR_PLLAR),
+            r(PMC_PCSR0),
+            r(PIOA_PSR),
+            r(PIOA_ABSR),
+            r(PIOA_PUSR),
+            r(PIOA_OSR),
+            r(HSMCI_MR),
+            r(HSMCI_SDCR),
+            r(HSMCI_DMA),
+            r(DMAC_CHSR),
+            r(PIOA_PDSR),
+        ];
+        for (k, w) in v.iter().enumerate() {
+            EARLY[k].store(*w, Relaxed);
+        }
+    }
+
+    /// MCK as the PMC registers set it (nominal crystal; CKGR_MCFR's
+    /// measured main clock is logged beside it). 0 if not derivable.
+    pub fn mck_from_regs() -> u32 {
+        let mckr = r(PMC_MCKR);
+        let mor = r(CKGR_MOR);
+        let pllar = r(CKGR_PLLAR);
+        let main = if mor & (1 << 24) != 0 { bootcore::part::XTAL_HZ } else { 12_000_000 };
+        let mula = (pllar >> 16) & 0x7FF;
+        let diva = pllar & 0xFF;
+        let src = match mckr & 3 {
+            0 => 32_768,
+            1 => main,
+            2 if mula != 0 && diva != 0 => (main as u64 * (mula as u64 + 1) / diva as u64) as u32,
+            2 => 0,
+            _ => 480_000_000,
+        };
+        let pres = (mckr >> 4) & 7;
+        if pres == 7 {
+            src / 3
+        } else {
+            src >> pres
+        }
+    }
+    /// The main clock measured against the slow clock (CKGR_MCFR: MAINF
+    /// main-clock cycles in 16 SLCK periods), Hz; 0 if not ready.
+    pub fn main_measured() -> u32 {
+        let f = r(CKGR_MCFR);
+        if f & (1 << 16) != 0 {
+            (f & 0xFFFF) * 2048
+        } else {
+            0
+        }
+    }
+
+    /// Two lines before the first `init`: the early words, the PMC now, MCK.
+    pub fn log_start(ms_since_boot: u32, cd_wait_ms: u32) {
+        let e: [u32; 13] = core::array::from_fn(|k| EARLY[k].load(Relaxed));
+        info!(
+            "PF b4 sd early rstc=0x{=u32:08x} mckr=0x{=u32:08x} pllar=0x{=u32:08x} pcsr0=0x{=u32:08x} psr=0x{=u32:08x} absr=0x{=u32:08x} pusr=0x{=u32:08x} osr=0x{=u32:08x} mr=0x{=u32:08x} sdcr=0x{=u32:08x} dma=0x{=u32:08x} chsr=0x{=u32:08x} pdsr=0x{=u32:08x}",
+            e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11], e[12]
+        );
+        let mck = mck_from_regs();
+        info!(
+            "PF b4 sd host mck={=u32} mck_cfg={=u32} main_meas={=u32} mckr=0x{=u32:08x} pllar=0x{=u32:08x} mor=0x{=u32:08x} pmc_sr=0x{=u32:08x} pcsr0=0x{=u32:08x} pa_psr=0x{=u32:08x} pa_absr=0x{=u32:08x} pa_pusr=0x{=u32:08x} pa_pdsr=0x{=u32:08x} t={=u32} cd_wait={=u32}",
+            mck,
+            bootcore::part::MCK_HZ,
+            main_measured(),
+            r(PMC_MCKR),
+            r(CKGR_PLLAR),
+            r(CKGR_MOR),
+            r(PMC_SR),
+            r(PMC_PCSR0),
+            r(PIOA_PSR) & SD_MASK,
+            r(PIOA_ABSR) & SD_MASK,
+            r(PIOA_PUSR) & SD_MASK,
+            r(PIOA_PDSR) & SD_MASK,
+            ms_since_boot,
+            cd_wait_ms
+        );
+        if mck != bootcore::part::MCK_HZ {
+            warn!(
+                "PF b4 sd host: MCK from the PMC ({=u32}) is not MCK_HZ ({=u32}); the HSMCI divider uses the PMC's",
+                mck,
+                bootcore::part::MCK_HZ
+            );
+        }
+    }
+
+    /// After a failed attempt: the HSMCI and the pad levels (idle: CLK any,
+    /// CMD / DAT0..3 high by the pull-ups; a line held low points at the
+    /// card or something else driving it). `pdsr` bit 1 = PA1, 3 = CLK,
+    /// 4 = CMD, 5..8 = DAT0..3.
+    pub fn log_fail(attempt: u8) {
+        warn!(
+            "PF b4 sd fail n={=u8} sr=0x{=u32:08x} mr=0x{=u32:08x} sdcr=0x{=u32:08x} cfg=0x{=u32:08x} dma=0x{=u32:08x} chsr=0x{=u32:08x} pcsr0=0x{=u32:08x} mckr=0x{=u32:08x} pmc_sr=0x{=u32:08x} pa_psr=0x{=u32:08x} pa_absr=0x{=u32:08x} pa_pusr=0x{=u32:08x} pa_pdsr=0x{=u32:08x}",
+            attempt,
+            r(HSMCI_SR),
+            r(HSMCI_MR),
+            r(HSMCI_SDCR),
+            r(HSMCI_CFG),
+            r(HSMCI_DMA),
+            r(DMAC_CHSR),
+            r(PMC_PCSR0),
+            r(PMC_MCKR),
+            r(PMC_SR),
+            r(PIOA_PSR) & SD_MASK,
+            r(PIOA_ABSR) & SD_MASK,
+            r(PIOA_PUSR) & SD_MASK,
+            r(PIOA_PDSR) & SD_MASK
+        );
+    }
+
+    /// The MCK the HSMCI divider is computed from: the PMC's if derivable
+    /// and plausible (1..=96 MHz), else `MCK_HZ`.
+    pub fn mck_for_hsmci() -> u32 {
+        let m = mck_from_regs();
+        if (1_000_000..=96_000_000).contains(&m) {
+            m
+        } else {
+            bootcore::part::MCK_HZ
+        }
+    }
+
+    /// The HSMCI from scratch: its peripheral clock off and on (PMC), then
+    /// `hsmci::init` (pins to peripheral A with pull-ups, SWRST, 400 kHz,
+    /// 1-bit), DMA off. Nothing else is touched.
+    ///
+    /// # Safety
+    /// The HSMCI is not in use by anything else.
+    pub unsafe fn hard_reset() {
+        unsafe {
+            wr(PMC_PCDR0 as *mut u32, PID_HSMCI);
+            cortex_m::asm::dsb();
+            cortex_m::asm::delay(960); // ~10 us at 96 MHz
+            wr(PMC_PCER0 as *mut u32, PID_HSMCI);
+            cortex_m::asm::dsb();
+        }
+        let mut k = 0u32;
+        while r(PMC_PCSR0) & PID_HSMCI == 0 && k < 100_000 {
+            k += 1;
+        }
+        unsafe {
+            hsmci::init(mck_for_hsmci());
+            wr(HSMCI_DMA as *mut u32, 0);
+        }
+    }
+}
+
 async fn init_once() -> Result<CardInfo, InitError> {
     // Re-send 74+ init clocks every entry so a partially-initialized card
     // (e.g. from a prior failed attempt) gets a fresh start.

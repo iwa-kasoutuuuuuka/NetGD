@@ -35,6 +35,7 @@
 
 use super::bus::{self, cmd, cpop, crd, cwr, level, to_core, to_wrap, wlive};
 use super::card;
+use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
@@ -50,11 +51,13 @@ type R<T> = Result<T, u8>;
 #[derive(Clone, Copy)]
 struct Pkt {
     t: u32,
+    /// The take's DWT cycle (the trace's time since the previous entry).
+    c: u32,
     tok: u16,
     w: [u16; r6::NPKW_B],
     pk: [u16; 6],
 }
-const PKT0: Pkt = Pkt { t: 0, tok: 0, w: [0; r6::NPKW_B], pk: [0; 6] };
+const PKT0: Pkt = Pkt { t: 0, c: 0, tok: 0, w: [0; r6::NPKW_B], pk: [0; 6] };
 
 /// The `PF b4 x` record of one exchange.
 #[derive(Clone, Copy)]
@@ -67,8 +70,10 @@ struct X {
     crc: u32,
     irq: u16,
     sec: u16,
+    /// B5v2: where an exchange without completion ended (`t::ND_*`).
+    nd: u8,
 }
-const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0 };
+const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN };
 /// `PF b4 x a=` for a DMA read / DEVICE RESET (E2's codes are below 8).
 const ACT_DMA: u8 = g::ACT_DMA;
 const ACT_DEVRST: u8 = 9;
@@ -96,6 +101,11 @@ struct Srv {
     t_sum: u32,
     dev1_seq: u8,
     c: [u32; t::NC],
+    /// B5: the boot configuration (the variant is rebuilt for each disc).
+    cfg: t::Cfg,
+    /// B5: `0x52` switches done / refused.
+    ngd: u16,
+    ngd_bad: u16,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -114,6 +124,9 @@ static mut SRV: Srv = Srv {
     t_sum: 0,
     dev1_seq: 0xFF,
     c: [0; t::NC],
+    cfg: t::cfg(0, 1),
+    ngd: 0,
+    ngd_bad: 0,
 };
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
@@ -158,8 +171,9 @@ fn secnr() -> u16 {
 /// code in the log); after: a stop.
 pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let sv = s();
-    sv.var = t::plan_var(cfg);
-    sv.d = e::drv_new(h::eff_variant(sv.var));
+    sv.cfg = *cfg;
+    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     let pre = |ab: u8| (false, ab);
     let t0 = ms();
     to_wrap().map_err(pre)?;
@@ -293,8 +307,28 @@ pub fn run() -> u8 {
     }
 }
 
+/// ms of the last CD_READ taken (or of the service start): auto-quiesce.
+static LAST_RD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A1: the button pressed while serving, or (diagnostic builds) no CD_READ
+/// for `AUTOQ_S` seconds: stop with `AB_QUIESCE` / `AB_AUTOQ` (the caller
+/// releases R14 first, as every stop).
+fn quiesce_check() -> R<()> {
+    let now = ms();
+    if super::btn_poll(now) {
+        info!("PF b4 quiesce btn t={=u32}", now);
+        return Err(t::AB_QUIESCE);
+    }
+    if t::autoq_due(now, LAST_RD.load(core::sync::atomic::Ordering::Relaxed), super::AUTOQ_S) {
+        info!("PF b4 quiesce auto s={=u32} t={=u32}", super::AUTOQ_S, now);
+        return Err(t::AB_AUTOQ);
+    }
+    Ok(())
+}
+
 fn run_inner() -> R<()> {
     let mut seq_last = 0xFFu8;
+    LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
     loop {
         cortex_m::asm::delay(cyc(t::SERVICE_US));
         check()?;
@@ -309,6 +343,7 @@ fn run_inner() -> R<()> {
         if hw & r6::HW_RESET_SEEN != 0 {
             srst()?;
             count(t::C_NSRST, 1);
+            trace_event(t::TE_SRST, ms(), dwt::now());
             // A reset clears the core's command state.
             seq_last = 0xFF;
             continue;
@@ -321,8 +356,11 @@ fn run_inner() -> R<()> {
             s().ntot += 1;
             if let Some(p) = take(hw)? {
                 serve(k, &p)?;
+            } else {
+                trace_event(t::TE_PKTDROP, ms(), dwt::now());
             }
         }
+        quiesce_check()?;
         let now = ms();
         if now.wrapping_sub(s().t_health) >= t::HEALTH_MS {
             health()?;
@@ -428,6 +466,7 @@ fn health() -> R<()> {
     sv.dmack_ok = d15;
     to_core()?;
     sv.t_health = ms();
+    prev_sync();
     Ok(())
 }
 
@@ -446,6 +485,7 @@ fn lvl2() -> R<(u16, u16)> {
 fn take(hw: u16) -> R<Option<Pkt>> {
     let mut p = PKT0;
     p.t = ms();
+    p.c = dwt::now();
     let mut tok = hw & r6::HW_TOKEN;
     let mut tries = 0u8;
     loop {
@@ -533,6 +573,39 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if cmd == e::PACKET && pk[0] == e::OP_GET_TOC {
         count(t::C_NTOC, 1);
     }
+    // B5: a disc switch is done before the completion (the host waits on
+    // BSY meanwhile, as the main firmware's `0x52`), then completed as E2's
+    // GOOD / CHECK with the new disc's SECNR.
+    if let h::HAct::Gdemu(g) = ha {
+        ha = h::HAct::E2(gdemu_switch(g));
+        LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+    }
+    let rd = match ha {
+        h::HAct::Dma { fad, cnt } => Some((fad, cnt)),
+        h::HAct::E2(e::Act::Read { fad, cnt }) => Some((fad, cnt as u32)),
+        _ => None,
+    };
+    {
+        let (now, ntot) = (ms(), sv.ntot);
+        let toc = cmd == e::PACKET && pk[0] == e::OP_GET_TOC;
+        if rd.is_some() {
+            LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+        }
+        prev::with(|w| {
+            w[t::P_LAST] = cmd as u32 | (pk[0] as u32) << 8 | (ntot & 0xFFFF) << 16;
+            if toc {
+                t::prev_phase(w, 0, t::PF_TOC);
+            }
+            if let Some((fad, cnt)) = rd {
+                if w[t::P_T_RD0] == 0 {
+                    w[t::P_FAD0] = fad;
+                    w[t::P_T_RD0] = now.max(1);
+                }
+                w[t::P_FADL] = fad;
+                w[t::P_CNTL] = cnt;
+            }
+        });
+    }
     let mut x = X0;
     let res = match ha {
         h::HAct::E2(a) => {
@@ -559,10 +632,14 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             x.ck = 1;
             devrst(p.tok, &mut x)
         }
+        // Replaced above.
+        h::HAct::Gdemu(_) => Err(t::AB_GUARD),
     };
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
     }
+    trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok(), p);
+    prev_sync();
     info!(
         "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
         k,
@@ -579,6 +656,162 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         x.sec
     );
     res
+}
+
+/// B5v1: the command trace for the flash page (`t::Trace`; RAM only,
+/// packed by `b4.rs` `end` into `flash::save`).
+static mut TRACE: t::Trace = t::Trace::new();
+fn tr() -> &'static mut t::Trace {
+    unsafe { &mut *core::ptr::addr_of_mut!(TRACE) }
+}
+/// The trace words for the page (`(index, value)` for `fr_build`).
+pub fn trace_extra() -> [(usize, u32); t::TR_NW] {
+    tr().extra(super::AUTOQ_S, super::DEFAULT_NOP)
+}
+/// (ms, DWT cycle) of the previous trace entry; ms 0: none yet.
+static mut TR_LAST: (u32, u32) = (0, 0);
+/// The entry time code since the previous entry (`t::dt_code`; the first
+/// entry and gaps past the code's range: `t::DT_MAX`).
+fn tr_dt(t_ms: u32, c: u32) -> u8 {
+    let last = unsafe { &mut *core::ptr::addr_of_mut!(TR_LAST) };
+    let (m0, c0) = *last;
+    *last = (t_ms.max(1), c);
+    if m0 == 0 || t_ms.wrapping_sub(m0) > 4_100 {
+        return t::DT_MAX;
+    }
+    t::dt_code(c.wrapping_sub(c0) / (bootcore::part::MCK_HZ / 1_000_000))
+}
+/// An event (`t::TE_*`) into the trace.
+fn trace_event(code: u8, t_ms: u32, c: u32) {
+    let dt = tr_dt(t_ms, c);
+    tr().event(code, dt);
+}
+/// One served command into the trace: its result kind from the act and
+/// how far the exchange got. The first big DMA read arms the after window
+/// once it has ended (that read itself is not in the window).
+fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool, p: &Pkt) {
+    let pkt = cmd == e::PACKET;
+    let (op, b1) = if pkt { (pk[0], pk[1]) } else { (cmd, feat) };
+    let done = ok && x.st & t::XS_DROP == 0 && x.st & t::XS_DONE != 0;
+    let (kind, det, asc) = if !done {
+        (t::TK_NODONE, x.nd, 0)
+    } else {
+        match *ha {
+            h::HAct::E2(e::Act::Done { err, st, ata }) => {
+                if st & r6::ATA_ERR == 0 {
+                    // 0x52: byte 2's low nibble (next / previous / folder).
+                    (t::TK_GOOD, if pkt && op == h::OP_GDEMU { pk[2] & 0xF } else { 0 }, 0)
+                } else if ata {
+                    (t::TK_ATAERR, err & 0xF, 0)
+                } else {
+                    (t::TK_CHECK, (x.ck >> 16) as u8 & 0xF, (x.ck >> 8) as u8)
+                }
+            }
+            h::HAct::E2(e::Act::In { .. } | e::Act::Read { .. }) => (t::TK_PIO, t::len_class(x.n), 0),
+            h::HAct::E2(e::Act::Out { .. }) => (t::TK_OUT, t::len_class(x.n), 0),
+            h::HAct::Dma { cnt, .. } => (t::TK_DMA, t::len_class(cnt.saturating_mul(e::SECTOR_BYTES)), 0),
+            _ => (t::TK_GOOD, 0, 0),
+        }
+    };
+    let dt = tr_dt(p.t, p.c);
+    let trc = tr();
+    trc.cmd(pkt, op, b1, kind, det, asc, dt);
+    if !trc.armed && matches!(ha, h::HAct::Dma { .. }) && prev::current()[t::P_T_BIG] != 0 {
+        trc.arm();
+    }
+}
+
+/// B5: `0x52` mount / step. The target from the card (`gd_target`: a
+/// numbered folder with a `.GDI` / `.CDI`); the same folder: nothing to do;
+/// else `remount`, the variant (NOP per disc type) and the drive state
+/// (`drv_new`: the new disc's format, standby, sense cleared) rebuilt, SECNR
+/// written by the completion. B5v4 (b5-5: folder 11's audio-only CDI did
+/// not mount, the position stayed on 10 and GDmenu stepped ~1000 times): a
+/// step (`52 81`) whose folder does not mount moves there anyway as an
+/// empty drive (E2's D7, SECNR 0x07, GOOD), so the next step goes on and
+/// GDmenu reaches the wrap to its own folder. A mount (`52 82 n`) that does
+/// not mount (B5v5: n is the n-th image of the list, `gd_target`): the
+/// previous disc again (or the empty drive it was) and CHECK
+/// 5/24/00, as before. Read only; the heartbeat beats around the card reads.
+fn gdemu_switch(g: h::Gd) -> e::Act {
+    let sv = s();
+    let cur = card::cur_dir();
+    let was_empty = card::is_empty();
+    beat();
+    let tgt = h::gd_target(g, cur, sv.cfg.dir, |n| {
+        beat();
+        card::has_image(n)
+    });
+    beat();
+    let Some(n) = tgt else {
+        sv.ngd_bad = sv.ngd_bad.saturating_add(1);
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=none", gd_code(g), cur);
+        return e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0);
+    };
+    if n == cur && !was_empty {
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=same", gd_code(g), cur);
+        return e::GOOD;
+    }
+    let step = !matches!(g, h::Gd::Mount(_));
+    let t0 = ms();
+    let r = card::remount(n);
+    beat();
+    let ok = r.is_ok();
+    let mut empty = false;
+    if !ok {
+        tr().rm_fail(n, card::last_r());
+        if step || was_empty && n == cur {
+            // B5v4: the step lands on it, an empty drive.
+            card::set_empty(n);
+            empty = true;
+        } else if was_empty {
+            card::set_empty(cur);
+            empty = true;
+        } else {
+            let back = card::remount(cur);
+            beat();
+            if back.is_err() {
+                error!("PF b4 gd remount {=u8} failed and {=u8} too: no disc", n, cur);
+                card::set_empty(cur);
+                empty = true;
+            }
+        }
+    }
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP, card::disc().cdi);
+    let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
+    sv.d = e::drv_new(ev);
+    sv.ndone = 0;
+    sv.ngd = sv.ngd.saturating_add(1);
+    tr().sw_ms = ms().wrapping_sub(t0);
+    info!(
+        "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
+        gd_code(g),
+        cur,
+        n,
+        ok,
+        empty,
+        card::last_r(),
+        ms().wrapping_sub(t0),
+        card::disc().cdi,
+        card::disc().nt,
+        sv.var,
+        secnr()
+    );
+    prev::with(|w| w[t::P_GD] = card::cur_dir() as u32 | (sv.ngd as u32) << 8 | (sv.ngd_bad as u32) << 20);
+    if ok || step {
+        e::GOOD
+    } else {
+        e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0)
+    }
+}
+
+/// `PF b4 gd cmd=`: 0x82 << 12 | the number, 0x81 << 12 | 0x55 / 0x44.
+fn gd_code(g: h::Gd) -> u32 {
+    match g {
+        h::Gd::Mount(n) => (h::GD_SUB_MOUNT as u32) << 12 | n as u32 & 0xFFF,
+        h::Gd::Next => (h::GD_SUB_STEP as u32) << 12 | h::GD_STEP_NEXT as u32,
+        h::Gd::Prev => (h::GD_SUB_STEP as u32) << 12 | h::GD_STEP_PREV as u32,
+    }
 }
 
 /// The numbered ack: false = a newer command replaced this one.
@@ -643,9 +876,30 @@ fn post(tok: u16, stv: u8, st0: u16, rt: &mut u8) -> R<(u16, bool)> {
         s1 = crd(r6::SL_STATUS)?;
         i0 = crd(r6::SL_INTRQ)? & 1;
     }
-    if s1 & 0xFF == stv as u16 && i0 == 0 && crd(r6::SL_HOSTRD)? & 0xFF == st0 {
-        *rt |= r6::BRT_IRQ;
-        cwr(r6::SL_INTRQ, 1)?;
+    // B5v2: INTRQ by hand only on reads taken in `t::late_irq`'s order, the
+    // command number last (a Command write clears INTRQ and the Status-read
+    // count together: B5v1 could raise INTRQ into the next command's CDB
+    // phase, b5-2's REQ_ERROR after 0x71). B5v3: a saturated Status-read
+    // count is judged as B5v1 did; only a changed number refuses.
+    let took = s1 & 0xFF == stv as u16;
+    if took && i0 == 0 {
+        let hr = crd(r6::SL_HOSTRD)? & 0xFF;
+        let same = r6::cmd_seq(crd(r6::SL_HW)?) == seq;
+        if !same {
+            return Ok((s1, true));
+        }
+        if t::late_irq(took, false, hr, st0, same) {
+            *rt |= r6::BRT_IRQ;
+            cwr(r6::SL_INTRQ, 1)?;
+            // A Command write between the number's read and this write:
+            // INTRQ taken back (slot 13 is not numbered; no INTRQ of that
+            // command is due before it is served).
+            if r6::cmd_seq(crd(r6::SL_HW)?) != seq {
+                cwr(r6::SL_INTRQ, 0)?;
+                tr().irq_race();
+                return Ok((s1, true));
+            }
+        }
     }
     Ok((s1, false))
 }
@@ -675,6 +929,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     let data = !matches!(a, e::Act::Done { .. });
     if !ack(tok, &mut x.rt)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_ACK;
         return Ok(());
     }
     x.st |= t::XS_ACK;
@@ -689,6 +944,8 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
             let o = dma_read(k, tok, fad, cnt, x)?;
             if o {
                 sent = cnt;
+            } else {
+                x.nd = t::ND_DMA;
             }
             o
         }
@@ -699,7 +956,13 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
             }
             o
         }
-        (e::Act::Out { off, n }, _) => data_out(tok, off, n, x)?,
+        (e::Act::Out { off, n }, _) => {
+            let o = data_out(tok, off, n, x)?;
+            if !o {
+                x.nd = t::ND_OUT;
+            }
+            o
+        }
         _ => true,
     };
     if !ok {
@@ -724,6 +987,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     };
     if gone(seq)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_GONE;
         return Ok(());
     }
     if !ata {
@@ -735,6 +999,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     let (_, newer) = post(tok, st, st0, &mut x.rt)?;
     if newer {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_POSTED;
         return Ok(());
     }
     x.st |= t::XS_DONE;
@@ -750,6 +1015,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
 fn devrst(tok: u16, x: &mut X) -> R<()> {
     if !ack(tok, &mut x.rt)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_ACK;
         return Ok(());
     }
     x.st |= t::XS_ACK;
@@ -795,6 +1061,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             break true;
         }
         if gone(seq)? {
+            x.nd = t::ND_DGONE;
             break false;
         }
         let bw = (nw - w0).min(1024);
@@ -802,6 +1069,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             card::win_reset();
             if !card::win_load(fad + w0 / 1024, 1, &mut || check())? {
                 count(t::C_NSDERR, 1);
+                x.nd = t::ND_SD;
                 break false;
             }
         }
@@ -809,6 +1077,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         // Not empty (a command write clears the FIFO, so not expected): no
         // completion, the host asks again (B3's RES_FIFO).
         if crd(r6::SL_RLVL)? != 0 {
+            x.nd = t::ND_FIFO;
             break false;
         }
         // Each push counted (slot 10); one that did not land is made once
@@ -828,6 +1097,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             }
             if lv != i + 1 {
                 if gone(seq)? {
+                    x.nd = t::ND_DGONE;
                     break 'blk false;
                 }
                 return Err(t::AB_PIO);
@@ -842,16 +1112,20 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         let st0 = crd(r6::SL_HOSTRD)? & 0xFF;
         let c1 = dwt::now();
         if post(tok, r6::ST_DATA_IN, st0, &mut x.rt)?.1 {
+            x.nd = t::ND_DPOST;
             break false;
         }
         x.irq = irq_wait(c1)?;
         let c2 = ms();
         while crd(r6::SL_RLVL)? != 0 {
             if gone(seq)? {
+                x.nd = t::ND_DGONE;
                 break 'blk false;
             }
             if ms().wrapping_sub(c2) > HOST_WAIT_MS {
                 count(t::C_NHOST, 1);
+                // INTRQ still up: the host never read Status.
+                x.nd = if crd(r6::SL_INTRQ)? & 1 != 0 { t::ND_NOREAD } else { t::ND_NODRAIN };
                 break 'blk false;
             }
             check()?;
@@ -1003,7 +1277,39 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         _ => {}
     }
     info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
+    let boot = card::disc().boot_lba() + 150;
+    let (rs, pushed, ok, now) = (q[h::R_RES], q[h::R_PUSHED] / h::SECTOR_WORDS, matches!(res, Ok(true)), ms());
+    LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+    prev::with(|w| {
+        if ok && t::is_ip_read(boot, fad) {
+            t::prev_phase(w, 0, t::PF_IP);
+        }
+        if t::is_big_read(boot, fad, cnt) && w[t::P_T_BIG] == 0 {
+            w[t::P_T_BIG] = now.max(1);
+            w[t::P_BIG_FAD] = fad;
+            w[t::P_BIG_CNT] = cnt;
+            w[t::P_BIG_RES] = rs & 0xFF | pushed << 8;
+            let f = if ok { t::PF_BIG_OK } else { 0 } | if rs == h::RES_HOST as u32 { t::PF_BIG_HOST } else { 0 };
+            t::prev_phase(w, 0, f);
+        }
+    });
     res
+}
+
+/// The record's counters (`b4_prev.rs`): after each command, each health
+/// check and each `PF b4 sum`.
+fn prev_sync() {
+    let c = s().c;
+    let m = |v: u32| v.min(0xFFFF);
+    prev::with(|w| {
+        w[t::P_NCMD] = c[t::C_NCMD];
+        w[t::P_NREAD] = c[t::C_NREAD];
+        w[t::P_NREAD_OK] = c[t::C_NREAD_OK];
+        w[t::P_NSEC] = c[t::C_NSEC];
+        w[t::P_ERR] = m(c[t::C_NSDERR]) | m(c[t::C_NHOST]) << 16;
+        w[t::P_RST] = m(c[t::C_NRSTN]) | m(c[t::C_NSRST]) << 16;
+        w[t::P_NCHECK] = c[t::C_NCHECK];
+    });
 }
 
 fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R<bool> {
@@ -1150,6 +1456,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
 
 /// `PF b4 sum`: the counters (`psload::b4::C_*`).
 pub fn log_sum() {
+    prev_sync();
     let sv = s();
     sv.c[t::C_T_MS] = ms();
     info!(

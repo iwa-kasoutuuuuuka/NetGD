@@ -3564,12 +3564,12 @@ class B3(unittest.TestCase):
 
     def test_table_and_variant(self):
         t = psmodel.parse_table_b3()
-        self.assertEqual(t["VH_KNOWN"], 0x7F7FDF33)
+        self.assertEqual(t["VH_KNOWN"], 0x7F7FFF33)  # B5: bit 13 VH_GDEMU
         self.assertEqual(t["NR"], 23)
         self.assertEqual(psmodel.variant_b3(t, 0), (True, 1, 4, True, 0x00305000))
         ok, d, ps, smc, e = psmodel.variant_b3(t, 42 << 24 | 2 << 20 | 1 << 17 | 1 << 12)
         self.assertEqual((ok, d, ps, smc, e & (1 << 12)), (True, 42, 2, False, 0))
-        for v in (2, 100 << 24, 5 << 20, 1 << 13, 1 << 31):
+        for v in (2, 100 << 24, 5 << 20, 1 << 7, 1 << 31):
             self.assertFalse(psmodel.variant_b3(t, v)[0], hex(v))
 
     def test_gdi_model(self):
@@ -3779,6 +3779,54 @@ class B4(unittest.TestCase):
             self.assertIn(tag, fmts, tag)
             for k in keys:
                 self.assertRegex(fmts[tag], rf"(^|\s){k}=", f"{tag}: {k}")
+
+class B4Prev(unittest.TestCase):
+    """--b4-prev: the record a fresh boot writes (psload tests/b4.rs prev_record: CRC 0x4f39536b)."""
+
+    def test_decode(self):
+        t = psmodel.parse_table_b4()
+        self.assertEqual(t["PREV_ADDR"], 0x20083F00)
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]], w[t["P_PHASE"]] = 1, 0x400, t["MARK_RUN"], 1
+        w[-1] = 0x4F39536B
+        txt = "0x20083f00: " + " ".join(f"{x:08x}" for x in w)
+        r = dict(psmodel.decode_b4_prev(t, psmodel.prev_words_b4(txt)))
+        self.assertTrue(r["crc"].startswith("ok"))
+        self.assertIn("user (NRST)", r["reset cause (RSTC_SR)"])
+        self.assertIn("MARK_RUN", r["GPBR4 / GPBR5 at boot"])
+        w[5] ^= 1
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertTrue(r["crc"].startswith("BAD"))
+        log = "PF b4 prev w=[" + ", ".join(str(x) for x in w) + "]"
+        self.assertEqual(psmodel.prev_words_b4(log), w)
+
+    def test_flash_page(self):
+        """b4v4's flash page (psload::b4::FR_*, indices pinned in tests/b4.rs flash_record)."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["AB_QUIESCE"], t["AB_AUTOQ"], t["FR_NW"]), (17, 18, 64))
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]], w[t["P_PHASE"]] = 1, 0x400, t["MARK_RUN"], 1
+        w[-1] = 0x4F39536B
+        tr = [0xFFFFFFFF] * 32
+        tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 3
+        tr[3] = 3 | 0 << 8 | 17 << 16 | 1 << 24
+        tr[4], tr[5], tr[6], tr[7], tr[8], tr[9], tr[10] = 61234, 0x2, 0x6, 0x0, 0x0, 0x100, 0x4C463442
+        page = w + tr
+        page[63] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in page[:63])) & 0xFFFFFFFF
+        r = dict(psmodel.decode_b4_flash(page))
+        self.assertIn("crc ok", r["flash trailer"])
+        self.assertIn("quiesce (button)", r["written because"])
+        self.assertEqual(r["flash seq (writes ever)"], "3")
+        self.assertIn("PA1=1", r["C-1 before nCONFIG low"])
+        self.assertIn("CONF_DONE=0", r["C-1 100 ms after"])
+        self.assertIn("idle high", r["button"])
+        txt = "0x0009ff00: " + " ".join(f"{x:08x}" for x in page)
+        self.assertEqual(psmodel.prev_words_b4(txt), page)
+        self.assertEqual(psmodel.main_b4_prev(t, page), 0)
 
 
 if __name__ == "__main__":

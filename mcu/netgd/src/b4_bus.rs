@@ -334,47 +334,79 @@ fn smc_wr(a: u8, v: u16) {
     unsafe { core::ptr::write_volatile((embassy_atsam3::smc::FPGA_BASE as *mut u16).add(a as usize), v) }
 }
 
+/// B5: a register read that never agreed, or a mode switch that did not
+/// read back (`AB_MODE`): kept in the boot record (`P_MODEERR`) so a HW stop
+/// says where (HW run 64 stopped with ab 5 at 90.4 s, cause unknown).
+fn mode_err(site: u32, a: u8, v: u16) -> u8 {
+    super::prev::set(t::P_MODEERR, site | (a as u32) << 8 | (v as u32) << 16);
+    t::AB_MODE
+}
+/// Reads of one register until two in a row agree on `m` (B4: 5 reads; B5:
+/// 17 -- a live register the host is changing can take more than five).
+const AGREE_TRIES: u32 = 16;
+#[inline(always)]
+fn agree(a: u8, m: u16) -> Option<u16> {
+    let mut p = smc_rd(a);
+    for _ in 0..AGREE_TRIES {
+        let w = smc_rd(a);
+        if (w ^ p) & m == 0 {
+            return Some(w);
+        }
+        p = w;
+    }
+    None
+}
+/// A mode switch is retried this many times (each with the settle time)
+/// before it stops with `AB_MODE`.
+const SWITCH_TRIES: u32 = 3;
+
 /// PA26 low, then 0x00 / 0x01 must read g1gate_p's ID / VERSION.
 pub fn to_wrap() -> Result<(), u8> {
-    live()?;
-    cortex_m::asm::dsb();
-    unsafe { pio(0).codr.write_with_zero(|w| w.bits(WRAP)) };
-    MODE.store(MODE_WRAP, Relaxed);
-    cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
-    if wrd(run4::W_ID)? != run4::ID_WORD || wrd(run4::W_VER)? != t::VERSION_P {
-        return Err(t::AB_MODE);
+    let mut why = (0, 0, 0);
+    for _ in 0..SWITCH_TRIES {
+        live()?;
+        cortex_m::asm::dsb();
+        unsafe { pio(0).codr.write_with_zero(|w| w.bits(WRAP)) };
+        MODE.store(MODE_WRAP, Relaxed);
+        cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
+        match (agree(run4::W_ID, 0xFFFF), agree(run4::W_VER, 0xFFFF)) {
+            (Some(id), Some(ver)) if id == run4::ID_WORD && ver == t::VERSION_P => return Ok(()),
+            (Some(id), _) if id != run4::ID_WORD => why = (t::MS_WRAP_ID, run4::W_ID, id),
+            (None, _) => why = (t::MS_WRAP_ID, run4::W_ID, smc_rd(run4::W_ID)),
+            (_, v) => why = (t::MS_WRAP_VER, run4::W_VER, v.unwrap_or_else(|| smc_rd(run4::W_VER))),
+        }
+        cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
     }
-    Ok(())
+    Err(mode_err(why.0, why.1, why.2))
 }
 
 /// PA26 high, then slot 12 must read 0xC0DE.
 pub fn to_core() -> Result<(), u8> {
-    live()?;
-    cortex_m::asm::dsb();
-    unsafe { pio(0).sodr.write_with_zero(|w| w.bits(WRAP)) };
-    MODE.store(MODE_CORE, Relaxed);
-    cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
-    if crd(r6::SL_ID)? != r6::CORE_ID {
-        return Err(t::AB_MODE);
+    let mut last = 0;
+    for _ in 0..SWITCH_TRIES {
+        live()?;
+        cortex_m::asm::dsb();
+        unsafe { pio(0).sodr.write_with_zero(|w| w.bits(WRAP)) };
+        MODE.store(MODE_CORE, Relaxed);
+        cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
+        match agree(r6::SL_ID, 0xFFFF) {
+            Some(r6::CORE_ID) => return Ok(()),
+            Some(v) => last = v,
+            None => last = smc_rd(r6::SL_ID),
+        }
+        cortex_m::asm::delay(cyc(r6::MODE_SETTLE_US));
     }
-    Ok(())
+    Err(mode_err(t::MS_CORE_ID, r6::SL_ID, last))
 }
 
-/// A wrapper table read (below 0x40): two equal reads, up to 4 tries.
+/// A wrapper table read (below 0x40): two equal reads in a row.
+#[allow(dead_code)]
 pub fn wrd(a: u8) -> Result<u16, u8> {
     live()?;
     if MODE.load(Relaxed) != MODE_WRAP || a >= 0x40 {
         return Err(t::AB_GUARD);
     }
-    let mut p = smc_rd(a);
-    for _ in 0..4 {
-        let w = smc_rd(a);
-        if w == p {
-            return Ok(w);
-        }
-        p = w;
-    }
-    Err(t::AB_MODE)
+    agree(a, 0xFFFF).ok_or_else(|| mode_err(t::MS_WRD, a, smc_rd(a)))
 }
 /// A live wrapper read (counters, G1 levels): only the bits in `m` must
 /// agree across two reads (m = 0: one value as is).
@@ -383,18 +415,10 @@ pub fn wlive(a: u8, m: u16) -> Result<u16, u8> {
     if MODE.load(Relaxed) != MODE_WRAP || a >= 0x40 {
         return Err(t::AB_GUARD);
     }
-    let mut p = smc_rd(a);
     if m == 0 {
-        return Ok(p);
+        return Ok(smc_rd(a));
     }
-    for _ in 0..4 {
-        let w = smc_rd(a);
-        if (w ^ p) & m == 0 {
-            return Ok(w);
-        }
-        p = w;
-    }
-    Err(t::AB_MODE)
+    agree(a, m).ok_or_else(|| mode_err(t::MS_WLIVE, a, smc_rd(a)))
 }
 /// A wrapper command (a read at `a`), then 10 us (B1's gap).
 pub fn cmd(a: u8) -> Result<(), u8> {
@@ -407,21 +431,13 @@ pub fn cmd(a: u8) -> Result<(), u8> {
     cortex_m::asm::delay(cyc(10));
     Ok(())
 }
-/// A core register read (never slot 9): two equal reads, up to 4 tries.
+/// A core register read (never slot 9): two equal reads in a row.
 pub fn crd(a: u8) -> Result<u16, u8> {
     live()?;
     if MODE.load(Relaxed) != MODE_CORE || !core_read_ok(a) || a == r6::SL_FIFO {
         return Err(t::AB_GUARD);
     }
-    let mut p = smc_rd(a);
-    for _ in 0..4 {
-        let w = smc_rd(a);
-        if w == p {
-            return Ok(w);
-        }
-        p = w;
-    }
-    Err(t::AB_MODE)
+    agree(a, 0xFFFF).ok_or_else(|| mode_err(t::MS_CRD, a, smc_rd(a)))
 }
 /// A live core read (the read FIFO level while Holly pops): None if no two
 /// reads in four agreed (not a stop: read again).
