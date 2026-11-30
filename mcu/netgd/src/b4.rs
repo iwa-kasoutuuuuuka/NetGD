@@ -503,19 +503,20 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
         };
         let bl = BTN_LOWS.load(Relaxed);
         let idle_high = unsafe { (*core::ptr::addr_of!(BTN)).idle_high };
-        flash::save(
-            &prev::current(),
-            &[
-                (t::FR_WHY, fw | (why as u32) << 8 | (ab as u32) << 16),
-                (t::FR_T, ms()),
-                (t::FR_C1_A0, C1[0].load(Relaxed)),
-                (t::FR_C1_B0, C1[1].load(Relaxed)),
-                (t::FR_C1_A1, C1[2].load(Relaxed)),
-                (t::FR_C1_B1, C1[3].load(Relaxed)),
-                (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
-                (t::FR_GPBR4, mark.unwrap_or(gpbr_read(t::GPBR_STATE))),
-            ],
-        );
+        // B5v1: the trailer, then the command trace (words 43..62).
+        let mut ex = [(0usize, 0u32); 8 + t::TR_NW];
+        ex[..8].copy_from_slice(&[
+            (t::FR_WHY, fw | (why as u32) << 8 | (ab as u32) << 16),
+            (t::FR_T, ms()),
+            (t::FR_C1_A0, C1[0].load(Relaxed)),
+            (t::FR_C1_B0, C1[1].load(Relaxed)),
+            (t::FR_C1_A1, C1[2].load(Relaxed)),
+            (t::FR_C1_B1, C1[3].load(Relaxed)),
+            (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
+            (t::FR_GPBR4, mark.unwrap_or(gpbr_read(t::GPBR_STATE))),
+        ]);
+        ex[8..].copy_from_slice(&srv::trace_extra());
+        flash::save(&prev::current(), &ex);
     }
     let st = pio(1).pdsr.read().bits();
     info!(

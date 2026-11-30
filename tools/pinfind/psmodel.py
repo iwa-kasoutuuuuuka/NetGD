@@ -6948,6 +6948,79 @@ def decode_b4_flash(w):
     return r
 
 
+# B5v1: the command trace in the flash page's free words 43..62 (psload::b4::FR_TR, TR_*, Trace).
+FR_TR_B4 = 43
+TR_MAGIC_B4 = 0x7C
+GD_OPS_B4 = {0x00: "TUR", 0x10: "REQ_STAT", 0x11: "REQ_MODE", 0x12: "SET_MODE", 0x13: "REQ_ERROR",
+             0x14: "GET_TOC", 0x15: "REQ_SES", 0x16: "CD_OPEN", 0x20: "CD_PLAY", 0x21: "CD_SEEK",
+             0x22: "CD_SCAN", 0x30: "CD_READ", 0x31: "CD_READ2", 0x40: "GET_SCD", 0x52: "GDEMU",
+             0x70: "SYS_70", 0x71: "SYS_71"}
+ATA_OPS_B4 = {0x00: "ATA NOP", 0x08: "ATA DEVICE RESET", 0xA0: "ATA PACKET", 0xA1: "ATA IDENTIFY PACKET",
+              0xEF: "ATA SET FEATURES"}
+TR_EVENTS_B4 = {1: "RESET_SEEN (SRST / DC_RSTn) served", 2: "packet dropped at the take (never came whole)"}
+NOP_DEF_B4 = {0: "auto", 1: "good", 2: "abrt"}
+
+
+def tr_len_b4(c):
+    return "0 B" if c == 0 else ("> 8 KB" if c >= 15 else f"<= {1 << (c - 1)} B")
+
+
+def tr_entry_b4(e):
+    """One trace entry (psload::b4::tr_entry) as text."""
+    pkt, op, b1, b2, det, kind = e >> 31, e & 0xFF, e >> 8 & 0xFF, e >> 16 & 0xFF, e >> 24 & 0xF, e >> 28 & 7
+    if kind == 7:
+        return f"event: {TR_EVENTS_B4.get(op, f'code {op}')}"
+    if pkt:
+        name = f"{GD_OPS_B4.get(op, 'op')} 0x{op:02x}"
+        if op == 0x52:
+            args = f" sub 0x{b1:02x}" + ("" if kind == 4 else f" arg 0x{b2:02x}")
+        else:
+            args = f" [1]=0x{b1:02x}" + ("" if kind == 4 else f" [2]=0x{b2:02x}")
+    else:
+        name = f"{ATA_OPS_B4.get(op, 'ATA cmd')} 0x{op:02x}"
+        args = f" feat=0x{b1:02x}"
+    res = {0: "GOOD",
+           1: f"GOOD, PIO data-in {tr_len_b4(det)}",
+           2: f"GOOD, DMA {tr_len_b4(det)}",
+           3: f"GOOD, data-out {tr_len_b4(det)}",
+           4: f"CHECK {det:X}/{b2:02X}",
+           5: f"ATA ERR 0x{det:x}{' (ABRT)' if det == 4 else ''}",
+           6: "no completion (reached:" + "".join(f" {n}" for i, n in enumerate(("ack", "data", "done", "irq"))
+                                                if det >> i & 1) + ")"}[kind]
+    return f"{name}{args} -> {res}"
+
+
+def decode_b4_trace(w):
+    """[(field, text)] of the B5v1 trace (words FR_TR..62 of the flash page); [] for an older page."""
+    if len(w) < 64:
+        return []
+    tr = w[FR_TR_B4:63]
+    hdr = tr[0]
+    if hdr >> 24 != TR_MAGIC_B4:
+        return [("command trace", "none (an older page: words 43..62 are 0x%08x ...)" % hdr)]
+    nring = hdr >> 20 & 0xF
+    nop = hdr >> 16 & 0xF
+    r = [("build", f"NETGD_B4_AUTOQ_S={hdr & 0xFFFF} ({'off' if hdr & 0xFFFF == 0 else 'auto-quiesce on'}), "
+                   f"NETGD_B4_NOP={NOP_DEF_B4.get(nop, nop)}")]
+    c52, cops, cn = tr[17], tr[18], tr[19]
+    n_after, npio = cn & 0xFFFF, cn >> 16
+    b = lambda x, i: x >> (8 * i) & 0xFF
+    sat = lambda v: f"{v}{'+' if v == 255 else ''}"
+    r.append(("0x52 counts", f"52 00 (version) {sat(b(c52, 0))}, 52 81 (step) {sat(b(c52, 1))}, "
+                             f"52 82 (mount) {sat(b(c52, 2))}"))
+    r.append(("op counts", f"GET_SCD 0x40 {sat(b(c52, 3))}, TUR {sat(b(cops, 0))}, REQ_STAT {sat(b(cops, 1))}, "
+                           f"REQ_ERROR {sat(b(cops, 2))}, GET_TOC {sat(b(cops, 3))}, PIO CD_READs {npio}"))
+    na = min(n_after, 12)
+    r.append(("after the big read", f"{n_after} entries (the first {na} below)" if n_after else
+              "nothing (no command after the first big DMA read, or it never ended / never came)"))
+    for i in range(na):
+        r.append((f"  after[{i}]", f"0x{tr[1 + i]:08x} {tr_entry_b4(tr[1 + i])}"))
+    r.append(("last commands", f"{nring} (oldest first)"))
+    for i in range(nring):
+        r.append((f"  last[{i}]", f"0x{tr[13 + i]:08x} {tr_entry_b4(tr[13 + i])}"))
+    return r
+
+
 def main_b4_prev(t, words):
     nw = t["P_NW"]
     print(f"B4 persistent summary (psload::b4::PREV_ADDR 0x{t['PREV_ADDR']:08x}, {nw} words; "
@@ -6960,6 +7033,8 @@ def main_b4_prev(t, words):
         for k, v in decode_b4_prev(t, words[:nw]):
             print(f"  {k:24s} {v}")
         for k, v in decode_b4_flash(words[:2 * nw]):
+            print(f"  {k:24s} {v}")
+        for k, v in decode_b4_trace(words[:2 * nw]):
             print(f"  {k:24s} {v}")
         return 0
     if len(words) >= 2 * nw:

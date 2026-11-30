@@ -320,3 +320,65 @@ fn b5_variant_and_autoq() {
     assert!(autoq_ok(0) && autoq_ok(90) && autoq_ok(180));
     assert!(!autoq_ok(20) && !autoq_ok(89));
 }
+
+/// B5v1: the command trace in the flash page's free words.
+#[test]
+fn flash_trace() {
+    assert_eq!((FR_TR, TR_NW, FR_TR + TR_NW), (43, 20, FR_CRC));
+    assert_eq!((TR_AFTER, TR_RING, TR_C52, TR_COPS, TR_CN), (1, 13, 17, 18, 19));
+    assert_eq!([len_class(0), len_class(1), len_class(2), len_class(3), len_class(10)], [0, 1, 2, 3, 5]);
+    assert_eq!([len_class(2048), len_class(2049), len_class(8192), len_class(8193), len_class(u32::MAX)], [12, 13, 14, 15, 15]);
+    let e = tr_entry(true, 0x52, 0x81, 0x55, TK_GOOD, 0);
+    assert_eq!(e, 0x8055_8152);
+    assert_eq!(tr_unentry(e), (true, 0x52, 0x81, 0x55, TK_GOOD, 0));
+    assert_eq!(tr_unentry(tr_entry(false, 0x00, 0, 0, TK_ATAERR, 4)), (false, 0, 0, 0, TK_ATAERR, 4));
+
+    let mut tr = Trace::new();
+    // Before the big read: ring and counters only.
+    tr.cmd(true, 0x00, 0, 0, TK_GOOD, 0, 0);
+    tr.cmd(true, 0x30, 0x20, 0, TK_DMA, len_class(292 * 2048), 0);
+    tr.arm();
+    tr.cmd(true, 0x52, 0x00, 0, TK_PIO, len_class(8), 0);
+    tr.cmd(true, 0x71, 0, 0, TK_CHECK, 5, 0x20);
+    tr.event(TE_SRST);
+    tr.cmd(true, 0x30, 0x00, 0, TK_PIO, len_class(2048), 0);
+    for _ in 0..20 {
+        tr.cmd(true, 0x40, 0x01, 0, TK_PIO, len_class(14), 0);
+    }
+    tr.cmd(false, 0x00, 0, 0, TK_ATAERR, 4, 0);
+    let w = tr.pack(180, NOP_AUTO);
+    assert_eq!(w[TR_HDR], 0x7C40_00B4);
+    assert_eq!(tr_unentry(w[TR_AFTER]), (true, 0x52, 0x00, 0, TK_PIO, 4));
+    assert_eq!(tr_unentry(w[TR_AFTER + 1]), (true, 0x71, 0, 0x20, TK_CHECK, 5));
+    assert_eq!(tr_unentry(w[TR_AFTER + 2]), (false, TE_SRST, 0, 0, TK_EVENT, 0));
+    assert_eq!(tr_unentry(w[TR_AFTER + 3]).1, 0x30);
+    assert_eq!(tr_unentry(w[TR_AFTER + 11]).1, 0x40);
+    // The ring, oldest first: three GET_SCDs, then the NOP abort.
+    assert_eq!(tr_unentry(w[TR_RING + 2]).1, 0x40);
+    assert_eq!(tr_unentry(w[TR_RING + 3]), (false, 0, 0, 0, TK_ATAERR, 4));
+    assert_eq!(w[TR_C52], 1 | 20 << 24);
+    assert_eq!(w[TR_COPS], 1);
+    assert_eq!(w[TR_CN], 25 | 1 << 16);
+
+    // Into the page: CRC holds, an older page (no trace) stays ours.
+    let blank = [0xFFFF_FFFFu32; FR_NW];
+    let rec = prev_new(&[0; P_NW], 0x0300, MARK_RUN, 0);
+    let old = fr_build(&blank, &rec, &[(FR_WHY, FW_AUTOQ)]);
+    assert!(fr_check(&old).is_some() && !fr_has_trace(&old));
+    let mut ex = [(0usize, 0u32); 8 + TR_NW];
+    ex[..8].copy_from_slice(&[(FR_WHY, FW_AUTOQ), (FR_T, 1), (FR_C1_A0, 0), (FR_C1_B0, 0), (FR_C1_A1, 0), (FR_C1_B1, 0), (FR_BTN, 0), (FR_GPBR4, 0)]);
+    ex[8..].copy_from_slice(&tr.extra(180, NOP_AUTO));
+    let pg = fr_build(&old, &rec, &ex);
+    assert_eq!(fr_check(&pg), Some(2));
+    assert!(fr_has_trace(&pg));
+    assert_eq!(&pg[FR_TR..FR_CRC], &w[..]);
+
+    // A short boot: the ring holds what came, the rest stays erased.
+    let mut t2 = Trace::new();
+    t2.cmd(false, 0xEF, 0, 0, TK_GOOD, 0, 0);
+    let w2 = t2.pack(0, NOP_ABRT);
+    assert_eq!(w2[TR_HDR], 0x7C12_0000);
+    assert_eq!(w2[TR_RING], tr_entry(false, 0xEF, 0, 0, TK_GOOD, 0));
+    assert!(w2[TR_AFTER..TR_RING].iter().chain(&w2[TR_RING + 1..TR_C52]).all(|&x| x == u32::MAX));
+    assert_eq!(w2[TR_CN], 0);
+}

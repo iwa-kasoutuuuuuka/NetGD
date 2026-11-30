@@ -110,8 +110,9 @@ pub fn save(rec: &[u32; t::P_NW], extra: &[(usize, u32)]) {
         return;
     }
     WRITES.store(n + 1, Relaxed);
-    let mut ex = [(0usize, 0u32); 12];
-    let k = extra.len().min(ex.len() - 1);
+    // The trailer (8) and the B5v1 trace (`t::TR_NW`), with room to spare.
+    let mut ex = [(0usize, 0u32); 32];
+    let k = extra.len().min(ex.len());
     ex[..k].copy_from_slice(&extra[..k]);
     // FR_WHY's top byte: the writes this boot (this one included).
     for e in ex[..k].iter_mut() {

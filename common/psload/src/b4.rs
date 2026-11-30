@@ -711,6 +711,11 @@ pub const FR_BTN: usize = 41;
 /// GPBR4 at the write.
 pub const FR_GPBR4: usize = 42;
 pub const FR_CRC: usize = FR_NW - 1;
+/// B5v1: the command trace in the trailer's free words (`FR_TR` ..
+/// `FR_CRC`; 0xFFFF_FFFF on older pages: no trace). Same page, same
+/// layout version (an older page is still ours), covered by `FR_CRC`.
+/// See [`Trace`].
+pub const FR_TR: usize = 43;
 /// `FR_WHY` bits 7:0.
 pub const FW_ESC: u32 = 1;
 pub const FW_STOP: u32 = 2;
@@ -780,4 +785,177 @@ pub const fn led_lit(kind: u8, n: u32, t: u32) -> bool {
         LED_STOP => t % 200 < 100,
         _ => false,
     }
+}
+
+// ---- b5v1: the command trace in the flash page (words 43..62) -------------------------------------
+
+/// Trace words: the header, [`TR_NAFTER`] commands after the first big read
+/// ended, the last [`TR_NRING`] commands (oldest first), three counter words.
+pub const TR_NAFTER: usize = 12;
+pub const TR_NRING: usize = 4;
+pub const TR_NW: usize = 1 + TR_NAFTER + TR_NRING + 3;
+const _: () = assert!(FR_TR == FR_GPBR4 + 1 && FR_TR + TR_NW == FR_CRC);
+/// Word offsets inside the trace (add [`FR_TR`] for the page).
+/// Header: [`TR_MAGIC`] << 24 | ring entries << 20 | the build's NOP
+/// default (`NOP_*`) << 16 | the build's `NETGD_B4_AUTOQ_S` (16 bits).
+pub const TR_HDR: usize = 0;
+pub const TR_AFTER: usize = 1;
+pub const TR_RING: usize = TR_AFTER + TR_NAFTER;
+/// 0x52 00 | 0x52 81 << 8 | 0x52 82 << 16 | GET_SCD 0x40 << 24 (packets of
+/// the whole boot, each saturating at 255).
+pub const TR_C52: usize = TR_RING + TR_NRING;
+/// TUR 0x00 | REQ_STAT 0x10 << 8 | REQ_ERROR 0x13 << 16 | GET_TOC 0x14 << 24
+/// (packets of the whole boot, saturating at 255).
+pub const TR_COPS: usize = TR_C52 + 1;
+/// Entries offered to the after window (events included; 16 bits) | PIO
+/// CD_READs of the boot << 16 (16 bits).
+pub const TR_CN: usize = TR_C52 + 2;
+const _: () = assert!(TR_CN + 1 == TR_NW);
+pub const TR_MAGIC: u32 = 0x7C;
+/// An entry: op (the ATA command, or the packet's opcode) | byte 1 << 8 |
+/// byte 2 << 16 (the ASC instead when the kind is [`TK_CHECK`]) | the
+/// detail (4 bits) << 24 | the kind (3 bits) << 28 | packet << 31.
+/// Kinds (and their detail): GOOD without data.
+pub const TK_GOOD: u8 = 0;
+/// Data-in by PIO, GOOD (detail: [`len_class`] of the bytes sent).
+pub const TK_PIO: u8 = 1;
+/// Data by DMA, GOOD (detail: [`len_class`] of the bytes).
+pub const TK_DMA: u8 = 2;
+/// Data-out (SET_MODE), GOOD (detail: [`len_class`]).
+pub const TK_OUT: u8 = 3;
+/// CHECK (detail: the sense key; byte 2 holds the ASC).
+pub const TK_CHECK: u8 = 4;
+/// An ATA command answered with ERR (detail: ERROR & 0xF, 4 = ABRT).
+pub const TK_ATAERR: u8 = 5;
+/// No completion (a newer command / reset / host timeout; detail: the
+/// `XS_*` bits 3:0 reached: ack, data, done, irq).
+pub const TK_NODONE: u8 = 6;
+/// An event, no command answered (op: `TE_*`).
+pub const TK_EVENT: u8 = 7;
+/// Events: RESET_SEEN (SRST / DC_RSTn) served; a packet that never came
+/// whole (dropped at the take).
+pub const TE_SRST: u8 = 1;
+pub const TE_PKTDROP: u8 = 2;
+
+pub const fn tr_entry(pkt: bool, op: u8, b1: u8, b2: u8, kind: u8, detail: u8) -> u32 {
+    op as u32 | (b1 as u32) << 8 | (b2 as u32) << 16 | ((detail & 0xF) as u32) << 24 | ((kind & 7) as u32) << 28 | (pkt as u32) << 31
+}
+/// (packet, op, byte 1, byte 2 / ASC, kind, detail) of an entry.
+pub const fn tr_unentry(e: u32) -> (bool, u8, u8, u8, u8, u8) {
+    (e >> 31 != 0, e as u8, (e >> 8) as u8, (e >> 16) as u8, ((e >> 28) & 7) as u8, ((e >> 24) & 0xF) as u8)
+}
+/// A byte count's class: 0 for none, else 1 + ceil(log2(n)) capped at 15
+/// (class c: 2^(c-2) < n <= 2^(c-1); 2048 -> 12, 15 = more than 8 KB).
+pub const fn len_class(n: u32) -> u8 {
+    if n == 0 {
+        return 0;
+    }
+    let c = if n == 1 { 1 } else { 33 - (n - 1).leading_zeros() };
+    if c > 15 {
+        15
+    } else {
+        c as u8
+    }
+}
+
+/// The trace kept in RAM during a boot, packed into the flash page at the
+/// attempt's end ([`Trace::extra`] into [`fr_build`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trace {
+    pub after: [u32; TR_NAFTER],
+    /// Entries offered since the big read ended (the window keeps the first).
+    pub n_after: u32,
+    pub ring: [u32; TR_NRING],
+    /// Entries pushed in all (the ring's write position).
+    pub n_all: u32,
+    /// The first big read has ended: entries go to the after window too.
+    pub armed: bool,
+    pub c52: [u8; 4],
+    pub cops: [u8; 4],
+    pub npio: u32,
+}
+impl Trace {
+    pub const fn new() -> Trace {
+        Trace { after: [0; TR_NAFTER], n_after: 0, ring: [0; TR_NRING], n_all: 0, armed: false, c52: [0; 4], cops: [0; 4], npio: 0 }
+    }
+    /// The first big read ended.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+    /// One entry: the ring always, the after window once armed.
+    pub fn push(&mut self, e: u32) {
+        self.ring[self.n_all as usize % TR_NRING] = e;
+        self.n_all = self.n_all.wrapping_add(1);
+        if self.armed {
+            if (self.n_after as usize) < TR_NAFTER {
+                self.after[self.n_after as usize] = e;
+            }
+            self.n_after = self.n_after.saturating_add(1);
+        }
+    }
+    /// One command answered: the counters, then the entry (`asc` replaces
+    /// byte 2 for a CHECK).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd(&mut self, pkt: bool, op: u8, b1: u8, b2: u8, kind: u8, detail: u8, asc: u8) {
+        fn inc(c: &mut u8) {
+            *c = c.saturating_add(1);
+        }
+        if pkt {
+            match (op, b1) {
+                (0x52, 0x00) => inc(&mut self.c52[0]),
+                (0x52, 0x81) => inc(&mut self.c52[1]),
+                (0x52, 0x82) => inc(&mut self.c52[2]),
+                (0x40, _) => inc(&mut self.c52[3]),
+                (0x00, _) => inc(&mut self.cops[0]),
+                (0x10, _) => inc(&mut self.cops[1]),
+                (0x13, _) => inc(&mut self.cops[2]),
+                (0x14, _) => inc(&mut self.cops[3]),
+                _ => {}
+            }
+            if kind == TK_PIO && (op == 0x30 || op == 0x31) {
+                self.npio = self.npio.saturating_add(1);
+            }
+        }
+        let b2 = if kind == TK_CHECK { asc } else { b2 };
+        self.push(tr_entry(pkt, op, b1, b2, kind, detail));
+    }
+    pub fn event(&mut self, code: u8) {
+        self.push(tr_entry(false, code, 0, 0, TK_EVENT, 0));
+    }
+    /// The [`TR_NW`] words for the page (from [`FR_TR`]); unused entries
+    /// 0xFFFF_FFFF (erased).
+    pub fn pack(&self, autoq_s: u32, nop_def: u8) -> [u32; TR_NW] {
+        let mut w = [0xFFFF_FFFFu32; TR_NW];
+        let nring = (self.n_all as usize).min(TR_NRING);
+        w[TR_HDR] = TR_MAGIC << 24 | (nring as u32) << 20 | ((nop_def & 0xF) as u32) << 16 | autoq_s.min(0xFFFF);
+        let na = (self.n_after as usize).min(TR_NAFTER);
+        w[TR_AFTER..TR_AFTER + na].copy_from_slice(&self.after[..na]);
+        for i in 0..nring {
+            // Oldest first.
+            let j = (self.n_all as usize - nring + i) % TR_NRING;
+            w[TR_RING + i] = self.ring[j];
+        }
+        w[TR_C52] = u32::from_le_bytes(self.c52);
+        w[TR_COPS] = u32::from_le_bytes(self.cops);
+        w[TR_CN] = self.n_after.min(0xFFFF) | self.npio.min(0xFFFF) << 16;
+        w
+    }
+    /// The (index, value) pairs of [`fr_build`]'s `extra` for the page.
+    pub fn extra(&self, autoq_s: u32, nop_def: u8) -> [(usize, u32); TR_NW] {
+        let w = self.pack(autoq_s, nop_def);
+        let mut x = [(0usize, 0u32); TR_NW];
+        for (i, e) in x.iter_mut().enumerate() {
+            *e = (FR_TR + i, w[i]);
+        }
+        x
+    }
+}
+impl Default for Trace {
+    fn default() -> Self {
+        Trace::new()
+    }
+}
+/// The page holds a trace (an older page has 0xFFFF_FFFF at [`FR_TR`]).
+pub const fn fr_has_trace(w: &[u32; FR_NW]) -> bool {
+    w[FR_TR] >> 24 == TR_MAGIC
 }

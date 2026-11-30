@@ -339,6 +339,7 @@ fn run_inner() -> R<()> {
         if hw & r6::HW_RESET_SEEN != 0 {
             srst()?;
             count(t::C_NSRST, 1);
+            trace_event(t::TE_SRST);
             // A reset clears the core's command state.
             seq_last = 0xFF;
             continue;
@@ -351,6 +352,8 @@ fn run_inner() -> R<()> {
             s().ntot += 1;
             if let Some(p) = take(hw)? {
                 serve(k, &p)?;
+            } else {
+                trace_event(t::TE_PKTDROP);
             }
         }
         quiesce_check()?;
@@ -630,6 +633,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
     }
+    trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok());
     prev_sync();
     info!(
         "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
@@ -647,6 +651,53 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         x.sec
     );
     res
+}
+
+/// B5v1: the command trace for the flash page (`t::Trace`; RAM only,
+/// packed by `b4.rs` `end` into `flash::save`).
+static mut TRACE: t::Trace = t::Trace::new();
+fn tr() -> &'static mut t::Trace {
+    unsafe { &mut *core::ptr::addr_of_mut!(TRACE) }
+}
+/// The trace words for the page (`(index, value)` for `fr_build`).
+pub fn trace_extra() -> [(usize, u32); t::TR_NW] {
+    tr().extra(super::AUTOQ_S, super::DEFAULT_NOP)
+}
+/// An event (`t::TE_*`) into the trace.
+fn trace_event(code: u8) {
+    tr().event(code);
+}
+/// One served command into the trace: its result kind from the act and
+/// how far the exchange got. The first big DMA read arms the after window
+/// once it has ended (that read itself is not in the window).
+fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool) {
+    let pkt = cmd == e::PACKET;
+    let (op, b1, b2) = if pkt { (pk[0], pk[1], pk[2]) } else { (cmd, feat, 0) };
+    let done = ok && x.st & t::XS_DROP == 0 && x.st & t::XS_DONE != 0;
+    let (kind, det, asc) = if !done {
+        (t::TK_NODONE, x.st & 0xF, 0)
+    } else {
+        match *ha {
+            h::HAct::E2(e::Act::Done { err, st, ata }) => {
+                if st & r6::ATA_ERR == 0 {
+                    (t::TK_GOOD, 0, 0)
+                } else if ata {
+                    (t::TK_ATAERR, err & 0xF, 0)
+                } else {
+                    (t::TK_CHECK, (x.ck >> 16) as u8 & 0xF, (x.ck >> 8) as u8)
+                }
+            }
+            h::HAct::E2(e::Act::In { .. } | e::Act::Read { .. }) => (t::TK_PIO, t::len_class(x.n), 0),
+            h::HAct::E2(e::Act::Out { .. }) => (t::TK_OUT, t::len_class(x.n), 0),
+            h::HAct::Dma { cnt, .. } => (t::TK_DMA, t::len_class(cnt.saturating_mul(e::SECTOR_BYTES)), 0),
+            _ => (t::TK_GOOD, 0, 0),
+        }
+    };
+    let trc = tr();
+    trc.cmd(pkt, op, b1, b2, kind, det, asc);
+    if !trc.armed && matches!(ha, h::HAct::Dma { .. }) && prev::current()[t::P_T_BIG] != 0 {
+        trc.arm();
+    }
 }
 
 /// B5: `0x52` mount / step. The target from the card (`gd_target`: a
