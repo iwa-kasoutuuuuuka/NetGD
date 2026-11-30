@@ -6948,9 +6948,13 @@ def decode_b4_flash(w):
     return r
 
 
-# B5v1: the command trace in the flash page's free words 43..62 (psload::b4::FR_TR, TR_*, Trace).
+# B5v1 / B5v2: the command trace in the flash page's free words 43..62 (psload::b4::FR_TR, TR_*, Trace).
+# B5v1 (magic 0x7C): 12 after, 4 ring, byte 2 = packet byte 2, NODONE detail = XS_* bits.
+# B5v2 (magic 0x7D): 4 after, 11 ring, byte 2 = time since the previous entry (dt_code), CHECK's ASC in
+# byte 1, NODONE detail = ND_*, word 19 = last 0x52 switch ms | ND_POSTED count << 16 | INTRQ races << 24.
 FR_TR_B4 = 43
 TR_MAGIC_B4 = 0x7C
+TR_MAGIC_B4V2 = 0x7D
 GD_OPS_B4 = {0x00: "TUR", 0x10: "REQ_STAT", 0x11: "REQ_MODE", 0x12: "SET_MODE", 0x13: "REQ_ERROR",
              0x14: "GET_TOC", 0x15: "REQ_SES", 0x16: "CD_OPEN", 0x20: "CD_PLAY", 0x21: "CD_SEEK",
              0x22: "CD_SCAN", 0x30: "CD_READ", 0x31: "CD_READ2", 0x40: "GET_SCD", 0x52: "GDEMU",
@@ -6959,50 +6963,85 @@ ATA_OPS_B4 = {0x00: "ATA NOP", 0x08: "ATA DEVICE RESET", 0xA0: "ATA PACKET", 0xA
               0xEF: "ATA SET FEATURES"}
 TR_EVENTS_B4 = {1: "RESET_SEEN (SRST / DC_RSTn) served", 2: "packet dropped at the take (never came whole)"}
 NOP_DEF_B4 = {0: "auto", 1: "good", 2: "abrt"}
+ND_B4 = {0: "unknown", 1: "a newer command / reset before the ack",
+         2: "acked, a newer command / reset before the completion",
+         3: "posted, the host's next command came at once (it got the status)",
+         4: "data-in: the host never read Status, not drained (host-side end)",
+         5: "data-in: Status read, not drained in 2 s (host-side end)",
+         6: "data-in: a newer command / reset in the data phase", 7: "data-in: SD read error",
+         8: "data-in: read FIFO not empty", 9: "DMA read ended (see the PF b4 r record)",
+         10: "data-out: the host's words did not come", 11: "data-in: a newer command right after DATA_IN"}
 
 
 def tr_len_b4(c):
     return "0 B" if c == 0 else ("> 8 KB" if c >= 15 else f"<= {1 << (c - 1)} B")
 
 
-def tr_entry_b4(e):
+def tr_dt_us_b4(c):
+    """psload::b4::dt_us: the smallest time (us) of an entry's time code."""
+    e, m = c >> 4, c & 0xF
+    return m * 8 if e == 0 else ((16 + m) << (e - 1)) * 8
+
+
+def tr_dt_b4(c):
+    if c == 0xFF:
+        return "+>=4.06 s (or the first)"
+    us = tr_dt_us_b4(c)
+    return f"+{us} us" if us < 1000 else (f"+{us / 1000:.1f} ms" if us < 1_000_000 else f"+{us / 1e6:.2f} s")
+
+
+def tr_entry_b4(e, v2=False):
     """One trace entry (psload::b4::tr_entry) as text."""
     pkt, op, b1, b2, det, kind = e >> 31, e & 0xFF, e >> 8 & 0xFF, e >> 16 & 0xFF, e >> 24 & 0xF, e >> 28 & 7
+    dt = f"{tr_dt_b4(b2):>14s}  " if v2 else ""
     if kind == 7:
-        return f"event: {TR_EVENTS_B4.get(op, f'code {op}')}"
+        return f"{dt}event: {TR_EVENTS_B4.get(op, f'code {op}')}"
+    asc = b1 if v2 else b2
     if pkt:
         name = f"{GD_OPS_B4.get(op, 'op')} 0x{op:02x}"
         if op == 0x52:
-            args = f" sub 0x{b1:02x}" + ("" if kind == 4 else f" arg 0x{b2:02x}")
+            if v2:
+                args = f" sub 0x{b1:02x}" + (f" arg nibble 0x{det:x}" if kind == 0 else "")
+            else:
+                args = f" sub 0x{b1:02x}" + ("" if kind == 4 else f" arg 0x{b2:02x}")
+        elif v2:
+            args = "" if kind == 4 else f" [1]=0x{b1:02x}"
         else:
             args = f" [1]=0x{b1:02x}" + ("" if kind == 4 else f" [2]=0x{b2:02x}")
     else:
         name = f"{ATA_OPS_B4.get(op, 'ATA cmd')} 0x{op:02x}"
         args = f" feat=0x{b1:02x}"
+    if kind == 6:
+        nd = (f"no completion: {ND_B4.get(det, det)}" if v2 else
+              "no completion (reached:" + "".join(f" {n}" for i, n in enumerate(("ack", "data", "done", "irq"))
+                                                  if det >> i & 1) + ")")
     res = {0: "GOOD",
            1: f"GOOD, PIO data-in {tr_len_b4(det)}",
            2: f"GOOD, DMA {tr_len_b4(det)}",
            3: f"GOOD, data-out {tr_len_b4(det)}",
-           4: f"CHECK {det:X}/{b2:02X}",
+           4: f"CHECK {det:X}/{asc:02X}",
            5: f"ATA ERR 0x{det:x}{' (ABRT)' if det == 4 else ''}",
-           6: "no completion (reached:" + "".join(f" {n}" for i, n in enumerate(("ack", "data", "done", "irq"))
-                                                if det >> i & 1) + ")"}[kind]
-    return f"{name}{args} -> {res}"
+           6: nd if kind == 6 else ""}[kind]
+    return f"{dt}{name}{args} -> {res}"
 
 
 def decode_b4_trace(w):
-    """[(field, text)] of the B5v1 trace (words FR_TR..62 of the flash page); [] for an older page."""
+    """[(field, text)] of the B5v1 / B5v2 trace (words FR_TR..62 of the flash page); [] for an older page."""
     if len(w) < 64:
         return []
     tr = w[FR_TR_B4:63]
     hdr = tr[0]
-    if hdr >> 24 != TR_MAGIC_B4:
+    if hdr >> 24 not in (TR_MAGIC_B4, TR_MAGIC_B4V2):
         return [("command trace", "none (an older page: words 43..62 are 0x%08x ...)" % hdr)]
+    v2 = hdr >> 24 == TR_MAGIC_B4V2
+    nafter, nring_max = (4, 11) if v2 else (12, 4)
+    ring0 = 1 + nafter
+    cw = ring0 + nring_max
     nring = hdr >> 20 & 0xF
     nop = hdr >> 16 & 0xF
     r = [("build", f"NETGD_B4_AUTOQ_S={hdr & 0xFFFF} ({'off' if hdr & 0xFFFF == 0 else 'auto-quiesce on'}), "
-                   f"NETGD_B4_NOP={NOP_DEF_B4.get(nop, nop)}")]
-    c52, cops, cn = tr[17], tr[18], tr[19]
+                   f"NETGD_B4_NOP={NOP_DEF_B4.get(nop, nop)}; trace {'B5v2' if v2 else 'B5v1'}")]
+    c52, cops, cn = tr[cw], tr[cw + 1], tr[cw + 2]
     n_after, npio = cn & 0xFFFF, cn >> 16
     b = lambda x, i: x >> (8 * i) & 0xFF
     sat = lambda v: f"{v}{'+' if v == 255 else ''}"
@@ -7010,14 +7049,19 @@ def decode_b4_trace(w):
                              f"52 82 (mount) {sat(b(c52, 2))}"))
     r.append(("op counts", f"GET_SCD 0x40 {sat(b(c52, 3))}, TUR {sat(b(cops, 0))}, REQ_STAT {sat(b(cops, 1))}, "
                            f"REQ_ERROR {sat(b(cops, 2))}, GET_TOC {sat(b(cops, 3))}, PIO CD_READs {npio}"))
-    na = min(n_after, 12)
+    if v2:
+        tw = tr[cw + 3]
+        r.append(("last 0x52 switch", f"{tw & 0xFFFF} ms (remount){'+' if tw & 0xFFFF == 0xFFFF else ''}"))
+        r.append(("post races", f"host answered at once {sat(b(tw, 2))}, hand-raised INTRQ taken back "
+                                f"{sat(b(tw, 3))}"))
+    na = min(n_after, nafter)
     r.append(("after the big read", f"{n_after} entries (the first {na} below)" if n_after else
               "nothing (no command after the first big DMA read, or it never ended / never came)"))
     for i in range(na):
-        r.append((f"  after[{i}]", f"0x{tr[1 + i]:08x} {tr_entry_b4(tr[1 + i])}"))
-    r.append(("last commands", f"{nring} (oldest first)"))
+        r.append((f"  after[{i}]", f"0x{tr[1 + i]:08x} {tr_entry_b4(tr[1 + i], v2)}"))
+    r.append(("last commands", f"{nring} (oldest first{', time since the previous entry first' if v2 else ''})"))
     for i in range(nring):
-        r.append((f"  last[{i}]", f"0x{tr[13 + i]:08x} {tr_entry_b4(tr[13 + i])}"))
+        r.append((f"  last[{i}]", f"0x{tr[ring0 + i]:08x} {tr_entry_b4(tr[ring0 + i], v2)}"))
     return r
 
 

@@ -51,11 +51,13 @@ type R<T> = Result<T, u8>;
 #[derive(Clone, Copy)]
 struct Pkt {
     t: u32,
+    /// The take's DWT cycle (the trace's time since the previous entry).
+    c: u32,
     tok: u16,
     w: [u16; r6::NPKW_B],
     pk: [u16; 6],
 }
-const PKT0: Pkt = Pkt { t: 0, tok: 0, w: [0; r6::NPKW_B], pk: [0; 6] };
+const PKT0: Pkt = Pkt { t: 0, c: 0, tok: 0, w: [0; r6::NPKW_B], pk: [0; 6] };
 
 /// The `PF b4 x` record of one exchange.
 #[derive(Clone, Copy)]
@@ -68,8 +70,10 @@ struct X {
     crc: u32,
     irq: u16,
     sec: u16,
+    /// B5v2: where an exchange without completion ended (`t::ND_*`).
+    nd: u8,
 }
-const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0 };
+const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN };
 /// `PF b4 x a=` for a DMA read / DEVICE RESET (E2's codes are below 8).
 const ACT_DMA: u8 = g::ACT_DMA;
 const ACT_DEVRST: u8 = 9;
@@ -339,7 +343,7 @@ fn run_inner() -> R<()> {
         if hw & r6::HW_RESET_SEEN != 0 {
             srst()?;
             count(t::C_NSRST, 1);
-            trace_event(t::TE_SRST);
+            trace_event(t::TE_SRST, ms(), dwt::now());
             // A reset clears the core's command state.
             seq_last = 0xFF;
             continue;
@@ -353,7 +357,7 @@ fn run_inner() -> R<()> {
             if let Some(p) = take(hw)? {
                 serve(k, &p)?;
             } else {
-                trace_event(t::TE_PKTDROP);
+                trace_event(t::TE_PKTDROP, ms(), dwt::now());
             }
         }
         quiesce_check()?;
@@ -481,6 +485,7 @@ fn lvl2() -> R<(u16, u16)> {
 fn take(hw: u16) -> R<Option<Pkt>> {
     let mut p = PKT0;
     p.t = ms();
+    p.c = dwt::now();
     let mut tok = hw & r6::HW_TOKEN;
     let mut tries = 0u8;
     loop {
@@ -633,7 +638,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
     }
-    trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok());
+    trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok(), p);
     prev_sync();
     info!(
         "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
@@ -663,24 +668,39 @@ fn tr() -> &'static mut t::Trace {
 pub fn trace_extra() -> [(usize, u32); t::TR_NW] {
     tr().extra(super::AUTOQ_S, super::DEFAULT_NOP)
 }
+/// (ms, DWT cycle) of the previous trace entry; ms 0: none yet.
+static mut TR_LAST: (u32, u32) = (0, 0);
+/// The entry time code since the previous entry (`t::dt_code`; the first
+/// entry and gaps past the code's range: `t::DT_MAX`).
+fn tr_dt(t_ms: u32, c: u32) -> u8 {
+    let last = unsafe { &mut *core::ptr::addr_of_mut!(TR_LAST) };
+    let (m0, c0) = *last;
+    *last = (t_ms.max(1), c);
+    if m0 == 0 || t_ms.wrapping_sub(m0) > 4_100 {
+        return t::DT_MAX;
+    }
+    t::dt_code(c.wrapping_sub(c0) / (bootcore::part::MCK_HZ / 1_000_000))
+}
 /// An event (`t::TE_*`) into the trace.
-fn trace_event(code: u8) {
-    tr().event(code);
+fn trace_event(code: u8, t_ms: u32, c: u32) {
+    let dt = tr_dt(t_ms, c);
+    tr().event(code, dt);
 }
 /// One served command into the trace: its result kind from the act and
 /// how far the exchange got. The first big DMA read arms the after window
 /// once it has ended (that read itself is not in the window).
-fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool) {
+fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool, p: &Pkt) {
     let pkt = cmd == e::PACKET;
-    let (op, b1, b2) = if pkt { (pk[0], pk[1], pk[2]) } else { (cmd, feat, 0) };
+    let (op, b1) = if pkt { (pk[0], pk[1]) } else { (cmd, feat) };
     let done = ok && x.st & t::XS_DROP == 0 && x.st & t::XS_DONE != 0;
     let (kind, det, asc) = if !done {
-        (t::TK_NODONE, x.st & 0xF, 0)
+        (t::TK_NODONE, x.nd, 0)
     } else {
         match *ha {
             h::HAct::E2(e::Act::Done { err, st, ata }) => {
                 if st & r6::ATA_ERR == 0 {
-                    (t::TK_GOOD, 0, 0)
+                    // 0x52: byte 2's low nibble (next / previous / folder).
+                    (t::TK_GOOD, if pkt && op == h::OP_GDEMU { pk[2] & 0xF } else { 0 }, 0)
                 } else if ata {
                     (t::TK_ATAERR, err & 0xF, 0)
                 } else {
@@ -693,8 +713,9 @@ fn trace_cmd(cmd: u8, feat: u8, pk: &[u8; 12], ha: &h::HAct, x: &X, ok: bool) {
             _ => (t::TK_GOOD, 0, 0),
         }
     };
+    let dt = tr_dt(p.t, p.c);
     let trc = tr();
-    trc.cmd(pkt, op, b1, b2, kind, det, asc);
+    trc.cmd(pkt, op, b1, kind, det, asc, dt);
     if !trc.armed && matches!(ha, h::HAct::Dma { .. }) && prev::current()[t::P_T_BIG] != 0 {
         trc.arm();
     }
@@ -740,6 +761,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     sv.ndone = 0;
     sv.ngd = sv.ngd.saturating_add(1);
+    tr().sw_ms = ms().wrapping_sub(t0);
     info!(
         "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
         gd_code(g),
@@ -831,9 +853,29 @@ fn post(tok: u16, stv: u8, st0: u16, rt: &mut u8) -> R<(u16, bool)> {
         s1 = crd(r6::SL_STATUS)?;
         i0 = crd(r6::SL_INTRQ)? & 1;
     }
-    if s1 & 0xFF == stv as u16 && i0 == 0 && crd(r6::SL_HOSTRD)? & 0xFF == st0 {
-        *rt |= r6::BRT_IRQ;
-        cwr(r6::SL_INTRQ, 1)?;
+    // B5v2: INTRQ by hand only on reads taken in `t::late_irq`'s order, the
+    // command number last (a Command write clears INTRQ and the Status-read
+    // count together: B5v1 could raise INTRQ into the next command's CDB
+    // phase, b5-2's REQ_ERROR after 0x71).
+    let took = s1 & 0xFF == stv as u16;
+    if took && i0 == 0 {
+        let hr = crd(r6::SL_HOSTRD)? & 0xFF;
+        let same = r6::cmd_seq(crd(r6::SL_HW)?) == seq;
+        if !same {
+            return Ok((s1, true));
+        }
+        if t::late_irq(took, false, hr, st0, same) {
+            *rt |= r6::BRT_IRQ;
+            cwr(r6::SL_INTRQ, 1)?;
+            // A Command write between the number's read and this write:
+            // INTRQ taken back (slot 13 is not numbered; no INTRQ of that
+            // command is due before it is served).
+            if r6::cmd_seq(crd(r6::SL_HW)?) != seq {
+                cwr(r6::SL_INTRQ, 0)?;
+                tr().irq_race();
+                return Ok((s1, true));
+            }
+        }
     }
     Ok((s1, false))
 }
@@ -863,6 +905,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     let data = !matches!(a, e::Act::Done { .. });
     if !ack(tok, &mut x.rt)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_ACK;
         return Ok(());
     }
     x.st |= t::XS_ACK;
@@ -877,6 +920,8 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
             let o = dma_read(k, tok, fad, cnt, x)?;
             if o {
                 sent = cnt;
+            } else {
+                x.nd = t::ND_DMA;
             }
             o
         }
@@ -887,7 +932,13 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
             }
             o
         }
-        (e::Act::Out { off, n }, _) => data_out(tok, off, n, x)?,
+        (e::Act::Out { off, n }, _) => {
+            let o = data_out(tok, off, n, x)?;
+            if !o {
+                x.nd = t::ND_OUT;
+            }
+            o
+        }
         _ => true,
     };
     if !ok {
@@ -912,6 +963,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     };
     if gone(seq)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_GONE;
         return Ok(());
     }
     if !ata {
@@ -923,6 +975,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     let (_, newer) = post(tok, st, st0, &mut x.rt)?;
     if newer {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_POSTED;
         return Ok(());
     }
     x.st |= t::XS_DONE;
@@ -938,6 +991,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
 fn devrst(tok: u16, x: &mut X) -> R<()> {
     if !ack(tok, &mut x.rt)? {
         x.st |= t::XS_DROP;
+        x.nd = t::ND_ACK;
         return Ok(());
     }
     x.st |= t::XS_ACK;
@@ -983,6 +1037,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             break true;
         }
         if gone(seq)? {
+            x.nd = t::ND_DGONE;
             break false;
         }
         let bw = (nw - w0).min(1024);
@@ -990,6 +1045,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             card::win_reset();
             if !card::win_load(fad + w0 / 1024, 1, &mut || check())? {
                 count(t::C_NSDERR, 1);
+                x.nd = t::ND_SD;
                 break false;
             }
         }
@@ -997,6 +1053,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         // Not empty (a command write clears the FIFO, so not expected): no
         // completion, the host asks again (B3's RES_FIFO).
         if crd(r6::SL_RLVL)? != 0 {
+            x.nd = t::ND_FIFO;
             break false;
         }
         // Each push counted (slot 10); one that did not land is made once
@@ -1016,6 +1073,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             }
             if lv != i + 1 {
                 if gone(seq)? {
+                    x.nd = t::ND_DGONE;
                     break 'blk false;
                 }
                 return Err(t::AB_PIO);
@@ -1030,16 +1088,20 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         let st0 = crd(r6::SL_HOSTRD)? & 0xFF;
         let c1 = dwt::now();
         if post(tok, r6::ST_DATA_IN, st0, &mut x.rt)?.1 {
+            x.nd = t::ND_DPOST;
             break false;
         }
         x.irq = irq_wait(c1)?;
         let c2 = ms();
         while crd(r6::SL_RLVL)? != 0 {
             if gone(seq)? {
+                x.nd = t::ND_DGONE;
                 break 'blk false;
             }
             if ms().wrapping_sub(c2) > HOST_WAIT_MS {
                 count(t::C_NHOST, 1);
+                // INTRQ still up: the host never read Status.
+                x.nd = if crd(r6::SL_INTRQ)? & 1 != 0 { t::ND_NOREAD } else { t::ND_NODRAIN };
                 break 'blk false;
             }
             check()?;

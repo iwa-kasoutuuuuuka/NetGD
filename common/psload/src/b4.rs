@@ -787,13 +787,17 @@ pub const fn led_lit(kind: u8, n: u32, t: u32) -> bool {
     }
 }
 
-// ---- b5v1: the command trace in the flash page (words 43..62) -------------------------------------
+// ---- b5v1 / b5v2: the command trace in the flash page (words 43..62) ------------------------------
 
 /// Trace words: the header, [`TR_NAFTER`] commands after the first big read
-/// ended, the last [`TR_NRING`] commands (oldest first), three counter words.
-pub const TR_NAFTER: usize = 12;
-pub const TR_NRING: usize = 4;
-pub const TR_NW: usize = 1 + TR_NAFTER + TR_NRING + 3;
+/// ended, the last [`TR_NRING`] commands (oldest first), three counter
+/// words, the B5v2 timing word. B5v2 (magic [`TR_MAGIC`] 0x7D) traded 8 of
+/// B5v1's 12 after-window entries (on HW, b5-2, they matched flycast's
+/// GDmenu start) for 7 more ring entries and [`TR_TW`]; byte 2 of an entry
+/// is now the time since the previous entry ([`dt_code`]).
+pub const TR_NAFTER: usize = 4;
+pub const TR_NRING: usize = 11;
+pub const TR_NW: usize = 1 + TR_NAFTER + TR_NRING + 4;
 const _: () = assert!(FR_TR == FR_GPBR4 + 1 && FR_TR + TR_NW == FR_CRC);
 /// Word offsets inside the trace (add [`FR_TR`] for the page).
 /// Header: [`TR_MAGIC`] << 24 | ring entries << 20 | the build's NOP
@@ -810,12 +814,22 @@ pub const TR_COPS: usize = TR_C52 + 1;
 /// Entries offered to the after window (events included; 16 bits) | PIO
 /// CD_READs of the boot << 16 (16 bits).
 pub const TR_CN: usize = TR_C52 + 2;
-const _: () = assert!(TR_CN + 1 == TR_NW);
-pub const TR_MAGIC: u32 = 0x7C;
-/// An entry: op (the ATA command, or the packet's opcode) | byte 1 << 8 |
-/// byte 2 << 16 (the ASC instead when the kind is [`TK_CHECK`]) | the
-/// detail (4 bits) << 24 | the kind (3 bits) << 28 | packet << 31.
-/// Kinds (and their detail): GOOD without data.
+/// B5v2: the ms the last `0x52` switch took (its remount; 16 bits,
+/// saturating) | completions the host answered at once (a newer command
+/// right after the status write, [`ND_POSTED`]; 8 bits) << 16 | INTRQ
+/// races: a hand-raised INTRQ ([`late_irq`]) that a Command write overtook,
+/// taken back (8 bits) << 24.
+pub const TR_TW: usize = TR_C52 + 3;
+const _: () = assert!(TR_TW + 1 == TR_NW);
+pub const TR_MAGIC: u32 = 0x7D;
+/// B5v1's magic (12 after, 4 ring, no timing word; psmodel decodes both).
+pub const TR_MAGIC_V1: u32 = 0x7C;
+/// An entry: op (the ATA command, or the packet's opcode) | byte 1 << 8
+/// (the ASC instead when the kind is [`TK_CHECK`]) | [`dt_code`] of the
+/// time since the previous entry << 16 | the detail (4 bits) << 24 | the
+/// kind (3 bits) << 28 | packet << 31.
+/// Kinds (and their detail): GOOD without data (detail: for `0x52`, its
+/// byte 2's low nibble: 5 = next, 4 = previous, the folder's for 82).
 pub const TK_GOOD: u8 = 0;
 /// Data-in by PIO, GOOD (detail: [`len_class`] of the bytes sent).
 pub const TK_PIO: u8 = 1;
@@ -823,12 +837,11 @@ pub const TK_PIO: u8 = 1;
 pub const TK_DMA: u8 = 2;
 /// Data-out (SET_MODE), GOOD (detail: [`len_class`]).
 pub const TK_OUT: u8 = 3;
-/// CHECK (detail: the sense key; byte 2 holds the ASC).
+/// CHECK (detail: the sense key; byte 1 holds the ASC).
 pub const TK_CHECK: u8 = 4;
 /// An ATA command answered with ERR (detail: ERROR & 0xF, 4 = ABRT).
 pub const TK_ATAERR: u8 = 5;
-/// No completion (a newer command / reset / host timeout; detail: the
-/// `XS_*` bits 3:0 reached: ack, data, done, irq).
+/// No completion (detail: `ND_*`, where it ended).
 pub const TK_NODONE: u8 = 6;
 /// An event, no command answered (op: `TE_*`).
 pub const TK_EVENT: u8 = 7;
@@ -836,11 +849,37 @@ pub const TK_EVENT: u8 = 7;
 /// whole (dropped at the take).
 pub const TE_SRST: u8 = 1;
 pub const TE_PKTDROP: u8 = 2;
+/// [`TK_NODONE`]'s detail: where the exchange ended.
+pub const ND_UNKNOWN: u8 = 0;
+/// A newer command or a reset before the numbered ack took.
+pub const ND_ACK: u8 = 1;
+/// Acked; a newer command / reset came before the completion was posted.
+pub const ND_GONE: u8 = 2;
+/// The completion was posted and the host's next command came at once (it
+/// got the status: the host's answer, not a loss).
+pub const ND_POSTED: u8 = 3;
+/// Data-in: the host never read Status (INTRQ still up after
+/// `INTRQ_MAX_MS`) and did not drain the block in `HOST_WAIT_MS`.
+pub const ND_NOREAD: u8 = 4;
+/// Data-in: the host read Status but did not drain the block in time.
+pub const ND_NODRAIN: u8 = 5;
+/// Data-in: a newer command / reset during the data phase.
+pub const ND_DGONE: u8 = 6;
+/// Data-in: the SD read failed.
+pub const ND_SD: u8 = 7;
+/// Data-in: the read FIFO was not empty at a block's start.
+pub const ND_FIFO: u8 = 8;
+/// The DMA read ended without a completion (the `PF b4 r` record's RES).
+pub const ND_DMA: u8 = 9;
+/// Data-out: the host's words did not come (or a newer command).
+pub const ND_OUT: u8 = 10;
+/// Data-in: a newer command right after the DATA_IN status post.
+pub const ND_DPOST: u8 = 11;
 
 pub const fn tr_entry(pkt: bool, op: u8, b1: u8, b2: u8, kind: u8, detail: u8) -> u32 {
     op as u32 | (b1 as u32) << 8 | (b2 as u32) << 16 | ((detail & 0xF) as u32) << 24 | ((kind & 7) as u32) << 28 | (pkt as u32) << 31
 }
-/// (packet, op, byte 1, byte 2 / ASC, kind, detail) of an entry.
+/// (packet, op, byte 1, byte 2 / dt, kind, detail) of an entry.
 pub const fn tr_unentry(e: u32) -> (bool, u8, u8, u8, u8, u8) {
     (e >> 31 != 0, e as u8, (e >> 8) as u8, (e >> 16) as u8, ((e >> 28) & 7) as u8, ((e >> 24) & 0xF) as u8)
 }
@@ -857,6 +896,37 @@ pub const fn len_class(n: u32) -> u8 {
         c as u8
     }
 }
+/// The time code of an entry (byte 2): `us` in units of [`DT_UNIT_US`] as a
+/// 4.4 float (exponent << 4 | mantissa; below 16 units exact, else
+/// (16 + m) << (e - 1) units, within ~6 %); [`DT_MAX`] = 4.06 s or more.
+pub const DT_UNIT_US: u32 = 8;
+pub const DT_MAX: u8 = 0xFF;
+pub const fn dt_code(us: u32) -> u8 {
+    let u = us / DT_UNIT_US;
+    if u < 16 {
+        return u as u8;
+    }
+    let n = 32 - u.leading_zeros();
+    let e = n - 4;
+    if e > 15 {
+        return DT_MAX;
+    }
+    (e << 4 | (u >> (n - 5)) & 0xF) as u8
+}
+/// The smallest time (us) of code `c` ([`dt_code`]'s inverse, rounded down).
+pub const fn dt_us(c: u8) -> u32 {
+    let (e, m) = ((c >> 4) as u32, (c & 0xF) as u32);
+    if e == 0 {
+        m * DT_UNIT_US
+    } else {
+        ((16 + m) << (e - 1)) * DT_UNIT_US
+    }
+}
+const _: () = {
+    assert!(dt_code(0) == 0 && dt_code(7) == 0 && dt_code(8) == 1 && dt_code(127) == 15);
+    assert!(dt_code(128) == 0x10 && dt_us(0x10) == 128 && dt_us(dt_code(40_000)) <= 40_000);
+    assert!(dt_code(10_000_000) == DT_MAX && dt_code(u32::MAX) == DT_MAX);
+};
 
 /// The trace kept in RAM during a boot, packed into the flash page at the
 /// attempt's end ([`Trace::extra`] into [`fr_build`]).
@@ -873,10 +943,26 @@ pub struct Trace {
     pub c52: [u8; 4],
     pub cops: [u8; 4],
     pub npio: u32,
+    /// B5v2: [`TR_TW`]'s fields.
+    pub sw_ms: u32,
+    pub n_posted: u8,
+    pub n_irq_race: u8,
 }
 impl Trace {
     pub const fn new() -> Trace {
-        Trace { after: [0; TR_NAFTER], n_after: 0, ring: [0; TR_NRING], n_all: 0, armed: false, c52: [0; 4], cops: [0; 4], npio: 0 }
+        Trace {
+            after: [0; TR_NAFTER],
+            n_after: 0,
+            ring: [0; TR_NRING],
+            n_all: 0,
+            armed: false,
+            c52: [0; 4],
+            cops: [0; 4],
+            npio: 0,
+            sw_ms: 0,
+            n_posted: 0,
+            n_irq_race: 0,
+        }
     }
     /// The first big read ended.
     pub fn arm(&mut self) {
@@ -894,9 +980,9 @@ impl Trace {
         }
     }
     /// One command answered: the counters, then the entry (`asc` replaces
-    /// byte 2 for a CHECK).
+    /// byte 1 for a CHECK; `dt`: [`dt_code`] since the previous entry).
     #[allow(clippy::too_many_arguments)]
-    pub fn cmd(&mut self, pkt: bool, op: u8, b1: u8, b2: u8, kind: u8, detail: u8, asc: u8) {
+    pub fn cmd(&mut self, pkt: bool, op: u8, b1: u8, kind: u8, detail: u8, asc: u8, dt: u8) {
         fn inc(c: &mut u8) {
             *c = c.saturating_add(1);
         }
@@ -916,11 +1002,18 @@ impl Trace {
                 self.npio = self.npio.saturating_add(1);
             }
         }
-        let b2 = if kind == TK_CHECK { asc } else { b2 };
-        self.push(tr_entry(pkt, op, b1, b2, kind, detail));
+        if kind == TK_NODONE && detail == ND_POSTED {
+            self.n_posted = self.n_posted.saturating_add(1);
+        }
+        let b1 = if kind == TK_CHECK { asc } else { b1 };
+        self.push(tr_entry(pkt, op, b1, dt, kind, detail));
     }
-    pub fn event(&mut self, code: u8) {
-        self.push(tr_entry(false, code, 0, 0, TK_EVENT, 0));
+    pub fn event(&mut self, code: u8, dt: u8) {
+        self.push(tr_entry(false, code, 0, dt, TK_EVENT, 0));
+    }
+    /// A hand-raised INTRQ taken back (a Command write overtook it).
+    pub fn irq_race(&mut self) {
+        self.n_irq_race = self.n_irq_race.saturating_add(1);
     }
     /// The [`TR_NW`] words for the page (from [`FR_TR`]); unused entries
     /// 0xFFFF_FFFF (erased).
@@ -938,6 +1031,7 @@ impl Trace {
         w[TR_C52] = u32::from_le_bytes(self.c52);
         w[TR_COPS] = u32::from_le_bytes(self.cops);
         w[TR_CN] = self.n_after.min(0xFFFF) | self.npio.min(0xFFFF) << 16;
+        w[TR_TW] = self.sw_ms.min(0xFFFF) | (self.n_posted as u32) << 16 | (self.n_irq_race as u32) << 24;
         w
     }
     /// The (index, value) pairs of [`fr_build`]'s `extra` for the page.
@@ -955,7 +1049,23 @@ impl Default for Trace {
         Trace::new()
     }
 }
-/// The page holds a trace (an older page has 0xFFFF_FFFF at [`FR_TR`]).
+/// The page holds a trace (an older page has 0xFFFF_FFFF at [`FR_TR`];
+/// B5v1's layout counts too).
 pub const fn fr_has_trace(w: &[u32; FR_NW]) -> bool {
-    w[FR_TR] >> 24 == TR_MAGIC
+    w[FR_TR] >> 24 == TR_MAGIC || w[FR_TR] >> 24 == TR_MAGIC_V1
+}
+
+/// B5v2: the late-INTRQ rule of a status post (`b4_srv.rs` `post`, B3's
+/// harness): after the status write took, INTRQ is raised by hand only if
+/// it reads low, the host has not read Status since (`hostrd == st0`) and
+/// no newer command came, judged on reads taken in that order with the
+/// command number read last (`seq_same`). A Command write clears INTRQ and
+/// the core's Status-read count (slot 24) at once, so a host that read
+/// Status and wrote its next command between the reads looks like one that
+/// never read Status: B5v1 read the number first and could raise INTRQ
+/// into the next command's CDB phase (b5-2: a REQ_ERROR right after 0x71's
+/// CHECK whose data-in the host never drained).
+/// A count saturated at 0xFF tells nothing: no INTRQ by hand then.
+pub const fn late_irq(st_took: bool, intrq: bool, hostrd: u16, st0: u16, seq_same: bool) -> bool {
+    st_took && !intrq && hostrd == st0 && st0 != 0xFF && seq_same
 }

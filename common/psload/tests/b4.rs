@@ -321,11 +321,11 @@ fn b5_variant_and_autoq() {
     assert!(!autoq_ok(20) && !autoq_ok(89));
 }
 
-/// B5v1: the command trace in the flash page's free words.
+/// B5v1 / B5v2: the command trace in the flash page's free words.
 #[test]
 fn flash_trace() {
     assert_eq!((FR_TR, TR_NW, FR_TR + TR_NW), (43, 20, FR_CRC));
-    assert_eq!((TR_AFTER, TR_RING, TR_C52, TR_COPS, TR_CN), (1, 13, 17, 18, 19));
+    assert_eq!((TR_AFTER, TR_RING, TR_C52, TR_COPS, TR_CN, TR_TW), (1, 5, 16, 17, 18, 19));
     assert_eq!([len_class(0), len_class(1), len_class(2), len_class(3), len_class(10)], [0, 1, 2, 3, 5]);
     assert_eq!([len_class(2048), len_class(2049), len_class(8192), len_class(8193), len_class(u32::MAX)], [12, 13, 14, 15, 15]);
     let e = tr_entry(true, 0x52, 0x81, 0x55, TK_GOOD, 0);
@@ -335,30 +335,33 @@ fn flash_trace() {
 
     let mut tr = Trace::new();
     // Before the big read: ring and counters only.
-    tr.cmd(true, 0x00, 0, 0, TK_GOOD, 0, 0);
-    tr.cmd(true, 0x30, 0x20, 0, TK_DMA, len_class(292 * 2048), 0);
+    tr.cmd(true, 0x00, 0, TK_GOOD, 0, 0, 3);
+    tr.cmd(true, 0x30, 0x20, TK_DMA, len_class(292 * 2048), 0, dt_code(40));
     tr.arm();
-    tr.cmd(true, 0x52, 0x00, 0, TK_PIO, len_class(8), 0);
-    tr.cmd(true, 0x71, 0, 0, TK_CHECK, 5, 0x20);
-    tr.event(TE_SRST);
-    tr.cmd(true, 0x30, 0x00, 0, TK_PIO, len_class(2048), 0);
+    tr.cmd(true, 0x52, 0x00, TK_PIO, len_class(8), 0, dt_code(1_000_000));
+    tr.cmd(true, 0x71, 0x1F, TK_CHECK, 5, 0x20, dt_code(45));
+    tr.event(TE_SRST, DT_MAX);
+    tr.cmd(true, 0x70, 0x1F, TK_NODONE, ND_POSTED, 0, 4);
     for _ in 0..20 {
-        tr.cmd(true, 0x40, 0x01, 0, TK_PIO, len_class(14), 0);
+        tr.cmd(true, 0x40, 0x01, TK_PIO, len_class(14), 0, 0x30);
     }
-    tr.cmd(false, 0x00, 0, 0, TK_ATAERR, 4, 0);
+    tr.cmd(false, 0x00, 0, TK_ATAERR, 4, 0, 1);
+    tr.sw_ms = 70_000;
+    tr.irq_race();
     let w = tr.pack(180, NOP_AUTO);
-    assert_eq!(w[TR_HDR], 0x7C40_00B4);
-    assert_eq!(tr_unentry(w[TR_AFTER]), (true, 0x52, 0x00, 0, TK_PIO, 4));
-    assert_eq!(tr_unentry(w[TR_AFTER + 1]), (true, 0x71, 0, 0x20, TK_CHECK, 5));
-    assert_eq!(tr_unentry(w[TR_AFTER + 2]), (false, TE_SRST, 0, 0, TK_EVENT, 0));
-    assert_eq!(tr_unentry(w[TR_AFTER + 3]).1, 0x30);
-    assert_eq!(tr_unentry(w[TR_AFTER + 11]).1, 0x40);
-    // The ring, oldest first: three GET_SCDs, then the NOP abort.
-    assert_eq!(tr_unentry(w[TR_RING + 2]).1, 0x40);
-    assert_eq!(tr_unentry(w[TR_RING + 3]), (false, 0, 0, 0, TK_ATAERR, 4));
+    assert_eq!(w[TR_HDR], 0x7DB0_00B4);
+    assert_eq!(tr_unentry(w[TR_AFTER]), (true, 0x52, 0x00, dt_code(1_000_000), TK_PIO, 4));
+    // A CHECK: the ASC in byte 1, the time in byte 2.
+    assert_eq!(tr_unentry(w[TR_AFTER + 1]), (true, 0x71, 0x20, dt_code(45), TK_CHECK, 5));
+    assert_eq!(tr_unentry(w[TR_AFTER + 2]), (false, TE_SRST, 0, DT_MAX, TK_EVENT, 0));
+    assert_eq!(tr_unentry(w[TR_AFTER + 3]), (true, 0x70, 0x1F, 4, TK_NODONE, ND_POSTED));
+    // The ring, oldest first: ten GET_SCDs, then the NOP abort.
+    assert!((0..10).all(|i| tr_unentry(w[TR_RING + i]).1 == 0x40));
+    assert_eq!(tr_unentry(w[TR_RING + 10]), (false, 0, 0, 1, TK_ATAERR, 4));
     assert_eq!(w[TR_C52], 1 | 20 << 24);
     assert_eq!(w[TR_COPS], 1);
-    assert_eq!(w[TR_CN], 25 | 1 << 16);
+    assert_eq!(w[TR_CN], 25);
+    assert_eq!(w[TR_TW], 0xFFFF | 1 << 16 | 1 << 24);
 
     // Into the page: CRC holds, an older page (no trace) stays ours.
     let blank = [0xFFFF_FFFFu32; FR_NW];
@@ -372,13 +375,56 @@ fn flash_trace() {
     assert_eq!(fr_check(&pg), Some(2));
     assert!(fr_has_trace(&pg));
     assert_eq!(&pg[FR_TR..FR_CRC], &w[..]);
+    // A B5v1 page still counts as a trace.
+    let mut v1 = pg;
+    v1[FR_TR] = TR_MAGIC_V1 << 24;
+    assert!(fr_has_trace(&v1));
 
     // A short boot: the ring holds what came, the rest stays erased.
     let mut t2 = Trace::new();
-    t2.cmd(false, 0xEF, 0, 0, TK_GOOD, 0, 0);
+    t2.cmd(false, 0xEF, 0, TK_GOOD, 0, 0, 0);
     let w2 = t2.pack(0, NOP_ABRT);
-    assert_eq!(w2[TR_HDR], 0x7C12_0000);
+    assert_eq!(w2[TR_HDR], 0x7D12_0000);
     assert_eq!(w2[TR_RING], tr_entry(false, 0xEF, 0, 0, TK_GOOD, 0));
     assert!(w2[TR_AFTER..TR_RING].iter().chain(&w2[TR_RING + 1..TR_C52]).all(|&x| x == u32::MAX));
     assert_eq!(w2[TR_CN], 0);
+    assert_eq!(w2[TR_TW], 0);
+}
+
+/// B5v2: the entry time code.
+#[test]
+fn trace_dt_code() {
+    assert_eq!([dt_code(0), dt_code(8), dt_code(40), dt_code(127)], [0, 1, 5, 15]);
+    // Monotonic, and the decoded time within 1/16 below the true one.
+    let mut last = 0u8;
+    for us in (0..5_000_000u32).step_by(997) {
+        let c = dt_code(us);
+        assert!(c >= last, "us {us}");
+        last = c;
+        if c != DT_MAX {
+            let lo = dt_us(c);
+            assert!(lo <= us && us - lo <= us / 16 + DT_UNIT_US, "us {us} code {c:#x} lo {lo}");
+        }
+    }
+    assert_eq!([dt_code(4_063_232), dt_code(4_300_000)], [DT_MAX, DT_MAX]);
+    assert!(dt_code(4_063_231) < DT_MAX);
+}
+
+/// B5v2: the late-INTRQ rule (b5-2's REQ_ERROR after 0x71: a host that read
+/// Status and wrote its next command between the post's reads).
+#[test]
+fn late_irq_rule() {
+    // The status took, INTRQ low, no Status read, same command: raise.
+    assert!(late_irq(true, false, 0, 0, true));
+    // INTRQ up, or the host read Status: no.
+    assert!(!late_irq(true, true, 0, 0, true));
+    assert!(!late_irq(true, false, 1, 0, true));
+    // A newer command (its Command write cleared INTRQ and reset the count
+    // to 0 = st0): the number decides, read after the other two.
+    assert!(!late_irq(true, false, 0, 0, false));
+    // The status write did not take: never by hand.
+    assert!(!late_irq(false, false, 0, 0, true));
+    // The Status-read count saturated (0xFF): it cannot tell.
+    assert!(!late_irq(true, false, 0xFF, 0xFF, true));
+    assert!(late_irq(true, false, 0xFE, 0xFE, true));
 }
