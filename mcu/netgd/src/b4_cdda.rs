@@ -203,11 +203,17 @@ pub fn fmt_init() -> R<()> {
     st().fmt_played = 0;
     fmt_set(super::FMT_START, 0)
 }
-/// A CD_PLAY (not a resume): the sweep starts over.
+/// A CD_PLAY (not a resume): the sweep starts over, or (with
+/// `NETGD_B6_FMT_CONT` set at build time) goes on from the audio played so far.
 pub fn fmt_start() -> R<()> {
-    st().fmt_played = 0;
-    fmt_set(super::FMT_START, 1)
+    if !FMT_CONT {
+        st().fmt_played = 0;
+        return fmt_set(super::FMT_START, 1);
+    }
+    let idx = c::fmt_step(super::FMT_START, st().fmt_played);
+    fmt_set(idx, 1)
 }
+const FMT_CONT: bool = option_env!("NETGD_B6_FMT_CONT").is_some();
 /// The sweep's clock: the step the bytes played ask for.
 fn fmt_tick() -> R<()> {
     if super::FMT_PIN.is_some() {
