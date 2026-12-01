@@ -8,8 +8,11 @@
 //! Rules: only EEFC0's EWP (erase page + write page) on that one page --
 //! never EA, never the GPNVM or lock bits. Written only at the end of a boot
 //! attempt (an escape after the card checks, a stop, a quiesce), after R14,
-//! the bus and the FPGA are released; never from panic / HardFault / the
-//! SysTick trip. At most `FR_MAX_PER_BOOT` writes a boot. Refused when the
+//! the bus and the FPGA are released. b6v3 (HW b6v2 left no record at all):
+//! also from a panic / HardFault and from the tick when a trip never
+//! reached its end (R14 / bus / FPGA released first, past the boot escapes
+//! only), for a boot that finds `B4RN` (`FW_RSTRUN`), and in diagnostic
+//! builds once in `up` with R14 low (`FW_UP`, user OK 2026-12-01). At most `FR_MAX_PER_BOOT` writes a boot. Refused when the
 //! image could reach the page (the end of flash data from the linker) or
 //! when the page holds anything but 0xFF or a B4 flash record (it is not
 //! ours). The command runs from SRAM with interrupts off (the plane cannot
@@ -67,6 +70,12 @@ fn page() -> [u32; t::FR_NW] {
         *x = unsafe { read_volatile(p.add(i)) };
     }
     w
+}
+
+/// The page holds a valid flash record whose first words are `rec`.
+pub fn holds(rec: &[u32; t::P_NW]) -> bool {
+    let w = page();
+    t::fr_check(&w).is_some() && w[..t::P_NW] == rec[..]
 }
 
 /// The page now (for the boot log): its seq if it holds a valid record.

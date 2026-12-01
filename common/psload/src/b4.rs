@@ -566,8 +566,65 @@ pub const MS_CORE_ID: u32 = 3;
 pub const MS_WRD: u32 = 4;
 pub const MS_WLIVE: u32 = 5;
 pub const MS_CRD: u32 = 6;
+/// b6v3: the progress word (HW b6v2 neither served nor left a record, and
+/// SWD could not connect: where did it get to). Bits 7:0 the furthest step
+/// (`PG_*`), bit 8 the build drives the audio group from the bring-up
+/// (`PGF_AUDIO_EARLY`), bits 31:16 the last audio pad check ([`pg_pads`]).
+pub const P_PROG: usize = 30;
+/// Past the boot escapes (nothing driven yet, the card next).
+pub const PG_BOOT: u32 = 1;
+/// The card mounted; v55p loaded by PS; the SMC bus set up.
+pub const PG_CARD: u32 = 2;
+pub const PG_PS: u32 = 3;
+pub const PG_BUS: u32 = 4;
+/// `up`: g1gate_p alive and clean; the core ready (0x50) and SECNR written;
+/// R14 low and healthy; groups 1 / 4 / 5 on and checked (b6v1's bring-up
+/// ends here); the early flash record written (`FW_UP`); 0xBE issued; the
+/// audio group and the health checked; the pad check done.
+pub const PG_WRAP: u32 = 5;
+pub const PG_CORE: u32 = 6;
+pub const PG_R14: u32 = 7;
+pub const PG_GRP: u32 = 8;
+pub const PG_EARLY_REC: u32 = 9;
+pub const PG_AUDIO_CMD: u32 = 10;
+pub const PG_AUDIO_OK: u32 = 11;
+pub const PG_PADS: u32 = 12;
+/// The service loop entered; its first health check passed; the first
+/// command taken.
+pub const PG_SERVE: u32 = 13;
+pub const PG_HEALTH1: u32 = 14;
+pub const PG_CMD1: u32 = 15;
+pub const PGF_AUDIO_EARLY: u32 = 1 << 8;
+/// Raise the step (never lowers it), set flags (bits 15:8).
+pub fn prev_prog(w: &mut [u32; P_NW], step: u32, flags: u32) {
+    let p = w[P_PROG];
+    let lo = (p & 0xFF).max(step & 0xFF);
+    w[P_PROG] = (p & !0xFF) | lo | (flags & 0xFF00);
+}
+/// A pad check's tally `[CDCLK, SCK, SDAT, LRCK, EMPH]` (reads high of
+/// `n`) in 16 bits: bits 0..4 the pad was seen both low and high, bits
+/// 5..9 it was high in every read, bit 15 a check was done.
+pub const fn pg_pads(hi: [u8; 5], n: u8) -> u32 {
+    let mut v = 1u32 << 15;
+    let mut i = 0;
+    while i < 5 {
+        if hi[i] != 0 && hi[i] < n {
+            v |= 1 << i;
+        }
+        if hi[i] >= n {
+            v |= 1 << (5 + i);
+        }
+        i += 1;
+    }
+    v
+}
+/// The pad summary into the progress word (bits 31:16).
+pub fn prev_pads(w: &mut [u32; P_NW], hi: [u8; 5], n: u8) {
+    w[P_PROG] = (w[P_PROG] & 0xFFFF) | pg_pads(hi, n) << 16;
+}
 /// CRC-32 (`b1::crc32`) of words 0 .. P_CRC, little-endian bytes.
 pub const P_CRC: usize = P_NW - 1;
+const _: () = assert!(P_MODEERR < P_PROG && P_PROG < P_CRC);
 /// Phases (`P_PHASE` bits 7:0): how far the run got.
 pub const PH_BOOT: u32 = 1;
 pub const PH_CARD: u32 = 2;
@@ -738,6 +795,32 @@ pub const FW_ESC: u32 = 1;
 pub const FW_STOP: u32 = 2;
 pub const FW_QUIESCE: u32 = 3;
 pub const FW_AUTOQ: u32 = 4;
+/// b6v3 (diagnostic builds only, user OK 2026-12-01): the early record, once
+/// a boot, in `up` after groups 1 / 4 / 5 are on and checked and before the
+/// audio group (R14 is low: the one write made while G1 is driven).
+pub const FW_UP: u32 = 5;
+/// b6v3: a panic / HardFault / unhandled exception past the boot escapes
+/// (R14, the bus and the FPGA released first). A HardFault leaves the
+/// stacked PC in `P_MODEERR`.
+pub const FW_FAULT: u32 = 6;
+/// b6v3: tripped (the heartbeat, the PS limit) and the main code did not
+/// reach its end within `TRIP_LATE_MS` (it spins somewhere that does not
+/// look at the trip): written from the tick.
+pub const FW_TRIP: u32 = 7;
+pub const TRIP_LATE_MS: u32 = 3_000;
+/// b6v3: this boot found GPBR4 = `B4RN` (the MCU was reset while a run was
+/// going, which left no record of its own) and escaped: the record is the
+/// run's (kept in RAM across the reset; `P_END` 0 = cut), `FR_C1_A0` this
+/// boot's RSTC_SR (the reset's cause), `FR_C1_B0` `FR_RSTRUN_TAG`. Without a
+/// kept run the record is this boot's own.
+pub const FW_RSTRUN: u32 = 8;
+pub const FR_RSTRUN_TAG: u32 = u32::from_le_bytes(*b"RSTC");
+/// The escapes that leave the flash page alone (it is being read back):
+/// the button held, `B4FL` (the run's own stop wrote its record). b6v3:
+/// not `B4RN` any more (`FW_RSTRUN`).
+pub const fn esc_readout(esc: u8) -> bool {
+    matches!(esc, ESC_MARK_FAULT | ESC_BUTTON)
+}
 /// At most this many page writes in one boot (an endurance bound: the page
 /// is good for ~10k cycles).
 pub const FR_MAX_PER_BOOT: u32 = 3;

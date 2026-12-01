@@ -3828,6 +3828,43 @@ class B4Prev(unittest.TestCase):
         self.assertEqual(psmodel.prev_words_b4(txt), page)
         self.assertEqual(psmodel.main_b4_prev(t, page), 0)
 
+    def test_b6v3_progress_and_reasons(self):
+        """b6v3: P_PROG (word 30), the HardFault PC, FW_UP / FW_FAULT / FW_TRIP / FW_RSTRUN."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["P_PROG"], t["FW_UP"], t["FW_FAULT"], t["FW_TRIP"], t["FW_RSTRUN"]), (30, 5, 6, 7, 8))
+        for k, v in t.items():
+            if k.startswith("PG_"):
+                self.assertIn(v, psmodel.PG_B4, k)
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_PROG"]] = t["PG_PADS"] | 1 << 8 | (0x8000 | 0b01011) << 16
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertIn("step 12: up: pad check done", r["b6v3 progress"])
+        self.assertIn("from the bring-up", r["b6v3 progress"])
+        self.assertIn("CDCLK moves, SCK moves, SDAT low, LRCK moves, EMPH low", r["b6v3 progress"])
+        self.assertIn("B5 ab 5 cause", r)
+        w[t["P_PROG"]] = t["PG_GRP"]
+        w[t["P_END"]] = 4 << 24 | 13 << 8
+        w[t["P_MODEERR"]] = 0x00081234
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertEqual(r["HardFault PC (b6v3)"], "0x00081234")
+        self.assertIn("at the first CD_PLAY; no pad check", r["b6v3 progress"])
+        self.assertIn("none", psmodel.decode_b4_prog(0))
+        tr = [0xFFFFFFFF] * 32
+        tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 9
+        tr[3] = 8 | 1 << 8 | 1 << 24
+        tr[4], tr[5], tr[6], tr[7], tr[8], tr[9], tr[10] = 1040, 0x200, int.from_bytes(b"RSTC", "little"), 0, 0, 0x100, t["MARK_RUN"]
+        page = w + tr
+        page[63] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in page[:63])) & 0xFFFFFFFF
+        r = dict(psmodel.decode_b4_flash(page))
+        self.assertIn("reset while a run was going", r["written because"])
+        self.assertIn("watchdog", r["the reset that cut the run"])
+        for fw, s in ((5, "early record"), (6, "fault"), (7, "trip")):
+            page[35] = fw | 1 << 24
+            self.assertIn(s, dict(psmodel.decode_b4_flash(page))["written because"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

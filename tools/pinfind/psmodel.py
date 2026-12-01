@@ -6913,13 +6913,42 @@ def decode_b4_prev(t, w):
         me = g("MODEERR")
         site = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
                 6: "core read"}
-        r.append(("B5 ab 5 cause", "none" if me == 0 else
-                  f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
+        if how == 4:
+            r.append(("HardFault PC (b6v3)", f"0x{me:08x}"))
+        else:
+            r.append(("B5 ab 5 cause", "none" if me == 0 else
+                      f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
+    if "PROG" in P:
+        r.append(("b6v3 progress", decode_b4_prog(g("PROG"))))
     return r
 
 
 FR_MAGIC_B4 = int.from_bytes(b"B4FS", "little")
-FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce"}
+FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce",
+         5: "b6v3 early record (up: groups 1 / 4 / 5 on, before the audio group; the run went on)",
+         6: "b6v3 fault (panic / HardFault / unhandled exception)",
+         7: "b6v3 trip that never reached its end (written from the tick)",
+         8: "b6v3 reset while a run was going (found B4RN at boot; the record is the cut run's)"}
+PG_B4 = {0: "none", 1: "past the boot escapes", 2: "card mounted", 3: "v55p loaded", 4: "SMC bus set up",
+         5: "up: g1gate_p alive", 6: "up: core ready, SECNR written", 7: "up: R14 low, healthy",
+         8: "up: groups 1 / 4 / 5 on and checked (b6v1's bring-up)", 9: "up: early flash record written",
+         10: "up: 0xBE (audio group) issued", 11: "up: audio group and health checked", 12: "up: pad check done",
+         13: "service loop entered", 14: "first health check passed", 15: "first command taken"}
+PG_PADS_B4 = ("CDCLK", "SCK", "SDAT", "LRCK", "EMPH")
+
+
+def decode_b4_prog(v):
+    """psload::b4::P_PROG (b6v3) as text."""
+    if v == 0:
+        return "none (a build before b6v3, or before the boot escapes)"
+    s = f"step {v & 0xFF}: {PG_B4.get(v & 0xFF, '?')}; audio group {'from the bring-up' if v >> 8 & 1 else 'at the first CD_PLAY'}"
+    pd = v >> 16
+    if pd & 0x8000:
+        st = lambda i: "moves" if pd >> i & 1 else ("high" if pd >> (5 + i) & 1 else "low")
+        s += "; last pad check: " + ", ".join(f"{n} {st(i)}" for i, n in enumerate(PG_PADS_B4))
+    else:
+        s += "; no pad check"
+    return s
 
 
 def decode_b4_flash(w):
@@ -6935,7 +6964,10 @@ def decode_b4_flash(w):
                              f"write {why >> 24} of this boot"),
          ("written at (ms since boot)", str(w[36]))]
     a0, b0, a1, b1 = w[37], w[38], w[39], w[40]
-    if (a0, b0, a1, b1) == (0, 0, 0, 0):
+    if why & 0xFF == 8 and b0 == int.from_bytes(b"RSTC", "little"):
+        r.append(("the reset that cut the run", f"RSTC_SR 0x{a0:08x}: {RSTTYP_B4.get(a0 >> 8 & 7, '?')} "
+                                                "(of the boot that found B4RN; the record above is the run's)"))
+    elif (a0, b0, a1, b1) == (0, 0, 0, 0):
         r.append(("C-1 (warm boot)", "not run (CONF_DONE low at boot)"))
     else:
         pads = lambda a: f"PA1={a >> 1 & 1} PA3..8=0x{a >> 3 & 0x3F:02x}"
@@ -7182,7 +7214,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6"):
             info(f"PF b4 {tag}", rest)
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))

@@ -219,6 +219,7 @@ fn pads() -> R<()> {
         cortex_m::asm::delay(cyc(c::PAD_GAP_US));
     }
     au::set_pads(hi);
+    prev::with(|w| t::prev_pads(w, hi, c::PAD_READS));
     Ok(())
 }
 
@@ -291,6 +292,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         info!("PF b4 up st0=0x{=u16:04x}", st0);
         return Err((false, t::AB_FAULT));
     }
+    super::prog(t::PG_WRAP);
     cmd(r4::C_CLEAR).map_err(pre)?;
     cmd(r6::C_CORE_ON).map_err(pre)?;
     let st1 = wlive(r4::W_ST, r4::ST_CORE_RUN | r4::ST_ALIVE).map_err(pre)?;
@@ -330,6 +332,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     // SECNR (the GD drive, ready), ERROR 0, RESET_SEEN cleared.
     wr_check(r6::SL_SECNR, secnr(), 0xFFFF).map_err(pre)?;
     wr_check(r6::SL_ERROR, 0, 0x00FF).map_err(pre)?;
+    super::prog(t::PG_CORE);
     // R14 low: g1gate_p's master. Nothing drives yet (no group).
     to_wrap().map_err(pre)?;
     if !bus::master_low() {
@@ -341,17 +344,39 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         info!("PF b4 up st2=0x{=u16:04x}", st2);
         return Err((false, ab));
     }
+    super::prog(t::PG_R14);
     // Fresh counters (DC_RSTn falls, DMACK falls, the sticky bits).
     cmd(r4::C_CLEAR).map_err(pre)?;
     // From here G1 is driven: any error is a stop.
     for &c in r6::GRP_CMDS_C.iter() {
         cmd(c).map_err(|ab| (true, ab))?;
     }
+    // b6v3: b6v1's bring-up ends here (HW-proven): checked on its own,
+    // then (diagnostic builds) the early flash record, before the audio
+    // group -- HW b6v2 neither served nor left a record.
+    let lv2b = wlive(r4::W_LV2, t::LV2_GRP).map_err(|ab| (true, ab))?;
+    let stb = wlive(r4::W_ST, 0x0FF0).map_err(|ab| (true, ab))?;
+    if !t::grp_ok_p(lv2b, false) {
+        info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2b, stb);
+        return Err((true, t::AB_MASTER));
+    }
+    if let Some(ab) = t::health_p(stb) {
+        info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2b, stb);
+        return Err((true, ab));
+    }
+    super::prog(t::PG_GRP);
+    super::early_rec();
+    beat();
+    super::prog(t::PG_EARLY_REC);
     // b6v2: the audio group with them. CDCLK is the AICA's master clock
     // (`psload::cdda::C_AUDIO_ON`): it has to run before the BIOS (or a
     // game) sets the AICA up, not from the first CD_PLAY.
-    cmd(c::C_AUDIO_ON).map_err(|ab| (true, ab))?;
-    au::set_grp();
+    // (`NETGD_B6_AUDIO=late`: b6v1's way, at the first CD_PLAY.)
+    if super::AUDIO_EARLY {
+        cmd(c::C_AUDIO_ON).map_err(|ab| (true, ab))?;
+        au::set_grp();
+        super::prog(t::PG_AUDIO_CMD);
+    }
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP).map_err(|ab| (true, ab))?;
     let act = wlive(r4::W_ACT0, 0x00FE).map_err(|ab| (true, ab))?;
     let st3 = wlive(r4::W_ST, 0x0FF0).map_err(|ab| (true, ab))?;
@@ -370,14 +395,18 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         sv.rst_n,
         sv.mis
     );
-    if !t::grp_ok_pa(lv2, false, true) {
+    if !t::grp_ok_pa(lv2, false, super::AUDIO_EARLY) {
         return Err((true, t::AB_MASTER));
     }
     if let Some(ab) = t::health_p(st3) {
         return Err((true, ab));
     }
-    pads().map_err(|ab| (true, ab))?;
-    au::log_pads();
+    if super::AUDIO_EARLY {
+        super::prog(t::PG_AUDIO_OK);
+        pads().map_err(|ab| (true, ab))?;
+        au::log_pads();
+        super::prog(t::PG_PADS);
+    }
     // (The CD-DA block is quiet from the core's reset: output off, FIFO
     // empty, SDAT zeros; `au::restart` flushes it again at a play.)
     to_core().map_err(|ab| (true, ab))?;
@@ -434,6 +463,7 @@ fn quiesce_check() -> R<()> {
 fn run_inner() -> R<()> {
     let mut seq_last = 0xFFu8;
     LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+    super::prog(t::PG_SERVE);
     loop {
         cortex_m::asm::delay(cyc(t::SERVICE_US));
         check()?;
@@ -460,6 +490,9 @@ fn run_inner() -> R<()> {
             let k = s().ntot;
             s().ntot += 1;
             if let Some(p) = take(hw)? {
+                if k == 0 {
+                    super::prog(t::PG_CMD1);
+                }
                 serve(k, &p)?;
             } else {
                 trace_event(t::TE_PKTDROP, ms(), dwt::now());
@@ -469,6 +502,7 @@ fn run_inner() -> R<()> {
         let now = ms();
         if now.wrapping_sub(s().t_health) >= t::HEALTH_MS {
             health()?;
+            super::prog(t::PG_HEALTH1);
         }
         if now.wrapping_sub(s().t_sum) >= t::SUM_MS {
             s().t_sum = now;

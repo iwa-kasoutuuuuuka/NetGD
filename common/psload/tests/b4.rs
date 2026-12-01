@@ -293,6 +293,34 @@ fn flash_record() {
     );
 }
 
+/// b6v3: the progress word, the pad summary, the new record reasons
+/// (psmodel's PG_B4 / FW_B4 / decode_b4_prog read these values).
+#[test]
+fn b6v3_progress() {
+    assert_eq!(P_PROG, 30);
+    let mut w = prev_new(&[0; P_NW], 0, 0, 0);
+    assert_eq!(w[P_PROG], 0);
+    prev_prog(&mut w, PG_GRP, PGF_AUDIO_EARLY);
+    prev_prog(&mut w, PG_BOOT, PGF_AUDIO_EARLY);
+    assert_eq!(w[P_PROG], PG_GRP | PGF_AUDIO_EARLY);
+    // CDCLK / SCK / LRCK move, SDAT low, EMPH low: a healthy idle check.
+    prev_pads(&mut w, [30, 33, 0, 32, 0], 64);
+    assert_eq!(w[P_PROG] >> 16, 0x8000 | 0b01011);
+    prev_prog(&mut w, PG_PADS, PGF_AUDIO_EARLY);
+    assert_eq!(w[P_PROG], (0x800B << 16) | PGF_AUDIO_EARLY | PG_PADS);
+    // Nothing moves, EMPH stuck high.
+    assert_eq!(pg_pads([0, 0, 0, 0, 64], 64), 0x8000 | 1 << 9);
+    assert_eq!(
+        [PG_BOOT, PG_CARD, PG_PS, PG_BUS, PG_WRAP, PG_CORE, PG_R14, PG_GRP, PG_EARLY_REC, PG_AUDIO_CMD, PG_AUDIO_OK, PG_PADS, PG_SERVE, PG_HEALTH1, PG_CMD1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
+    assert_eq!((FW_UP, FW_FAULT, FW_TRIP, FW_RSTRUN), (5, 6, 7, 8));
+    // The page is left alone only while it is being read back.
+    assert!(esc_readout(ESC_BUTTON) && esc_readout(ESC_MARK_FAULT));
+    assert!(!esc_readout(ESC_MARK_RUN) && !esc_readout(ESC_SD) && !esc_readout(ESC_NONE));
+    assert!(FR_MAX_PER_BOOT >= 3); // the early record, a late trip, the end
+}
+
 #[test]
 fn led_patterns() {
     let blinks = |k: u8, n: u32, span: u32| (1..span).filter(|&t| led_lit(k, n, t) && !led_lit(k, n, t - 1)).count();
