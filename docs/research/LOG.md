@@ -2812,6 +2812,33 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - ユーザーに決めてほしいこと：カードの `NETGD.BIT` を v55p に差し替えるか（今は v55s）、GPBR4 の印の扱い、GDI のないフォルダでドライブを出すか、既定フォルダ、SMC の既定（ag16k-b4-plan.md §11）。
 - 関連: `docs/research/ag16k-b4-plan.md`、`tools/pinfind/psmodel.py --b4`。
 
+### R200 B6 の無音：CD-DA のシリアル形式を実機で順に試す v55q と b6v4（Fable）
+
+- 担当：Fable（調査・FPGA・ファーム・シミュレーション・ローカルの Quartus ビルド）。ブランチ build/netgd-b4（b445ee26 の上、push しない）。実機は未確認。
+- 問い：実機 b6v3（tools/pinfind/out/b6-4-rtt.txt）で、BIOS の起動音は鳴る（CDCLK は届いている）、再生中は 5 本とも FPGA のパッドで動き SDAT にデータが出ている、uf=0、位置・一時停止・再開は正しい。それでも cdtest と BIOS の CD プレーヤーは無音。AICA が待っている形式は何か。
+- 調べたこと：
+  - v55p の直列化（`hw/cdda.py`）は iceGDROM の `fpga/source/cdda/digital_sound_output.v` と同じ（ソースを取得して 1 ビットずつ照合）：BCK 2.8224 MHz、64 BCK / フレーム、LRCK High = 左、各半分は 0 × 16 + サンプル 16（MSB から、右詰め）、BCK の立ち下がりで変化。
+  - iceGDROM は EMPH のピンを持たない（top.v / top.pcf）。v55p は Low に駆動する。6.0 の基板は EMPH にプルアップがある（ag16k-ps-runs-20261124.md）。
+  - iceGDROM の CDDA が実機で鳴ったとはっきり書いた記述は見つからなかった（作者のページ mc.pp.se/dc/gdromemu.html は「音声トラックの再生に使う」まで）。AICA の外部入力（EXTS）やドライブの DSP の直列形式を書いた公開資料も見つからなかった（Web 検索 2 回、flycast は EXTS を 16 ビットの値として扱うだけで直列の形式は持たない）。
+  - このコアの CDDA が実機で鳴った記録はリポジトリにない（R169 の RETIMING の件はゲートシミュレーション）。
+  - 音声のボール E1 / A3 / B3 / F3 / D8 は v5.5（T144）のピン表をパッド番号で写したもの。実機で確かめたのは CDCLK だけ。
+- 結論：机上では決められない。形式 4 種・LRCK と SCK の極性・ビット順・EMPH のレベル・4 本のボールの並び 24 通りを、ファームから切り替えられるようにして 1 回の実機で順に試す。
+  - **v55q**（`fpga/v55q-ep2c5/`、README に全部）：コアに slot 33（CDDA_FMT、docs/AddressMapMCU.md）。0 = v55p と同じ。g1gate_p.v は v55p のまま（グループ 6・R14・DC_RSTn・H16・衝突の見張り）。最上位の違いは `core_oe` の音声 4 本をコアの `io_DC_AUDIO_OE` にしただけ（EMPH の Hi-Z 用）。
+  - ローカルの Quartus II 13.0 SP1（C:\altera\13.0sp1、昇格なしでインストール）で `quartus_sh --flow compile v55q`：4,139 / 4,608 LE（90 %）、レジスタ 2,323、メモリ 102,400 bit、Slow setup CLK_48_MHz +0.578 ns、入出力の max_delay +3.046 ns、hold +0.499 ns、タイミング違反なし。Critical Warning は v55p と同じ 1 件（CDDA の FIFO の MIF の深さ）。`ep2c5gate.py --v55g --table ep2c5_v55s.csv` PASS、.pin は v55p と同じ。
+  - `out/v55q/NETGD.BIT`（= v55q.rbf、コミットしない）：82,944 B、sha256 `dc17807bf8ce12f6e67fe461370ca80648a91712705999e662a9cdbe1c65e23b`、cksum 1706807244、CRC-32 0xFF75FF24、header bits 663,552、ff tail 82,897。レポートは tools/pinfind/out/v55q-local/。
+  - **b6v4**：`psload::b4::IMAGE` を v55q に（v55p のカードでは esc、何も駆動しない）。起動時と CD_PLAY で slot 33 を書き、再生した音の量で 4 s ごとに `psload::cdda::FMT_TABLE`（84 段、336 s で一周）を進める。一時停止中は進まない。新しい CD_PLAY で段 0（`NETGD_B6_FMT_START`）に戻る。`PF b4 au fmt step= code= rb= ok= why= played_s= fad= t=`。記録の P_PROG の bit 15:9 に段 + 1（127 = 固定）。`psmodel.py --b4-prev` が段と形式を表示する。ビルド時の `NETGD_B6_FMT=0xNNNN` で固定、`NETGD_B6_FMT_START=N` で開始の段。
+  - 段の並び（秒は CD_PLAY からの再生時間）：0〜31 s 今のボールでディスクの音（0 v55p の右詰め、4 左詰め、8 I2S（LRCK Low = 左）、12 I2S（High = 左）、16 左詰め + LRCK 反転、20 16 ビット枠、24 16 ビット枠 + LRCK 反転、28 右詰め + LRCK 反転）、32〜63 s 同じ 8 つを SCK 反転で、64〜79 s FPGA のテスト音（441 Hz 矩形波。右詰め・左詰め・I2S・16 ビット枠）、80〜95 s LSB から（同じ 4 形式、ディスクの音）、96〜111 s EMPH High（右詰め・左詰め）と EMPH Hi-Z（同）、112〜191 s テスト音で SCK / SDAT / LRCK のボールの入れ替え 5 通り × 4 形式、192〜335 s テスト音で EMPH のボールも含む入れ替え 18 通り × 右詰め・左詰め。表の全部は `cargo test --test cdda -- --nocapture fmt_table_print`。
+  - ELF `tools/pinfind/out/b6v4-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、b6v3-d01q と同じ環境）：sha256 は報告とコミットのメッセージに書く。フラッシュ 71,316 B。コミットしない。
+- 根拠：`fpga/amaranth/test_cdda.py`（8 件：既定で v55p と同じ、32 形式、SCK の数、24 通りの並びと EMPH、テスト音、slot 33 の読み書き）、`test.py` 44 / `test_fifo.py` 10 / `test_timing.py` 27 / `test_top.py` 6 件、`fpga/v55q-ep2c5/tb/tb_v55q.v`（Icarus、実コア、SMC 推奨値ときつい値で TB PASS。`core_oe` を定数に戻す変異は FAIL）、`-DLONG`（3 s、コアは stub）はこの項目を書いた時点で実行中（結果は次の項目か報告に書く）、`cargo test`（psload 全部。`tests/cdda.rs` に表の形・時計、`tests/b4.rs` に記録のビットと画像ファイルの照合）、`python -m unittest tests.test_psmodel`（194 件）。
+- 危険と未確認：
+  - テスト音は −12 dBFS の矩形波。テレビの音量に注意。
+  - ボールを入れ替える段（112 s 以降）は、4 本のどれかが実は本体側から駆動されている線だと衝突の見張りが fault にし、サービスが止まる（R14 を放す。記録に残る）。v55p のボール表どおりなら何も起きない。
+  - 曲が 336 s より短く、アプリが CD_PLAY を出し直すと段 0 に戻る。後ろの段は `NETGD_B6_FMT_START` のビルドで試す。
+  - slot 33 のビットは 48 MHz 側から音声側へ同期化なしで渡す（切り替えの前後 1〜2 フレームは乱れうる）。
+  - Windows 版の Quartus のビルドは CI（Linux）と配置が同じとは限らない。タイミングとゲートは通っている。
+- 信頼度：シミュレーション・ビルド・ホストテストは確認済み。実機は未確認。書き込み前のレビュー（Sonnet）はまだ。
+- 関連：`fpga/v55q-ep2c5/README.md`、`fpga/amaranth/hw/cdda.py`、`common/psload/src/cdda.rs`（`FMT_*`）、`mcu/netgd/src/b4_cdda.rs`、docs/AddressMapMCU.md（slot 33）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2870,3 +2897,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-27 | 全量ロードはファイルを最後まで送る（CONF_DONE で止めない）。ボールの対応はプルアップ符号 10 本を 1 回の電源で順にロードして読む（ps-sweep10） | sweep9b で user mode は CONF_DONE の後の残り 17 クロックで入ると分かった。予算 18.7 s で 30 s の制限に 1 回で収まる（R197） | Opus |
 | 2026-11-29 | B1 は v55s を SD の `NETGD.BIT` から読み（埋め込みなし）、PS は段階 0〜4 を順に、SMC は T0〜T2 を順に試して最初の失敗で止める。R14 には触らず、グループのコマンドは持たない | フラッシュ 38.7 KB で B3 / B4 と同じ道を先に試せる。G1 は構造的に有効にできない（R198） | Opus |
 | 2026-11-29 | B4 はハーネスの応答（B3 で実機起動した道）を主ファームの `b4` に移植し、ide.rs は使わない。バスは全部 SMC、g1gate_p のグループは 1 回だけ開ける。異常の印は GPBR4、ホストの上書きは GPBR5 | ide.rs は 6.0 で未実行で純正の記録を返す（U5・D-1）。v55p は SMC 対応・期限なし（R199） | Opus（U3・U4・U5・D-1 はユーザー） |
+| 2026-12-01 | B6 の無音は、形式とボールの並びをファームから切り替えられる v55q（slot 33）と、4 s ごとに順に試す b6v4 で実機で決める。g1gate_p は変えない。b6v4 は v55q の `NETGD.BIT` だけを受け付ける | 机上の資料（iceGDROM のソース）では v55p の形式は正しく、AICA 側の形式を書いた資料がない。ビットストリームを形式ごとに作り直すより 1 回の実機で済む（R200） | Fable |

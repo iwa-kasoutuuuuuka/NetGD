@@ -6937,11 +6937,47 @@ PG_B4 = {0: "none", 1: "past the boot escapes", 2: "card mounted", 3: "v55p load
 PG_PADS_B4 = ("CDCLK", "SCK", "SDAT", "LRCK", "EMPH")
 
 
+def fmt_table_b6():
+    """psload::cdda::FMT_TABLE (b6v4): the CD-DA format sweep's register values (v55q slot 33), by step."""
+    import itertools
+    RJ, LJ, I2S, S16, LI, SI, LSB, TONE, EH, EZ = 0, 1, 2, 3, 4, 8, 0x10, 0x20, 0x40, 0x80
+    order = lambda o: sum(((sig ^ ball) & 3) << (8 + 2 * ball) for ball, sig in enumerate(o))
+    base = [RJ, LJ, I2S | LI, I2S, LJ | LI, S16, S16 | LI, RJ | LI]
+    four = [RJ, LJ, I2S | LI, S16]
+    t = base + [b | SI for b in base] + [f | TONE for f in four] + [f | LSB for f in four]
+    t += [EH | RJ, EH | LJ, EZ | RJ, EZ | LJ]
+    perms = list(itertools.permutations(range(4)))
+    t += [order(o) | f | TONE for o in perms if o[3] == 3 and o != (0, 1, 2, 3) for f in four]
+    t += [order(o) | f | TONE for o in perms if o[3] != 3 for f in (RJ, LJ)]
+    return t
+
+
+def describe_fmt_b6(code):
+    """A slot 33 value (psload::cdda::FMT_*) as text."""
+    sig = ("SCK", "SDAT", "LRCK", "EMPH")
+    s = ("right-justified (v55p)", "left-justified", "I2S", "16-bit slots")[code & 3]
+    for bit, name in ((4, "LRCK inverted"), (8, "SCK inverted"), (0x10, "LSB first"), (0x20, "FPGA tone"),
+                      (0x40, "EMPH high"), (0x80, "EMPH undriven")):
+        if code & bit:
+            s += ", " + name
+    if code & 0xFF00:
+        s += "; balls " + " ".join(f"{sig[b]}<-{sig[(code >> (8 + 2 * b) & 3) ^ b]}" for b in range(4))
+    return s
+
+
 def decode_b4_prog(v):
-    """psload::b4::P_PROG (b6v3) as text."""
+    """psload::b4::P_PROG (b6v3, b6v4's format step) as text."""
     if v == 0:
         return "none (a build before b6v3, or before the boot escapes)"
     s = f"step {v & 0xFF}: {PG_B4.get(v & 0xFF, '?')}; audio group {'from the bring-up' if v >> 8 & 1 else 'at the first CD_PLAY'}"
+    f = v >> 9 & 0x7F
+    if f == 127:
+        s += "; CD-DA format pinned (NETGD_B6_FMT)"
+    elif f:
+        tab = fmt_table_b6()
+        code = tab[f - 1] if f <= len(tab) else None
+        s += (f"; CD-DA format step {f - 1} (seconds {4 * (f - 1)}..{4 * f} of a play from step 0)"
+              + (f": 0x{code:04x} {describe_fmt_b6(code)}" if code is not None else ": outside the table"))
     pd = v >> 16
     if pd & 0x8000:
         st = lambda i: "moves" if pd >> i & 1 else ("high" if pd >> (5 + i) & 1 else "low")

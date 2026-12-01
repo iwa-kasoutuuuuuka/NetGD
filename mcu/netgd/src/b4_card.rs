@@ -5,7 +5,7 @@
 //! - HSMCI 4-bit at 12 MHz (`psload::b1::SD_HZ`), SDHC / SDXC only, read
 //!   only (CMD17 single blocks; no write function is called in this build);
 //! - FAT32 (`fat.rs`), `NETGD.BIT` in the root: mapped whole, its length,
-//!   POSIX cksum and CRC-32 must be v55p's (`psload::b4::IMAGE`), a CRC per
+//!   POSIX cksum and CRC-32 must be the image's (`psload::b4::IMAGE`: v55q since b6v4), a CRC per
 //!   512-byte sector is kept and checked again as the PS source reads it;
 //! - the folder `NN`: its first `.GDI` parsed (`discimg::gdi`), each track
 //!   file found (8.3 or long name) and sized (`psload::run6h::HDisc`); with
@@ -229,7 +229,7 @@ pub fn remount(dir: u8) -> Result<(), u8> {
 }
 
 /// NETGD.BIT: found in the root, mapped whole, length / cksum / CRC-32 of
-/// v55p, a CRC per sector kept.
+/// `psload::b4::IMAGE` (v55q since b6v4), a CRC per sector kept.
 fn bit(g: &fat::Geometry) -> Result<(), u8> {
     let k = card();
     let mut buf = [0u8; 512];

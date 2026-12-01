@@ -310,15 +310,24 @@ pub const fn cmd_ok(a: u8) -> bool {
 /// Core slots B4 reads (dev0 0..=27, dev1's HW / ID; B6: the CD-DA block's
 /// status 29 and FIFO level 30).
 const fn core_read_ok(a: u8) -> bool {
-    a <= 27 || a == psload::cdda::SL_CTRL || a == psload::cdda::SL_LEVEL || a == r6::DEV1 || a == r6::DEV1_ID
+    a <= 27
+        || a == psload::cdda::SL_CTRL
+        || a == psload::cdda::SL_LEVEL
+        || a == psload::cdda::SL_FMT
+        || a == r6::DEV1
+        || a == r6::DEV1_ID
 }
 /// Core slots B4 writes: HW (acks, RESET_SEEN clear), STATUS, ERROR, IRR,
 /// SECNR / byte count low, LBA_HIGH / byte count high, FIFO, INTRQ, XFER;
-/// B6: the CD-DA block's control 29 and sample push 31.
+/// B6: the CD-DA block's control 29 and sample push 31; b6v4: its serial
+/// format 33 (v55q).
 const fn core_write_ok(a: u8) -> bool {
-    matches!(a, 0 | 1 | 3 | 5 | 6 | 7 | 9 | 13 | 19 | 29 | 31)
+    matches!(a, 0 | 1 | 3 | 5 | 6 | 7 | 9 | 13 | 19 | 29 | 31 | 33)
 }
-const _: () = assert!(psload::cdda::SL_CTRL == 29 && psload::cdda::SL_PUSH == 31 && psload::cdda::SL_LEVEL == 30);
+const _: () = assert!(
+    psload::cdda::SL_CTRL == 29 && psload::cdda::SL_PUSH == 31 && psload::cdda::SL_LEVEL == 30 && psload::cdda::SL_FMT == 33
+);
+const _: () = assert!(core_read_ok(psload::cdda::SL_FMT) && core_write_ok(psload::cdda::SL_FMT));
 
 #[inline(always)]
 fn live() -> Result<(), u8> {

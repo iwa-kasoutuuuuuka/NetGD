@@ -3714,9 +3714,9 @@ class B4(unittest.TestCase):
 
     def test_table(self):
         t = psmodel.parse_table_b4()
-        self.assertEqual(t["IMAGE"]["len"], 82373)
-        self.assertEqual(t["IMAGE"]["cksum"], 143098937)
-        self.assertEqual(t["IMAGE_CRC32"], 0xDA7C3F9C)
+        self.assertEqual(t["IMAGE"]["len"], 82944)
+        self.assertEqual(t["IMAGE"]["cksum"], 1706807244)
+        self.assertEqual(t["IMAGE_CRC32"], 0xFF75FF24)
         self.assertEqual(t["IMAGE"]["done_clk"], t["IMAGE"]["hdr_bits"] - 17)
         self.assertEqual(t["NC"], 23)
         self.assertEqual(t["MARK_RUN"].to_bytes(4, "little"), b"B4RN")
@@ -3851,6 +3851,23 @@ class B4Prev(unittest.TestCase):
         self.assertEqual(r["HardFault PC (b6v3)"], "0x00081234")
         self.assertIn("at the first CD_PLAY; no pad check", r["b6v3 progress"])
         self.assertIn("none", psmodel.decode_b4_prog(0))
+        # b6v4: the CD-DA format step (bits 15:9 = step + 1); anchors as common/psload/tests/cdda.rs.
+        tab = psmodel.fmt_table_b6()
+        self.assertEqual(len(tab), 84)
+        self.assertEqual(len(set(tab)), 84)
+        self.assertEqual(tab[:8], [0x0000, 0x0001, 0x0006, 0x0002, 0x0005, 0x0003, 0x0007, 0x0004])
+        self.assertEqual((tab[16], tab[23], tab[27], tab[28], tab[47], tab[48], tab[83]),
+                         (0x0020, 0x0013, 0x0081, 0x3C20, 0x2223, 0x5020, 0xFF21))
+        self.assertEqual((t["PROG_FMT_SHIFT"], t["PROG_FMT_PIN"]), (9, 127))
+        self.assertNotIn("CD-DA format", psmodel.decode_b4_prog(t["PG_PADS"] | 1 << 8))
+        r = psmodel.decode_b4_prog(t["PG_CMD1"] | 1 << 8 | (2 + 1) << 9 | 0x800F << 16)
+        self.assertIn("step 15: first command taken", r)
+        self.assertIn("CD-DA format step 2 (seconds 8..12 of a play from step 0): 0x0006 I2S, LRCK inverted", r)
+        self.assertIn("SDAT moves", r)
+        r = psmodel.decode_b4_prog(t["PG_CMD1"] | (44 + 1) << 9)
+        self.assertIn("step 44 (seconds 176..180", r)
+        self.assertIn("0x2220 right-justified (v55p), FPGA tone; balls SCK<-LRCK SDAT<-SDAT LRCK<-SCK EMPH<-EMPH", r)
+        self.assertIn("pinned", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
         tr = [0xFFFFFFFF] * 32
         tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 9
         tr[3] = 8 | 1 << 8 | 1 << 24

@@ -156,6 +156,47 @@ pub(crate) const AUDIO_EARLY: bool = match option_env!("NETGD_B6_AUDIO") {
     None => true,
 };
 
+/// `NETGD_B6_FMT=0xNNNN` (or decimal) at build time: v55q's CD-DA format
+/// register (core slot 33, `psload::cdda::FMT_*`) held at this value, no
+/// sweep. Unset: the sweep (`psload::cdda::FMT_TABLE`, a step every 4 s of
+/// audio played since the CD_PLAY).
+pub(crate) const FMT_PIN: Option<u16> = match option_env!("NETGD_B6_FMT") {
+    Some(s) if !s.is_empty() => Some(parse_u16(s.as_bytes())),
+    _ => None,
+};
+/// `NETGD_B6_FMT_START=N` at build time: the sweep's step at a CD_PLAY
+/// (0..83, default 0), for a track too short to reach the later steps.
+pub(crate) const FMT_START: u8 = match option_env!("NETGD_B6_FMT_START") {
+    Some(s) if !s.is_empty() => {
+        let v = parse_u16(s.as_bytes());
+        if v as usize >= psload::cdda::FMT_STEPS {
+            panic!("NETGD_B6_FMT_START: 0..83");
+        }
+        v as u8
+    }
+    _ => 0,
+};
+const fn parse_u16(b: &[u8]) -> u16 {
+    let hex = b.len() > 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X');
+    let (mut i, radix) = if hex { (2, 16u32) } else { (0, 10u32) };
+    let mut v = 0u32;
+    while i < b.len() {
+        let c = b[i];
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'f' if hex => (c - b'a') as u32 + 10,
+            b'A'..=b'F' if hex => (c - b'A') as u32 + 10,
+            _ => panic!("NETGD_B6_FMT / NETGD_B6_FMT_START: a number (decimal or 0x hex)"),
+        };
+        v = v * radix + d;
+        if v > 0xFFFF {
+            panic!("NETGD_B6_FMT / NETGD_B6_FMT_START: 16 bits at most");
+        }
+        i += 1;
+    }
+    v as u16
+}
+
 pub(crate) fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
         match port {

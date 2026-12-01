@@ -521,3 +521,160 @@ pub const fn consumed(pushed: u32, level_words: u32) -> u32 {
 pub const fn frame_floor(off: u32) -> u32 {
     off & !3
 }
+
+// ---- b6v4: the serial format sweep (v55q, core slot 33) ------------------------------------------------
+
+/// v55q's CD-DA serial format register (`fpga/amaranth/hw/cdda.py`; reads
+/// back whole; 0 at the core's reset = v55p's stream on v55p's balls).
+pub const SL_FMT: u8 = 33;
+/// Bits 1:0, the justification: 16 zero bits then the sample (iceGDROM's,
+/// v55p's), the sample then 16 zero bits, I2S (the left-justified form one
+/// SCK later), 16-bit slots (32 SCK a frame).
+pub const FMT_RJ: u16 = 0;
+pub const FMT_LJ: u16 = 1;
+pub const FMT_I2S: u16 = 2;
+pub const FMT_S16: u16 = 3;
+/// LRCK low for left; SDAT / LRCK change on SCK's rising edge; LSB first;
+/// the FPGA's own 441 Hz square instead of the FIFO's samples (the FIFO is
+/// still drained); EMPH driven high / not driven.
+pub const FMT_LRCK_INV: u16 = 1 << 2;
+pub const FMT_SCK_INV: u16 = 1 << 3;
+pub const FMT_LSB: u16 = 1 << 4;
+pub const FMT_TONE: u16 = 1 << 5;
+pub const FMT_EMPH_HI: u16 = 1 << 6;
+pub const FMT_EMPH_Z: u16 = 2 << 6;
+/// Signal / ball numbers of the selector fields (bits 15:8).
+pub const SIG_SCK: u8 = 0;
+pub const SIG_SDAT: u8 = 1;
+pub const SIG_LRCK: u8 = 2;
+pub const SIG_EMPH: u8 = 3;
+/// Bits 15:8 for `order`: the signal each ball carries, in ball order (SCK,
+/// SDAT, LRCK, EMPH). Each 2-bit field is the signal XOR the ball's own
+/// number, so the identity is 0.
+pub const fn fmt_order(order: [u8; 4]) -> u16 {
+    let mut v = 0u16;
+    let mut b = 0;
+    while b < 4 {
+        v |= (((order[b] ^ b as u8) & 3) as u16) << (8 + 2 * b);
+        b += 1;
+    }
+    v
+}
+/// The signal on each ball for a register value (the inverse).
+pub const fn fmt_balls(code: u16) -> [u8; 4] {
+    let mut o = [0u8; 4];
+    let mut b = 0;
+    while b < 4 {
+        o[b] = ((code >> (8 + 2 * b)) as u8 & 3) ^ b as u8;
+        b += 1;
+    }
+    o
+}
+
+/// The sweep: every `FMT_STEP_BYTES` of audio gone out since a CD_PLAY the
+/// next register value of [`FMT_TABLE`], round and round. Counted in
+/// samples played (a pause holds it; a new CD_PLAY starts over), so the
+/// seconds a player shows since the play began name the step.
+pub const FMT_STEP_S: u32 = 4;
+pub const FMT_STEP_BYTES: u32 = FMT_STEP_S * 44_100 * 4;
+pub const FMT_STEPS: usize = 84;
+/// The orders that keep EMPH on its ball (the identity left out), then the
+/// 18 that move it.
+const ORDERS3: [[u8; 4]; 5] = [[0, 2, 1, 3], [1, 0, 2, 3], [1, 2, 0, 3], [2, 0, 1, 3], [2, 1, 0, 3]];
+const fn orders4() -> [[u8; 4]; 18] {
+    let mut o = [[0u8; 4]; 18];
+    let mut n = 0;
+    let mut a = 0u8;
+    while a < 4 {
+        let mut b = 0u8;
+        while b < 4 {
+            let mut c = 0u8;
+            while c < 4 {
+                if a != b && a != c && b != c && a + b + c != 3 {
+                    o[n] = [a, b, c, 6 - a - b - c];
+                    n += 1;
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    assert!(n == 18);
+    o
+}
+/// Step -> register value. The likely ones first:
+/// - 0..7 the disc's samples on v55p's balls: v55p's format, left-justified,
+///   I2S (LRCK low = left), I2S (LRCK high = left), left-justified with LRCK
+///   inverted, 16-bit slots, 16-bit slots with LRCK inverted, v55p's with
+///   LRCK inverted;
+/// - 8..15 the same eight with SCK inverted;
+/// - 16..19 the FPGA's tone (no disc data involved) as v55p's format,
+///   left-justified, I2S, 16-bit slots;
+/// - 20..23 LSB first: the four of 16..19's formats with the disc's samples;
+/// - 24..27 EMPH high (v55p's, left-justified), EMPH undriven (the same two);
+/// - 28..47 the tone with SCK / SDAT / LRCK on each other's balls (5 orders
+///   x v55p's, left-justified, I2S, 16-bit slots);
+/// - 48..83 the tone with EMPH's ball in the exchange too (18 orders x
+///   v55p's, left-justified; the EMPH level, low, goes to the ball left).
+pub const FMT_TABLE: [u16; FMT_STEPS] = fmt_table();
+const fn fmt_table() -> [u16; FMT_STEPS] {
+    const I2S_STD: u16 = FMT_I2S | FMT_LRCK_INV;
+    const BASE: [u16; 8] = [
+        FMT_RJ,
+        FMT_LJ,
+        I2S_STD,
+        FMT_I2S,
+        FMT_LJ | FMT_LRCK_INV,
+        FMT_S16,
+        FMT_S16 | FMT_LRCK_INV,
+        FMT_RJ | FMT_LRCK_INV,
+    ];
+    const FOUR: [u16; 4] = [FMT_RJ, FMT_LJ, I2S_STD, FMT_S16];
+    let mut t = [0u16; FMT_STEPS];
+    let mut n = 0;
+    let mut i = 0;
+    while i < 16 {
+        t[n] = BASE[i % 8] | if i >= 8 { FMT_SCK_INV } else { 0 };
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        t[n] = FOUR[i] | FMT_TONE;
+        t[n + 4] = FOUR[i] | FMT_LSB;
+        n += 1;
+        i += 1;
+    }
+    n += 4;
+    t[n] = FMT_EMPH_HI | FMT_RJ;
+    t[n + 1] = FMT_EMPH_HI | FMT_LJ;
+    t[n + 2] = FMT_EMPH_Z | FMT_RJ;
+    t[n + 3] = FMT_EMPH_Z | FMT_LJ;
+    n += 4;
+    i = 0;
+    while i < 5 {
+        let mut j = 0;
+        while j < 4 {
+            t[n] = fmt_order(ORDERS3[i]) | FOUR[j] | FMT_TONE;
+            n += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    let o4 = orders4();
+    i = 0;
+    while i < 18 {
+        t[n] = fmt_order(o4[i]) | FMT_RJ | FMT_TONE;
+        t[n + 1] = fmt_order(o4[i]) | FMT_LJ | FMT_TONE;
+        n += 2;
+        i += 1;
+    }
+    assert!(n == FMT_STEPS);
+    t
+}
+/// The step `played` bytes into a play that began at step `start`.
+pub const fn fmt_step(start: u8, played: u32) -> u8 {
+    ((start as u32 + played / FMT_STEP_BYTES) % FMT_STEPS as u32) as u8
+}
+const _: () = assert!(FMT_STEPS <= 126, "the record keeps step + 1 in 7 bits");

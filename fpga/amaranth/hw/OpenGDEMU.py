@@ -51,6 +51,10 @@ class OpenGDEMUCore(Elaboratable):
         self.io_DC_SDAT = Signal()
         self.io_DC_LRCK = Signal()
         self.io_DC_EMPH = Signal()
+        # Output enables of the SCK / SDAT / LRCK / EMPH balls (bit 0..3):
+        # all on unless slot 33 leaves EMPH undriven (hw/cdda.py). A wrapper
+        # that ignores it drives EMPH always, as before.
+        self.io_DC_AUDIO_OE = Signal(4)
 
         # Dreamcast G1 IDE bus.
         self.io_IDE_RSTn = Signal()
@@ -82,7 +86,7 @@ class OpenGDEMUCore(Elaboratable):
             self.io_MCU_ADDR, self.io_MCU_DATA_IN, self.io_MCU_DATA_OUT,
             self.io_MCU_IRQ,
             self.io_DC_CDCLK, self.io_DC_SCK, self.io_DC_SDAT,
-            self.io_DC_LRCK, self.io_DC_EMPH,
+            self.io_DC_LRCK, self.io_DC_EMPH, self.io_DC_AUDIO_OE,
             self.io_IDE_RSTn, self.io_IDE_CSn, self.io_IDE_WR, self.io_IDE_RD,
             self.io_IDE_RD_H,
             self.io_IDE_WR_H,
@@ -164,10 +168,15 @@ class OpenGDEMUCore(Elaboratable):
             dev0.aux_ctrl_rd.eq(cdda.ctrl_rdata),
             dev0.aux_level.eq(cdda.level),
             self.io_DC_CDCLK.eq(0),
-            self.io_DC_SCK.eq(cdda.sck),
-            self.io_DC_SDAT.eq(cdda.sdat),
-            self.io_DC_LRCK.eq(cdda.lrck),
-            self.io_DC_EMPH.eq(0),
+            # The four ports are the balls: slot 33 says which signal
+            # each carries (reset: its own, EMPH low).
+            cdda.fmt_we.eq(dev0.aux_fmt_we),
+            dev0.aux_fmt_rd.eq(cdda.fmt_rdata),
+            self.io_DC_SCK.eq(cdda.ball[0]),
+            self.io_DC_SDAT.eq(cdda.ball[1]),
+            self.io_DC_LRCK.eq(cdda.ball[2]),
+            self.io_DC_EMPH.eq(cdda.ball[3]),
+            self.io_DC_AUDIO_OE.eq(cdda.ball_oe),
         ]
 
         return m

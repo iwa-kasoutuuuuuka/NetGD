@@ -22,14 +22,24 @@
 //! ~0.5 ms a CMD17 at 12 MHz); a card stall past it plays silence, counted
 //! by the FPGA (slot 29's underflow frames, `PF b4 au sum uf=`).
 //!
+//! b6v4 (v55q): the serial format register, core slot 33. HW b6v3: the
+//! BIOS jingle plays (CDCLK reaches the AICA), all five balls move at the
+//! pads, a play runs with uf 0, and nothing is heard. So the format or the
+//! SCK / SDAT / LRCK / EMPH balls are not what the AICA wants: this build
+//! walks `psload::cdda::FMT_TABLE`, one step every 4 s of audio gone out
+//! since the CD_PLAY (`PF b4 au fmt`), or holds `NETGD_B6_FMT`. The step
+//! is kept in the record's progress word (`t::prev_fmt`).
+//!
 //! Every stop of the service releases R14 first (`b4.rs` `fpga_off`): the
 //! audio balls go with the other groups; nothing here survives a stop.
 
 use super::bus::{self, crd, cwr};
 use super::card;
+use super::prev;
 use super::{dwt, ms};
 use defmt::{info, warn};
 use psload::cdda as c;
+use psload::b4 as t;
 
 type R<T> = Result<T, u8>;
 
@@ -74,6 +84,12 @@ struct St {
     pads: [u8; 5],
     n_pads: u32,
     sdat_moved: u32,
+    /// b6v4: bytes gone out since the CD_PLAY (pauses do not count), the
+    /// sweep's step and slot 33's value in force, the steps taken.
+    fmt_played: u32,
+    fmt_idx: u8,
+    fmt_code: u16,
+    n_fmt: u32,
 }
 static mut ST: St = St {
     pl: c::PLAY0,
@@ -97,6 +113,10 @@ static mut ST: St = St {
     pads: [0; 5],
     n_pads: 0,
     sdat_moved: 0,
+    fmt_played: 0,
+    fmt_idx: 0,
+    fmt_code: 0,
+    n_fmt: 0,
 };
 fn st() -> &'static mut St {
     unsafe { &mut *core::ptr::addr_of_mut!(ST) }
@@ -149,6 +169,58 @@ pub fn log_pads() {
     );
 }
 
+/// b6v4: slot 33 written and read back; the step (or the pin) into the
+/// record. `why`: 0 the bring-up, 1 a CD_PLAY, 2 a step of the sweep.
+fn fmt_set(idx: u8, why: u8) -> R<()> {
+    let s = st();
+    let code = match super::FMT_PIN {
+        Some(v) => v,
+        None => c::FMT_TABLE[idx as usize % c::FMT_STEPS],
+    };
+    cwr(c::SL_FMT, code)?;
+    let rb = crd(c::SL_FMT)?;
+    s.fmt_idx = idx;
+    s.fmt_code = code;
+    s.n_fmt = s.n_fmt.wrapping_add(1);
+    prev::with(|w| t::prev_fmt(w, if super::FMT_PIN.is_some() { t::PROG_FMT_PIN } else { idx as u32 + 1 }));
+    info!(
+        "PF b4 au fmt step={=u8} code=0x{=u16:04x} rb=0x{=u16:04x} ok={=bool} pin={=bool} why={=u8} played_s={=u32} fad={=u32} t={=u32}",
+        idx,
+        code,
+        rb,
+        rb == code,
+        super::FMT_PIN.is_some(),
+        why,
+        s.fmt_played / (c::FMT_STEP_BYTES / c::FMT_STEP_S),
+        s.pl.fad(),
+        ms()
+    );
+    Ok(())
+}
+/// The bring-up (core mode, group 6 on or not): the format a play starts
+/// with, so an idle line already has it.
+pub fn fmt_init() -> R<()> {
+    st().fmt_played = 0;
+    fmt_set(super::FMT_START, 0)
+}
+/// A CD_PLAY (not a resume): the sweep starts over.
+pub fn fmt_start() -> R<()> {
+    st().fmt_played = 0;
+    fmt_set(super::FMT_START, 1)
+}
+/// The sweep's clock: the step the bytes played ask for.
+fn fmt_tick() -> R<()> {
+    if super::FMT_PIN.is_some() {
+        return Ok(());
+    }
+    let s = st();
+    let idx = c::fmt_step(super::FMT_START, s.fmt_played);
+    if idx != s.fmt_idx {
+        fmt_set(idx, 2)?;
+    }
+    Ok(())
+}
+
 /// The FPGA FIFO's level in words.
 fn level() -> R<u32> {
     Ok(crd(c::SL_LEVEL)? as u32 & 0x3FF)
@@ -164,6 +236,7 @@ fn account() -> R<u32> {
         let lap = s.pl.lap();
         c::step(&mut s.pl.rep, &mut s.pl.out, lap, delta);
         s.last = cons;
+        s.fmt_played = s.fmt_played.wrapping_add(delta);
     }
     Ok(lv)
 }
@@ -305,6 +378,7 @@ pub fn pump() -> R<Out> {
         }
     }
     let lv = account()?;
+    fmt_tick()?;
     if s.pdone && s.head == s.tail && lv == 0 {
         halt()?;
         info!(
@@ -362,6 +436,15 @@ pub fn log_sum() {
     if s.n_play == 0 {
         return;
     }
+    info!(
+        "PF b4 au fmt sum step={=u8} code=0x{=u16:04x} pin={=bool} start={=u8} played_s={=u32} sets={=u32}",
+        s.fmt_idx,
+        s.fmt_code,
+        super::FMT_PIN.is_some(),
+        super::FMT_START,
+        s.fmt_played / (c::FMT_STEP_BYTES / c::FMT_STEP_S),
+        s.n_fmt
+    );
     info!(
         "PF b4 au sum au={=u8} start={=u32} end={=u32} rep={=u8} fad={=u32} plays={=u32} blk={=u32} uf={=u32} err={=u32} rd_max_us={=u32} lv_min={=u32} grp={=bool}",
         s.pl.au as u8,

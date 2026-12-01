@@ -815,3 +815,110 @@ fn pump_port() {
         assert!(p.n_blk > 0);
     }
 }
+
+// ---- b6v4: the serial format sweep ---------------------------------------------------------------------
+
+#[test]
+fn fmt_order_fields() {
+    assert_eq!(fmt_order([0, 1, 2, 3]), 0, "the identity is v55p's balls");
+    // SCK's ball carries LRCK, LRCK's ball SCK (the value fpga/v55q-ep2c5's tb writes).
+    assert_eq!(fmt_order([2, 1, 0, 3]), 0x2200);
+    // EMPH's ball carries SCK, SCK's ball EMPH (cdda.py's `fmt_sel((3, 1, 2, 0))`).
+    assert_eq!(fmt_order([3, 1, 2, 0]), 0xC300);
+    for a in 0..4u8 {
+        for b in 0..4u8 {
+            for c in 0..4u8 {
+                for d in 0..4u8 {
+                    let v = fmt_order([a, b, c, d]);
+                    assert_eq!(v & 0xFF, 0);
+                    assert_eq!(fmt_balls(v), [a, b, c, d]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fmt_table_shape() {
+    let t = &FMT_TABLE;
+    assert_eq!(t.len(), 84);
+    // Step 0 is v55p's stream; the next ones the likely fixes, v55p's balls.
+    assert_eq!(&t[..8], &[0x0000, 0x0001, 0x0006, 0x0002, 0x0005, 0x0003, 0x0007, 0x0004]);
+    for i in 0..8 {
+        assert_eq!(t[8 + i], t[i] | FMT_SCK_INV);
+    }
+    assert_eq!(&t[16..20], &[0x0020, 0x0021, 0x0026, 0x0023]);
+    assert_eq!(&t[20..24], &[0x0010, 0x0011, 0x0016, 0x0013]);
+    assert_eq!(&t[24..28], &[0x0040, 0x0041, 0x0080, 0x0081]);
+    // Anchors psmodel.py's mirror (`fmt_table_b6`) is tested against too.
+    assert_eq!((t[28], t[47], t[48], t[83]), (0x3C20, 0x2223, 0x5020, 0xFF21));
+    // No value twice; every one a real order of the four signals.
+    for (i, &a) in t.iter().enumerate() {
+        assert!(!t[..i].contains(&a), "step {i} repeats 0x{a:04x}");
+        let mut seen = [false; 4];
+        for s in fmt_balls(a) {
+            seen[s as usize] = true;
+        }
+        assert_eq!(seen, [true; 4], "step {i}: 0x{a:04x} is not an order");
+        // Only the steps before 28 keep v55p's balls; the rest play the tone.
+        assert_eq!(a & 0xFF00 == 0, i < 28, "step {i}");
+        if i >= 28 {
+            assert_ne!(a & FMT_TONE, 0, "step {i}");
+            assert_eq!(a & (FMT_EMPH_HI | FMT_EMPH_Z | FMT_LSB | FMT_SCK_INV), 0, "step {i}");
+        }
+        // 28..47 keep EMPH on its ball, 48..83 move it.
+        if i >= 28 {
+            assert_eq!(fmt_balls(a)[3] == SIG_EMPH, i < 48, "step {i}");
+        }
+    }
+    // All 23 other orders appear, each with v55p's format and the left-justified one.
+    let mut orders = std::collections::BTreeSet::new();
+    for &a in &t[28..] {
+        orders.insert(fmt_balls(a));
+        let base = a & 0xFF00;
+        assert!(t.contains(&(base | FMT_TONE | FMT_RJ)) && t.contains(&(base | FMT_TONE | FMT_LJ)));
+    }
+    assert_eq!(orders.len(), 23);
+}
+
+#[test]
+fn fmt_step_clock() {
+    assert_eq!(FMT_STEP_BYTES, 705_600);
+    assert_eq!(fmt_step(0, 0), 0);
+    assert_eq!(fmt_step(0, FMT_STEP_BYTES - 4), 0);
+    assert_eq!(fmt_step(0, FMT_STEP_BYTES), 1);
+    assert_eq!(fmt_step(0, 83 * FMT_STEP_BYTES + 100), 83);
+    assert_eq!(fmt_step(0, 84 * FMT_STEP_BYTES), 0, "round again");
+    assert_eq!(fmt_step(28, 0), 28);
+    assert_eq!(fmt_step(80, 5 * FMT_STEP_BYTES), 1);
+    // A second of audio is 176400 bytes: second 17 of a play is step 4.
+    assert_eq!(fmt_step(0, 17 * 176_400), 4);
+}
+
+/// The table for the report (cargo test -- --nocapture fmt_table_print).
+#[test]
+fn fmt_table_print() {
+    let sig = ["SCK", "SDAT", "LRCK", "EMPH"];
+    for (i, &a) in FMT_TABLE.iter().enumerate() {
+        let j = ["RJ", "LJ", "I2S", "S16"][(a & 3) as usize];
+        let o = fmt_balls(a);
+        println!(
+            "{:3} {:4}-{:<4} 0x{:04x} {}{}{}{}{}{}{} balls SCK={} SDAT={} LRCK={} EMPH={}",
+            i,
+            i as u32 * FMT_STEP_S,
+            (i as u32 + 1) * FMT_STEP_S,
+            a,
+            j,
+            if a & FMT_LRCK_INV != 0 { " lrck-inv" } else { "" },
+            if a & FMT_SCK_INV != 0 { " sck-inv" } else { "" },
+            if a & FMT_LSB != 0 { " lsb-first" } else { "" },
+            if a & FMT_TONE != 0 { " TONE" } else { "" },
+            if a & FMT_EMPH_HI != 0 { " emph-high" } else { "" },
+            if a & FMT_EMPH_Z != 0 { " emph-z" } else { "" },
+            sig[o[0] as usize],
+            sig[o[1] as usize],
+            sig[o[2] as usize],
+            sig[o[3] as usize],
+        );
+    }
+}

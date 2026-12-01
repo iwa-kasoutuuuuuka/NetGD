@@ -186,6 +186,9 @@ fn au_event(ev: c::Ev) -> R<()> {
         c::Ev::Start | c::Ev::Resume => {
             audio_on()?;
             au::restart()?;
+            if ev == c::Ev::Start {
+                au::fmt_start()?;
+            }
         }
         c::Ev::Pause | c::Ev::Stop => au::halt()?,
     }
@@ -410,6 +413,8 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     // (The CD-DA block is quiet from the core's reset: output off, FIFO
     // empty, SDAT zeros; `au::restart` flushes it again at a play.)
     to_core().map_err(|ab| (true, ab))?;
+    // b6v4: v55q's serial format register (slot 33) as a play will start.
+    au::fmt_init().map_err(|ab| (true, ab))?;
     sv.t_health = ms();
     sv.t_sum = ms();
     Ok(())

@@ -178,7 +178,8 @@ async def tb_primary_status_when_dev0(ctx, dut):
 
 async def tb_slot32_per_device_and_unmapped_above(ctx, dut):
     """Slot 32 acts on the device whose window it is addressed in and leaves
-    the other alone; slots 33+ read 0 in both windows."""
+    the other alone; slot 33 (CDDA_FMT, test_cdda.py) reads its reset value
+    0 and slots 34+ read 0 in both windows."""
     await release_reset(ctx, dut)
     for base, other in ((0, SECONDARY), (SECONDARY, 0)):
         await mcu_write(ctx, dut, base | 6, 0x1100)           # known lba_low/mid
