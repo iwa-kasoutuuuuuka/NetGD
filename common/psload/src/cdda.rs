@@ -456,6 +456,15 @@ pub const RING_BYTES: u32 = 4096;
 /// half (a start, a resume, a slow read before).
 pub const PUMP_BLOCKS: u32 = 2;
 pub const LOW_WORDS: u32 = FIFO_WORDS / 2;
+/// The FPGA output goes on (after a start / a resume) once the FIFO holds
+/// `level_words` of the new stream: half the FIFO, or all there is to play
+/// (`stream_end`: produced to the play's end and the ring empty). Arming at
+/// the first word (b6v0) underflowed whenever the first card block gave only
+/// a few bytes (a start late in a 512-byte block: the second block's CMD17
+/// outlasts them), a click and a false `uf` just after the start.
+pub const fn arm_now(level_words: u32, stream_end: bool) -> bool {
+    level_words >= LOW_WORDS || (stream_end && level_words != 0)
+}
 /// The pump runs at most once a ms (the FIFO holds 8.7 ms).
 pub const PUMP_MS: u32 = 1;
 /// g1gate_p's audio group (wrapper command, 0x1A / 0x1B bit).

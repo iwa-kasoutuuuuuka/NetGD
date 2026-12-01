@@ -391,6 +391,9 @@ fn helpers() {
     assert_eq!(consumed(1000, 100), 800);
     assert_eq!(consumed(10, 100), 10u32.wrapping_sub(200));
     assert_eq!(frame_floor(4711), 4708);
+    // Output on at half a FIFO, or at whatever a short rest of a play has.
+    assert!(!arm_now(0, false) && !arm_now(2, false) && !arm_now(LOW_WORDS - 1, false) && arm_now(LOW_WORDS, false));
+    assert!(arm_now(2, true) && !arm_now(0, true));
     assert!(psload::b4::grp_ok_pa(psload::b4::GRP_BASE | GRP_AUDIO, false, true));
     assert!(!psload::b4::grp_ok_pa(psload::b4::GRP_BASE | GRP_AUDIO, false, false));
     assert!(!psload::b4::grp_ok_p(psload::b4::GRP_BASE | GRP_AUDIO, false));
@@ -398,4 +401,404 @@ fn helpers() {
     assert_eq!(audio_status(Au::Standby), 0x15);
     let t = HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300, ..HTRK0 };
     assert!(is_audio(&t) && !is_audio(&HTrk { ctrl: 4, ..t }) && !is_audio(&HTrk { ss: 2048, ..t }));
+}
+
+// ---- a port of the firmware's pump (`mcu/netgd/src/b4_cdda.rs`) ---------------------------------------
+
+/// The byte of track `ti`'s stored audio at `foff` (a pattern, no disc data).
+fn pat(ti: usize, foff: u32) -> u8 {
+    (foff.wrapping_mul(2_654_435_761).wrapping_add(ti as u32 * 97) >> 13) as u8
+}
+/// `b4_cdda.rs`'s state and the card / FPGA it talks to, on the host: the
+/// same statements as `feed` / `produce` / `account` / `pump` / `restart` /
+/// `halt` (ring wrap, the one-block cache, `PUMP_BLOCKS`), a card whose
+/// track files start at `base[ti]` bytes into a block (a CDI's odd
+/// `file_offset`), and `hw/cdda.py`'s FIFO with its prefetched pair.
+struct Port<'a> {
+    hd: &'a HDisc,
+    base: [u32; 8],
+    pl: Play,
+    d: h::Drv,
+    prep: u8,
+    poff: u32,
+    pdone: bool,
+    head: u32,
+    tail: u32,
+    last: u32,
+    armed: bool,
+    blk: u32,
+    ablk: [u8; 512],
+    ring: Vec<u8>,
+    // The FPGA.
+    fifo: std::collections::VecDeque<u16>,
+    enable: bool,
+    pair: Option<(u16, u16)>,
+    uf: u32,
+    /// Bytes the Dreamcast heard since the last (re)start, and all of them.
+    heard: Vec<u8>,
+    n_blk: u32,
+    /// Frames a card block read lasts (the FPGA plays on meanwhile), and
+    /// the frames spent so.
+    read_frames: u32,
+    spent: u64,
+}
+impl<'a> Port<'a> {
+    fn new(hd: &'a HDisc, base: [u32; 8]) -> Self {
+        Port {
+            hd,
+            base,
+            pl: PLAY0,
+            d: drv_gd(),
+            prep: 0,
+            poff: 0,
+            pdone: true,
+            head: 0,
+            tail: 0,
+            last: 0,
+            armed: false,
+            blk: u32::MAX,
+            ablk: [0; 512],
+            ring: vec![0xEE; RING_BYTES as usize],
+            fifo: Default::default(),
+            enable: false,
+            pair: None,
+            uf: 0,
+            heard: vec![],
+            n_blk: 0,
+            read_frames: 0,
+            spent: 0,
+        }
+    }
+    // -- the FPGA (hw/cdda.py) --
+    fn ctrl(&mut self, w: u16) {
+        self.enable = w & CTRL_ENABLE != 0;
+        if w & CTRL_FLUSH != 0 {
+            self.fifo.clear();
+        }
+        if !self.enable {
+            self.pair = None;
+        }
+    }
+    fn push(&mut self, w: u16) {
+        assert!(self.fifo.len() < FIFO_WORDS as usize, "FIFO overflow: a word lost, L / R swapped");
+        self.fifo.push_back(w);
+    }
+    /// The prefetch (a few sync cycles after the conditions hold).
+    fn prefetch(&mut self) {
+        if self.enable && self.pair.is_none() && self.fifo.len() >= 2 {
+            let l = self.fifo.pop_front().unwrap();
+            let r = self.fifo.pop_front().unwrap();
+            self.pair = Some((l, r));
+        }
+    }
+    /// One 44.1 kHz frame start.
+    fn frame(&mut self) {
+        self.prefetch();
+        match self.pair.take() {
+            Some((l, r)) => {
+                self.heard.extend_from_slice(&l.to_le_bytes());
+                self.heard.extend_from_slice(&r.to_le_bytes());
+            }
+            None if self.enable => self.uf += 1,
+            None => {}
+        }
+        self.prefetch();
+    }
+    // -- the card (b4_card.rs audio_at / audio_block) --
+    fn audio_at(&self, ti: usize, foff: u32) -> (u32, u32) {
+        let at = self.base[ti] + foff;
+        ((ti as u32) << 24 | at / 512, at % 512)
+    }
+    fn audio_block(&mut self, lba: u32) {
+        let ti = (lba >> 24) as usize;
+        for i in 0..512u32 {
+            let at = (lba & 0xFF_FFFF) * 512 + i;
+            self.ablk[i as usize] = if at >= self.base[ti] { pat(ti, at - self.base[ti]) } else { 0x55 };
+        }
+        self.n_blk += 1;
+        for _ in 0..self.read_frames {
+            self.frame();
+        }
+        self.spent += self.read_frames as u64;
+    }
+    // -- b4_cdda.rs --
+    fn level(&self) -> u32 {
+        self.fifo.len() as u32
+    }
+    fn account(&mut self) -> u32 {
+        let lv = self.level();
+        let cons = consumed(self.tail, lv);
+        let delta = cons.wrapping_sub(self.last);
+        if delta != 0 && (delta as i32) > 0 {
+            let lap = self.pl.lap();
+            step(&mut self.pl.rep, &mut self.pl.out, lap, delta);
+            self.last = cons;
+        }
+        lv
+    }
+    fn feed(&mut self) -> u32 {
+        let lv = self.level();
+        let room = FILL_WORDS.saturating_sub(lv);
+        let have = self.head.wrapping_sub(self.tail) / 2;
+        let n = room.min(have);
+        for _ in 0..n {
+            let i = self.tail as usize % RING_BYTES as usize;
+            let w = u16::from_le_bytes([self.ring[i], self.ring[i + 1]]);
+            self.push(w);
+            self.tail = self.tail.wrapping_add(2);
+        }
+        if !self.armed && arm_now(lv + n, self.pdone && self.head == self.tail) {
+            self.ctrl(CTRL_ENABLE | CTRL_CLEAR_UF);
+            self.armed = true;
+        }
+        lv + n
+    }
+    fn produce(&mut self) -> bool {
+        let lap = self.pl.lap();
+        let mut read = false;
+        while !self.pdone {
+            let used = self.head.wrapping_sub(self.tail);
+            let free = RING_BYTES - used.min(RING_BYTES);
+            if free == 0 {
+                break;
+            }
+            let idx = self.head as usize % RING_BYTES as usize;
+            let contig = RING_BYTES - idx as u32;
+            let k = match src(self.hd, self.pl.start, lap, self.poff) {
+                Src::Zero(n) => {
+                    let k = n.min(free).min(contig);
+                    self.ring[idx..idx + k as usize].fill(0);
+                    k
+                }
+                Src::File { ti, foff, n } => {
+                    let (lba, bo) = self.audio_at(ti, foff);
+                    if self.blk != lba {
+                        if read {
+                            break;
+                        }
+                        self.audio_block(lba);
+                        self.blk = lba;
+                        read = true;
+                    }
+                    let k = n.min(512 - bo).min(free).min(contig);
+                    self.ring[idx..idx + k as usize].copy_from_slice(&self.ablk[bo as usize..(bo + k) as usize]);
+                    k
+                }
+            };
+            assert!(k != 0);
+            self.head = self.head.wrapping_add(k);
+            step(&mut self.prep, &mut self.poff, lap, k);
+            self.pdone = self.poff >= lap && self.prep == 0;
+        }
+        read
+    }
+    /// True: finished.
+    fn pump(&mut self) -> bool {
+        if self.pl.au != Au::Playing {
+            return false;
+        }
+        self.feed();
+        for _ in 0..PUMP_BLOCKS {
+            let read = self.produce();
+            let lv = self.feed();
+            if !read || lv >= LOW_WORDS {
+                break;
+            }
+        }
+        let lv = self.account();
+        if self.pdone && self.head == self.tail && lv == 0 {
+            self.halt();
+            finish(&mut self.pl, &mut self.d);
+            return true;
+        }
+        false
+    }
+    fn restart(&mut self) {
+        self.ctrl(CTRL_CLEAR_UF | CTRL_FLUSH);
+        self.pl.out = frame_floor(self.pl.out);
+        self.prep = self.pl.rep;
+        self.poff = self.pl.out;
+        self.pdone = self.pl.done();
+        (self.head, self.tail, self.last) = (0, 0, 0);
+        self.armed = false;
+        self.blk = u32::MAX;
+    }
+    fn halt(&mut self) {
+        self.ctrl(CTRL_CLEAR_UF | CTRL_FLUSH);
+        self.armed = false;
+        (self.head, self.tail, self.last) = (0, 0, 0);
+        self.pl.out = frame_floor(self.pl.out);
+    }
+    /// `b4_srv.rs` `serve` for a CD_PLAY / CD_SEEK packet.
+    fn cmd(&mut self, p: &[u8; 12]) -> Ev {
+        if self.pl.au == Au::Playing {
+            self.account();
+        }
+        let (_, ev) = plan_au(&mut self.pl, &mut self.d, self.hd, h::PACKET, p).unwrap();
+        match ev {
+            Ev::None => {}
+            Ev::Start | Ev::Resume => self.restart(),
+            Ev::Pause | Ev::Stop => self.halt(),
+        }
+        ev
+    }
+}
+/// The stream a play of `[start, end)` from byte `off` of a lap with `rep`
+/// repeats owed sends, `n` bytes of it.
+fn expect(hd: &HDisc, start: u32, end: u32, mut rep: u8, mut off: u32, n: usize) -> Vec<u8> {
+    let lap = (end - start) * SEC;
+    let mut v = Vec::with_capacity(n);
+    while v.len() < n {
+        if off >= lap {
+            assert!(rep != 0, "past the play's end");
+            if rep != REP_FOREVER {
+                rep -= 1;
+            }
+            off = 0;
+        }
+        let fad = start + off / SEC;
+        v.push(match hd.index_at(fad) {
+            Some(i) if is_audio(&hd.t[i]) => pat(i, (fad - hd.t[i].fad()) * SEC + off % SEC),
+            _ => 0,
+        });
+        off += 1;
+    }
+    v
+}
+
+/// The firmware's pump, statement for statement, against the FIFO of
+/// `hw/cdda.py`: pumps at irregular times (0 .. 4 ms apart: two blocks a pump are 5.8 ms
+/// of audio, the tolerance of a busy service loop; see `pump_gaps`), pauses and resumes at random points, a seek, repeats, an
+/// odd file base. Every stretch between a (re)start and the next halt must
+/// be exactly the play's bytes from the reported position (whole frames, L
+/// first), a resume may lose at most the frame the FPGA had prefetched, no
+/// frame is ever silent, the FIFO never overflows, and the play finishes at
+/// the end of the last lap having sent all of it.
+#[test]
+fn pump_port() {
+    let (gd, _) = disc();
+    let cd = cdi_audio();
+    let mut seed = 0x1234_5678u32;
+    let mut rnd = |m: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % m
+    };
+    // (disc, file bases, start, end, repeats)
+    let cases: [(&HDisc, [u32; 8], u32, u32, u8); 5] = [
+        (&gd, [0; 8], 45_920, 46_090, 1),             // T4's end, T5's pregap, T5
+        (&gd, [0; 8], 598, 640, 2),                   // a data track's end into T2
+        (&gd, [0; 8], 45_332, 45_340, 15),            // forever (cut by the test)
+        (&cd, [0, 0x15_0001, 0, 0, 0, 0, 0, 0], 1_640, 1_830, 1), // T1's end, the gap, T2 at an odd file offset
+        (&cd, [0x12B, 0x12B + 1650 * SEC, 0, 0, 0, 0, 0, 0], 150, 190, 3),
+    ];
+    for (hd, base, start, end, rep) in cases {
+        let mut p = Port::new(hd, base);
+        // A CMD17 of 0.6 ms (26 frames).
+        p.read_frames = 26;
+        assert_eq!(p.cmd(&play_fad(start, end, rep)), Ev::Start);
+        // The lap being played (a seek moves its start) and the position
+        // the running stretch began at.
+        let mut cur = start;
+        let mut lap = (end - start) * SEC;
+        let (mut s_rep, mut s_off) = (p.pl.rep, 0u32);
+        let mut total_heard = 0u64;
+        let mut frames = 0u64; // 44.1 kHz frames since t = 0
+        let mut t_us = 0u64;
+        let mut finished = false;
+        let mut pauses = 0;
+        // Close a stretch: what was heard is the stream from (s_rep, s_off).
+        let check = |p: &mut Port, cur: u32, s_rep: u8, s_off: u32, total: &mut u64| {
+            let n = p.heard.len();
+            assert_eq!(n % 4, 0);
+            let want = expect(hd, cur, p.pl.end, s_rep, s_off, n);
+            let bad = p.heard.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "stretch from rep {s_rep} off {s_off}: {n} bytes, differs at {bad:?}");
+            *total += n as u64;
+            p.heard.clear();
+        };
+        for round in 0..400_000u32 {
+            // The next pump 0 .. 4 ms on (mostly 1 ms).
+            let dt = if rnd(8) == 0 { rnd(4_000) } else { 1_000 } as u64;
+            t_us += dt;
+            let f = t_us * 441 / 10_000;
+            // Frames after the stream's last (FIFO and ring empty, the
+            // pump about to see it) are silent by right, not underflows.
+            let (uf0, tail_end) = (p.uf, p.pdone && p.head == p.tail);
+            while frames < f {
+                p.frame();
+                frames += 1;
+            }
+            if tail_end && p.fifo.is_empty() {
+                p.uf = uf0;
+            }
+            let spent0 = p.spent;
+            let fin = p.pump();
+            // The card reads' time (their frames went out inside the pump).
+            frames += p.spent - spent0;
+            t_us += (p.spent - spent0) * 10_000 / 441 + 1;
+            if fin {
+                finished = true;
+                break;
+            }
+            if p.pl.au == Au::Playing {
+                assert!(p.pl.fad() >= p.pl.start && p.pl.fad() < p.pl.end);
+            }
+            // A pause and a resume now and then; a seek once.
+            if p.pl.au == Au::Playing && rnd(300) == 0 && pauses < 40 {
+                pauses += 1;
+                let heard = p.heard.len() as u32;
+                let seek = pauses == 7;
+                let ev = if seek {
+                    let f = start + (end - start) / 2;
+                    p.cmd(&pkt(&[0x21, PT_FAD, (f >> 16) as u8, (f >> 8) as u8, f as u8]))
+                } else {
+                    p.cmd(&pkt(&[0x21, PT_PAUSE]))
+                };
+                assert_eq!(ev, Ev::Pause);
+                check(&mut p, cur, s_rep, s_off, &mut total_heard);
+                if seek {
+                    assert_eq!((p.pl.start, p.pl.out), (start + (end - start) / 2, 0));
+                    cur = p.pl.start;
+                    lap = p.pl.lap();
+                } else {
+                    // The reported position: what was heard, or one
+                    // prefetched frame more (dropped by the pause).
+                    let (mut r, mut o) = (s_rep, s_off);
+                    step(&mut r, &mut o, lap, heard);
+                    let (mut r4, mut o4) = (r, o);
+                    step(&mut r4, &mut o4, lap, 4);
+                    assert!((p.pl.rep, p.pl.out) == (r, o) || (p.pl.rep, p.pl.out) == (r4, o4), "pause position");
+                }
+                assert_eq!(p.d.drv, h::DRIVE_PAUSE);
+                // Silence while paused, no underflow counted.
+                for _ in 0..rnd(500) {
+                    p.frame();
+                }
+                assert!(p.heard.is_empty() && p.uf == 0);
+                if p.pl.done() {
+                    break;
+                }
+                assert_eq!(p.cmd(&pkt(&[0x20, PT_RESUME])), Ev::Resume);
+                (s_rep, s_off) = (p.pl.rep, p.pl.out);
+            }
+            if rep == REP_FOREVER && round > 20_000 {
+                assert_eq!(p.cmd(&pkt(&[0x21, PT_STOP])), Ev::Stop);
+                check(&mut p, cur, s_rep, s_off, &mut total_heard);
+                assert!(total_heard > 15 * 8 * SEC as u64);
+                break;
+            }
+        }
+        assert_eq!(p.uf, 0, "an underflow with pumps at most 4 ms apart");
+        if rep != REP_FOREVER && finished {
+            check(&mut p, cur, s_rep, s_off, &mut total_heard);
+            assert_eq!((p.pl.au, p.d.drv, p.pl.fad()), (Au::Finished, h::DRIVE_PAUSE, p.pl.end - 1));
+            if pauses < 7 {
+                // No seek: everything but the frames the pauses dropped.
+                let all = lap as u64 * (rep as u64 + 1);
+                assert!(total_heard <= all && total_heard + 4 * pauses as u64 >= all, "{total_heard} of {all}");
+            }
+        }
+        assert!(finished || rep == REP_FOREVER || p.pl.done());
+        assert!(p.n_blk > 0);
+    }
 }

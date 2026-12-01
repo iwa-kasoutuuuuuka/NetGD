@@ -151,9 +151,11 @@ fn feed() -> R<u32> {
         cwr(c::SL_PUSH, u16::from_le_bytes([ring[i], ring[i + 1]]))?;
         s.tail = s.tail.wrapping_add(2);
     }
-    if !s.armed && n != 0 {
-        // The first words are in: output on (earlier would play the wait
-        // as silence and count it as an underflow).
+    if !s.armed && c::arm_now(lv + n, s.pdone && s.head == s.tail) {
+        // Half a FIFO of the new stream is in (or all there is): output on
+        // (earlier would play the wait as silence and count it as an
+        // underflow; at the first word, b6v0, the second block's read
+        // outlasted a short first piece).
         cwr(c::SL_CTRL, c::CTRL_ENABLE | c::CTRL_CLEAR_UF)?;
         s.armed = true;
     }
