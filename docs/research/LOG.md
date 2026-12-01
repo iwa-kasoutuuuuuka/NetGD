@@ -2839,6 +2839,23 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：シミュレーション・ビルド・ホストテストは確認済み。実機は未確認。書き込み前のレビュー（Sonnet）はまだ。
 - 関連：`fpga/v55q-ep2c5/README.md`、`fpga/amaranth/hw/cdda.py`、`common/psload/src/cdda.rs`（`FMT_*`）、`mcu/netgd/src/b4_cdda.rs`、docs/AddressMapMCU.md（slot 33）。
 
+### R201 B6 の結果：CD-DA が実機で鳴った（v55q、slot 33 = 0x0500）。b6v5 で既定にし、RTT の止まりを直す（Opus）
+
+- 担当：Opus（ファーム・ホストテスト・ビルド・文書）。ブランチ build/netgd-b4（29c5d1c3 の上、push しない）。実機には触れていない（probe-rs なし）。
+- 実機の結果（2026-12-02、ユーザー）：v55q（`out/v55q/NETGD.BIT`、sha256 dc17807b…e23b、SD に入れた）と `NETGD_B6_FMT=0x0500` のファーム（`tools/pinfind/out/b6v4p0500-d01q.elf`）で、テスト音（440 / 660 Hz）のトラックがきれいに鳴った。それまでの形式（元のボールの並び）はどれも無音。詳しくは ag16k-ps-runs-20261124.md §45。
+- 原因（実機で確かめたこと）：
+  - CDCLK は立ち上げから出す（b6v2、AICA のマスタークロック）。グループ 6 を立ち上げで有効にするのは **U-B6-2**（ユーザー承認済み）。
+  - SCK と SDAT のボールが v5.5（T144）のピン表と逆：SCK の名のボール（A3）に SDAT、SDAT の名のボール（B3）に SCK を出すと鳴る。形式は v55p のまま（右詰め 16 / 32、MSB から、反転なし）、EMPH は Low。
+- 確かめていないこと：A3 / B3 の導通（鳴ったことからの推定）。LRCK の左右の向き。**EMPH（D8）は不明**（Low で鳴っただけ）。ゲームの CD-DA、一時停止・再開・繰り返しを耳で。
+- ピン表の訂正：`fpga/v55q-ep2c5/README.md`、`docs/AddressMapMCU.md`（slot 33）、`docs/PCB.md`（v5.5 の表は変えず、6.0 の注を足した）。`g1gate_p.v`・`v55q.qsf` の信号名（A3 = SCK、B3 = SDAT）は v5.5 の表のまま（ビットストリームを作り直さないので変えていない）。
+- b6v5（ファーム）：
+  - `psload::cdda::FMT_DEFAULT`（= `fmt_order([SDAT, SCK, LRCK, EMPH]) | FMT_RJ` = 0x0500、コンパイル時に確認）と `fmt_code(pin, sweep, idx)`。製品と普通の試験ビルドは立ち上げと毎回の CD_PLAY で 0x0500 を書き、途中で変えない。b6v4 の順に試す仕組み（`FMT_TABLE`、`NETGD_B6_FMT_START`、`NETGD_B6_FMT_CONT`、`NETGD_B6_LOOP`）は `NETGD_B6_SWEEP=1` のビルドだけ（無しでそれらを設定するとコンパイルエラー）。`NETGD_B6_FMT` は今までどおりすべてに優先。記録の P_PROG の 127 と `pin=` は「固定（順に試さない）」の意味になった。
+  - RTT：probe-rs は attach で defmt-rtt の上りチャネル 0 の flags を 2（BlockIfFull）にし、detach でそのまま残す。defmt-rtt 0.4.1 は flags が 2 のとき「ホストあり」とみなして 4 KB のバッファの空きを待つので、detach の後はバッファが一杯になった最初のログで永久に止まる（B6 の実機の試験が止まった）。`mcu/netgd/src/rtt.rs` の `nonblock()` が defmt-rtt の `_SEGGER_RTT`（`#[no_mangle]`、`repr(C)`、0.4.1 の配置をコンパイル時に確認）の flags の下位 2 ビットを 2 から 1（NoBlockTrim、defmt-rtt の初期値）に戻す。呼ぶのは SysTick（`b4.rs` `on_tick`、1 ms ごと）とパニックの表示の前（割り込み禁止の後）。`write_all` はブロックするかを呼び出しごとに決めるので、ログの呼び出しの間で戻せば足りる。代わりに、probe が付いていてもファームは待たない：ホストが 4 KB 以上遅れると、読まれていないフレームが上書きされる（デコードが乱れる）。B4 / B6 のログはそれよりずっと少ない。
+  - ELF（コミットしない）：`tools/pinfind/out/b6v5-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`）、`tools/pinfind/out/b6v5-d01.elf`（同じで `NETGD_B4_AUTOQ_S` なし、製品）。sha256 は報告とコミットのメッセージに書く。
+- 根拠：`cargo test`（psload 全部、`tests/cdda.rs` の `fmt_default_b6v5`）、`python -m unittest`（tools/pinfind、0x0500 の表示と Rust 側の値の照合）、`NETGD_B6_SWEEP=1`（+ FMT_CONT / LOOP / FMT_START）と `NETGD_B6_FMT` のビルドが通り、SWEEP なしの FMT_CONT と `NETGD_B6_SWEEP=yes` がコンパイルエラーになること、ELF の `on_tick` が `_SEGGER_RTT` を参照していること。
+- 信頼度：0x0500 で鳴ったことは実機で確認済み（b6v4p0500）。b6v5 そのものと RTT の修正は実機未確認（ホストテストとビルドだけ）。書き込み前のレビュー（Sonnet）はまだ。
+- 次にやること（任意）：ボールの入れ替えを FPGA の最上位（v55q.v のボールの割り当て、または g1gate_p の表）で直し、slot 33 の既定を 0 に戻せるビットストリームを作る（今は作らない）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2898,3 +2915,6 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-11-29 | B1 は v55s を SD の `NETGD.BIT` から読み（埋め込みなし）、PS は段階 0〜4 を順に、SMC は T0〜T2 を順に試して最初の失敗で止める。R14 には触らず、グループのコマンドは持たない | フラッシュ 38.7 KB で B3 / B4 と同じ道を先に試せる。G1 は構造的に有効にできない（R198） | Opus |
 | 2026-11-29 | B4 はハーネスの応答（B3 で実機起動した道）を主ファームの `b4` に移植し、ide.rs は使わない。バスは全部 SMC、g1gate_p のグループは 1 回だけ開ける。異常の印は GPBR4、ホストの上書きは GPBR5 | ide.rs は 6.0 で未実行で純正の記録を返す（U5・D-1）。v55p は SMC 対応・期限なし（R199） | Opus（U3・U4・U5・D-1 はユーザー） |
 | 2026-12-01 | B6 の無音は、形式とボールの並びをファームから切り替えられる v55q（slot 33）と、4 s ごとに順に試す b6v4 で実機で決める。g1gate_p は変えない。b6v4 は v55q の `NETGD.BIT` だけを受け付ける | 机上の資料（iceGDROM のソース）では v55p の形式は正しく、AICA 側の形式を書いた資料がない。ビットストリームを形式ごとに作り直すより 1 回の実機で済む（R200） | Fable |
+| 2026-12-02 | B6 の CD-DA の形式は slot 33 = 0x0500（SCK と SDAT のボールを入れ替え、右詰め、反転なし、EMPH Low）を既定にし、立ち上げと毎回の CD_PLAY で書く。順に試すのは `NETGD_B6_SWEEP=1` のビルドだけ | v55q と 0x0500 で実機で鳴った（ag16k-ps-runs §45）。ボールの入れ替えを FPGA で直すのは次のビットストリームで（R201） | Opus（実機の結果はユーザー） |
+| 2026-12-02 | グループ 6（CDCLK）は立ち上げから有効（U-B6-2） | CDCLK は AICA のマスタークロック。CD_PLAY で有効にした b6v0 / b6v1 は無音（R201） | ユーザー |
+| 2026-12-02 | b4 のファームは SysTick ごとに RTT の上りチャネルを非ブロッキングに戻す（probe が付いていても待たない） | probe-rs の detach の後に flags 2 が残り、ファームが永久に止まった。上書きでログが欠ける危険は受け入れる（R201） | Opus |

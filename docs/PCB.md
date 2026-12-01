@@ -163,6 +163,11 @@ Unsure of how these were used in the original FW so listing what they're used fo
 | 96          | DATA[9]  |
 | 94          | DATA[6]  |
 
+Note (GDEMU 6.0, EP2C5F256, 2026-12-02): this table is the v5.5 (T144) board's. Copied by pad number to the 6.0's
+F256 balls (A3 = SCK, B3 = SDAT), SCK and SDAT come out swapped: CD-DA played with SDAT on A3 and SCK on B3 (v55q
+slot 33 = 0x0500; every format tried on the original order was silent; inferred from the audio, continuity not measured). CDCLK (E1) is proven; EMPH (D8) is
+unknown. Whether the v5.5 board itself has them swapped is not known. See `docs/research/ag16k-ps-runs-20261124.md` §45.
+
 ### Cyclone 2 <-> Misc
 | Cyclone Pin | Connection          |
 |-------------|---------------------|

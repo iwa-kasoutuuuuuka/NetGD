@@ -157,15 +157,46 @@ pub(crate) const AUDIO_EARLY: bool = match option_env!("NETGD_B6_AUDIO") {
 };
 
 /// `NETGD_B6_FMT=0xNNNN` (or decimal) at build time: v55q's CD-DA format
-/// register (core slot 33, `psload::cdda::FMT_*`) held at this value, no
-/// sweep. Unset: the sweep (`psload::cdda::FMT_TABLE`, a step every 4 s of
-/// audio played since the CD_PLAY).
+/// register (core slot 33, `psload::cdda::FMT_*`) held at this value instead
+/// of the default, no sweep.
 pub(crate) const FMT_PIN: Option<u16> = match option_env!("NETGD_B6_FMT") {
     Some(s) if !s.is_empty() => Some(parse_u16(s.as_bytes())),
     _ => None,
 };
-/// `NETGD_B6_FMT_START=N` at build time: the sweep's step at a CD_PLAY
-/// (0..83, default 0), for a track too short to reach the later steps.
+/// b6v5: `NETGD_B6_SWEEP=1` at build time (diagnostic builds only): the
+/// b6v4 sweep (`psload::cdda::FMT_TABLE`, a step every 4 s of audio played
+/// since the CD_PLAY; `NETGD_B6_FMT_START`, `NETGD_B6_FMT_CONT`,
+/// `NETGD_B6_LOOP` need it). Unset (product and normal test builds): slot 33
+/// holds `psload::cdda::FMT_DEFAULT` (0x0500, HW 2026-12-02), written at the
+/// bring-up and at every CD_PLAY. `NETGD_B6_FMT` wins over both.
+pub(crate) const SWEEP: bool = match option_env!("NETGD_B6_SWEEP") {
+    Some(s) => match s.as_bytes() {
+        b"1" => true,
+        b"0" | b"" => false,
+        _ => panic!("NETGD_B6_SWEEP: 1 or 0"),
+    },
+    None => false,
+};
+/// The format register never changes during a play (no sweep).
+pub(crate) const FMT_FIXED: bool = psload::cdda::fmt_fixed(FMT_PIN, SWEEP);
+const fn env_set(v: Option<&str>) -> bool {
+    match v {
+        Some(_) => true,
+        None => false,
+    }
+}
+const _: () = {
+    if !SWEEP
+        && (env_set(option_env!("NETGD_B6_FMT_START"))
+            || env_set(option_env!("NETGD_B6_FMT_CONT"))
+            || env_set(option_env!("NETGD_B6_LOOP")))
+    {
+        panic!("NETGD_B6_FMT_START / NETGD_B6_FMT_CONT / NETGD_B6_LOOP: sweep builds only (NETGD_B6_SWEEP=1)");
+    }
+};
+/// `NETGD_B6_FMT_START=N` at build time (with `NETGD_B6_SWEEP=1`): the
+/// sweep's step at a CD_PLAY (0..83, default 0), for a track too short to
+/// reach the later steps.
 pub(crate) const FMT_START: u8 = match option_env!("NETGD_B6_FMT_START") {
     Some(s) if !s.is_empty() => {
         let v = parse_u16(s.as_bytes());
@@ -326,9 +357,12 @@ static C1: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::ne
 /// The SD pads and the card detect: PA1, PA3..PA8.
 const SD_PADS_A: u32 = 1 << 1 | 0x3F << 3;
 
-/// The SysTick hook: the PS load's limit and the service's heartbeat.
+/// The SysTick hook: the PS load's limit and the service's heartbeat; the
+/// RTT up channel kept non-blocking (b6v5).
 fn on_tick() {
     let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    // b6v5: a probe's detach must not leave the log blocking (`rtt.rs`).
+    crate::rtt::nonblock();
     led_tick(t);
     if t >= DEADLINE.load(Relaxed) {
         trip(t::AB_TRIP);
@@ -529,6 +563,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     prev::end(t::END_PANIC, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
     cortex_m::interrupt::disable();
     fault_rec();
+    crate::rtt::nonblock();
     match info.location() {
         Some(l) => error!("PF b4 panic at {=str}:{=u32}; R14 / bus / FPGA released", l.file(), l.line()),
         None => error!("PF b4 panic; R14 / bus / FPGA released"),

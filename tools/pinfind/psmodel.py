@@ -6952,6 +6952,11 @@ def fmt_table_b6():
     return t
 
 
+# psload::cdda::FMT_DEFAULT (b6v5): the slot 33 value HW-verified on 2026-12-02 (v55q), the firmware's
+# default unless a build sets NETGD_B6_SWEEP=1 or NETGD_B6_FMT.
+FMT_DEFAULT_B6 = 0x0500
+
+
 def describe_fmt_b6(code):
     """A slot 33 value (psload::cdda::FMT_*) as text."""
     sig = ("SCK", "SDAT", "LRCK", "EMPH")
@@ -6972,7 +6977,8 @@ def decode_b4_prog(v):
     s = f"step {v & 0xFF}: {PG_B4.get(v & 0xFF, '?')}; audio group {'from the bring-up' if v >> 8 & 1 else 'at the first CD_PLAY'}"
     f = v >> 9 & 0x7F
     if f == 127:
-        s += "; CD-DA format pinned (NETGD_B6_FMT)"
+        s += (f"; CD-DA format pinned, no sweep (b6v5+: 0x{FMT_DEFAULT_B6:04x} {describe_fmt_b6(FMT_DEFAULT_B6)} "
+              "unless NETGD_B6_FMT; b6v4: NETGD_B6_FMT)")
     elif f:
         tab = fmt_table_b6()
         code = tab[f - 1] if f <= len(tab) else None

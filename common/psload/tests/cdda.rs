@@ -895,6 +895,34 @@ fn fmt_step_clock() {
     assert_eq!(fmt_step(0, 17 * 176_400), 4);
 }
 
+/// b6v5: the HW-verified format (2026-12-02, v55q) is the default.
+#[test]
+fn fmt_default_b6v5() {
+    assert_eq!(FMT_DEFAULT, 0x0500);
+    assert_eq!(fmt_balls(FMT_DEFAULT), [SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH], "SCK / SDAT swapped");
+    assert_eq!(FMT_DEFAULT & 3, FMT_RJ);
+    let flags = FMT_LRCK_INV | FMT_SCK_INV | FMT_LSB | FMT_TONE | FMT_EMPH_HI | FMT_EMPH_Z;
+    assert_eq!(FMT_DEFAULT & flags, 0, "no inversion, MSB first, FIFO samples, EMPH low");
+    // The sweep tried it with the FPGA tone (one of its ball orders).
+    assert!(FMT_TABLE.contains(&(FMT_DEFAULT | FMT_TONE)));
+    // No sweep, no pin: the same value at the bring-up and every CD_PLAY,
+    // whatever step / start the caller passes.
+    for idx in 0..=255u8 {
+        assert_eq!(fmt_code(None, false, idx), FMT_DEFAULT);
+    }
+    assert!(fmt_fixed(None, false));
+    // The sweep only when asked for; a pin wins over both.
+    for idx in 0..FMT_STEPS as u8 {
+        assert_eq!(fmt_code(None, true, idx), FMT_TABLE[idx as usize]);
+    }
+    assert_eq!(fmt_code(None, true, FMT_STEPS as u8), FMT_TABLE[0], "round again");
+    assert!(!fmt_fixed(None, true));
+    for sweep in [false, true] {
+        assert_eq!(fmt_code(Some(0x0020), sweep, 7), 0x0020);
+        assert!(fmt_fixed(Some(0x0020), sweep));
+    }
+}
+
 /// The table for the report (cargo test -- --nocapture fmt_table_print).
 #[test]
 fn fmt_table_print() {

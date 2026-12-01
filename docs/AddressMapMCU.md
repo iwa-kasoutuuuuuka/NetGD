@@ -350,6 +350,14 @@ of every bitstream before v55q; a bitstream without the slot reads 0 and ignores
 - bits 9:8 / 11:10 / 13:12 / 15:14: the signal on the SCK / SDAT / LRCK / EMPH ball, as (signal number XOR
   ball number), numbers 0 SCK, 1 SDAT, 2 LRCK, 3 EMPH.
 
+HW 2026-12-02 (v55q on GDEMU 6.0): **0x0500** plays clean CD-DA (every value tried with the
+original ball order was silent): the SCK ball (A3) carries SDAT and the SDAT
+ball (B3) carries SCK, right-justified, MSB first, no inversion, EMPH driven low. The ball names (from the v5.5 T144
+table) have SCK and SDAT swapped on this board (inferred from the audio, continuity not measured; CDCLK E1 proven by
+the BIOS jingle; EMPH D8 unknown). From b6v5 the firmware writes 0x0500 at the bring-up and at every CD_PLAY
+(`psload::cdda::FMT_DEFAULT`); the b6v4 sweep is a `NETGD_B6_SWEEP=1` build only. A later bitstream should swap
+the two balls in the top level so that 0 plays.
+
 ## Discrepancies and open points
 
 These were found while writing this page. Nothing was changed in the code to resolve them.

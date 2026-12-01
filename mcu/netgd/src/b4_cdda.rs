@@ -26,9 +26,16 @@
 //! BIOS jingle plays (CDCLK reaches the AICA), all five balls move at the
 //! pads, a play runs with uf 0, and nothing is heard. So the format or the
 //! SCK / SDAT / LRCK / EMPH balls are not what the AICA wants: this build
-//! walks `psload::cdda::FMT_TABLE`, one step every 4 s of audio gone out
-//! since the CD_PLAY (`PF b4 au fmt`), or holds `NETGD_B6_FMT`. The step
+//! walked `psload::cdda::FMT_TABLE`, one step every 4 s of audio gone out
+//! since the CD_PLAY (`PF b4 au fmt`), or held `NETGD_B6_FMT`. The step
 //! is kept in the record's progress word (`t::prev_fmt`).
+//!
+//! b6v5: HW 2026-12-02 (v55q, `NETGD_B6_FMT=0x0500`): clean CD-DA. The
+//! firmware now holds `psload::cdda::FMT_DEFAULT` (0x0500: SCK / SDAT balls
+//! swapped, right-justified, MSB first, no inversion, EMPH low), written at
+//! the bring-up and at every CD_PLAY; the sweep is a diagnostic build only
+//! (`NETGD_B6_SWEEP=1`); `NETGD_B6_FMT` still overrides. `pin=` in the logs
+//! (and `PROG_FMT_PIN` in the record) now means "held, no sweep".
 //!
 //! Every stop of the service releases R14 first (`b4.rs` `fpga_off`): the
 //! audio balls go with the other groups; nothing here survives a stop.
@@ -173,23 +180,20 @@ pub fn log_pads() {
 /// record. `why`: 0 the bring-up, 1 a CD_PLAY, 2 a step of the sweep.
 fn fmt_set(idx: u8, why: u8) -> R<()> {
     let s = st();
-    let code = match super::FMT_PIN {
-        Some(v) => v,
-        None => c::FMT_TABLE[idx as usize % c::FMT_STEPS],
-    };
+    let code = c::fmt_code(super::FMT_PIN, super::SWEEP, idx);
     cwr(c::SL_FMT, code)?;
     let rb = crd(c::SL_FMT)?;
     s.fmt_idx = idx;
     s.fmt_code = code;
     s.n_fmt = s.n_fmt.wrapping_add(1);
-    prev::with(|w| t::prev_fmt(w, if super::FMT_PIN.is_some() { t::PROG_FMT_PIN } else { idx as u32 + 1 }));
+    prev::with(|w| t::prev_fmt(w, if super::FMT_FIXED { t::PROG_FMT_PIN } else { idx as u32 + 1 }));
     info!(
         "PF b4 au fmt step={=u8} code=0x{=u16:04x} rb=0x{=u16:04x} ok={=bool} pin={=bool} why={=u8} played_s={=u32} fad={=u32} t={=u32}",
         idx,
         code,
         rb,
         rb == code,
-        super::FMT_PIN.is_some(),
+        super::FMT_FIXED,
         why,
         s.fmt_played / (c::FMT_STEP_BYTES / c::FMT_STEP_S),
         s.pl.fad(),
@@ -222,12 +226,13 @@ pub fn fmt_start() -> R<()> {
     let idx = c::fmt_step(super::FMT_START, st().fmt_played);
     fmt_set(idx, 1)
 }
-const FMT_CONT: bool = option_env!("NETGD_B6_FMT_CONT").is_some();
-/// `NETGD_B6_LOOP` (with `NETGD_B6_FMT_CONT`): every CD_PLAY repeats for ever.
-const FMT_LOOP: bool = option_env!("NETGD_B6_LOOP").is_some();
+const FMT_CONT: bool = super::SWEEP && option_env!("NETGD_B6_FMT_CONT").is_some();
+/// `NETGD_B6_LOOP` (with `NETGD_B6_FMT_CONT`, sweep builds only): every
+/// CD_PLAY repeats for ever.
+const FMT_LOOP: bool = super::SWEEP && option_env!("NETGD_B6_LOOP").is_some();
 /// The sweep's clock: the step the bytes played ask for.
 fn fmt_tick() -> R<()> {
-    if super::FMT_PIN.is_some() {
+    if super::FMT_FIXED {
         return Ok(());
     }
     let s = st();
@@ -457,7 +462,7 @@ pub fn log_sum() {
         "PF b4 au fmt sum step={=u8} code=0x{=u16:04x} pin={=bool} start={=u8} played_s={=u32} sets={=u32}",
         s.fmt_idx,
         s.fmt_code,
-        super::FMT_PIN.is_some(),
+        super::FMT_FIXED,
         super::FMT_START,
         s.fmt_played / (c::FMT_STEP_BYTES / c::FMT_STEP_S),
         s.n_fmt

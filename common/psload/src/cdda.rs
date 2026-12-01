@@ -571,6 +571,31 @@ pub const fn fmt_balls(code: u16) -> [u8; 4] {
     o
 }
 
+/// b6v5: the format the firmware writes at the bring-up and at every CD_PLAY
+/// unless a build asks for the sweep (`NETGD_B6_SWEEP=1`) or another value
+/// (`NETGD_B6_FMT`). HW 2026-12-02 (v55q, b6v4p0500): the only clean CD-DA
+/// (a 440 / 660 Hz test tone): SCK's ball carries SDAT and SDAT's ball SCK
+/// (the v5.5 T144 table has the two swapped), LRCK and EMPH on their own
+/// balls, right-justified 16 bits in a 32-bit half frame, MSB first, no
+/// inversion, EMPH driven low.
+pub const FMT_DEFAULT: u16 = fmt_order([SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH]) | FMT_RJ;
+const _: () = assert!(FMT_DEFAULT == 0x0500);
+/// The slot 33 value the firmware writes for sweep step `idx`: a build's
+/// `NETGD_B6_FMT` (`pin`) first, then the sweep's table when the build asked
+/// for it (`sweep`), else [`FMT_DEFAULT`] (product and normal test builds:
+/// the same value at the bring-up and at every CD_PLAY).
+pub const fn fmt_code(pin: Option<u16>, sweep: bool, idx: u8) -> u16 {
+    match pin {
+        Some(v) => v,
+        None if sweep => FMT_TABLE[idx as usize % FMT_STEPS],
+        None => FMT_DEFAULT,
+    }
+}
+/// The register held (no step of the sweep ever changes it).
+pub const fn fmt_fixed(pin: Option<u16>, sweep: bool) -> bool {
+    pin.is_some() || !sweep
+}
+
 /// The sweep: every `FMT_STEP_BYTES` of audio gone out since a CD_PLAY the
 /// next register value of [`FMT_TABLE`], round and round. Counted in
 /// samples played (a pause holds it; a new CD_PLAY starts over), so the

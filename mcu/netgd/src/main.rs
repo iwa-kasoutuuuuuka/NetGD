@@ -49,6 +49,8 @@ compile_error!("`ps-b1` is its own test firmware (flashed at 0x80000); build it 
 compile_error!("`ps-b1` reads the card with plain CMD17 at 12 / 24 MHz; build it without sd-highspeed / sd-multiblock / sd-fast");
 #[cfg(feature = "b4")]
 mod b4;
+#[cfg(feature = "b4")]
+mod rtt;
 #[cfg(all(feature = "b4", any(feature = "pinfind", feature = "census", feature = "resident", feature = "ps-b1")))]
 compile_error!("`b4` is flashed on its own at 0x80000; build it without pinfind / census / resident / ps-b1");
 #[cfg(all(feature = "b4", any(feature = "sd-highspeed", feature = "sd-multiblock", feature = "sd-fast")))]

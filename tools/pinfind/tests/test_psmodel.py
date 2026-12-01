@@ -3868,6 +3868,14 @@ class B4Prev(unittest.TestCase):
         self.assertIn("step 44 (seconds 176..180", r)
         self.assertIn("0x2220 right-justified (v55p), FPGA tone; balls SCK<-LRCK SDAT<-SDAT LRCK<-SCK EMPH<-EMPH", r)
         self.assertIn("pinned", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
+        # b6v5: the default format (psload::cdda::FMT_DEFAULT, asserted 0x0500 there).
+        with open(os.path.join(HERE, "..", "..", "..", "common", "psload", "src", "cdda.rs"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn(f"assert!(FMT_DEFAULT == 0x{psmodel.FMT_DEFAULT_B6:04x})", src)
+        self.assertEqual(psmodel.describe_fmt_b6(psmodel.FMT_DEFAULT_B6),
+                         "right-justified (v55p); balls SCK<-SDAT SDAT<-SCK LRCK<-LRCK EMPH<-EMPH")
+        self.assertIn(psmodel.FMT_DEFAULT_B6 | 0x20, tab, "the sweep tried it with the FPGA tone")
+        self.assertIn("0x0500 right-justified (v55p); balls SCK<-SDAT", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
         tr = [0xFFFFFFFF] * 32
         tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 9
         tr[3] = 8 | 1 << 8 | 1 << 24
