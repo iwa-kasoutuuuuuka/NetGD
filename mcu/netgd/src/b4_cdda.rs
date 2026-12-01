@@ -213,7 +213,11 @@ pub fn fmt_start() -> R<()> {
     if FMT_LOOP {
         // Test builds: the play repeats for ever (as CD_PLAY repeat 15), so
         // one CD_PLAY carries the whole sweep.
-        st().pl.rep = 0xF;
+        // restart() already copied the host's count to the producer.
+        let s = st();
+        s.pl.rep = 0xF;
+        s.prep = 0xF;
+        s.pdone = s.pl.done();
     }
     let idx = c::fmt_step(super::FMT_START, st().fmt_played);
     fmt_set(idx, 1)
