@@ -209,8 +209,22 @@ fn secnr_now() -> R<()> {
     wr_check(r6::SL_SECNR, (s6 & 0xFF00) | e::secnr_lo(&s().d) as u16, 0x00FF)
 }
 
+/// b6v2: the audio balls' pad readback (wrapper mode, group 6 on):
+/// `PAD_READS` reads of 0x19, the reads with each pad high (`PF b4 au pad`).
+/// CDCLK / SCK / LRCK must move; nothing is judged here (a log only).
+fn pads() -> R<()> {
+    let mut hi = [0u8; 5];
+    for _ in 0..c::PAD_READS {
+        c::pad_tally(&mut hi, wlive(r4::W_LV1, 0)?);
+        cortex_m::asm::delay(cyc(c::PAD_GAP_US));
+    }
+    au::set_pads(hi);
+    Ok(())
+}
+
 /// B6: group 6 (the audio balls) on, once, checked (it stays until a stop
 /// releases R14), and the CD-DA block quiet (output off, FIFO empty).
+/// Since b6v2 the bring-up has done it (`up`); this is the guard.
 fn audio_on() -> R<()> {
     if au::grp() {
         return Ok(());
@@ -333,6 +347,11 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     for &c in r6::GRP_CMDS_C.iter() {
         cmd(c).map_err(|ab| (true, ab))?;
     }
+    // b6v2: the audio group with them. CDCLK is the AICA's master clock
+    // (`psload::cdda::C_AUDIO_ON`): it has to run before the BIOS (or a
+    // game) sets the AICA up, not from the first CD_PLAY.
+    cmd(c::C_AUDIO_ON).map_err(|ab| (true, ab))?;
+    au::set_grp();
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP).map_err(|ab| (true, ab))?;
     let act = wlive(r4::W_ACT0, 0x00FE).map_err(|ab| (true, ab))?;
     let st3 = wlive(r4::W_ST, 0x0FF0).map_err(|ab| (true, ab))?;
@@ -351,12 +370,16 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         sv.rst_n,
         sv.mis
     );
-    if !t::grp_ok_p(lv2, false) {
+    if !t::grp_ok_pa(lv2, false, true) {
         return Err((true, t::AB_MASTER));
     }
     if let Some(ab) = t::health_p(st3) {
         return Err((true, ab));
     }
+    pads().map_err(|ab| (true, ab))?;
+    au::log_pads();
+    // (The CD-DA block is quiet from the core's reset: output off, FIFO
+    // empty, SDAT zeros; `au::restart` flushes it again at a play.)
     to_core().map_err(|ab| (true, ab))?;
     sv.t_health = ms();
     sv.t_sum = ms();
@@ -533,6 +556,9 @@ fn health() -> R<()> {
     if mis != sv.mis {
         info!("PF b4 mis n={=u16} t={=u32}", mis, now);
         sv.mis = mis;
+    }
+    if au::grp() {
+        pads()?;
     }
     // DMACKn high and the DMARQ pad low at rest (not while DC_RSTn is low or
     // within 3 s of a fall: Holly's lines are not at rest then).

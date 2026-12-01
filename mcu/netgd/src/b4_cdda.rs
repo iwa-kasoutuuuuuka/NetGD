@@ -2,7 +2,9 @@
 //!
 //! The samples go out through the v5.5 core's CD-DA block in v55p (core
 //! slots 29 control, 30 FIFO level, 31 push; `fpga/amaranth/hw/cdda.py`),
-//! onto g1gate_p's group 6 (`b4_srv.rs` `audio_on`, at the first CD_PLAY).
+//! onto g1gate_p's group 6 (b6v2: on from the bring-up, `b4_srv.rs` `up`:
+//! CDCLK is the AICA's master clock; b6v0 / b6v1 enabled it at the first
+//! CD_PLAY and the play was silent on HW).
 //! No interrupt touches the bus: everything runs in the service loop, from
 //! `srv::check` (every wait in it calls `check`), at most once a ms:
 //!
@@ -67,6 +69,11 @@ struct St {
     n_err: u32,
     rd_max_us: u32,
     lv_min: u32,
+    /// The last pad check: reads (of `PAD_READS`) with CDCLK, SCK, SDAT,
+    /// LRCK, EMPH high; the checks done; SDAT seen moving in any of them.
+    pads: [u8; 5],
+    n_pads: u32,
+    sdat_moved: u32,
 }
 static mut ST: St = St {
     pl: c::PLAY0,
@@ -87,6 +94,9 @@ static mut ST: St = St {
     n_err: 0,
     rd_max_us: 0,
     lv_min: u32::MAX,
+    pads: [0; 5],
+    n_pads: 0,
+    sdat_moved: 0,
 };
 fn st() -> &'static mut St {
     unsafe { &mut *core::ptr::addr_of_mut!(ST) }
@@ -108,6 +118,35 @@ pub fn grp() -> bool {
 }
 pub fn set_grp() {
     st().grp = true;
+}
+/// A pad check's tally (`b4_srv.rs` `pads`).
+pub fn set_pads(hi: [u8; 5]) {
+    let s = st();
+    s.pads = hi;
+    s.n_pads = s.n_pads.wrapping_add(1);
+    if c::pad_moves(hi[2]) {
+        s.sdat_moved = s.sdat_moved.wrapping_add(1);
+    }
+}
+/// `PF b4 au pad`: the last check (reads of `n` with the pad high), the
+/// checks so far, those that saw SDAT move (samples going out).
+pub fn log_pads() {
+    let s = st();
+    if s.n_pads == 0 {
+        return;
+    }
+    info!(
+        "PF b4 au pad n={=u8} cdclk={=u8} sck={=u8} sdat={=u8} lrck={=u8} emph={=u8} clk_ok={=bool} checks={=u32} sdat_moved={=u32}",
+        c::PAD_READS,
+        s.pads[0],
+        s.pads[1],
+        s.pads[2],
+        s.pads[3],
+        s.pads[4],
+        c::pad_moves(s.pads[0]) && c::pad_moves(s.pads[1]) && c::pad_moves(s.pads[3]),
+        s.n_pads,
+        s.sdat_moved
+    );
 }
 
 /// The FPGA FIFO's level in words.
@@ -318,6 +357,7 @@ pub fn halt() -> R<()> {
 
 /// `PF b4 au sum` (with `PF b4 sum`, once CD-DA was used).
 pub fn log_sum() {
+    log_pads();
     let s = st();
     if s.n_play == 0 {
         return;

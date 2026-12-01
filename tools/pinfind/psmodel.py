@@ -7176,7 +7176,9 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             f"r={ps.get('r')} clk={ps.get('clk')} / {img['done_clk']} ms={ps.get('ms')}")
     up = lg["up"]
     if not esc or esc == 11:
-        add("g1gate_p up: core ready, R14, groups 1 / 4 / 5", up is not None and (up.get("lv2", 0) & 0x7E) == 0x32,
+        # b6v2 on: the audio group (6, CDCLK = the AICA's clock) comes up with them.
+        add("g1gate_p up: core ready, R14, groups 1 / 4 / 5 (and 6 from b6v2)",
+            up is not None and (up.get("lv2", 0) & 0x7E) in (0x32, 0x72),
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:

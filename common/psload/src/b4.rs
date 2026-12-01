@@ -332,8 +332,10 @@ pub const GRP_DMARQ: u16 = 1 << 2;
 pub const fn grp_ok_p(lv2: u16, dmarq: bool) -> bool {
     grp_ok_pa(lv2, dmarq, false)
 }
-/// B6: group 6 (the five audio balls, `crate::cdda::GRP_AUDIO`) from the
-/// first accepted CD_PLAY on; it stays until the stop releases R14.
+/// B6: group 6 (the five audio balls, `crate::cdda::GRP_AUDIO`); it stays
+/// until the stop releases R14. b6v0 / b6v1: from the first accepted
+/// CD_PLAY on. b6v2: from the bring-up (CDCLK is the AICA's master clock,
+/// `crate::cdda::C_AUDIO_ON`).
 pub const fn grp_ok_pa(lv2: u16, dmarq: bool, audio: bool) -> bool {
     lv2 & LV2_GRP
         == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 } | if audio { crate::cdda::GRP_AUDIO } else { 0 }

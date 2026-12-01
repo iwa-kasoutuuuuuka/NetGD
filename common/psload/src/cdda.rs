@@ -9,7 +9,8 @@
 //! SDAT with CDCLK (33.8688 MHz from the audio PLL) and EMPH. In v55p those
 //! five balls sit behind g1gate_p's group 6 (`0xBE`), which B4 / B5 never
 //! enabled. No FPGA change and no new `NETGD.BIT` are needed: the firmware
-//! enables group 6 at the first CD_PLAY and pushes the samples.
+//! enables group 6 (at the bring-up since b6v2, see [`C_AUDIO_ON`]) and
+//! pushes the samples.
 //!
 //! Here: the play state ([`Play`]: start / end FAD, repeats, the byte
 //! position of the sector going out), the commands that own it (CD_PLAY
@@ -468,8 +469,43 @@ pub const fn arm_now(level_words: u32, stream_end: bool) -> bool {
 /// The pump runs at most once a ms (the FIFO holds 8.7 ms).
 pub const PUMP_MS: u32 = 1;
 /// g1gate_p's audio group (wrapper command, 0x1A / 0x1B bit).
+///
+/// b6v2: on from the bring-up, with the other groups, not at the first
+/// CD_PLAY. CDCLK (33.8688 MHz) is not only the CD-DA stream's clock: by
+/// the public accounts (and docs/PCB.md's "weird boot animation without
+/// signal") the Dreamcast has no audio crystal of its own and the AICA's
+/// master clock is this line; a real drive gives it from power-on. With
+/// group 6 off (B4 / B5) the AICA would be dead; with it on only at a play
+/// (b6v0 / b6v1) the BIOS has set the AICA up (master volume, the CD
+/// input's EFSDL / EFPAN, its sound driver) while the chip had no clock,
+/// which fits HW b6v1: "playing", uf 0, no sound. The diagnosis is from
+/// the desk; b6v2 is its test.
 pub const C_AUDIO_ON: u8 = 0xBE;
 pub const GRP_AUDIO: u16 = 1 << 6;
+/// Wrapper 0x19 (live G1 levels), the audio balls' pad readback.
+pub const LV1_CDCLK: u16 = 1 << 3;
+pub const LV1_SCK: u16 = 1 << 4;
+pub const LV1_SDAT: u16 = 1 << 5;
+pub const LV1_LRCK: u16 = 1 << 6;
+pub const LV1_EMPH: u16 = 1 << 7;
+/// The pad check (`PF b4 au pad`): this many reads of 0x19, `PAD_GAP_US`
+/// apart (0.45 ms in all: ~20 LRCK periods; SCK and CDCLK alias to about
+/// half), the reads with each pad high counted. A clock that moves reads
+/// neither 0 nor all; EMPH (driven low) 0; SDAT 0 unless a play is going.
+pub const PAD_READS: u8 = 64;
+pub const PAD_GAP_US: u32 = 7;
+/// One read into the tally `[CDCLK, SCK, SDAT, LRCK, EMPH]`.
+pub fn pad_tally(hi: &mut [u8; 5], lv1: u16) {
+    for (i, m) in [LV1_CDCLK, LV1_SCK, LV1_SDAT, LV1_LRCK, LV1_EMPH].iter().enumerate() {
+        if lv1 & m != 0 {
+            hi[i] = hi[i].saturating_add(1);
+        }
+    }
+}
+/// A pad seen both low and high in `PAD_READS` reads.
+pub const fn pad_moves(hi: u8) -> bool {
+    hi != 0 && hi < PAD_READS
+}
 const _: () = {
     assert!(RING_BYTES.is_power_of_two() && RING_BYTES >= 2 * 512);
     assert!(FILL_WORDS < FIFO_WORDS && LOW_WORDS < FILL_WORDS);

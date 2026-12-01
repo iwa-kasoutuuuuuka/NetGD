@@ -398,6 +398,19 @@ fn helpers() {
     assert!(!psload::b4::grp_ok_pa(psload::b4::GRP_BASE | GRP_AUDIO, false, false));
     assert!(!psload::b4::grp_ok_p(psload::b4::GRP_BASE | GRP_AUDIO, false));
     assert!(psload::b4::grp_ok_p(psload::b4::GRP_BASE | psload::b4::GRP_DMARQ, true));
+    // b6v2: the bring-up's group word (1 / 4 / 5 and the audio group).
+    assert_eq!(psload::b4::GRP_BASE | GRP_AUDIO, 0x0072);
+    // The pad check: wrapper 0x19's bits 7..3 = EMPH LRCK SDAT SCK CDCLK
+    // (g1gate_p.v `lvl`), a moving pad is neither never nor always high.
+    let mut hi = [0u8; 5];
+    for k in 0..PAD_READS as u16 {
+        let w = if k & 1 != 0 { LV1_CDCLK } else { 0 } | if k & 2 != 0 { LV1_SCK } else { 0 } | if k < 32 { LV1_LRCK } else { 0 } | 0x8007;
+        pad_tally(&mut hi, w);
+    }
+    assert_eq!(hi, [32, 32, 0, 32, 0]);
+    assert!(pad_moves(hi[0]) && pad_moves(hi[1]) && pad_moves(hi[3]) && !pad_moves(hi[2]) && !pad_moves(hi[4]));
+    assert!(!pad_moves(PAD_READS) && pad_moves(1) && pad_moves(PAD_READS - 1));
+    assert_eq!((LV1_CDCLK, LV1_SCK, LV1_SDAT, LV1_LRCK, LV1_EMPH), (0x08, 0x10, 0x20, 0x40, 0x80));
     assert_eq!(audio_status(Au::Standby), 0x15);
     let t = HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300, ..HTRK0 };
     assert!(is_audio(&t) && !is_audio(&HTrk { ctrl: 4, ..t }) && !is_audio(&HTrk { ss: 2048, ..t }));
