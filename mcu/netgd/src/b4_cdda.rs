@@ -210,10 +210,17 @@ pub fn fmt_start() -> R<()> {
         st().fmt_played = 0;
         return fmt_set(super::FMT_START, 1);
     }
+    if FMT_LOOP {
+        // Test builds: the play repeats for ever (as CD_PLAY repeat 15), so
+        // one CD_PLAY carries the whole sweep.
+        st().pl.rep = 0xF;
+    }
     let idx = c::fmt_step(super::FMT_START, st().fmt_played);
     fmt_set(idx, 1)
 }
 const FMT_CONT: bool = option_env!("NETGD_B6_FMT_CONT").is_some();
+/// `NETGD_B6_LOOP` (with `NETGD_B6_FMT_CONT`): every CD_PLAY repeats for ever.
+const FMT_LOOP: bool = option_env!("NETGD_B6_LOOP").is_some();
 /// The sweep's clock: the step the bytes played ask for.
 fn fmt_tick() -> R<()> {
     if super::FMT_PIN.is_some() {
