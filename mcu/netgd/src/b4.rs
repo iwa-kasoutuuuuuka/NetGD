@@ -23,6 +23,8 @@
 //! writes GPBR4 = `B4FL` and halts with RTT readable (`fpga_off`).
 //! Logged as `PF b4 ...` (psmodel `--b4`).
 
+#[path = "b4_cdda.rs"]
+mod au;
 #[path = "b4_bus.rs"]
 mod bus;
 #[path = "b4_card.rs"]
@@ -139,6 +141,93 @@ const fn parse_u32(b: &[u8]) -> u32 {
     v
 }
 
+/// b6v3: the early flash record (`t::FW_UP`), in diagnostic builds only
+/// (`NETGD_B4_AUTOQ_S` set): one more page write a boot.
+pub(crate) const EARLY_REC: bool = AUTOQ_S != 0;
+/// `NETGD_B6_AUDIO=early|late` at build time: the audio group (CDCLK) on
+/// from the bring-up (b6v2, the default) or from the first CD_PLAY (b6v1's
+/// way: the comparison build).
+pub(crate) const AUDIO_EARLY: bool = match option_env!("NETGD_B6_AUDIO") {
+    Some(s) => match s.as_bytes() {
+        b"early" | b"" => true,
+        b"late" => false,
+        _ => panic!("NETGD_B6_AUDIO: early or late"),
+    },
+    None => true,
+};
+
+/// `NETGD_B6_FMT=0xNNNN` (or decimal) at build time: v55q's CD-DA format
+/// register (core slot 33, `psload::cdda::FMT_*`) held at this value instead
+/// of the default, no sweep.
+pub(crate) const FMT_PIN: Option<u16> = match option_env!("NETGD_B6_FMT") {
+    Some(s) if !s.is_empty() => Some(parse_u16(s.as_bytes())),
+    _ => None,
+};
+/// b6v5: `NETGD_B6_SWEEP=1` at build time (diagnostic builds only): the
+/// b6v4 sweep (`psload::cdda::FMT_TABLE`, a step every 4 s of audio played
+/// since the CD_PLAY; `NETGD_B6_FMT_START`, `NETGD_B6_FMT_CONT`,
+/// `NETGD_B6_LOOP` need it). Unset (product and normal test builds): slot 33
+/// holds `psload::cdda::FMT_DEFAULT` (0x0500, HW 2026-12-02), written at the
+/// bring-up and at every CD_PLAY. `NETGD_B6_FMT` wins over both.
+pub(crate) const SWEEP: bool = match option_env!("NETGD_B6_SWEEP") {
+    Some(s) => match s.as_bytes() {
+        b"1" => true,
+        b"0" | b"" => false,
+        _ => panic!("NETGD_B6_SWEEP: 1 or 0"),
+    },
+    None => false,
+};
+/// The format register never changes during a play (no sweep).
+pub(crate) const FMT_FIXED: bool = psload::cdda::fmt_fixed(FMT_PIN, SWEEP);
+const fn env_set(v: Option<&str>) -> bool {
+    match v {
+        Some(_) => true,
+        None => false,
+    }
+}
+const _: () = {
+    if !SWEEP
+        && (env_set(option_env!("NETGD_B6_FMT_START"))
+            || env_set(option_env!("NETGD_B6_FMT_CONT"))
+            || env_set(option_env!("NETGD_B6_LOOP")))
+    {
+        panic!("NETGD_B6_FMT_START / NETGD_B6_FMT_CONT / NETGD_B6_LOOP: sweep builds only (NETGD_B6_SWEEP=1)");
+    }
+};
+/// `NETGD_B6_FMT_START=N` at build time (with `NETGD_B6_SWEEP=1`): the
+/// sweep's step at a CD_PLAY (0..83, default 0), for a track too short to
+/// reach the later steps.
+pub(crate) const FMT_START: u8 = match option_env!("NETGD_B6_FMT_START") {
+    Some(s) if !s.is_empty() => {
+        let v = parse_u16(s.as_bytes());
+        if v as usize >= psload::cdda::FMT_STEPS {
+            panic!("NETGD_B6_FMT_START: 0..83");
+        }
+        v as u8
+    }
+    _ => 0,
+};
+const fn parse_u16(b: &[u8]) -> u16 {
+    let hex = b.len() > 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X');
+    let (mut i, radix) = if hex { (2, 16u32) } else { (0, 10u32) };
+    let mut v = 0u32;
+    while i < b.len() {
+        let c = b[i];
+        let d = match c {
+            b'0'..=b'9' => (c - b'0') as u32,
+            b'a'..=b'f' if hex => (c - b'a') as u32 + 10,
+            b'A'..=b'F' if hex => (c - b'A') as u32 + 10,
+            _ => panic!("NETGD_B6_FMT / NETGD_B6_FMT_START: a number (decimal or 0x hex)"),
+        };
+        v = v * radix + d;
+        if v > 0xFFFF {
+            panic!("NETGD_B6_FMT / NETGD_B6_FMT_START: 16 bits at most");
+        }
+        i += 1;
+    }
+    v as u16
+}
+
 pub(crate) fn pio(port: usize) -> &'static pac::pioa::RegisterBlock {
     unsafe {
         match port {
@@ -183,6 +272,16 @@ static HB_ON: AtomicBool = AtomicBool::new(false);
 static DRIVE_OK: AtomicBool = AtomicBool::new(false);
 /// nCONFIG may be sunk by the fault paths.
 static NCONFIG_ARMED: AtomicBool = AtomicBool::new(false);
+/// b6v3: past the boot escapes (the flash page is not being read back: the
+/// fault paths may write it).
+static PAST_ESC: AtomicBool = AtomicBool::new(false);
+/// b6v3: `end` was reached (it writes the record itself), or a fault path
+/// wrote it.
+static ENDED: AtomicBool = AtomicBool::new(false);
+/// b6v3: the tick of the first trip (`t::FW_TRIP`'s clock), the late write
+/// done.
+static TRIP_T: AtomicU32 = AtomicU32::new(0);
+static TRIP_LATE: AtomicBool = AtomicBool::new(false);
 
 /// ms since boot (SysTick, 1 kHz).
 #[inline(always)]
@@ -258,9 +357,12 @@ static C1: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::ne
 /// The SD pads and the card detect: PA1, PA3..PA8.
 const SD_PADS_A: u32 = 1 << 1 | 0x3F << 3;
 
-/// The SysTick hook: the PS load's limit and the service's heartbeat.
+/// The SysTick hook: the PS load's limit and the service's heartbeat; the
+/// RTT up channel kept non-blocking (b6v5).
 fn on_tick() {
     let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    // b6v5: a probe's detach must not leave the log blocking (`rtt.rs`).
+    crate::rtt::nonblock();
     led_tick(t);
     if t >= DEADLINE.load(Relaxed) {
         trip(t::AB_TRIP);
@@ -268,12 +370,25 @@ fn on_tick() {
     if HB_ON.load(Relaxed) && t.wrapping_sub(HB.load(Relaxed)) > t::HB_MS {
         trip(t::AB_HANG);
     }
+    // b6v3: tripped and the main code never got to its end (a spin that
+    // does not look at the trip): the record from here, once. R14, the bus
+    // and the FPGA went off at the trip.
+    if TRIPPED.load(Relaxed)
+        && PAST_ESC.load(Relaxed)
+        && !ENDED.load(Relaxed)
+        && t.wrapping_sub(TRIP_T.load(Relaxed)) >= t::TRIP_LATE_MS
+        && !TRIP_LATE.swap(true, Relaxed)
+    {
+        fpga_off();
+        flash_rec(t::FW_TRIP, t::ESC_NONE, TRIP_AB.load(Relaxed), &prev::current(), gpbr_read(t::GPBR_STATE), None);
+    }
 }
 /// From any context: tripped first (the code it interrupts sees it), then
 /// R14, the bus and the FPGA off, the fault marker.
 fn trip(ab: u8) {
     if !TRIPPED.swap(true, Relaxed) {
         TRIP_AB.store(ab, Relaxed);
+        TRIP_T.store(TICKS.load(Relaxed), Relaxed);
     }
     HB_ON.store(false, Relaxed);
     DEADLINE.store(u32::MAX, Relaxed);
@@ -447,6 +562,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     trip(t::AB_TRIP);
     prev::end(t::END_PANIC, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
     cortex_m::interrupt::disable();
+    fault_rec();
+    crate::rtt::nonblock();
     match info.location() {
         Some(l) => error!("PF b4 panic at {=str}:{=u32}; R14 / bus / FPGA released", l.file(), l.line()),
         None => error!("PF b4 panic; R14 / bus / FPGA released"),
@@ -458,7 +575,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 #[cortex_m_rt::exception]
-unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
     bus::quiesce();
     guarded::fault_release(&mut Pins, NCONFIG_ARMED.load(Relaxed));
     bus::release_all();
@@ -466,9 +583,59 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
         gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
     }
     prev::end(t::END_HARDFAULT, 0, t::AB_TRIP, TRIP_AB.load(Relaxed));
+    // b6v3: where (the stacked PC; `psmodel --b4-prev` shows it with the
+    // HardFault end), and the record to flash.
+    prev::set(t::P_MODEERR, ef.pc());
+    fault_rec();
     loop {
         cortex_m::asm::wfi();
     }
+}
+
+/// b6v3: the flash record of a fault (panic, HardFault, the default
+/// handler's panic), once, past the boot escapes only (before them the
+/// page may be the one being read back). R14 / bus / FPGA are released.
+fn fault_rec() {
+    if !PAST_ESC.load(Relaxed) || ENDED.swap(true, Relaxed) {
+        return;
+    }
+    flash_rec(t::FW_FAULT, t::ESC_NONE, t::AB_TRIP, &prev::current(), gpbr_read(t::GPBR_STATE), None);
+}
+
+/// The flash copy of `rec` with the trailer (A-3; B5v1: the command trace
+/// in words 43..62). `c1`: the C-1 words' place taken (`t::FW_RSTRUN`).
+fn flash_rec(fw: u32, why: u8, ab: u8, rec: &[u32; t::P_NW], gpbr4: u32, c1: Option<[u32; 4]>) {
+    let bl = BTN_LOWS.load(Relaxed);
+    let idle_high = unsafe { (*core::ptr::addr_of!(BTN)).idle_high };
+    let c1 = c1.unwrap_or([C1[0].load(Relaxed), C1[1].load(Relaxed), C1[2].load(Relaxed), C1[3].load(Relaxed)]);
+    let mut ex = [(0usize, 0u32); 8 + t::TR_NW];
+    ex[..8].copy_from_slice(&[
+        (t::FR_WHY, fw | (why as u32) << 8 | (ab as u32) << 16),
+        (t::FR_T, ms()),
+        (t::FR_C1_A0, c1[0]),
+        (t::FR_C1_B0, c1[1]),
+        (t::FR_C1_A1, c1[2]),
+        (t::FR_C1_B1, c1[3]),
+        (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
+        (t::FR_GPBR4, gpbr4),
+    ]);
+    ex[8..].copy_from_slice(&srv::trace_extra());
+    flash::save(rec, &ex);
+}
+
+/// b6v3: the early record (`t::FW_UP`; `srv::up`, groups 1 / 4 / 5 on, the
+/// audio group not yet). Diagnostic builds only; ms with interrupts off.
+pub(crate) fn early_rec() {
+    if !EARLY_REC {
+        return;
+    }
+    let t0 = ms();
+    flash_rec(t::FW_UP, t::ESC_NONE, 0, &prev::current(), gpbr_read(t::GPBR_STATE), None);
+    info!("PF b4 early rec t={=u32} (FW_UP; ticks lost while it programs)", t0);
+}
+/// b6v3: the progress word (`t::P_PROG`).
+pub(crate) fn prog(step: u32) {
+    prev::with(|w| t::prev_prog(w, step, if AUDIO_EARLY { t::PGF_AUDIO_EARLY } else { 0 }));
 }
 
 /// Nothing on G1 (it never was, or it is released now): the lines back,
@@ -476,6 +643,7 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 /// power-off with RTT readable.
 fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
     HB_ON.store(false, Relaxed);
+    ENDED.store(true, Relaxed);
     fpga_off();
     card::sd_off();
     if let Some(m) = mark {
@@ -493,30 +661,25 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
     // A-3: the flash copy, at the end of a boot attempt. Not for the escapes
     // decided before the card (the marker, the button held: that is how the
     // page is read back after a power cycle -- it must not be overwritten).
-    let readout = matches!(why, t::ESC_MARK_RUN | t::ESC_MARK_FAULT | t::ESC_BUTTON);
-    if !readout {
+    // b6v3: `B4RN` at boot (reset while a run was going: that run left no
+    // record) writes the run's record kept in RAM with this boot's reset
+    // cause, unless the page holds it already (a second reset).
+    if why == t::ESC_MARK_RUN {
+        let own = prev::current();
+        let kept = prev::kept();
+        let cut = t::prev_check(&kept).1 && kept[t::P_END] >> 24 == 0;
+        let rec = if cut { kept } else { own };
+        if !flash::holds(&rec) {
+            flash_rec(t::FW_RSTRUN, why, ab, &rec, gpbr_read(t::GPBR_STATE), Some([own[t::P_RSTC], t::FR_RSTRUN_TAG, 0, 0]));
+        }
+    } else if !t::esc_readout(why) {
         let fw = match (why, ab) {
             (t::ESC_NONE, t::AB_QUIESCE) => t::FW_QUIESCE,
             (t::ESC_NONE, t::AB_AUTOQ) => t::FW_AUTOQ,
             (t::ESC_NONE, _) => t::FW_STOP,
             _ => t::FW_ESC,
         };
-        let bl = BTN_LOWS.load(Relaxed);
-        let idle_high = unsafe { (*core::ptr::addr_of!(BTN)).idle_high };
-        // B5v1: the trailer, then the command trace (words 43..62).
-        let mut ex = [(0usize, 0u32); 8 + t::TR_NW];
-        ex[..8].copy_from_slice(&[
-            (t::FR_WHY, fw | (why as u32) << 8 | (ab as u32) << 16),
-            (t::FR_T, ms()),
-            (t::FR_C1_A0, C1[0].load(Relaxed)),
-            (t::FR_C1_B0, C1[1].load(Relaxed)),
-            (t::FR_C1_A1, C1[2].load(Relaxed)),
-            (t::FR_C1_B1, C1[3].load(Relaxed)),
-            (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
-            (t::FR_GPBR4, mark.unwrap_or(gpbr_read(t::GPBR_STATE))),
-        ]);
-        ex[8..].copy_from_slice(&srv::trace_extra());
-        flash::save(&prev::current(), &ex);
+        flash_rec(fw, why, ab, &prev::current(), mark.unwrap_or(gpbr_read(t::GPBR_STATE)), None);
     }
     let st = pio(1).pdsr.read().bits();
     info!(
@@ -564,6 +727,11 @@ pub async fn run() -> ! {
         nop_name(DEFAULT_NOP),
         AUTOQ_S,
         t::FLASH_REC_ADDR
+    );
+    info!(
+        "PF b4 b6 v3 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records)",
+        if AUDIO_EARLY { "early" } else { "late" },
+        EARLY_REC
     );
     info!(
         "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u8} def={=u8} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
@@ -632,6 +800,8 @@ pub async fn run() -> ! {
         // The marker stays as it was (power-off or the host clears it).
         end(esc, 0, None);
     }
+    PAST_ESC.store(true, Relaxed);
+    prog(t::PG_BOOT);
 
     // C-1: a warm boot (CONF_DONE high): nCONFIG low first (the stop paths'
     // direction, the only line driven before the card), 100 ms, then the
@@ -671,6 +841,7 @@ pub async fn run() -> ! {
         end(why, 0, Some(t::MARK_STOP));
     }
     prev::phase(t::PH_CARD, 0);
+    prog(t::PG_CARD);
     if !bus::capture_boot() {
         for p in 0..3 {
             let (psr, osr, mdsr) = bus::boot_word(p);
@@ -714,6 +885,7 @@ pub async fn run() -> ! {
         end(t::ESC_PS, 0, Some(t::MARK_STOP));
     }
     prev::phase(t::PH_PS, 0);
+    prog(t::PG_PS);
 
     // (4) the bus, g1gate_p, the groups. 10 ms for the device's own init
     // after CONF_DONE (main.rs's slack; the 512 extra clocks went already).
@@ -723,6 +895,7 @@ pub async fn run() -> ! {
     if !bus::setup(&regs) {
         end(t::ESC_UP, t::AB_TRIP, Some(t::MARK_STOP));
     }
+    prog(t::PG_BUS);
     beat();
     HB_ON.store(true, Relaxed);
     match srv::up(&cfg) {

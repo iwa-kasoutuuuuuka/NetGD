@@ -15,7 +15,7 @@ and `mcu/embassy-atsam3/src/smc.rs` (window placement). Where the sources disagr
 - `MCU_ADDR[8:1]` is wired to SAM3U `A[8:1]` (`OpenGDEMU.v`, `OpenGDEMU.qsf`). The SMC address is therefore a
   byte address, and every slot is one 16-bit word: slot `n` is at byte `0x6300_0000 + 2n`.
 - `io_MCU_ADDR[7]` selects the device:
-  - Primary (GD-ROM): slots `0x00`-`0x7F`, bytes `0x6300_0000`-`0x6300_00FE`. Only slots `0x00`-`0x1F` and `0x20` (LBA_LOW alone) are decoded.
+  - Primary (GD-ROM): slots `0x00`-`0x7F`, bytes `0x6300_0000`-`0x6300_00FE`. Only slots `0x00`-`0x1F`, `0x20` (LBA_LOW alone) and `0x21` (CDDA_FMT, v55q) are decoded.
   - Secondary (ATA disk): slots `0x80`-`0xFF`, bytes `0x6300_0100`-`0x6300_01FE`. In Rust this is
     `fpga_window().add(0x80)` (a `*mut u16`).
 - Within a device, the 7-bit slot index is `io_MCU_ADDR[6:0]`.
@@ -72,6 +72,7 @@ offsets are the slot number times two, for comparison with the old version of th
 | 29 | 0x3A | CDDA_CTRL | R/W | CDDA enable, clear underflow, flush (primary device only) |
 | 30 | 0x3C | CDDA_LEVEL | RO | CDDA sample FIFO level, in words (primary device only) |
 | 31 | 0x3E | CDDA_PUSH | W (edge) | One PCM word per write, left then right (primary device only) |
+| 33 | 0x42 | CDDA_FMT | R/W | CD-DA serial format and ball order (v55q; primary device only; 0 = v55p's) |
 
 ## Slot details
 
@@ -335,6 +336,27 @@ LOW into `lba_mid`, so the firmware's read-modify-write of slot 6 to set SECNR c
 between its read and its write. `set_secnr` uses slot 32 when the high byte reads `0xA5`. A bitstream without the
 slot reads 0 there and the firmware keeps the slot 6 path; old firmware never touches slot 32. Decoded on both
 devices.
+
+### Slot 33 (0x42): CDDA_FMT
+
+Primary device only (the secondary window reads 0 and ignores writes). R/W, 0 at reset = the stream and the balls
+of every bitstream before v55q; a bitstream without the slot reads 0 and ignores the write. Layout from
+`hw/cdda.py` (`fpga/v55q-ep2c5/README.md` §2):
+
+- bits 1:0 justification: 0 right-justified (16 zero bits, then the sample; 64 SCK a frame), 1 left-justified,
+  2 I2S (left-justified, one SCK later), 3 16-bit slots (32 SCK a frame, SCK 1.4112 MHz);
+- bit 2 LRCK inverted, bit 3 SCK inverted, bit 4 LSB first, bit 5 test tone (441 Hz square, both channels);
+- bits 7:6 EMPH: 0 low, 1 high, 2 / 3 not driven;
+- bits 9:8 / 11:10 / 13:12 / 15:14: the signal on the SCK / SDAT / LRCK / EMPH ball, as (signal number XOR
+  ball number), numbers 0 SCK, 1 SDAT, 2 LRCK, 3 EMPH.
+
+HW 2026-12-02 (v55q on GDEMU 6.0): **0x0500** plays clean CD-DA (every value tried with the
+original ball order was silent): the SCK ball (A3) carries SDAT and the SDAT
+ball (B3) carries SCK, right-justified, MSB first, no inversion, EMPH driven low. The ball names (from the v5.5 T144
+table) have SCK and SDAT swapped on this board (inferred from the audio, continuity not measured; CDCLK E1 proven by
+the BIOS jingle; EMPH D8 unknown). From b6v5 the firmware writes 0x0500 at the bring-up and at every CD_PLAY
+(`psload::cdda::FMT_DEFAULT`); the b6v4 sweep is a `NETGD_B6_SWEEP=1` build only. A later bitstream should swap
+the two balls in the top level so that 0 plays.
 
 ## Discrepancies and open points
 

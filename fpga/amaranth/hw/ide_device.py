@@ -163,6 +163,10 @@ class IDEDevice(Elaboratable):
         self.aux_ctrl_we = Signal()
         self.aux_push = Signal()
         self.aux_wdata = Signal(16)
+        # Slot 33 (v55q): the CDDA block's serial format register, decoded
+        # the same way (read back whole, `aux_fmt_we` high while written).
+        self.aux_fmt_rd = Signal(16)
+        self.aux_fmt_we = Signal()
 
         # Simulation visibility only: read FIFO occupancy as a port, so a
         # testbench can log it against the host's strobes. Unused in synthesis.
@@ -894,6 +898,7 @@ class IDEDevice(Elaboratable):
         #   22-23 LVL_AT_READ, LVL_READ_COUNT (debug)
         #   24-28 host access counters and their snapshots at the last Command
         #   29-31 CDDA control, level, push (primary device only)
+        #   33    CDDA serial format (primary device only)
         #   32    LBA_LOW alone: byte-lane write for SECNR, reads 0xA5xx (the
         #         high byte doubles as the presence probe)
         # Slots 33..127 are unmapped (read 0).
@@ -1332,6 +1337,11 @@ class IDEDevice(Elaboratable):
             with m.Case(31):
                 # CDDA sample push: one 16-bit PCM word per write, L then R.
                 m.d.comb += self.aux_push.eq(mcu_wr_edge)
+            with m.Case(33):
+                # CDDA serial format (hw/cdda.py; primary device only: the
+                # secondary's aux ports are not connected).
+                m.d.comb += mcu_out.eq(self.aux_fmt_rd)
+                m.d.comb += self.aux_fmt_we.eq(wmcu)
         m.d.comb += self.aux_wdata.eq(self.mcu_data_in)
 
         # MCU IRQ — assert a few cycles after COMMAND_PEND rises so the

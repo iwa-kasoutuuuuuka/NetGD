@@ -119,6 +119,11 @@ pub fn current() -> [u32; t::P_NW] {
     cortex_m::interrupt::free(|_| load(0))
 }
 
+/// The last run kept (record 1), valid or not.
+pub fn kept() -> [u32; t::P_NW] {
+    cortex_m::interrupt::free(|_| load(1))
+}
+
 pub fn phase(ph: u32, flags: u32) {
     with(|w| t::prev_phase(w, ph, flags));
 }

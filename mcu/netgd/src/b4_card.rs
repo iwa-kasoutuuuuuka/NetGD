@@ -5,7 +5,7 @@
 //! - HSMCI 4-bit at 12 MHz (`psload::b1::SD_HZ`), SDHC / SDXC only, read
 //!   only (CMD17 single blocks; no write function is called in this build);
 //! - FAT32 (`fat.rs`), `NETGD.BIT` in the root: mapped whole, its length,
-//!   POSIX cksum and CRC-32 must be v55p's (`psload::b4::IMAGE`), a CRC per
+//!   POSIX cksum and CRC-32 must be the image's (`psload::b4::IMAGE`: v55q since b6v4), a CRC per
 //!   512-byte sector is kept and checked again as the PS source reads it;
 //! - the folder `NN`: its first `.GDI` parsed (`discimg::gdi`), each track
 //!   file found (8.3 or long name) and sized (`psload::run6h::HDisc`); with
@@ -90,6 +90,7 @@ pub fn is_empty() -> bool {
 /// step goes on from it, as a GDEMU shows an empty folder).
 pub fn set_empty(dir: u8) {
     win_reset();
+    audio_forget();
     EXT_CL.store(u32::MAX, Relaxed);
     unsafe {
         HD = h::HDISC0;
@@ -213,6 +214,7 @@ pub fn has_image(dir: u8) -> bool {
 pub fn remount(dir: u8) -> Result<(), u8> {
     let Some(g) = card().geom else { return Err(t::ESC_SD) };
     win_reset();
+    audio_forget();
     EXT_CL.store(u32::MAX, Relaxed);
     unsafe {
         HD = h::HDISC0;
@@ -227,7 +229,7 @@ pub fn remount(dir: u8) -> Result<(), u8> {
 }
 
 /// NETGD.BIT: found in the root, mapped whole, length / cksum / CRC-32 of
-/// v55p, a CRC per sector kept.
+/// `psload::b4::IMAGE` (v55q since b6v4), a CRC per sector kept.
 fn bit(g: &fat::Geometry) -> Result<(), u8> {
     let k = card();
     let mut buf = [0u8; 512];
@@ -714,6 +716,48 @@ fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
         o += m;
     }
     true
+}
+
+// ---- B6: the audio track's blocks ---------------------------------------------------------------
+
+/// The extents of the file CD-DA streams from (its own map: a data read's
+/// `TEXT` is never remapped by the audio, nor the other way round), and its
+/// first cluster (`u32::MAX`: none).
+static mut AEXT: Vec<Extent, 32> = Vec::new();
+static A_CL: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Forget the audio map (a remount: the files change).
+pub fn audio_forget() {
+    A_CL.store(u32::MAX, Relaxed);
+}
+/// The card block holding byte `foff` of track `ti`'s stored sectors (a
+/// CDI's `file_offset` added) and the byte's offset in it. None: the track
+/// or its file is not mapped (fragmented past 32 runs), or past the file.
+pub fn audio_at(ti: usize, foff: u32) -> Option<(u32, u32)> {
+    let hd = disc();
+    if ti >= hd.nt as usize {
+        return None;
+    }
+    let g = card().geom.as_ref()?;
+    let ext = unsafe { &mut *core::ptr::addr_of_mut!(AEXT) };
+    let (cl, size, base) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
+    if A_CL.load(Relaxed) != cl {
+        A_CL.store(u32::MAX, Relaxed);
+        let e = fat::Entry { first_cluster: cl, size, is_dir: false, short: [b' '; 11] };
+        ext.clear();
+        if fat::map_extents(g, &e, ext).is_err() {
+            return None;
+        }
+        A_CL.store(cl, Relaxed);
+    }
+    let at = base.checked_add(foff)?;
+    if at >= size {
+        return None;
+    }
+    fat::locate(ext, at).map(|(lba, o, _)| (lba, o))
+}
+/// One card block for the audio (CMD17, read only).
+pub fn audio_block(lba: u32, buf: &mut [u8; 512]) -> bool {
+    read_block(lba, buf)
 }
 
 /// The window holds sectors `fad0 .. fad0 + ns` at its start (what it

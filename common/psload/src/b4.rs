@@ -16,24 +16,27 @@ use crate::run4::{Image, ST_ALIVE, ST_CORE_RUN, ST_FAULT, ST_MASTER, ST_MDROP, S
 use crate::run6h;
 use crate::sweep10 as s10;
 
-// ---- the image (fpga/v55p, CI run 46223541657) ---------------------------------------------------
+// ---- the image (v55q, fpga/v55q-ep2c5, local Quartus II 13.0 SP1 build 2026-12-01) --------------
 
-/// `v55p.rbf` as built by CI run 46223541657 (branch fpga/v55p, 4,070 LE,
-/// `ep2c5gate --v55g` PASS; fpga/v55p-ep2c5/README.md §4). The card's
-/// `NETGD.BIT` must be this file, byte for byte (length, POSIX cksum,
-/// CRC-32). `hdr_bits`: the u32 at 0x15 of the file; `ff_tail`: the length
-/// without the trailing 0xFF run; `done_clk`: `hdr_bits` - 17, as for every
-/// EP2C5 image so far (sweep 10, v55g, v55s).
+/// `v55q.rbf` (b6v4): v55p plus the CD-DA serial format register, core slot
+/// 33 (fpga/v55q-ep2c5/README.md; 4,139 LE, timing met, `ep2c5gate --v55g`
+/// PASS, the .pin equal to v55p's). The card's `NETGD.BIT` must be this
+/// file, byte for byte (length, POSIX cksum, CRC-32): a card with v55p's
+/// (b6v3 and before: len 82,373, cksum 143,098,937, sha256 88c19ea6...,
+/// CRC-32 0xDA7C3F9C, CI run 46223541657) escapes with nothing driven.
+/// `hdr_bits`: the u32 at 0x15 of the file; `ff_tail`: the length without
+/// the trailing 0xFF run; `done_clk`: `hdr_bits` - 17, as for every EP2C5
+/// image so far (sweep 10, v55g, v55s, v55p).
 pub const IMAGE: Image = Image {
-    len: 82_373,
-    cksum: 143_098_937,
-    sha256: "88c19ea6d738aeeccb825d486c1c23f8440675a1ce0d2255974a4570a9025eea",
-    hdr_bits: 658_984,
-    ff_tail: 82_326,
-    done_clk: 658_967,
+    len: 82_944,
+    cksum: 1_706_807_244,
+    sha256: "dc17807bf8ce12f6e67fe461370ca80648a91712705999e662a9cdbe1c65e23b",
+    hdr_bits: 663_552,
+    ff_tail: 82_897,
+    done_clk: 663_535,
 };
 /// zlib CRC-32 of the whole file (`b1::crc32`).
-pub const IMAGE_CRC32: u32 = 0xDA7C_3F9C;
+pub const IMAGE_CRC32: u32 = 0xFF75_FF24;
 /// 512-byte sectors of the file (one CRC each is kept at the check).
 pub const SECTORS: usize = (IMAGE.len + 511) / 512;
 const _: () = {
@@ -41,7 +44,7 @@ const _: () = {
     assert!(IMAGE.done_clk + s10::DONE_BEFORE_END == IMAGE.hdr_bits);
     assert!(IMAGE.ff_tail < IMAGE.len && IMAGE.done_clk as usize > IMAGE.ff_tail * 8, "CONF_DONE in the ff tail");
     assert!(IMAGE.sha256.len() == 64);
-    assert!(SECTORS == 161);
+    assert!(SECTORS == 162);
 };
 /// g1gate_p's VERSION (wrapper word 0x01): v55p. v55g / v55s read 0x0001.
 pub const VERSION_P: u16 = 0x0002;
@@ -330,7 +333,15 @@ pub const ACT_ALLOW: u16 = 0x0080;
 pub const GRP_BASE: u16 = 1 << 1 | 1 << 4 | 1 << 5;
 pub const GRP_DMARQ: u16 = 1 << 2;
 pub const fn grp_ok_p(lv2: u16, dmarq: bool) -> bool {
-    lv2 & LV2_GRP == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 }
+    grp_ok_pa(lv2, dmarq, false)
+}
+/// B6: group 6 (the five audio balls, `crate::cdda::GRP_AUDIO`); it stays
+/// until the stop releases R14. b6v0 / b6v1: from the first accepted
+/// CD_PLAY on. b6v2: from the bring-up (CDCLK is the AICA's master clock,
+/// `crate::cdda::C_AUDIO_ON`).
+pub const fn grp_ok_pa(lv2: u16, dmarq: bool, audio: bool) -> bool {
+    lv2 & LV2_GRP
+        == GRP_BASE | if dmarq { GRP_DMARQ } else { 0 } | if audio { crate::cdda::GRP_AUDIO } else { 0 }
 }
 
 // ---- timing -------------------------------------------------------------------------------------------
@@ -558,8 +569,74 @@ pub const MS_CORE_ID: u32 = 3;
 pub const MS_WRD: u32 = 4;
 pub const MS_WLIVE: u32 = 5;
 pub const MS_CRD: u32 = 6;
+/// b6v3: the progress word (HW b6v2 neither served nor left a record, and
+/// SWD could not connect: where did it get to). Bits 7:0 the furthest step
+/// (`PG_*`), bit 8 the build drives the audio group from the bring-up
+/// (`PGF_AUDIO_EARLY`), bits 15:9 the CD-DA format step (b6v4,
+/// [`prev_fmt`]), bits 31:16 the last audio pad check ([`pg_pads`]).
+pub const P_PROG: usize = 30;
+/// Past the boot escapes (nothing driven yet, the card next).
+pub const PG_BOOT: u32 = 1;
+/// The card mounted; v55p loaded by PS; the SMC bus set up.
+pub const PG_CARD: u32 = 2;
+pub const PG_PS: u32 = 3;
+pub const PG_BUS: u32 = 4;
+/// `up`: g1gate_p alive and clean; the core ready (0x50) and SECNR written;
+/// R14 low and healthy; groups 1 / 4 / 5 on and checked (b6v1's bring-up
+/// ends here); the early flash record written (`FW_UP`); 0xBE issued; the
+/// audio group and the health checked; the pad check done.
+pub const PG_WRAP: u32 = 5;
+pub const PG_CORE: u32 = 6;
+pub const PG_R14: u32 = 7;
+pub const PG_GRP: u32 = 8;
+pub const PG_EARLY_REC: u32 = 9;
+pub const PG_AUDIO_CMD: u32 = 10;
+pub const PG_AUDIO_OK: u32 = 11;
+pub const PG_PADS: u32 = 12;
+/// The service loop entered; its first health check passed; the first
+/// command taken.
+pub const PG_SERVE: u32 = 13;
+pub const PG_HEALTH1: u32 = 14;
+pub const PG_CMD1: u32 = 15;
+pub const PGF_AUDIO_EARLY: u32 = 1 << 8;
+/// b6v4: bits 15:9 the CD-DA format step in force + 1 (`cdda::FMT_TABLE`;
+/// 0: slot 33 never written, 127: a pinned register value, not a step).
+pub const PROG_FMT_SHIFT: u32 = 9;
+pub const PROG_FMT_MASK: u32 = 0x7F << PROG_FMT_SHIFT;
+pub const PROG_FMT_PIN: u32 = 127;
+pub fn prev_fmt(w: &mut [u32; P_NW], v: u32) {
+    w[P_PROG] = (w[P_PROG] & !PROG_FMT_MASK) | (v << PROG_FMT_SHIFT) & PROG_FMT_MASK;
+}
+/// Raise the step (never lowers it), set flags (bit 8).
+pub fn prev_prog(w: &mut [u32; P_NW], step: u32, flags: u32) {
+    let p = w[P_PROG];
+    let lo = (p & 0xFF).max(step & 0xFF);
+    w[P_PROG] = (p & !0xFF) | lo | (flags & 0x0100);
+}
+/// A pad check's tally `[CDCLK, SCK, SDAT, LRCK, EMPH]` (reads high of
+/// `n`) in 16 bits: bits 0..4 the pad was seen both low and high, bits
+/// 5..9 it was high in every read, bit 15 a check was done.
+pub const fn pg_pads(hi: [u8; 5], n: u8) -> u32 {
+    let mut v = 1u32 << 15;
+    let mut i = 0;
+    while i < 5 {
+        if hi[i] != 0 && hi[i] < n {
+            v |= 1 << i;
+        }
+        if hi[i] >= n {
+            v |= 1 << (5 + i);
+        }
+        i += 1;
+    }
+    v
+}
+/// The pad summary into the progress word (bits 31:16).
+pub fn prev_pads(w: &mut [u32; P_NW], hi: [u8; 5], n: u8) {
+    w[P_PROG] = (w[P_PROG] & 0xFFFF) | pg_pads(hi, n) << 16;
+}
 /// CRC-32 (`b1::crc32`) of words 0 .. P_CRC, little-endian bytes.
 pub const P_CRC: usize = P_NW - 1;
+const _: () = assert!(P_MODEERR < P_PROG && P_PROG < P_CRC);
 /// Phases (`P_PHASE` bits 7:0): how far the run got.
 pub const PH_BOOT: u32 = 1;
 pub const PH_CARD: u32 = 2;
@@ -730,6 +807,32 @@ pub const FW_ESC: u32 = 1;
 pub const FW_STOP: u32 = 2;
 pub const FW_QUIESCE: u32 = 3;
 pub const FW_AUTOQ: u32 = 4;
+/// b6v3 (diagnostic builds only, user OK 2026-12-01): the early record, once
+/// a boot, in `up` after groups 1 / 4 / 5 are on and checked and before the
+/// audio group (R14 is low: the one write made while G1 is driven).
+pub const FW_UP: u32 = 5;
+/// b6v3: a panic / HardFault / unhandled exception past the boot escapes
+/// (R14, the bus and the FPGA released first). A HardFault leaves the
+/// stacked PC in `P_MODEERR`.
+pub const FW_FAULT: u32 = 6;
+/// b6v3: tripped (the heartbeat, the PS limit) and the main code did not
+/// reach its end within `TRIP_LATE_MS` (it spins somewhere that does not
+/// look at the trip): written from the tick.
+pub const FW_TRIP: u32 = 7;
+pub const TRIP_LATE_MS: u32 = 3_000;
+/// b6v3: this boot found GPBR4 = `B4RN` (the MCU was reset while a run was
+/// going, which left no record of its own) and escaped: the record is the
+/// run's (kept in RAM across the reset; `P_END` 0 = cut), `FR_C1_A0` this
+/// boot's RSTC_SR (the reset's cause), `FR_C1_B0` `FR_RSTRUN_TAG`. Without a
+/// kept run the record is this boot's own.
+pub const FW_RSTRUN: u32 = 8;
+pub const FR_RSTRUN_TAG: u32 = u32::from_le_bytes(*b"RSTC");
+/// The escapes that leave the flash page alone (it is being read back):
+/// the button held, `B4FL` (the run's own stop wrote its record). b6v3:
+/// not `B4RN` any more (`FW_RSTRUN`).
+pub const fn esc_readout(esc: u8) -> bool {
+    matches!(esc, ESC_MARK_FAULT | ESC_BUTTON)
+}
 /// At most this many page writes in one boot (an endurance bound: the page
 /// is good for ~10k cycles).
 pub const FR_MAX_PER_BOOT: u32 = 3;

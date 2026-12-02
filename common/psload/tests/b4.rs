@@ -1,17 +1,17 @@
-//! `psload::b4`: the pinned v55p image, the SMC registers, the backup
+//! `psload::b4`: the pinned image (v55q since b6v4), the SMC registers, the backup
 //! register words, the escapes, g1gate_p's health rule, the counters.
 //! (`load_keep` against `load_measure`: `tests/sweep10.rs`.)
 
 use psload::b4::*;
 use psload::{b1, run4, run6h};
 
-/// The pinned image, when the CI artefact is on this machine (never in the
+/// The pinned image, when the build's output is on this machine (never in the
 /// repository): length, POSIX cksum, CRC-32, sha256 is not recomputed here
 /// (no hash crate), the header bit count and the 0xFF tail.
 #[test]
 fn image_file_matches_when_present() {
-    let path = std::env::var("NETGD_V55P_RBF")
-        .unwrap_or_else(|_| "../../../OpenGDEmu-ep2c5/out-ci/v55p-run1/v55p-ep2c5-rbf/v55p.rbf".into());
+    // b6v4: v55q, the local build kept at out/v55q/NETGD.BIT of this tree.
+    let path = std::env::var("NETGD_V55Q_RBF").unwrap_or_else(|_| "../../out/v55q/NETGD.BIT".into());
     let Ok(d) = std::fs::read(&path) else {
         eprintln!("skip: {path} not here");
         return;
@@ -37,7 +37,7 @@ fn image_is_not_v55s() {
     assert_ne!(IMAGE.len, run4::V55S.len);
     assert_ne!(IMAGE.cksum, run4::V55S.cksum);
     assert_ne!(IMAGE_CRC32, b1::IMAGE_CRC32);
-    assert!(IMAGE.sha256.starts_with("88c19ea6"));
+    assert!(IMAGE.sha256.starts_with("dc17807b"));
 }
 
 #[test]
@@ -291,6 +291,44 @@ fn flash_record() {
         (FR_MAGIC, FR_VER, FR_SEQ, FR_WHY, FR_T, FR_C1_A0, FR_C1_B0, FR_C1_A1, FR_C1_B1, FR_BTN, FR_GPBR4, FR_CRC),
         (32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 63)
     );
+}
+
+/// b6v3: the progress word, the pad summary, the new record reasons
+/// (psmodel's PG_B4 / FW_B4 / decode_b4_prog read these values).
+#[test]
+fn b6v3_progress() {
+    assert_eq!(P_PROG, 30);
+    let mut w = prev_new(&[0; P_NW], 0, 0, 0);
+    assert_eq!(w[P_PROG], 0);
+    prev_prog(&mut w, PG_GRP, PGF_AUDIO_EARLY);
+    prev_prog(&mut w, PG_BOOT, PGF_AUDIO_EARLY);
+    assert_eq!(w[P_PROG], PG_GRP | PGF_AUDIO_EARLY);
+    // CDCLK / SCK / LRCK move, SDAT low, EMPH low: a healthy idle check.
+    prev_pads(&mut w, [30, 33, 0, 32, 0], 64);
+    assert_eq!(w[P_PROG] >> 16, 0x8000 | 0b01011);
+    prev_prog(&mut w, PG_PADS, PGF_AUDIO_EARLY);
+    assert_eq!(w[P_PROG], (0x800B << 16) | PGF_AUDIO_EARLY | PG_PADS);
+    // b6v4: the format step (+ 1) in bits 15:9; the other fields stay.
+    prev_fmt(&mut w, 0 + 1);
+    assert_eq!(w[P_PROG], (0x800B << 16) | 1 << 9 | PGF_AUDIO_EARLY | PG_PADS);
+    prev_fmt(&mut w, 83 + 1);
+    prev_prog(&mut w, PG_SERVE, PGF_AUDIO_EARLY);
+    prev_pads(&mut w, [30, 33, 20, 32, 0], 64);
+    assert_eq!(w[P_PROG], (0x800F << 16) | 84 << 9 | PGF_AUDIO_EARLY | PG_SERVE);
+    prev_fmt(&mut w, PROG_FMT_PIN);
+    assert_eq!(w[P_PROG] & PROG_FMT_MASK, 127 << 9);
+    prev_fmt(&mut w, 1);
+    // Nothing moves, EMPH stuck high.
+    assert_eq!(pg_pads([0, 0, 0, 0, 64], 64), 0x8000 | 1 << 9);
+    assert_eq!(
+        [PG_BOOT, PG_CARD, PG_PS, PG_BUS, PG_WRAP, PG_CORE, PG_R14, PG_GRP, PG_EARLY_REC, PG_AUDIO_CMD, PG_AUDIO_OK, PG_PADS, PG_SERVE, PG_HEALTH1, PG_CMD1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
+    assert_eq!((FW_UP, FW_FAULT, FW_TRIP, FW_RSTRUN), (5, 6, 7, 8));
+    // The page is left alone only while it is being read back.
+    assert!(esc_readout(ESC_BUTTON) && esc_readout(ESC_MARK_FAULT));
+    assert!(!esc_readout(ESC_MARK_RUN) && !esc_readout(ESC_SD) && !esc_readout(ESC_NONE));
+    assert!(FR_MAX_PER_BOOT >= 3); // the early record, a late trip, the end
 }
 
 #[test]

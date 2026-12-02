@@ -3,51 +3,59 @@
 (* top =  1  *)
 (* generator = "Amaranth" *)
 module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_IN, io_IDE_RSTn, io_IDE_CSn, io_IDE_WR, io_IDE_RD, io_IDE_RD_H, io_IDE_WR_H, io_IDE_ADDR, io_IDE_DATA_IN, io_IDE_DMACKn, io_audio_tick, io_AUDIO_CLK, clk, rst, io_MCU_DATA_OUT, io_MCU_IRQ, io_DC_CDCLK
-, io_DC_SCK, io_DC_SDAT, io_DC_LRCK, io_DC_EMPH, io_IDE_DATA_OUT, io_IDE_DMARQ, io_IDE_IORDY, io_IDE_INTRQ, io_MCU_CS);
+, io_DC_SCK, io_DC_SDAT, io_DC_LRCK, io_DC_EMPH, io_DC_AUDIO_OE, io_IDE_DATA_OUT, io_IDE_DMARQ, io_IDE_IORDY, io_IDE_INTRQ, io_MCU_CS);
   wire \$1 ;
   wire [9:0] \$2 ;
   wire audio_clk;
   wire audio_tick;
-  wire \audio_tick$50 ;
+  wire \audio_tick$51 ;
   wire [15:0] aux_ctrl_rd;
   wire aux_ctrl_we;
+  wire [15:0] aux_fmt_rd;
+  wire aux_fmt_we;
   wire [15:0] aux_level;
   wire aux_push;
   wire [15:0] aux_wdata;
+  wire [3:0] ball;
+  wire [3:0] ball_oe;
   input clk;
   wire clk;
   wire [15:0] ctrl_rdata;
   wire [15:0] ctrl_wdata;
   wire ctrl_we;
+  wire [15:0] fmt_rdata;
+  wire fmt_we;
   wire [2:0] ide_addr;
-  wire [2:0] \ide_addr$47 ;
+  wire [2:0] \ide_addr$48 ;
   wire [1:0] ide_csn;
-  wire [1:0] \ide_csn$42 ;
+  wire [1:0] \ide_csn$43 ;
   wire [15:0] ide_data_in;
-  wire [15:0] \ide_data_in$48 ;
+  wire [15:0] \ide_data_in$49 ;
   wire [15:0] ide_data_out;
-  wire [15:0] \ide_data_out$53 ;
+  wire [15:0] \ide_data_out$54 ;
   wire ide_data_out_en;
   wire ide_dmackn;
-  wire \ide_dmackn$49 ;
+  wire \ide_dmackn$50 ;
   wire ide_dmarq;
-  wire \ide_dmarq$57 ;
+  wire \ide_dmarq$58 ;
   wire ide_intrq;
-  wire \ide_intrq$55 ;
+  wire \ide_intrq$56 ;
   wire ide_iordy;
-  wire \ide_iordy$59 ;
+  wire \ide_iordy$60 ;
   wire ide_rd;
-  wire \ide_rd$43 ;
+  wire \ide_rd$44 ;
   wire ide_rd_h;
-  wire \ide_rd_h$44 ;
+  wire \ide_rd_h$45 ;
   wire ide_rstn;
-  wire \ide_rstn$41 ;
+  wire \ide_rstn$42 ;
   wire ide_wr;
-  wire \ide_wr$46 ;
+  wire \ide_wr$47 ;
   wire ide_wr_h;
-  wire \ide_wr_h$45 ;
+  wire \ide_wr_h$46 ;
   input io_AUDIO_CLK;
   wire io_AUDIO_CLK;
+  output [3:0] io_DC_AUDIO_OE;
+  wire [3:0] io_DC_AUDIO_OE;
   output io_DC_CDCLK;
   wire io_DC_CDCLK;
   output io_DC_EMPH;
@@ -103,48 +111,46 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
   input io_audio_tick;
   wire io_audio_tick;
   wire [15:0] level;
-  wire lrck;
   wire [6:0] mcu_addr;
-  wire [6:0] \mcu_addr$68 ;
+  wire [6:0] \mcu_addr$69 ;
   wire [1:0] mcu_bs;
-  wire [1:0] \mcu_bs$67 ;
+  wire [1:0] \mcu_bs$68 ;
   wire mcu_cs;
-  wire \mcu_cs$71 ;
+  wire \mcu_cs$72 ;
   wire [15:0] mcu_data_in;
-  wire [15:0] \mcu_data_in$69 ;
+  wire [15:0] \mcu_data_in$70 ;
   wire [15:0] mcu_data_out;
-  wire [15:0] \mcu_data_out$73 ;
+  wire [15:0] \mcu_data_out$74 ;
   wire mcu_irq;
-  wire \mcu_irq$75 ;
+  wire \mcu_irq$76 ;
   wire mcu_rd;
-  wire \mcu_rd$65 ;
+  wire \mcu_rd$66 ;
   wire mcu_wr;
-  wire \mcu_wr$66 ;
+  wire \mcu_wr$67 ;
   wire push;
   wire [15:0] push_data;
   input rst;
   wire rst;
-  wire sck;
-  wire sdat;
-  assign io_MCU_DATA_OUT = io_MCU_ADDR[7] ? \mcu_data_out$73  : mcu_data_out;
-  assign io_MCU_IRQ = mcu_irq | \mcu_irq$75 ;
-  assign io_IDE_DATA_OUT = ide_data_out_en ? \ide_data_out$53  : ide_data_out;
-  assign io_IDE_INTRQ = ide_intrq | \ide_intrq$55 ;
-  assign io_IDE_DMARQ = ide_dmarq | \ide_dmarq$57 ;
-  assign io_IDE_IORDY = ide_iordy & \ide_iordy$59 ;
+  assign io_MCU_DATA_OUT = io_MCU_ADDR[7] ? \mcu_data_out$74  : mcu_data_out;
+  assign io_MCU_IRQ = mcu_irq | \mcu_irq$76 ;
+  assign io_IDE_DATA_OUT = ide_data_out_en ? \ide_data_out$54  : ide_data_out;
+  assign io_IDE_INTRQ = ide_intrq | \ide_intrq$56 ;
+  assign io_IDE_DMARQ = ide_dmarq | \ide_dmarq$58 ;
+  assign io_IDE_IORDY = ide_iordy & \ide_iordy$60 ;
   assign \$1  = ~ io_MCU_ADDR[7];
   assign mcu_cs = io_MCU_CS & \$1 ;
-  assign \mcu_cs$71  = io_MCU_CS & io_MCU_ADDR[7];
+  assign \mcu_cs$72  = io_MCU_CS & io_MCU_ADDR[7];
   \OpenGDEMUCore.cdda  cdda (
     .audio_clk(io_AUDIO_CLK),
+    .ball(ball),
+    .ball_oe(io_DC_AUDIO_OE),
     .clk(clk),
     .ctrl_rdata(aux_ctrl_rd),
     .ctrl_we(ctrl_we),
+    .fmt_rdata(aux_fmt_rd),
+    .fmt_we(fmt_we),
     .\level$8 (\$2 ),
-    .lrck(io_DC_LRCK),
     .rst(rst),
-    .sck(io_DC_SCK),
-    .sdat(io_DC_SDAT),
     .w_data(io_MCU_DATA_IN),
     .w_en(push)
   );
@@ -153,6 +159,8 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
     .audio_tick(io_audio_tick),
     .aux_ctrl_rd(aux_ctrl_rd),
     .aux_ctrl_we(ctrl_we),
+    .aux_fmt_rd(aux_fmt_rd),
+    .aux_fmt_we(fmt_we),
     .aux_push(push),
     .clk(clk),
     .csn(io_IDE_CSn),
@@ -174,7 +182,7 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
     .mcu_irq(mcu_irq),
     .mcu_rd(io_MCU_RD),
     .mcu_wr(io_MCU_WR),
-    .\port$1721$0 (\$2 ),
+    .\port$1811$0 (\$2 ),
     .rst(rst)
   );
   \OpenGDEMUCore.dev1  dev1 (
@@ -185,20 +193,20 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
     .ide_data_in(io_IDE_DATA_IN),
     .ide_data_out_en(ide_data_out_en),
     .ide_dmackn(io_IDE_DMACKn),
-    .ide_dmarq(\ide_dmarq$57 ),
-    .ide_intrq(\ide_intrq$55 ),
-    .ide_iordy(\ide_iordy$59 ),
-    .ide_out(\ide_data_out$53 ),
+    .ide_dmarq(\ide_dmarq$58 ),
+    .ide_intrq(\ide_intrq$56 ),
+    .ide_iordy(\ide_iordy$60 ),
+    .ide_out(\ide_data_out$54 ),
     .ide_rd(io_IDE_RD),
     .ide_rd_h(io_IDE_RD_H),
     .ide_rstn(io_IDE_RSTn),
     .ide_wr(io_IDE_WR),
     .ide_wr_h(io_IDE_WR_H),
     .mcu_addr(io_MCU_ADDR[6:0]),
-    .mcu_cs(\mcu_cs$71 ),
+    .mcu_cs(\mcu_cs$72 ),
     .mcu_data_in(io_MCU_DATA_IN),
-    .mcu_data_out(\mcu_data_out$73 ),
-    .mcu_irq(\mcu_irq$75 ),
+    .mcu_data_out(\mcu_data_out$74 ),
+    .mcu_irq(\mcu_irq$76 ),
     .mcu_rd(io_MCU_RD),
     .mcu_wr(io_MCU_WR),
     .rst(rst)
@@ -214,26 +222,26 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
   assign ide_data_in = io_IDE_DATA_IN;
   assign ide_dmackn = io_IDE_DMACKn;
   assign audio_tick = io_audio_tick;
-  assign \ide_rstn$41  = io_IDE_RSTn;
-  assign \ide_csn$42  = io_IDE_CSn;
-  assign \ide_rd$43  = io_IDE_RD;
-  assign \ide_rd_h$44  = io_IDE_RD_H;
-  assign \ide_wr_h$45  = io_IDE_WR_H;
-  assign \ide_wr$46  = io_IDE_WR;
-  assign \ide_addr$47  = io_IDE_ADDR;
-  assign \ide_data_in$48  = io_IDE_DATA_IN;
-  assign \ide_dmackn$49  = io_IDE_DMACKn;
-  assign \audio_tick$50  = io_audio_tick;
+  assign \ide_rstn$42  = io_IDE_RSTn;
+  assign \ide_csn$43  = io_IDE_CSn;
+  assign \ide_rd$44  = io_IDE_RD;
+  assign \ide_rd_h$45  = io_IDE_RD_H;
+  assign \ide_wr_h$46  = io_IDE_WR_H;
+  assign \ide_wr$47  = io_IDE_WR;
+  assign \ide_addr$48  = io_IDE_ADDR;
+  assign \ide_data_in$49  = io_IDE_DATA_IN;
+  assign \ide_dmackn$50  = io_IDE_DMACKn;
+  assign \audio_tick$51  = io_audio_tick;
   assign mcu_rd = io_MCU_RD;
   assign mcu_wr = io_MCU_WR;
   assign mcu_bs = io_MCU_BS;
   assign mcu_addr = io_MCU_ADDR[6:0];
   assign mcu_data_in = io_MCU_DATA_IN;
-  assign \mcu_rd$65  = io_MCU_RD;
-  assign \mcu_wr$66  = io_MCU_WR;
-  assign \mcu_bs$67  = io_MCU_BS;
-  assign \mcu_addr$68  = io_MCU_ADDR[6:0];
-  assign \mcu_data_in$69  = io_MCU_DATA_IN;
+  assign \mcu_rd$66  = io_MCU_RD;
+  assign \mcu_wr$67  = io_MCU_WR;
+  assign \mcu_bs$68  = io_MCU_BS;
+  assign \mcu_addr$69  = io_MCU_ADDR[6:0];
+  assign \mcu_data_in$70  = io_MCU_DATA_IN;
   assign aux_ctrl_we = ctrl_we;
   assign ctrl_wdata = io_MCU_DATA_IN;
   assign aux_wdata = io_MCU_DATA_IN;
@@ -242,53 +250,102 @@ module OpenGDEMUCore(io_MCU_BS, io_MCU_RD, io_MCU_WR, io_MCU_ADDR, io_MCU_DATA_I
   assign ctrl_rdata = aux_ctrl_rd;
   assign aux_level = { 6'h00, \$2  };
   assign level = { 6'h00, \$2  };
-  assign sck = io_DC_SCK;
-  assign sdat = io_DC_SDAT;
-  assign lrck = io_DC_LRCK;
+  assign aux_fmt_we = fmt_we;
+  assign fmt_rdata = aux_fmt_rd;
+  assign ball_oe = io_DC_AUDIO_OE;
   assign io_DC_CDCLK = 1'h0;
-  assign io_DC_EMPH = 1'h0;
+  assign io_DC_SCK = ball[0];
+  assign io_DC_SDAT = ball[1];
+  assign io_DC_LRCK = ball[2];
+  assign io_DC_EMPH = ball[3];
 endmodule
 
 (* generator = "Amaranth" *)
-module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck, lrck, sdat, \level$8 , w_data);
-  reg \$auto$verilog_backend.cc:2355:dump_module$1  = 0;
+module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, fmt_we, ctrl_rdata, ball, ball_oe, fmt_rdata, \level$8 , w_data);
+  reg \$auto$verilog_backend.cc:2355:dump_module$7  = 0;
   wire \$1 ;
-  wire [31:0] \$10 ;
-  wire [16:0] \$11 ;
+  wire \$10 ;
+  wire \$11 ;
   wire \$12 ;
   wire \$13 ;
-  wire \$14 ;
-  wire [8:0] \$15 ;
+  wire [3:0] \$14 ;
+  reg \$15 ;
   wire \$16 ;
   wire \$17 ;
   wire \$18 ;
-  wire \$19 ;
+  reg \$19 ;
   wire \$2 ;
   wire \$20 ;
   wire \$21 ;
   wire \$22 ;
   reg \$23 ;
-  reg \$24 ;
-  reg [7:0] \$25 ;
-  reg [2:0] \$26 ;
-  reg [31:0] \$27 ;
-  reg \$28 ;
-  reg \$29 ;
+  wire \$24 ;
+  wire \$25 ;
+  wire \$26 ;
+  reg \$27 ;
+  wire \$28 ;
+  wire \$29 ;
   wire \$3 ;
-  reg [15:0] \$30 ;
-  reg [31:0] \$31 ;
-  reg \$32 ;
-  reg [31:0] \$33 ;
-  reg \$34 ;
-  reg \$35 ;
+  wire \$30 ;
+  wire \$31 ;
+  wire \$32 ;
+  wire \$33 ;
+  wire [31:0] \$34 ;
+  wire [16:0] \$35 ;
+  wire \$36 ;
+  wire \$37 ;
+  wire \$38 ;
+  wire [8:0] \$39 ;
   wire \$4 ;
+  wire \$40 ;
+  wire \$41 ;
+  wire \$42 ;
+  wire \$43 ;
+  wire \$44 ;
+  wire \$45 ;
+  wire \$46 ;
+  wire \$47 ;
+  wire \$48 ;
+  wire \$49 ;
   wire \$5 ;
+  wire \$50 ;
+  wire \$51 ;
+  wire [6:0] \$52 ;
+  reg \$53 ;
+  reg \$54 ;
+  reg [7:0] \$55 ;
+  reg [15:0] \$56 ;
+  reg [2:0] \$57 ;
+  reg [31:0] \$58 ;
+  reg \$59 ;
   wire [8:0] \$6 ;
+  reg \$60 ;
+  reg [15:0] \$61 ;
+  reg [31:0] \$62 ;
+  reg \$63 ;
+  reg \$64 ;
+  reg [31:0] \$65 ;
+  reg \$66 ;
+  reg [5:0] \$67 ;
+  reg \$68 ;
   wire \$7 ;
   wire \$8 ;
-  wire \$9 ;
+  wire [5:0] \$9 ;
+  wire \$auto$rtlil.cc:2739:Not$2 ;
+  wire \$auto$rtlil.cc:2739:Not$4 ;
+  wire [1:0] \$auto$rtlil.cc:2739:Not$6 ;
   input audio_clk;
   wire audio_clk;
+  output [3:0] ball;
+  wire [3:0] ball;
+  output [3:0] ball_oe;
+  wire [3:0] ball_oe;
+  wire [1:0] ball_sig0;
+  wire [1:0] ball_sig1;
+  wire [1:0] ball_sig2;
+  wire [1:0] ball_sig3;
+  reg bit_ev;
+  reg chan;
   wire clear;
   wire \clear$1 ;
   input clk;
@@ -298,19 +355,31 @@ module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck,
   wire [15:0] ctrl_wdata;
   input ctrl_we;
   wire ctrl_we;
+  reg [31:0] cur = 32'd0;
   reg enable = 1'h0;
   reg fetch_second = 1'h0;
+  (* init = 16'h0000 *)
+  wire [15:0] fmt;
+  output [15:0] fmt_rdata;
+  reg [15:0] fmt_rdata = 16'h0000;
+  input fmt_we;
+  wire fmt_we;
+  wire frame_start;
   reg [15:0] frames = 16'h0000;
+  reg [3:0] idx;
+  reg [4:0] k;
+  wire [4:0] km1;
   wire [15:0] level;
   output [9:0] \level$8 ;
   wire [9:0] \level$8 ;
-  output lrck;
   reg lrck = 1'h0;
+  wire [31:0] \new ;
   wire [7:0] nxt;
   reg [31:0] pair = 32'd0;
   reg [31:0] pair_out = 32'd0;
   reg pair_valid = 1'h0;
   reg [7:0] phase = 8'hff;
+  wire [3:0] pick;
   wire push;
   wire [15:0] push_data;
   wire [15:0] r_data;
@@ -319,17 +388,86 @@ module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck,
   reg [2:0] req_sync = 3'h0;
   input rst;
   wire rst;
-  output sck;
+  wire [15:0] sample;
   reg sck = 1'h0;
-  output sdat;
   reg sdat = 1'h0;
-  reg [31:0] shift = 32'd0;
+  wire slot16;
+  wire [31:0] src;
+  reg [5:0] tone_cnt = 6'h00;
+  reg tone_hi = 1'h0;
+  wire [15:0] tone_word;
   reg [7:0] uf_count = 8'h00;
   reg underflow = 1'h0;
+  reg valid;
   input [15:0] w_data;
   wire [15:0] w_data;
   input w_en;
   wire w_en;
+  assign \$22  = ~ \$21 ;
+  assign \$24  = ball_sig2 == 2'h3;
+  assign \$25  = fmt_rdata[7] & \$24 ;
+  assign \$26  = ~ \$25 ;
+  assign \$28  = ball_sig3 == 2'h3;
+  assign \$29  = fmt_rdata[7] & \$28 ;
+  assign \$30  = ~ \$29 ;
+  assign \$31  = req_sync[1] ^ req_sync[2];
+  assign \$32  = ~ pair_valid;
+  assign \$33  = enable & \$32 ;
+  assign \$34  = pair_valid ? pair : 32'd0;
+  assign \$35  = frames + 1'h1;
+  assign \$36  = ~ pair_valid;
+  assign \$37  = enable & \$36 ;
+  assign \$38  = uf_count != 8'hff;
+  assign \$39  = uf_count + 1'h1;
+  assign \$40  = ~ fetch_second;
+  assign \$41  = \level$8  >= 2'h2;
+  assign \$42  = ~ enable;
+  assign \$43  = slot16 ? \$6 [2] : \$6 [1];
+  assign \$44  = \$43  ^ fmt_rdata[3];
+  assign \$45  = ~ chan;
+  assign \$46  = \$45  ^ fmt_rdata[2];
+  assign \$47  = sample >> pick;
+  assign \$48  = valid & \$47 ;
+  assign \$49  = ~ req_a;
+  assign \$50  = tone_cnt == 6'h31;
+  assign \$51  = ~ tone_hi;
+  assign \$52  = tone_cnt + 1'h1;
+  always @(posedge clk)
+    enable <= \$53 ;
+  always @(posedge clk)
+    underflow <= \$54 ;
+  always @(posedge clk)
+    uf_count <= \$55 ;
+  always @(posedge clk)
+    fmt_rdata <= \$56 ;
+  always @(posedge clk)
+    req_sync <= \$57 ;
+  always @(posedge clk)
+    pair_out <= \$58 ;
+  always @(posedge clk)
+    pair_valid <= \$59 ;
+  always @(posedge clk)
+    fetch_second <= \$60 ;
+  always @(posedge clk)
+    frames <= \$61 ;
+  always @(posedge clk)
+    pair <= \$62 ;
+  always @(posedge audio_clk)
+    phase <= \$6 [7:0];
+  always @(posedge audio_clk)
+    sck <= \$44 ;
+  always @(posedge audio_clk)
+    lrck <= \$63 ;
+  always @(posedge audio_clk)
+    sdat <= \$64 ;
+  always @(posedge audio_clk)
+    cur <= \$65 ;
+  always @(posedge audio_clk)
+    req_a <= \$66 ;
+  always @(posedge audio_clk)
+    tone_cnt <= \$67 ;
+  always @(posedge audio_clk)
+    tone_hi <= \$68 ;
   assign clear = ctrl_we & w_data[2];
   assign \$1  = req_sync[1] ^ req_sync[2];
   assign \$2  = ~ pair_valid;
@@ -337,52 +475,29 @@ module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck,
   assign \$4  = ~ fetch_second;
   assign \$5  = \level$8  >= 2'h2;
   assign \$6  = phase + 1'h1;
-  assign \$7  = req_sync[1] ^ req_sync[2];
-  assign \$8  = ~ pair_valid;
-  assign \$9  = enable & \$8 ;
-  assign \$10  = pair_valid ? pair : 32'd0;
-  assign \$11  = frames + 1'h1;
-  assign \$12  = ~ pair_valid;
-  assign \$13  = enable & \$12 ;
-  assign \$14  = uf_count != 8'hff;
-  assign \$15  = uf_count + 1'h1;
-  assign \$16  = ~ fetch_second;
-  assign \$17  = \level$8  >= 2'h2;
-  assign \$18  = ~ enable;
-  assign \$19  = ! \$6 [1:0];
-  assign \$20  = ~ \$6 [7];
-  assign \$21  = ! \$6 [7:2];
-  assign \$22  = ~ req_a;
-  always @(posedge clk)
-    enable <= \$23 ;
-  always @(posedge clk)
-    underflow <= \$24 ;
-  always @(posedge clk)
-    uf_count <= \$25 ;
-  always @(posedge clk)
-    req_sync <= \$26 ;
-  always @(posedge clk)
-    pair_out <= \$27 ;
-  always @(posedge clk)
-    pair_valid <= \$28 ;
-  always @(posedge clk)
-    fetch_second <= \$29 ;
-  always @(posedge clk)
-    frames <= \$30 ;
-  always @(posedge clk)
-    pair <= \$31 ;
-  always @(posedge audio_clk)
-    phase <= \$6 [7:0];
-  always @(posedge audio_clk)
-    sck <= \$6 [1];
-  always @(posedge audio_clk)
-    lrck <= \$32 ;
-  always @(posedge audio_clk)
-    shift <= \$33 ;
-  always @(posedge audio_clk)
-    req_a <= \$34 ;
-  always @(posedge audio_clk)
-    sdat <= \$35 ;
+  assign slot16 = fmt_rdata[1:0] == 2'h3;
+  assign \$7  = ! \$6 [2:0];
+  assign \$8  = ! \$6 [1:0];
+  assign frame_start = ! \$6 [7:0];
+  assign tone_word = tone_hi ? 16'h2000 : 16'he000;
+  assign \new  = fmt_rdata[5] ? { tone_word, tone_word } : pair_out;
+  assign src = frame_start ? \new  : cur;
+  assign sample = chan ? src[31:16] : src[15:0];
+  assign \$9  = k - 1'h1;
+  assign \$10  = ~ k[4];
+  assign \$11  = | k;
+  assign \$12  = ~ \$9 [4];
+  assign \$13  = \$11  & \$12 ;
+  assign \$14  = ~ idx;
+  assign pick = fmt_rdata[4] ? idx : \$14 ;
+  assign \$16  = ball_sig0 == 2'h3;
+  assign \$17  = fmt_rdata[7] & \$16 ;
+  assign \$18  = ~ \$17 ;
+  assign \$20  = ball_sig1 == 2'h3;
+  assign \$21  = fmt_rdata[7] & \$20 ;
+  assign \$auto$rtlil.cc:2739:Not$2  = ~ fmt_rdata[10];
+  assign \$auto$rtlil.cc:2739:Not$4  = ~ fmt_rdata[13];
+  assign \$auto$rtlil.cc:2739:Not$6  = ~ fmt_rdata[15:14];
   \OpenGDEMUCore.cdda.fifo  fifo (
     .\clear$4 (clear),
     .clk(clk),
@@ -394,7 +509,35 @@ module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck,
     .w_port__data(w_data)
   );
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (ball_sig2)
+      2'h0:
+          \$23  = sck;
+      2'h1:
+          \$23  = sdat;
+      2'h2:
+          \$23  = lrck;
+      2'h3:
+          \$23  = fmt_rdata[6];
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (ball_sig3)
+      2'h0:
+          \$27  = sck;
+      2'h1:
+          \$27  = sdat;
+      2'h2:
+          \$27  = lrck;
+      2'h3:
+          \$27  = fmt_rdata[6];
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
     r_en = 1'h0;
     if (\$1 ) begin
     end else if (\$3 ) begin
@@ -409,193 +552,318 @@ module \OpenGDEMUCore.cdda (audio_clk, clk, rst, ctrl_we, w_en, ctrl_rdata, sck,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$23  = enable;
-    if (ctrl_we) begin
-      \$23  = w_data[0];
-    end
-    if (rst) begin
-      \$23  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    if (slot16) begin
+      bit_ev = \$7 ;
+    end else begin
+      bit_ev = \$8 ;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$24  = underflow;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    if (slot16) begin
+      chan = \$6 [7];
+    end else begin
+      chan = \$6 [7];
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    if (slot16) begin
+      k = { 1'h0, \$6 [6:3] };
+    end else begin
+      k = \$6 [6:2];
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (fmt_rdata[1:0])
+      2'h0:
+          idx = k[3:0];
+      2'h1:
+          idx = k[3:0];
+      2'h2:
+          idx = \$9 [3:0];
+      2'h3:
+          idx = k[3:0];
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (fmt_rdata[1:0])
+      2'h0:
+          valid = k[4];
+      2'h1:
+          valid = \$10 ;
+      2'h2:
+          valid = \$13 ;
+      2'h3:
+          valid = 1'h1;
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$53  = enable;
+    if (ctrl_we) begin
+      \$53  = w_data[0];
+    end
+    if (rst) begin
+      \$53  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$54  = underflow;
     if (ctrl_we) begin
       if (w_data[1]) begin
-        \$24  = 1'h0;
+        \$54  = 1'h0;
       end
     end
-    if (\$7 ) begin
-      if (\$13 ) begin
-        \$24  = 1'h1;
+    if (\$31 ) begin
+      if (\$37 ) begin
+        \$54  = 1'h1;
       end
     end
     if (rst) begin
-      \$24  = 1'h0;
+      \$54  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$25  = uf_count;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$55  = uf_count;
     if (ctrl_we) begin
       if (w_data[1]) begin
-        \$25  = 8'h00;
+        \$55  = 8'h00;
       end
     end
-    if (\$7 ) begin
-      if (\$13 ) begin
-        if (\$14 ) begin
-          \$25  = \$15 [7:0];
+    if (\$31 ) begin
+      if (\$37 ) begin
+        if (\$38 ) begin
+          \$55  = \$39 [7:0];
         end
       end
     end
     if (rst) begin
-      \$25  = 8'h00;
+      \$55  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$26  = { req_sync[1:0], req_a };
-    if (rst) begin
-      \$26  = 3'h0;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$27  = pair_out;
-    if (\$7 ) begin
-      \$27  = \$10 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$56  = fmt_rdata;
+    if (fmt_we) begin
+      \$56  = w_data;
     end
     if (rst) begin
-      \$27  = 32'd0;
+      \$56  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$28  = pair_valid;
-    if (\$7 ) begin
-      \$28  = 1'h0;
-    end else if (\$9 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$57  = { req_sync[1:0], req_a };
+    if (rst) begin
+      \$57  = 3'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$58  = pair_out;
+    if (\$31 ) begin
+      \$58  = \$34 ;
+    end
+    if (rst) begin
+      \$58  = 32'd0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$59  = pair_valid;
+    if (\$31 ) begin
+      \$59  = 1'h0;
+    end else if (\$33 ) begin
       (* full_case = 32'd1 *)
-      if (\$16 ) begin
+      if (\$40 ) begin
       end else begin
-        \$28  = 1'h1;
+        \$59  = 1'h1;
       end
     end
-    if (\$18 ) begin
-      \$28  = 1'h0;
+    if (\$42 ) begin
+      \$59  = 1'h0;
     end
     if (rst) begin
-      \$28  = 1'h0;
+      \$59  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$29  = fetch_second;
-    if (\$7 ) begin
-      \$29  = 1'h0;
-    end else if (\$9 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$60  = fetch_second;
+    if (\$31 ) begin
+      \$60  = 1'h0;
+    end else if (\$33 ) begin
       (* full_case = 32'd1 *)
-      if (\$16 ) begin
-        if (\$17 ) begin
-          \$29  = 1'h1;
+      if (\$40 ) begin
+        if (\$41 ) begin
+          \$60  = 1'h1;
         end
       end else begin
-        \$29  = 1'h0;
+        \$60  = 1'h0;
       end
     end
-    if (\$18 ) begin
-      \$29  = 1'h0;
+    if (\$42 ) begin
+      \$60  = 1'h0;
     end
     if (rst) begin
-      \$29  = 1'h0;
+      \$60  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$30  = frames;
-    if (\$7 ) begin
-      \$30  = \$11 [15:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$61  = frames;
+    if (\$31 ) begin
+      \$61  = \$35 [15:0];
     end
     if (rst) begin
-      \$30  = 16'h0000;
+      \$61  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$31  = pair;
-    if (\$7 ) begin
-    end else if (\$9 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$62  = pair;
+    if (\$31 ) begin
+    end else if (\$33 ) begin
       (* full_case = 32'd1 *)
-      if (\$16 ) begin
-        if (\$17 ) begin
-          \$31 [15:0] = r_data;
+      if (\$40 ) begin
+        if (\$41 ) begin
+          \$62 [15:0] = r_data;
         end
       end else begin
-        \$31 [31:16] = r_data;
+        \$62 [31:16] = r_data;
       end
     end
     if (rst) begin
-      \$31  = 32'd0;
+      \$62  = 32'd0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$32  = lrck;
-    if (\$19 ) begin
-      \$32  = \$20 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$63  = lrck;
+    if (bit_ev) begin
+      \$63  = \$46 ;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$33  = shift;
-    if (\$19 ) begin
-      if (\$21 ) begin
-        \$33  = { pair_out[15:0], pair_out[31:16] };
-      end else if (\$6 [6]) begin
-        \$33  = { shift[30:0], 1'h0 };
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$64  = sdat;
+    if (bit_ev) begin
+      \$64  = \$48 ;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$65  = cur;
+    if (bit_ev) begin
+      if (frame_start) begin
+        \$65  = \new ;
       end
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$34  = req_a;
-    if (\$19 ) begin
-      if (\$21 ) begin
-        \$34  = \$22 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$66  = req_a;
+    if (bit_ev) begin
+      if (frame_start) begin
+        \$66  = \$49 ;
       end
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$1 ) begin end
-    \$35  = sdat;
-    if (\$19 ) begin
-      (* full_case = 32'd1 *)
-      if (\$21 ) begin
-        \$35  = 1'h0;
-      end else if (\$6 [6]) begin
-        \$35  = shift[31];
-      end else begin
-        \$35  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$67  = tone_cnt;
+    if (bit_ev) begin
+      if (frame_start) begin
+        (* full_case = 32'd1 *)
+        if (\$50 ) begin
+          \$67  = 6'h00;
+        end else begin
+          \$67  = \$52 [5:0];
+        end
       end
     end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    \$68  = tone_hi;
+    if (bit_ev) begin
+      if (frame_start) begin
+        if (\$50 ) begin
+          \$68  = \$51 ;
+        end
+      end
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (ball_sig0)
+      2'h0:
+          \$15  = sck;
+      2'h1:
+          \$15  = sdat;
+      2'h2:
+          \$15  = lrck;
+      2'h3:
+          \$15  = fmt_rdata[6];
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    (* full_case = 32'd1 *)
+    casez (ball_sig1)
+      2'h0:
+          \$19  = sck;
+      2'h1:
+          \$19  = sdat;
+      2'h2:
+          \$19  = lrck;
+      2'h3:
+          \$19  = fmt_rdata[6];
+    endcase
   end
   assign \clear$1  = clear;
   assign push = w_en;
   assign push_data = w_data;
   assign level = { 6'h00, \level$8  };
   assign ctrl_wdata = w_data;
+  assign fmt = fmt_rdata;
   assign nxt = \$6 [7:0];
+  assign km1 = \$9 [4:0];
+  assign ball_oe[3] = \$30 ;
+  assign ball_oe[2] = \$26 ;
+  assign ball_oe[1] = \$22 ;
+  assign ball_oe[0] = \$18 ;
+  assign ball[3] = \$27 ;
+  assign ball[2] = \$23 ;
+  assign ball[1] = \$19 ;
+  assign ball[0] = \$15 ;
   assign ctrl_rdata[15:8] = uf_count;
   assign ctrl_rdata[1] = underflow;
   assign ctrl_rdata[0] = enable;
   assign ctrl_rdata[7:2] = 6'h00;
+  assign ball_sig0 = fmt_rdata[9:8];
+  assign ball_sig1[1] = fmt_rdata[11];
+  assign ball_sig1[0] = \$auto$rtlil.cc:2739:Not$2 ;
+  assign ball_sig2[0] = fmt_rdata[12];
+  assign ball_sig2[1] = \$auto$rtlil.cc:2739:Not$4 ;
+  assign ball_sig3 = \$auto$rtlil.cc:2739:Not$6 ;
 endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.cdda.fifo (clk, rst, \clear$4 , r_data, w_en, r_en, level, w_port__data);
-  reg \$auto$verilog_backend.cc:2355:dump_module$2  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$8  = 0;
   wire \$1 ;
   wire [10:0] \$10 ;
   wire [10:0] \$11 ;
@@ -1470,7 +1738,7 @@ module \OpenGDEMUCore.cdda.fifo (clk, rst, \clear$4 , r_data, w_en, r_en, level,
   always @(posedge clk)
     level <= \$26 ;
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     (* full_case = 32'd1 *)
     if (\$1 ) begin
       consume_next = \$4 [9:0];
@@ -1482,28 +1750,28 @@ module \OpenGDEMUCore.cdda.fifo (clk, rst, \clear$4 , r_data, w_en, r_en, level,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     \$22  = \$7 ;
     if (rst) begin
       \$22  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     \$23  = w_port__data;
     if (rst) begin
       \$23  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     \$24  = consume_next;
     if (rst) begin
       \$24  = 10'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     \$25  = w_port__addr;
     if (\$8 ) begin
       \$25  = \$11 [9:0];
@@ -1516,7 +1784,7 @@ module \OpenGDEMUCore.cdda.fifo (clk, rst, \clear$4 , r_data, w_en, r_en, level,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$2 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
     \$26  = level;
     if (\$15 ) begin
       \$26  = \$16 [9:0];
@@ -1539,15 +1807,15 @@ endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr, ide_rd, ide_rd_h, ide_wr_h, addr, ide_data_in, ide_dmackn, audio_tick, clk, rst, mcu_cs, ide_iordy, ide_intrq, ide_out, aux_ctrl_we, aux_push
-, ide_dmarq, mcu_data_out, mcu_irq, aux_ctrl_rd, \port$1721$0 , mcu_rd);
-  reg \$auto$verilog_backend.cc:2355:dump_module$3  = 0;
+, aux_fmt_we, ide_dmarq, mcu_data_out, mcu_irq, aux_ctrl_rd, aux_fmt_rd, \port$1811$0 , mcu_rd);
+  reg \$auto$verilog_backend.cc:2355:dump_module$9  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$100 ;
   wire \$101 ;
-  wire [5:0] \$102 ;
+  wire \$102 ;
   wire [5:0] \$103 ;
-  wire \$104 ;
+  wire [5:0] \$104 ;
   wire \$105 ;
   wire \$106 ;
   wire \$107 ;
@@ -1570,19 +1838,19 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$122 ;
   wire \$123 ;
   wire \$124 ;
-  wire [7:0] \$125 ;
-  wire \$126 ;
+  wire \$125 ;
+  wire [7:0] \$126 ;
   wire \$127 ;
-  wire [8:0] \$128 ;
-  wire \$129 ;
+  wire \$128 ;
+  wire [8:0] \$129 ;
   wire \$13 ;
   wire \$130 ;
   wire \$131 ;
   wire \$132 ;
   wire \$133 ;
   wire \$134 ;
-  wire [7:0] \$135 ;
-  wire \$136 ;
+  wire \$135 ;
+  wire [7:0] \$136 ;
   wire \$137 ;
   wire \$138 ;
   wire \$139 ;
@@ -1662,8 +1930,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$205 ;
   wire \$206 ;
   wire \$207 ;
-  wire [8:0] \$208 ;
-  wire \$209 ;
+  wire \$208 ;
+  wire [8:0] \$209 ;
   wire \$21 ;
   wire \$210 ;
   wire \$211 ;
@@ -1673,8 +1941,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$215 ;
   wire \$216 ;
   wire \$217 ;
-  wire [8:0] \$218 ;
-  wire \$219 ;
+  wire \$218 ;
+  wire [8:0] \$219 ;
   wire \$22 ;
   wire \$220 ;
   wire \$221 ;
@@ -1682,17 +1950,17 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$223 ;
   wire \$224 ;
   wire \$225 ;
-  wire [16:0] \$226 ;
-  wire \$227 ;
+  wire \$226 ;
+  wire [16:0] \$227 ;
   wire \$228 ;
   wire \$229 ;
   wire \$23 ;
   wire \$230 ;
   wire \$231 ;
   wire \$232 ;
-  wire [8:0] \$233 ;
-  wire [16:0] \$234 ;
-  wire \$235 ;
+  wire \$233 ;
+  wire [8:0] \$234 ;
+  wire [16:0] \$235 ;
   wire \$236 ;
   wire \$237 ;
   wire \$238 ;
@@ -1704,17 +1972,17 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$243 ;
   wire \$244 ;
   wire \$245 ;
-  wire [16:0] \$246 ;
-  wire \$247 ;
+  wire \$246 ;
+  wire [16:0] \$247 ;
   wire \$248 ;
-  wire [8:0] \$249 ;
+  wire \$249 ;
   wire \$25 ;
-  wire \$250 ;
+  wire [8:0] \$250 ;
   wire \$251 ;
-  wire [8:0] \$252 ;
-  wire \$253 ;
-  wire [16:0] \$254 ;
-  wire \$255 ;
+  wire \$252 ;
+  wire [8:0] \$253 ;
+  wire \$254 ;
+  wire [16:0] \$255 ;
   wire \$256 ;
   wire \$257 ;
   wire \$258 ;
@@ -1735,8 +2003,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$271 ;
   wire \$272 ;
   wire \$273 ;
-  wire [16:0] \$274 ;
-  wire \$275 ;
+  wire \$274 ;
+  wire [16:0] \$275 ;
   wire \$276 ;
   wire \$277 ;
   wire \$278 ;
@@ -1746,15 +2014,15 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$281 ;
   wire \$282 ;
   wire \$283 ;
-  wire [24:0] \$284 ;
-  reg [2:0] \$285 ;
+  wire \$284 ;
+  wire [24:0] \$285 ;
   reg [2:0] \$286 ;
-  reg [1:0] \$287 ;
+  reg [2:0] \$287 ;
   reg [1:0] \$288 ;
-  reg [15:0] \$289 ;
+  reg [1:0] \$289 ;
   wire \$29 ;
   reg [15:0] \$290 ;
-  reg \$291 ;
+  reg [15:0] \$291 ;
   reg \$292 ;
   reg \$293 ;
   reg \$294 ;
@@ -1768,22 +2036,22 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg \$300 ;
   reg \$301 ;
   reg \$302 ;
-  reg [1:0] \$303 ;
-  reg \$304 ;
-  reg [4:0] \$305 ;
-  reg \$306 ;
-  reg [7:0] \$307 ;
-  reg \$308 ;
+  reg \$303 ;
+  reg [1:0] \$304 ;
+  reg \$305 ;
+  reg [4:0] \$306 ;
+  reg \$307 ;
+  reg [7:0] \$308 ;
   reg \$309 ;
   wire \$31 ;
   reg \$310 ;
-  reg [7:0] \$311 ;
+  reg \$311 ;
   reg [7:0] \$312 ;
-  reg \$313 ;
-  reg [6:0] \$314 ;
-  reg \$315 ;
-  reg [15:0] \$316 ;
-  reg [7:0] \$317 ;
+  reg [7:0] \$313 ;
+  reg \$314 ;
+  reg [6:0] \$315 ;
+  reg \$316 ;
+  reg [15:0] \$317 ;
   reg [7:0] \$318 ;
   reg [7:0] \$319 ;
   wire \$32 ;
@@ -1791,53 +2059,54 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg [7:0] \$321 ;
   reg [7:0] \$322 ;
   reg [7:0] \$323 ;
-  reg \$324 ;
+  reg [7:0] \$324 ;
   reg \$325 ;
   reg \$326 ;
   reg \$327 ;
-  reg [7:0] \$328 ;
+  reg \$328 ;
   reg [7:0] \$329 ;
   wire \$33 ;
-  reg [15:0] \$330 ;
-  reg [7:0] \$331 ;
+  reg [7:0] \$330 ;
+  reg [15:0] \$331 ;
   reg [7:0] \$332 ;
-  reg [15:0] \$333 ;
-  reg [7:0] \$334 ;
+  reg [7:0] \$333 ;
+  reg [15:0] \$334 ;
   reg [7:0] \$335 ;
-  reg [15:0] \$336 ;
+  reg [7:0] \$336 ;
   reg [15:0] \$337 ;
   reg [15:0] \$338 ;
-  reg [1:0] \$339 ;
+  reg [15:0] \$339 ;
   wire \$34 ;
-  reg \$340 ;
-  reg [7:0] \$341 ;
+  reg [1:0] \$340 ;
+  reg \$341 ;
   reg [7:0] \$342 ;
-  reg [1:0] \$343 ;
-  reg \$344 ;
-  reg [15:0] \$345 ;
-  reg \$346 ;
+  reg [7:0] \$343 ;
+  reg [1:0] \$344 ;
+  reg \$345 ;
+  reg [15:0] \$346 ;
   reg \$347 ;
   reg \$348 ;
   reg \$349 ;
   wire \$35 ;
   reg \$350 ;
   reg \$351 ;
-  reg [1:0] \$352 ;
-  reg \$353 ;
-  reg [3:0] \$354 ;
-  reg [15:0] \$355 ;
+  reg \$352 ;
+  reg [1:0] \$353 ;
+  reg \$354 ;
+  reg [3:0] \$355 ;
   reg [15:0] \$356 ;
-  reg \$357 ;
+  reg [15:0] \$357 ;
   reg \$358 ;
-  reg [9:0] \$359 ;
+  reg \$359 ;
   wire \$36 ;
-  reg [8:0] \$360 ;
-  reg [1:0] \$361 ;
-  reg \$362 ;
+  reg [9:0] \$360 ;
+  reg [8:0] \$361 ;
+  reg [1:0] \$362 ;
   reg \$363 ;
-  reg [3:0] \$364 ;
-  reg \$365 ;
-  reg [23:0] \$366 ;
+  reg \$364 ;
+  reg [3:0] \$365 ;
+  reg \$366 ;
+  reg [23:0] \$367 ;
   wire \$37 ;
   wire \$38 ;
   wire \$39 ;
@@ -1919,6 +2188,10 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire [15:0] aux_ctrl_rd;
   output aux_ctrl_we;
   reg aux_ctrl_we;
+  input [15:0] aux_fmt_rd;
+  wire [15:0] aux_fmt_rd;
+  output aux_fmt_we;
+  reg aux_fmt_we;
   wire [15:0] aux_level;
   output aux_push;
   reg aux_push;
@@ -1937,7 +2210,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg [6:0] cmd_seq = 7'h00;
   wire cmd_wr;
   reg [7:0] command = 8'h00;
-  wire \command$135 ;
+  wire \command$137 ;
   reg command_pend = 1'h0;
   input [1:0] csn;
   wire [1:0] csn;
@@ -1984,7 +2257,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg [1:0] err_lo = 2'h0;
   wire error;
   reg [7:0] features = 8'h00;
-  wire \features$137 ;
+  wire \features$139 ;
   wire fifo_clear;
   reg hob = 1'h0;
   reg [7:0] host_altstat_rds = 8'h00;
@@ -2057,8 +2330,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg pio_wr_fc = 1'h0;
   reg [7:0] pio_wr_words = 8'h00;
   reg pkt_phase = 1'h0;
-  input [9:0] \port$1721$0 ;
-  wire [9:0] \port$1721$0 ;
+  input [9:0] \port$1811$0 ;
+  wire [9:0] \port$1811$0 ;
   reg [23:0] post_reset_count = 24'h000000;
   reg post_reset_done_prev = 1'h0;
   reg [7:0] prev_altstat_rds = 8'h00;
@@ -2200,176 +2473,176 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign \$93  = mcu_cs & mcu_wr;
   assign \$94  = ~ \$93 ;
   assign \$95  = mcu_wr_active_prev & \$94 ;
-  assign \$96  = rd_sync[1] | wr_sync[1];
-  assign \$97  = ~ dmackn_sync[1];
-  assign \$98  = ! rd_burst_left;
-  assign \$99  = \$98  & rd_has_burst;
-  assign \$100  = \$99  & dma_rd_mode;
-  assign \$101  = ! rd_burst_left;
-  assign \$102  = rd_burst_left - 1'h1;
-  assign \$103  = \$101  ? 6'h0f : \$102 ;
-  assign \$104  = ~ dma_rd_mode;
-  assign \$105  = ~ rd_sync[1];
-  assign \$106  = ~ rd_h_sync[1];
-  assign \$107  = \$105  & \$106 ;
-  assign \$108  = ~ wr_sync[1];
-  assign \$109  = \$107  & \$108 ;
-  assign \$110  = | rd_burst_left;
-  assign \$111  = \$110  & r_rdy;
-  assign \$112  = rd_has_burst | \$111 ;
-  assign \$113  = dma_rd_mode & \$112 ;
-  assign \$114  = dma_wr_mode & wr_has_room;
-  assign \$115  = \$113  | \$114 ;
-  assign \$116  = device_selected & \$115 ;
-  assign \$117  = ~ wr_h_sync[1];
-  assign \$118  = wr_sync[2] & \$117 ;
-  assign \$119  = ~ wr_sync[1];
-  assign \$120  = wr_h_sync[1] & \$119 ;
-  assign \$121  = \$118  | \$120 ;
-  assign \$122  = \$121  & decode_data_lat;
-  assign \$123  = \$122  & device_selected;
-  assign \$124  = \$123  & w_rdy;
-  assign \$125  = pkt_phase ? 8'h05 : 8'hff;
-  assign \$126  = pio_wr_words == \$125 ;
-  assign \$127  = pio_wr_fc | pkt_phase;
-  assign \$128  = pio_wr_words + 1'h1;
-  assign \$129  = ~ wr_h_sync[1];
-  assign \$130  = wr_sync[2] & \$129 ;
-  assign \$131  = ~ wr_sync[1];
-  assign \$132  = wr_h_sync[1] & \$131 ;
-  assign \$133  = \$130  | \$132 ;
-  assign \$134  = \$133  & decode_device_lat;
-  assign \$135  = cmd_seq + 1'h1;
-  assign \$136  = ide_data_latch[7:0] == 8'ha0;
-  assign \$137  = ~ wr_h_sync[1];
-  assign \$138  = wr_sync[2] & \$137 ;
-  assign \$139  = ~ wr_sync[1];
-  assign \$140  = wr_h_sync[1] & \$139 ;
-  assign \$141  = \$138  | \$140 ;
-  assign \$142  = \$141  & device_selected;
-  assign \$143  = \$142  & decode_features_lat;
-  assign \$144  = ~ wr_h_sync[1];
-  assign \$145  = wr_sync[2] & \$144 ;
-  assign \$146  = ~ wr_sync[1];
-  assign \$147  = wr_h_sync[1] & \$146 ;
-  assign \$148  = \$145  | \$147 ;
-  assign \$149  = \$148  & device_selected;
-  assign \$150  = \$149  & decode_sector_count_lat;
-  assign \$151  = ~ wr_h_sync[1];
-  assign \$152  = wr_sync[2] & \$151 ;
-  assign \$153  = ~ wr_sync[1];
-  assign \$154  = wr_h_sync[1] & \$153 ;
-  assign \$155  = \$152  | \$154 ;
-  assign \$156  = \$155  & device_selected;
-  assign \$157  = \$156  & decode_lba_low_lat;
-  assign \$158  = ~ wr_h_sync[1];
-  assign \$159  = wr_sync[2] & \$158 ;
-  assign \$160  = ~ wr_sync[1];
-  assign \$161  = wr_h_sync[1] & \$160 ;
-  assign \$162  = \$159  | \$161 ;
-  assign \$163  = \$162  & device_selected;
-  assign \$164  = \$163  & decode_lba_mid_lat;
-  assign \$165  = ~ wr_h_sync[1];
-  assign \$166  = wr_sync[2] & \$165 ;
-  assign \$167  = ~ wr_sync[1];
-  assign \$168  = wr_h_sync[1] & \$167 ;
-  assign \$169  = \$166  | \$168 ;
-  assign \$170  = \$169  & device_selected;
-  assign \$171  = \$170  & decode_lba_high_lat;
-  assign \$172  = ~ wr_h_sync[1];
-  assign \$173  = wr_sync[2] & \$172 ;
-  assign \$174  = ~ wr_sync[1];
-  assign \$175  = wr_h_sync[1] & \$174 ;
-  assign \$176  = \$173  | \$175 ;
-  assign \$177  = \$176  & decode_device_control_lat;
-  assign \$178  = ~ rd_h_sync[1];
-  assign \$179  = rd_sync[2] & \$178 ;
-  assign \$180  = ~ rd_sync[1];
-  assign \$181  = rd_h_sync[1] & \$180 ;
-  assign \$182  = \$179  | \$181 ;
-  assign \$183  = \$182  & decode_rd_status_lat;
-  assign \$184  = \$183  & device_selected;
-  assign \$185  = ~ wr_h_sync[1];
-  assign \$186  = wr_sync[2] & \$185 ;
-  assign \$187  = ~ wr_sync[1];
-  assign \$188  = wr_h_sync[1] & \$187 ;
-  assign \$189  = \$186  | \$188 ;
-  assign \$190  = \$189  & device_selected;
-  assign \$191  = \$190  & decode_command_lat;
-  assign \$192  = ~ wr_h_sync[1];
-  assign \$193  = wr_sync[2] & \$192 ;
-  assign \$194  = ~ wr_sync[1];
-  assign \$195  = wr_h_sync[1] & \$194 ;
-  assign \$196  = \$193  | \$195 ;
-  assign \$197  = \$196  & device_selected;
-  assign \$198  = \$197  & decode_command_lat;
-  assign \$199  = ~ rd_h_sync[1];
-  assign \$200  = rd_sync[2] & \$199 ;
-  assign \$201  = ~ rd_sync[1];
-  assign \$202  = rd_h_sync[1] & \$201 ;
-  assign \$203  = \$200  | \$202 ;
-  assign \$204  = \$203  & device_selected;
-  assign \$205  = \$204  & decode_rd_status_lat;
-  assign \$206  = host_status_rds != 8'hff;
-  assign \$207  = \$205  & \$206 ;
-  assign \$208  = host_status_rds + 1'h1;
-  assign \$209  = ~ rd_h_sync[1];
-  assign \$210  = rd_sync[2] & \$209 ;
-  assign \$211  = ~ rd_sync[1];
-  assign \$212  = rd_h_sync[1] & \$211 ;
-  assign \$213  = \$210  | \$212 ;
-  assign \$214  = \$213  & device_selected;
-  assign \$215  = \$214  & decode_rd_alt_status_lat;
-  assign \$216  = host_altstat_rds != 8'hff;
-  assign \$217  = \$215  & \$216 ;
-  assign \$218  = host_altstat_rds + 1'h1;
-  assign \$219  = ~ rd_h_sync[1];
-  assign \$220  = rd_sync[2] & \$219 ;
-  assign \$221  = ~ rd_sync[1];
-  assign \$222  = rd_h_sync[1] & \$221 ;
-  assign \$223  = \$220  | \$222 ;
-  assign \$224  = \$223  & device_selected;
-  assign \$225  = \$224  & decode_rd_data_lat;
-  assign \$226  = host_data_rds + 1'h1;
-  assign \$227  = ~ wr_h_sync[1];
-  assign \$228  = wr_sync[2] & \$227 ;
-  assign \$229  = ~ wr_sync[1];
-  assign \$230  = wr_h_sync[1] & \$229 ;
-  assign \$231  = \$228  | \$230 ;
-  assign \$232  = \$231  & decode_device_control_lat;
-  assign \$233  = devctl_writes + 1'h1;
-  assign \$234  = diag_free_run + 1'h1;
-  assign \$235  = ~ wr_h_sync[1];
-  assign \$236  = wr_sync[2] & \$235 ;
-  assign \$237  = ~ wr_sync[1];
-  assign \$238  = wr_h_sync[1] & \$237 ;
-  assign \$239  = \$236  | \$238 ;
-  assign \$240  = ~ rd_h_sync[1];
-  assign \$241  = rd_sync[2] & \$240 ;
-  assign \$242  = ~ rd_sync[1];
-  assign \$243  = rd_h_sync[1] & \$242 ;
-  assign \$244  = \$241  | \$243 ;
-  assign \$245  = \$239  | \$244 ;
-  assign \$246  = diag_ide_strobes + 1'h1;
-  assign \$247  = ~ rstn_sync[1];
-  assign \$248  = rstn_clean_prev & \$247 ;
-  assign \$249  = diag_rstn_falls + 1'h1;
-  assign \$250  = ~ rstn_clean_prev;
-  assign \$251  = \$250  & rstn_sync[1];
-  assign \$252  = diag_rstn_rises + 1'h1;
-  assign \$253  = audio_sync[1] ^ audio_clean_prev;
-  assign \$254  = diag_audio_alive + 1'h1;
-  assign \$255  = mcu_cs & mcu_wr;
-  assign \$256  = mcu_cs & mcu_rd;
-  assign \$257  = mcu_cs & mcu_wr;
-  assign \$258  = ~ mcu_data_in[1];
-  assign \$259  = mcu_data_in[14:8] == cmd_seq;
-  assign \$260  = \$258  & \$259 ;
-  assign \$261  = ~ cmd_wr;
-  assign \$262  = \$260  & \$261 ;
-  assign \$263  = mcu_cs & mcu_wr;
-  assign \$264  = \$263  & status_ok;
-  assign \$265  = mcu_cs & mcu_wr;
+  assign \$96  = mcu_cs & mcu_wr;
+  assign \$97  = rd_sync[1] | wr_sync[1];
+  assign \$98  = ~ dmackn_sync[1];
+  assign \$99  = ! rd_burst_left;
+  assign \$100  = \$99  & rd_has_burst;
+  assign \$101  = \$100  & dma_rd_mode;
+  assign \$102  = ! rd_burst_left;
+  assign \$103  = rd_burst_left - 1'h1;
+  assign \$104  = \$102  ? 6'h0f : \$103 ;
+  assign \$105  = ~ dma_rd_mode;
+  assign \$106  = ~ rd_sync[1];
+  assign \$107  = ~ rd_h_sync[1];
+  assign \$108  = \$106  & \$107 ;
+  assign \$109  = ~ wr_sync[1];
+  assign \$110  = \$108  & \$109 ;
+  assign \$111  = | rd_burst_left;
+  assign \$112  = \$111  & r_rdy;
+  assign \$113  = rd_has_burst | \$112 ;
+  assign \$114  = dma_rd_mode & \$113 ;
+  assign \$115  = dma_wr_mode & wr_has_room;
+  assign \$116  = \$114  | \$115 ;
+  assign \$117  = device_selected & \$116 ;
+  assign \$118  = ~ wr_h_sync[1];
+  assign \$119  = wr_sync[2] & \$118 ;
+  assign \$120  = ~ wr_sync[1];
+  assign \$121  = wr_h_sync[1] & \$120 ;
+  assign \$122  = \$119  | \$121 ;
+  assign \$123  = \$122  & decode_data_lat;
+  assign \$124  = \$123  & device_selected;
+  assign \$125  = \$124  & w_rdy;
+  assign \$126  = pkt_phase ? 8'h05 : 8'hff;
+  assign \$127  = pio_wr_words == \$126 ;
+  assign \$128  = pio_wr_fc | pkt_phase;
+  assign \$129  = pio_wr_words + 1'h1;
+  assign \$130  = ~ wr_h_sync[1];
+  assign \$131  = wr_sync[2] & \$130 ;
+  assign \$132  = ~ wr_sync[1];
+  assign \$133  = wr_h_sync[1] & \$132 ;
+  assign \$134  = \$131  | \$133 ;
+  assign \$135  = \$134  & decode_device_lat;
+  assign \$136  = cmd_seq + 1'h1;
+  assign \$137  = ide_data_latch[7:0] == 8'ha0;
+  assign \$138  = ~ wr_h_sync[1];
+  assign \$139  = wr_sync[2] & \$138 ;
+  assign \$140  = ~ wr_sync[1];
+  assign \$141  = wr_h_sync[1] & \$140 ;
+  assign \$142  = \$139  | \$141 ;
+  assign \$143  = \$142  & device_selected;
+  assign \$144  = \$143  & decode_features_lat;
+  assign \$145  = ~ wr_h_sync[1];
+  assign \$146  = wr_sync[2] & \$145 ;
+  assign \$147  = ~ wr_sync[1];
+  assign \$148  = wr_h_sync[1] & \$147 ;
+  assign \$149  = \$146  | \$148 ;
+  assign \$150  = \$149  & device_selected;
+  assign \$151  = \$150  & decode_sector_count_lat;
+  assign \$152  = ~ wr_h_sync[1];
+  assign \$153  = wr_sync[2] & \$152 ;
+  assign \$154  = ~ wr_sync[1];
+  assign \$155  = wr_h_sync[1] & \$154 ;
+  assign \$156  = \$153  | \$155 ;
+  assign \$157  = \$156  & device_selected;
+  assign \$158  = \$157  & decode_lba_low_lat;
+  assign \$159  = ~ wr_h_sync[1];
+  assign \$160  = wr_sync[2] & \$159 ;
+  assign \$161  = ~ wr_sync[1];
+  assign \$162  = wr_h_sync[1] & \$161 ;
+  assign \$163  = \$160  | \$162 ;
+  assign \$164  = \$163  & device_selected;
+  assign \$165  = \$164  & decode_lba_mid_lat;
+  assign \$166  = ~ wr_h_sync[1];
+  assign \$167  = wr_sync[2] & \$166 ;
+  assign \$168  = ~ wr_sync[1];
+  assign \$169  = wr_h_sync[1] & \$168 ;
+  assign \$170  = \$167  | \$169 ;
+  assign \$171  = \$170  & device_selected;
+  assign \$172  = \$171  & decode_lba_high_lat;
+  assign \$173  = ~ wr_h_sync[1];
+  assign \$174  = wr_sync[2] & \$173 ;
+  assign \$175  = ~ wr_sync[1];
+  assign \$176  = wr_h_sync[1] & \$175 ;
+  assign \$177  = \$174  | \$176 ;
+  assign \$178  = \$177  & decode_device_control_lat;
+  assign \$179  = ~ rd_h_sync[1];
+  assign \$180  = rd_sync[2] & \$179 ;
+  assign \$181  = ~ rd_sync[1];
+  assign \$182  = rd_h_sync[1] & \$181 ;
+  assign \$183  = \$180  | \$182 ;
+  assign \$184  = \$183  & decode_rd_status_lat;
+  assign \$185  = \$184  & device_selected;
+  assign \$186  = ~ wr_h_sync[1];
+  assign \$187  = wr_sync[2] & \$186 ;
+  assign \$188  = ~ wr_sync[1];
+  assign \$189  = wr_h_sync[1] & \$188 ;
+  assign \$190  = \$187  | \$189 ;
+  assign \$191  = \$190  & device_selected;
+  assign \$192  = \$191  & decode_command_lat;
+  assign \$193  = ~ wr_h_sync[1];
+  assign \$194  = wr_sync[2] & \$193 ;
+  assign \$195  = ~ wr_sync[1];
+  assign \$196  = wr_h_sync[1] & \$195 ;
+  assign \$197  = \$194  | \$196 ;
+  assign \$198  = \$197  & device_selected;
+  assign \$199  = \$198  & decode_command_lat;
+  assign \$200  = ~ rd_h_sync[1];
+  assign \$201  = rd_sync[2] & \$200 ;
+  assign \$202  = ~ rd_sync[1];
+  assign \$203  = rd_h_sync[1] & \$202 ;
+  assign \$204  = \$201  | \$203 ;
+  assign \$205  = \$204  & device_selected;
+  assign \$206  = \$205  & decode_rd_status_lat;
+  assign \$207  = host_status_rds != 8'hff;
+  assign \$208  = \$206  & \$207 ;
+  assign \$209  = host_status_rds + 1'h1;
+  assign \$210  = ~ rd_h_sync[1];
+  assign \$211  = rd_sync[2] & \$210 ;
+  assign \$212  = ~ rd_sync[1];
+  assign \$213  = rd_h_sync[1] & \$212 ;
+  assign \$214  = \$211  | \$213 ;
+  assign \$215  = \$214  & device_selected;
+  assign \$216  = \$215  & decode_rd_alt_status_lat;
+  assign \$217  = host_altstat_rds != 8'hff;
+  assign \$218  = \$216  & \$217 ;
+  assign \$219  = host_altstat_rds + 1'h1;
+  assign \$220  = ~ rd_h_sync[1];
+  assign \$221  = rd_sync[2] & \$220 ;
+  assign \$222  = ~ rd_sync[1];
+  assign \$223  = rd_h_sync[1] & \$222 ;
+  assign \$224  = \$221  | \$223 ;
+  assign \$225  = \$224  & device_selected;
+  assign \$226  = \$225  & decode_rd_data_lat;
+  assign \$227  = host_data_rds + 1'h1;
+  assign \$228  = ~ wr_h_sync[1];
+  assign \$229  = wr_sync[2] & \$228 ;
+  assign \$230  = ~ wr_sync[1];
+  assign \$231  = wr_h_sync[1] & \$230 ;
+  assign \$232  = \$229  | \$231 ;
+  assign \$233  = \$232  & decode_device_control_lat;
+  assign \$234  = devctl_writes + 1'h1;
+  assign \$235  = diag_free_run + 1'h1;
+  assign \$236  = ~ wr_h_sync[1];
+  assign \$237  = wr_sync[2] & \$236 ;
+  assign \$238  = ~ wr_sync[1];
+  assign \$239  = wr_h_sync[1] & \$238 ;
+  assign \$240  = \$237  | \$239 ;
+  assign \$241  = ~ rd_h_sync[1];
+  assign \$242  = rd_sync[2] & \$241 ;
+  assign \$243  = ~ rd_sync[1];
+  assign \$244  = rd_h_sync[1] & \$243 ;
+  assign \$245  = \$242  | \$244 ;
+  assign \$246  = \$240  | \$245 ;
+  assign \$247  = diag_ide_strobes + 1'h1;
+  assign \$248  = ~ rstn_sync[1];
+  assign \$249  = rstn_clean_prev & \$248 ;
+  assign \$250  = diag_rstn_falls + 1'h1;
+  assign \$251  = ~ rstn_clean_prev;
+  assign \$252  = \$251  & rstn_sync[1];
+  assign \$253  = diag_rstn_rises + 1'h1;
+  assign \$254  = audio_sync[1] ^ audio_clean_prev;
+  assign \$255  = diag_audio_alive + 1'h1;
+  assign \$256  = mcu_cs & mcu_wr;
+  assign \$257  = mcu_cs & mcu_rd;
+  assign \$258  = mcu_cs & mcu_wr;
+  assign \$259  = ~ mcu_data_in[1];
+  assign \$260  = mcu_data_in[14:8] == cmd_seq;
+  assign \$261  = \$259  & \$260 ;
+  assign \$262  = ~ cmd_wr;
+  assign \$263  = \$261  & \$262 ;
+  assign \$264  = mcu_cs & mcu_wr;
+  assign \$265  = \$264  & status_ok;
   assign \$266  = mcu_cs & mcu_wr;
   assign \$267  = mcu_cs & mcu_wr;
   assign \$268  = mcu_cs & mcu_wr;
@@ -2377,193 +2650,194 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign \$270  = mcu_cs & mcu_wr;
   assign \$271  = mcu_cs & mcu_wr;
   assign \$272  = mcu_cs & mcu_wr;
-  assign \$273  = mcu_cs & mcu_rd;
-  assign \$274  = lvl_read_count + 1'h1;
-  assign \$275  = mcu_cs & mcu_wr;
+  assign \$273  = mcu_cs & mcu_wr;
+  assign \$274  = mcu_cs & mcu_rd;
+  assign \$275  = lvl_read_count + 1'h1;
   assign \$276  = mcu_cs & mcu_wr;
   assign \$277  = mcu_cs & mcu_wr;
   assign \$278  = mcu_cs & mcu_wr;
-  assign \$279  = ~ ide_rstn;
-  assign \$280  = \$279  | srst;
-  assign \$281  = ~ post_reset_count[23];
-  assign \$282  = ~ post_reset_done_prev;
-  assign \$283  = post_reset_count[23] & \$282 ;
-  assign \$284  = post_reset_count + 1'h1;
+  assign \$279  = mcu_cs & mcu_wr;
+  assign \$280  = ~ ide_rstn;
+  assign \$281  = \$280  | srst;
+  assign \$282  = ~ post_reset_count[23];
+  assign \$283  = ~ post_reset_done_prev;
+  assign \$284  = post_reset_count[23] & \$283 ;
+  assign \$285  = post_reset_count + 1'h1;
   always @(posedge clk)
-    wr_sync <= \$285 ;
+    wr_sync <= \$286 ;
   always @(posedge clk)
-    rd_sync <= \$286 ;
+    rd_sync <= \$287 ;
   always @(posedge clk)
-    wr_h_sync <= \$287 ;
+    wr_h_sync <= \$288 ;
   always @(posedge clk)
-    rd_h_sync <= \$288 ;
+    rd_h_sync <= \$289 ;
   always @(posedge clk)
-    ide_data_latch_d <= \$289 ;
+    ide_data_latch_d <= \$290 ;
   always @(posedge clk)
-    ide_data_latch <= \$290 ;
+    ide_data_latch <= \$291 ;
   always @(posedge clk)
-    decode_data_lat <= \$291 ;
+    decode_data_lat <= \$292 ;
   always @(posedge clk)
-    decode_device_lat <= \$292 ;
+    decode_device_lat <= \$293 ;
   always @(posedge clk)
-    decode_command_lat <= \$293 ;
+    decode_command_lat <= \$294 ;
   always @(posedge clk)
-    decode_features_lat <= \$294 ;
+    decode_features_lat <= \$295 ;
   always @(posedge clk)
-    decode_sector_count_lat <= \$295 ;
+    decode_sector_count_lat <= \$296 ;
   always @(posedge clk)
-    decode_lba_low_lat <= \$296 ;
+    decode_lba_low_lat <= \$297 ;
   always @(posedge clk)
-    decode_lba_mid_lat <= \$297 ;
+    decode_lba_mid_lat <= \$298 ;
   always @(posedge clk)
-    decode_lba_high_lat <= \$298 ;
+    decode_lba_high_lat <= \$299 ;
   always @(posedge clk)
-    decode_device_control_lat <= \$299 ;
+    decode_device_control_lat <= \$300 ;
   always @(posedge clk)
-    decode_rd_data_lat <= \$300 ;
+    decode_rd_data_lat <= \$301 ;
   always @(posedge clk)
-    decode_rd_status_lat <= \$301 ;
+    decode_rd_status_lat <= \$302 ;
   always @(posedge clk)
-    decode_rd_alt_status_lat <= \$302 ;
+    decode_rd_alt_status_lat <= \$303 ;
   always @(posedge clk)
-    dmackn_sync <= \$303 ;
+    dmackn_sync <= \$304 ;
   always @(posedge clk)
-    dmack_held <= \$304 ;
+    dmack_held <= \$305 ;
   always @(posedge clk)
-    rd_burst_left <= \$305 ;
+    rd_burst_left <= \$306 ;
   always @(posedge clk)
-    ide_dmarq <= \$306 ;
+    ide_dmarq <= \$307 ;
   always @(posedge clk)
-    pio_wr_words <= \$307 ;
+    pio_wr_words <= \$308 ;
   always @(posedge clk)
-    bsy <= \$308 ;
+    bsy <= \$309 ;
   always @(posedge clk)
-    drq <= \$309 ;
+    drq <= \$310 ;
   always @(posedge clk)
-    pkt_phase <= \$310 ;
+    pkt_phase <= \$311 ;
   always @(posedge clk)
-    device <= \$311 ;
+    device <= \$312 ;
   always @(posedge clk)
-    command <= \$312 ;
+    command <= \$313 ;
   always @(posedge clk)
-    command_pend <= \$313 ;
+    command_pend <= \$314 ;
   always @(posedge clk)
-    cmd_seq <= \$314 ;
+    cmd_seq <= \$315 ;
   always @(posedge clk)
-    err <= \$315 ;
+    err <= \$316 ;
   always @(posedge clk)
-    \sector_count$62  <= \$316 ;
+    \sector_count$62  <= \$317 ;
   always @(posedge clk)
-    features <= \$317 ;
+    features <= \$318 ;
   always @(posedge clk)
-    lba_low_prev <= \$318 ;
+    lba_low_prev <= \$319 ;
   always @(posedge clk)
-    \lba_low$63  <= \$319 ;
+    \lba_low$63  <= \$320 ;
   always @(posedge clk)
-    lba_mid_prev <= \$320 ;
+    lba_mid_prev <= \$321 ;
   always @(posedge clk)
-    \lba_mid$65  <= \$321 ;
+    \lba_mid$65  <= \$322 ;
   always @(posedge clk)
-    lba_high_prev <= \$322 ;
+    lba_high_prev <= \$323 ;
   always @(posedge clk)
-    \lba_high$67  <= \$323 ;
+    \lba_high$67  <= \$324 ;
   always @(posedge clk)
-    hob <= \$324 ;
+    hob <= \$325 ;
   always @(posedge clk)
-    srst <= \$325 ;
+    srst <= \$326 ;
   always @(posedge clk)
-    n_ien <= \$326 ;
+    n_ien <= \$327 ;
   always @(posedge clk)
-    intrq_pending <= \$327 ;
+    intrq_pending <= \$328 ;
   always @(posedge clk)
-    prev_status_rds <= \$328 ;
+    prev_status_rds <= \$329 ;
   always @(posedge clk)
-    prev_altstat_rds <= \$329 ;
+    prev_altstat_rds <= \$330 ;
   always @(posedge clk)
-    prev_data_rds <= \$330 ;
+    prev_data_rds <= \$331 ;
   always @(posedge clk)
-    host_status_rds <= \$331 ;
+    host_status_rds <= \$332 ;
   always @(posedge clk)
-    host_altstat_rds <= \$332 ;
+    host_altstat_rds <= \$333 ;
   always @(posedge clk)
-    host_data_rds <= \$333 ;
+    host_data_rds <= \$334 ;
   always @(posedge clk)
-    devctl_last <= \$334 ;
+    devctl_last <= \$335 ;
   always @(posedge clk)
-    devctl_writes <= \$335 ;
+    devctl_writes <= \$336 ;
   always @(posedge clk)
-    mcu_data_out <= \$336 ;
+    mcu_data_out <= \$337 ;
   always @(posedge clk)
-    diag_free_run <= \$337 ;
+    diag_free_run <= \$338 ;
   always @(posedge clk)
-    diag_ide_strobes <= \$338 ;
+    diag_ide_strobes <= \$339 ;
   always @(posedge clk)
-    rstn_sync <= \$339 ;
+    rstn_sync <= \$340 ;
   always @(posedge clk)
-    rstn_clean_prev <= \$340 ;
+    rstn_clean_prev <= \$341 ;
   always @(posedge clk)
-    diag_rstn_falls <= \$341 ;
+    diag_rstn_falls <= \$342 ;
   always @(posedge clk)
-    diag_rstn_rises <= \$342 ;
+    diag_rstn_rises <= \$343 ;
   always @(posedge clk)
-    audio_sync <= \$343 ;
+    audio_sync <= \$344 ;
   always @(posedge clk)
-    audio_clean_prev <= \$344 ;
+    audio_clean_prev <= \$345 ;
   always @(posedge clk)
-    diag_audio_alive <= \$345 ;
+    diag_audio_alive <= \$346 ;
   always @(posedge clk)
-    mcu_wr_active_prev <= \$346 ;
+    mcu_wr_active_prev <= \$347 ;
   always @(posedge clk)
-    mcu_rd_active_prev <= \$347 ;
+    mcu_rd_active_prev <= \$348 ;
   always @(posedge clk)
-    reset_seen <= \$348 ;
+    reset_seen <= \$349 ;
   always @(posedge clk)
-    dsc <= \$349 ;
+    dsc <= \$350 ;
   always @(posedge clk)
-    df <= \$350 ;
+    df <= \$351 ;
   always @(posedge clk)
-    drdy <= \$351 ;
+    drdy <= \$352 ;
   always @(posedge clk)
-    err_lo <= \$352 ;
+    err_lo <= \$353 ;
   always @(posedge clk)
-    abrt <= \$353 ;
+    abrt <= \$354 ;
   always @(posedge clk)
-    sense_key <= \$354 ;
+    sense_key <= \$355 ;
   always @(posedge clk)
-    lvl_at_read <= \$355 ;
+    lvl_at_read <= \$356 ;
   always @(posedge clk)
-    lvl_read_count <= \$356 ;
+    lvl_read_count <= \$357 ;
   always @(posedge clk)
-    cap_arm <= \$357 ;
+    cap_arm <= \$358 ;
   always @(posedge clk)
-    cap_run <= \$358 ;
+    cap_run <= \$359 ;
   always @(posedge clk)
-    cap_wptr <= \$359 ;
+    cap_wptr <= \$360 ;
   always @(posedge clk)
-    cap_rptr <= \$360 ;
+    cap_rptr <= \$361 ;
   always @(posedge clk)
-    dma_mode <= \$361 ;
+    dma_mode <= \$362 ;
   always @(posedge clk)
-    pio_wr_fc <= \$362 ;
+    pio_wr_fc <= \$363 ;
   always @(posedge clk)
-    pio_rd_fc <= \$363 ;
+    pio_rd_fc <= \$364 ;
   always @(posedge clk)
-    irq_delay <= \$364 ;
+    irq_delay <= \$365 ;
   always @(posedge clk)
-    post_reset_done_prev <= \$365 ;
+    post_reset_done_prev <= \$366 ;
   always @(posedge clk)
-    post_reset_count <= \$366 ;
+    post_reset_count <= \$367 ;
   \OpenGDEMUCore.dev0.decode  decode (
     .addr(addr),
     .alt_status(alt_status),
-    .command(\command$135 ),
+    .command(\command$137 ),
     .csn(csn),
     .data(data),
     .debug_testpad(debug_testpad),
     .device(\device$53 ),
     .device_control(device_control),
     .error(error),
-    .features(\features$137 ),
+    .features(\features$139 ),
     .lba_high(lba_high),
     .lba_low(lba_low),
     .lba_mid(lba_mid),
@@ -2593,7 +2867,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     .w_rdy(w_rdy)
   );
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     w_en = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -2623,7 +2897,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     r_en = 1'h0;
     if (\$24 ) begin
       r_en = 1'h1;
@@ -2633,7 +2907,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     \w_en$5  = 1'h0;
     if (\$9 ) begin
       \w_en$5  = 1'h1;
@@ -2643,7 +2917,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     \r_en$6  = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -2673,7 +2947,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     w_data = 16'h0000;
     if (\$9 ) begin
       w_data = ide_data_latch_d;
@@ -2683,14 +2957,14 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     rd_dma_pop = 1'h0;
     if (\$32 ) begin
       rd_dma_pop = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     clear = 1'h0;
     if (cmd_wr) begin
       clear = 1'h1;
@@ -2700,7 +2974,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     ide_out = 16'hffff;
     if (\$52 ) begin
       ide_out = r_data;
@@ -2723,7 +2997,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     mcu_out = 16'h0000;
     casez (mcu_addr)
       7'h00:
@@ -2826,11 +3100,15 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h1d:
           mcu_out = aux_ctrl_rd;
       7'h1e:
-          mcu_out = { 6'h00, \port$1721$0  };
+          mcu_out = { 6'h00, \port$1811$0  };
+      7'h1f:
+          /* empty */;
+      7'h21:
+          mcu_out = aux_fmt_rd;
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     status_ok = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -2840,7 +3118,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     \w_data$99  = 16'h0000;
     casez (mcu_addr)
       7'h00:
@@ -2870,7 +3148,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     wmask = 5'h00;
     casez (mcu_addr)
       7'h00:
@@ -2938,7 +3216,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     aux_ctrl_we = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -3006,7 +3284,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     aux_push = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -3078,310 +3356,384 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$285  = { wr_sync[1:0], ide_wr };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    aux_fmt_we = 1'h0;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          /* empty */;
+      7'h08:
+          /* empty */;
+      7'h09:
+          /* empty */;
+      7'h0a:
+          /* empty */;
+      7'h0b:
+          /* empty */;
+      7'h16:
+          /* empty */;
+      7'h17:
+          /* empty */;
+      7'h18:
+          /* empty */;
+      7'h19:
+          /* empty */;
+      7'h1a:
+          /* empty */;
+      7'h1b:
+          /* empty */;
+      7'h1c:
+          /* empty */;
+      7'h0c:
+          /* empty */;
+      7'h0d:
+          /* empty */;
+      7'h0e:
+          /* empty */;
+      7'h0f:
+          /* empty */;
+      7'h10:
+          /* empty */;
+      7'h11:
+          /* empty */;
+      7'h12:
+          /* empty */;
+      7'h14:
+          /* empty */;
+      7'h15:
+          /* empty */;
+      7'h13:
+          /* empty */;
+      7'h1d:
+          /* empty */;
+      7'h1e:
+          /* empty */;
+      7'h1f:
+          /* empty */;
+      7'h21:
+          aux_fmt_we = \$96 ;
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$286  = { wr_sync[1:0], ide_wr };
     if (rst) begin
-      \$285  = 3'h7;
+      \$286  = 3'h7;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$286  = { rd_sync[1:0], ide_rd };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$287  = { rd_sync[1:0], ide_rd };
     if (rst) begin
-      \$286  = 3'h0;
+      \$287  = 3'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$287  = { wr_h_sync[0], ide_wr_h };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$288  = { wr_h_sync[0], ide_wr_h };
     if (rst) begin
-      \$287  = 2'h3;
+      \$288  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$288  = { rd_h_sync[0], ide_rd_h };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$289  = { rd_h_sync[0], ide_rd_h };
     if (rst) begin
-      \$288  = 2'h0;
+      \$289  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$289  = ide_data_latch;
-    if (rst) begin
-      \$289  = 16'h0000;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     \$290  = ide_data_latch;
-    if (ide_wr) begin
-      \$290  = ide_data_in;
-    end
     if (rst) begin
       \$290  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$291  = decode_data_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$291  = ide_data_latch;
     if (ide_wr) begin
-      \$291  = data;
+      \$291  = ide_data_in;
     end
     if (rst) begin
-      \$291  = 1'h0;
+      \$291  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$292  = decode_device_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$292  = decode_data_lat;
     if (ide_wr) begin
-      \$292  = \device$53 ;
+      \$292  = data;
     end
     if (rst) begin
       \$292  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$293  = decode_command_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$293  = decode_device_lat;
     if (ide_wr) begin
-      \$293  = \command$135 ;
+      \$293  = \device$53 ;
     end
     if (rst) begin
       \$293  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$294  = decode_features_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$294  = decode_command_lat;
     if (ide_wr) begin
-      \$294  = \features$137 ;
+      \$294  = \command$137 ;
     end
     if (rst) begin
       \$294  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$295  = decode_sector_count_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$295  = decode_features_lat;
     if (ide_wr) begin
-      \$295  = sector_count;
+      \$295  = \features$139 ;
     end
     if (rst) begin
       \$295  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$296  = decode_lba_low_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$296  = decode_sector_count_lat;
     if (ide_wr) begin
-      \$296  = lba_low;
+      \$296  = sector_count;
     end
     if (rst) begin
       \$296  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$297  = decode_lba_mid_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$297  = decode_lba_low_lat;
     if (ide_wr) begin
-      \$297  = lba_mid;
+      \$297  = lba_low;
     end
     if (rst) begin
       \$297  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$298  = decode_lba_high_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$298  = decode_lba_mid_lat;
     if (ide_wr) begin
-      \$298  = lba_high;
+      \$298  = lba_mid;
     end
     if (rst) begin
       \$298  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$299  = decode_device_control_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$299  = decode_lba_high_lat;
     if (ide_wr) begin
-      \$299  = device_control;
+      \$299  = lba_high;
     end
     if (rst) begin
       \$299  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$300  = decode_rd_data_lat;
-    if (ide_rd) begin
-      \$300  = data;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$300  = decode_device_control_lat;
+    if (ide_wr) begin
+      \$300  = device_control;
     end
     if (rst) begin
       \$300  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$301  = decode_rd_status_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$301  = decode_rd_data_lat;
     if (ide_rd) begin
-      \$301  = status;
+      \$301  = data;
     end
     if (rst) begin
       \$301  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$302  = decode_rd_alt_status_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$302  = decode_rd_status_lat;
     if (ide_rd) begin
-      \$302  = alt_status;
+      \$302  = status;
     end
     if (rst) begin
       \$302  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$303  = { dmackn_sync[0], ide_dmackn };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$303  = decode_rd_alt_status_lat;
+    if (ide_rd) begin
+      \$303  = alt_status;
+    end
     if (rst) begin
-      \$303  = 2'h3;
+      \$303  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$304  = dmack_held;
-    if (\$96 ) begin
-      \$304  = \$97 ;
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$304  = { dmackn_sync[0], ide_dmackn };
     if (rst) begin
-      \$304  = 1'h0;
+      \$304  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$305  = rd_burst_left;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$305  = dmack_held;
+    if (\$97 ) begin
+      \$305  = \$98 ;
+    end
+    if (rst) begin
+      \$305  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$306  = rd_burst_left;
     if (rd_dma_pop) begin
-      \$305  = \$103 [4:0];
-    end else if (\$100 ) begin
-      \$305  = 5'h10;
+      \$306  = \$104 [4:0];
+    end else if (\$101 ) begin
+      \$306  = 5'h10;
     end
-    if (\$104 ) begin
-      \$305  = 5'h00;
+    if (\$105 ) begin
+      \$306  = 5'h00;
     end
     if (rst) begin
-      \$305  = 5'h00;
+      \$306  = 5'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$306  = ide_dmarq;
-    if (\$109 ) begin
-      \$306  = \$116 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$307  = ide_dmarq;
+    if (\$110 ) begin
+      \$307  = \$117 ;
     end
     if (rst) begin
-      \$306  = 1'h0;
+      \$307  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$307  = pio_wr_words;
-    if (\$124 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$308  = pio_wr_words;
+    if (\$125 ) begin
       (* full_case = 32'd1 *)
-      if (\$126 ) begin
-        \$307  = 8'h00;
+      if (\$127 ) begin
+        \$308  = 8'h00;
       end else begin
-        \$307  = \$128 [7:0];
+        \$308  = \$129 [7:0];
       end
     end
     if (cmd_wr) begin
-      \$307  = 8'h00;
+      \$308  = 8'h00;
     end
-    if (\$280 ) begin
-      \$307  = 8'h00;
+    if (\$281 ) begin
+      \$308  = 8'h00;
     end
     if (rst) begin
-      \$307  = 8'h00;
+      \$308  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$308  = bsy;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        if (\$127 ) begin
-          \$308  = 1'h1;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$309  = bsy;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        if (\$128 ) begin
+          \$309  = 1'h1;
         end
       end
     end
     if (cmd_wr) begin
-      \$308  = 1'h1;
-      if (\$136 ) begin
-        \$308  = 1'h0;
+      \$309  = 1'h1;
+      if (\$137 ) begin
+        \$309  = 1'h0;
       end
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$264 ) begin
-            \$308  = mcu_data_in[7];
+          if (\$265 ) begin
+            \$309  = mcu_data_in[7];
           end
     endcase
-    if (\$280 ) begin
-      \$308  = 1'h1;
-    end else if (\$281 ) begin
-    end else if (\$283 ) begin
-      \$308  = 1'h0;
+    if (\$281 ) begin
+      \$309  = 1'h1;
+    end else if (\$282 ) begin
+    end else if (\$284 ) begin
+      \$309  = 1'h0;
     end
     if (rst) begin
-      \$308  = 1'h1;
+      \$309  = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$309  = drq;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        if (\$127 ) begin
-          \$309  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$310  = drq;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        if (\$128 ) begin
+          \$310  = 1'h0;
         end
-      end
-    end
-    if (cmd_wr) begin
-      \$309  = 1'h0;
-      if (\$136 ) begin
-        \$309  = 1'h1;
-      end
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          if (\$264 ) begin
-            \$309  = mcu_data_in[3];
-          end
-    endcase
-    if (\$280 ) begin
-      \$309  = 1'h0;
-    end
-    if (rst) begin
-      \$309  = 1'h0;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$310  = pkt_phase;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        \$310  = 1'h0;
       end
     end
     if (cmd_wr) begin
       \$310  = 1'h0;
-      if (\$136 ) begin
+      if (\$137 ) begin
         \$310  = 1'h1;
+      end
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          if (\$265 ) begin
+            \$310  = mcu_data_in[3];
+          end
+    endcase
+    if (\$281 ) begin
+      \$310  = 1'h0;
+    end
+    if (rst) begin
+      \$310  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$311  = pkt_phase;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        \$311  = 1'h0;
+      end
+    end
+    if (cmd_wr) begin
+      \$311  = 1'h0;
+      if (\$137 ) begin
+        \$311  = 1'h1;
       end
     end
     casez (mcu_addr)
@@ -3444,43 +3796,23 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$278 ) begin
+          if (\$279 ) begin
             if (wmask[4]) begin
-              \$310  = mcu_data_in[4];
+              \$311  = mcu_data_in[4];
             end
           end
     endcase
-    if (\$280 ) begin
-      \$310  = 1'h0;
+    if (\$281 ) begin
+      \$311  = 1'h0;
     end
     if (rst) begin
-      \$310  = 1'h0;
+      \$311  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$311  = device;
-    if (\$134 ) begin
-      \$311  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          if (\$265 ) begin
-            \$311  = mcu_data_in[7:0];
-          end
-    endcase
-    if (rst) begin
-      \$311  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$312  = command;
-    if (cmd_wr) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$312  = device;
+    if (\$135 ) begin
       \$312  = ide_data_latch[7:0];
     end
     casez (mcu_addr)
@@ -3489,11 +3821,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h01:
           /* empty */;
       7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          if (\$267 ) begin
+          if (\$266 ) begin
             \$312  = mcu_data_in[7:0];
           end
     endcase
@@ -3502,73 +3830,97 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$313  = command_pend;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$313  = command;
     if (cmd_wr) begin
-      \$313  = 1'h1;
+      \$313  = ide_data_latch[7:0];
     end
     casez (mcu_addr)
       7'h00:
-          if (\$257 ) begin
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          if (\$268 ) begin
+            \$313  = mcu_data_in[7:0];
+          end
+    endcase
+    if (rst) begin
+      \$313  = 8'h00;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$314  = command_pend;
+    if (cmd_wr) begin
+      \$314  = 1'h1;
+    end
+    casez (mcu_addr)
+      7'h00:
+          if (\$258 ) begin
             (* full_case = 32'd1 *)
             if (mcu_data_in[15]) begin
-              if (\$262 ) begin
-                \$313  = 1'h0;
+              if (\$263 ) begin
+                \$314  = 1'h0;
               end
             end else begin
-              \$313  = mcu_data_in[1];
+              \$314  = mcu_data_in[1];
             end
           end
     endcase
-    if (\$280 ) begin
-      \$313  = 1'h0;
+    if (\$281 ) begin
+      \$314  = 1'h0;
     end
     if (rst) begin
-      \$313  = 1'h0;
+      \$314  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$314  = cmd_seq;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$315  = cmd_seq;
     if (cmd_wr) begin
-      \$314  = \$135 [6:0];
+      \$315  = \$136 [6:0];
     end
     if (rst) begin
-      \$314  = 7'h00;
+      \$315  = 7'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$315  = err;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$316  = err;
     if (cmd_wr) begin
-      \$315  = 1'h0;
+      \$316  = 1'h0;
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$264 ) begin
-            \$315  = mcu_data_in[0];
+          if (\$265 ) begin
+            \$316  = mcu_data_in[0];
           end
     endcase
-    if (\$280 ) begin
-      \$315  = 1'h0;
+    if (\$281 ) begin
+      \$316  = 1'h0;
     end
     if (rst) begin
-      \$315  = 1'h0;
+      \$316  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$316  = \sector_count$62 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$317  = \sector_count$62 ;
     if (cmd_wr) begin
-      if (\$136 ) begin
-        \$316 [7:0] = 8'h01;
+      if (\$137 ) begin
+        \$317 [7:0] = 8'h01;
       end
     end
-    if (\$150 ) begin
-      \$316 [15:8] = \sector_count$62 [7:0];
-      \$316 [7:0] = ide_data_latch[7:0];
+    if (\$151 ) begin
+      \$317 [15:8] = \sector_count$62 [7:0];
+      \$317 [7:0] = ide_data_latch[7:0];
     end
     casez (mcu_addr)
       7'h00:
@@ -3582,66 +3934,34 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h04:
           /* empty */;
       7'h05:
+          if (\$269 ) begin
+            \$317 [7:0] = mcu_data_in[7:0];
+          end
+    endcase
+    if (\$281 ) begin
+      \$317  = 16'h0001;
+    end
+    if (rst) begin
+      \$317  = 16'h0001;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$318  = features;
+    if (\$144 ) begin
+      \$318  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
           if (\$268 ) begin
-            \$316 [7:0] = mcu_data_in[7:0];
-          end
-    endcase
-    if (\$280 ) begin
-      \$316  = 16'h0001;
-    end
-    if (rst) begin
-      \$316  = 16'h0001;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$317  = features;
-    if (\$143 ) begin
-      \$317  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          if (\$267 ) begin
-            \$317  = mcu_data_in[15:8];
-          end
-    endcase
-    if (rst) begin
-      \$317  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$318  = lba_low_prev;
-    if (\$157 ) begin
-      \$318  = \lba_low$63 ;
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          /* empty */;
-      7'h20:
-          /* empty */;
-      7'h07:
-          if (\$271 ) begin
             \$318  = mcu_data_in[15:8];
           end
     endcase
@@ -3650,45 +3970,10 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$319  = \lba_low$63 ;
-    if (\$157 ) begin
-      \$319  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          if (\$269 ) begin
-            \$319  = mcu_data_in[7:0];
-          end
-      7'h20:
-          if (\$270 ) begin
-            \$319  = mcu_data_in[7:0];
-          end
-    endcase
-    if (\$280 ) begin
-      \$319  = 8'h81;
-    end
-    if (rst) begin
-      \$319  = 8'h81;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$320  = lba_mid_prev;
-    if (\$164 ) begin
-      \$320  = \lba_mid$65 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$319  = lba_low_prev;
+    if (\$158 ) begin
+      \$319  = \lba_low$63 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -3708,52 +3993,54 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h20:
           /* empty */;
       7'h07:
-          /* empty */;
-      7'h08:
           if (\$272 ) begin
+            \$319  = mcu_data_in[15:8];
+          end
+    endcase
+    if (rst) begin
+      \$319  = 8'h00;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$320  = \lba_low$63 ;
+    if (\$158 ) begin
+      \$320  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          if (\$270 ) begin
+            \$320  = mcu_data_in[7:0];
+          end
+      7'h20:
+          if (\$271 ) begin
             \$320  = mcu_data_in[7:0];
           end
     endcase
+    if (\$281 ) begin
+      \$320  = 8'h81;
+    end
     if (rst) begin
-      \$320  = 8'h00;
+      \$320  = 8'h81;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$321  = \lba_mid$65 ;
-    if (\$164 ) begin
-      \$321  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          if (\$269 ) begin
-            \$321  = mcu_data_in[15:8];
-          end
-    endcase
-    if (\$280 ) begin
-      \$321  = 8'h14;
-    end
-    if (rst) begin
-      \$321  = 8'h14;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$322  = lba_high_prev;
-    if (\$171 ) begin
-      \$322  = \lba_high$67 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$321  = lba_mid_prev;
+    if (\$165 ) begin
+      \$321  = \lba_mid$65 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -3775,19 +4062,50 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h07:
           /* empty */;
       7'h08:
-          if (\$272 ) begin
-            \$322  = mcu_data_in[15:8];
+          if (\$273 ) begin
+            \$321  = mcu_data_in[7:0];
           end
     endcase
     if (rst) begin
-      \$322  = 8'h00;
+      \$321  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$323  = \lba_high$67 ;
-    if (\$171 ) begin
-      \$323  = ide_data_latch[7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$322  = \lba_mid$65 ;
+    if (\$165 ) begin
+      \$322  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          if (\$270 ) begin
+            \$322  = mcu_data_in[15:8];
+          end
+    endcase
+    if (\$281 ) begin
+      \$322  = 8'h14;
+    end
+    if (rst) begin
+      \$322  = 8'h14;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$323  = lba_high_prev;
+    if (\$172 ) begin
+      \$323  = \lba_high$67 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -3807,63 +4125,97 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h20:
           /* empty */;
       7'h07:
-          if (\$271 ) begin
-            \$323  = mcu_data_in[7:0];
+          /* empty */;
+      7'h08:
+          if (\$273 ) begin
+            \$323  = mcu_data_in[15:8];
           end
     endcase
-    if (\$280 ) begin
-      \$323  = 8'heb;
-    end
     if (rst) begin
-      \$323  = 8'heb;
+      \$323  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$324  = hob;
-    if (\$177 ) begin
-      \$324  = ide_data_latch[7];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$324  = \lba_high$67 ;
+    if (\$172 ) begin
+      \$324  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          if (\$272 ) begin
+            \$324  = mcu_data_in[7:0];
+          end
+    endcase
+    if (\$281 ) begin
+      \$324  = 8'heb;
     end
     if (rst) begin
-      \$324  = 1'h0;
+      \$324  = 8'heb;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$325  = srst;
-    if (\$177 ) begin
-      \$325  = ide_data_latch[2];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$325  = hob;
+    if (\$178 ) begin
+      \$325  = ide_data_latch[7];
     end
     if (rst) begin
       \$325  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$326  = n_ien;
-    if (\$177 ) begin
-      \$326  = ide_data_latch[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$326  = srst;
+    if (\$178 ) begin
+      \$326  = ide_data_latch[2];
     end
     if (rst) begin
       \$326  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$327  = intrq_pending;
-    if (\$184 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$327  = n_ien;
+    if (\$178 ) begin
+      \$327  = ide_data_latch[1];
+    end
+    if (rst) begin
       \$327  = 1'h0;
     end
-    if (\$191 ) begin
-      \$327  = 1'h0;
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$328  = intrq_pending;
+    if (\$185 ) begin
+      \$328  = 1'h0;
+    end
+    if (\$192 ) begin
+      \$328  = 1'h0;
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$264 ) begin
+          if (\$265 ) begin
             if (mcu_data_in[8]) begin
-              \$327  = 1'h1;
+              \$328  = 1'h1;
             end
           end
       7'h02:
@@ -3905,71 +4257,56 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0c:
           /* empty */;
       7'h0d:
-          if (\$275 ) begin
-            \$327  = mcu_data_in[0];
+          if (\$276 ) begin
+            \$328  = mcu_data_in[0];
           end
     endcase
-    if (\$280 ) begin
-      \$327  = 1'h0;
+    if (\$281 ) begin
+      \$328  = 1'h0;
     end
     if (rst) begin
-      \$327  = 1'h0;
+      \$328  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$328  = prev_status_rds;
-    if (\$198 ) begin
-      \$328  = host_status_rds;
-    end
-    if (rst) begin
-      \$328  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$329  = prev_altstat_rds;
-    if (\$198 ) begin
-      \$329  = host_altstat_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$329  = prev_status_rds;
+    if (\$199 ) begin
+      \$329  = host_status_rds;
     end
     if (rst) begin
       \$329  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$330  = prev_data_rds;
-    if (\$198 ) begin
-      \$330  = host_data_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$330  = prev_altstat_rds;
+    if (\$199 ) begin
+      \$330  = host_altstat_rds;
     end
     if (rst) begin
-      \$330  = 16'h0000;
+      \$330  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$331  = host_status_rds;
-    (* full_case = 32'd1 *)
-    if (\$198 ) begin
-      \$331  = 8'h00;
-    end else begin
-      if (\$207 ) begin
-        \$331  = \$208 [7:0];
-      end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$331  = prev_data_rds;
+    if (\$199 ) begin
+      \$331  = host_data_rds;
     end
     if (rst) begin
-      \$331  = 8'h00;
+      \$331  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$332  = host_altstat_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$332  = host_status_rds;
     (* full_case = 32'd1 *)
-    if (\$198 ) begin
+    if (\$199 ) begin
       \$332  = 8'h00;
     end else begin
-      if (\$217 ) begin
-        \$332  = \$218 [7:0];
+      if (\$208 ) begin
+        \$332  = \$209 [7:0];
       end
     end
     if (rst) begin
@@ -3977,169 +4314,163 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$333  = host_data_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$333  = host_altstat_rds;
     (* full_case = 32'd1 *)
-    if (\$198 ) begin
-      \$333  = 16'h0000;
+    if (\$199 ) begin
+      \$333  = 8'h00;
     end else begin
-      if (\$225 ) begin
-        \$333  = \$226 [15:0];
+      if (\$218 ) begin
+        \$333  = \$219 [7:0];
       end
     end
     if (rst) begin
-      \$333  = 16'h0000;
+      \$333  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$334  = devctl_last;
-    if (\$232 ) begin
-      \$334  = ide_data_latch[7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$334  = host_data_rds;
+    (* full_case = 32'd1 *)
+    if (\$199 ) begin
+      \$334  = 16'h0000;
+    end else begin
+      if (\$226 ) begin
+        \$334  = \$227 [15:0];
+      end
     end
     if (rst) begin
-      \$334  = 8'h00;
+      \$334  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$335  = devctl_writes;
-    if (\$232 ) begin
-      \$335  = \$233 [7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$335  = devctl_last;
+    if (\$233 ) begin
+      \$335  = ide_data_latch[7:0];
     end
     if (rst) begin
       \$335  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$336  = mcu_out;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$336  = devctl_writes;
+    if (\$233 ) begin
+      \$336  = \$234 [7:0];
+    end
     if (rst) begin
-      \$336  = 16'h0000;
+      \$336  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$337  = \$234 [15:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$337  = mcu_out;
     if (rst) begin
       \$337  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$338  = diag_ide_strobes;
-    if (\$245 ) begin
-      \$338  = \$246 [15:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$338  = \$235 [15:0];
     if (rst) begin
       \$338  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$339  = { rstn_sync[0], ide_rstn };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$339  = diag_ide_strobes;
+    if (\$246 ) begin
+      \$339  = \$247 [15:0];
+    end
     if (rst) begin
-      \$339  = 2'h3;
+      \$339  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$340  = rstn_sync[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$340  = { rstn_sync[0], ide_rstn };
     if (rst) begin
-      \$340  = 1'h1;
+      \$340  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$341  = diag_rstn_falls;
-    if (\$248 ) begin
-      \$341  = \$249 [7:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$341  = rstn_sync[1];
     if (rst) begin
-      \$341  = 8'h00;
+      \$341  = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$342  = diag_rstn_rises;
-    if (\$251 ) begin
-      \$342  = \$252 [7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$342  = diag_rstn_falls;
+    if (\$249 ) begin
+      \$342  = \$250 [7:0];
     end
     if (rst) begin
       \$342  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$343  = { audio_sync[0], audio_tick };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$343  = diag_rstn_rises;
+    if (\$252 ) begin
+      \$343  = \$253 [7:0];
+    end
     if (rst) begin
-      \$343  = 2'h0;
+      \$343  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$344  = audio_sync[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$344  = { audio_sync[0], audio_tick };
     if (rst) begin
-      \$344  = 1'h0;
+      \$344  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$345  = diag_audio_alive;
-    if (\$253 ) begin
-      \$345  = \$254 [15:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$345  = audio_sync[1];
     if (rst) begin
-      \$345  = 16'h0000;
+      \$345  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$346  = \$255 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$346  = diag_audio_alive;
+    if (\$254 ) begin
+      \$346  = \$255 [15:0];
+    end
     if (rst) begin
-      \$346  = 1'h0;
+      \$346  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
     \$347  = \$256 ;
     if (rst) begin
       \$347  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$348  = reset_seen;
-    casez (mcu_addr)
-      7'h00:
-          if (\$257 ) begin
-            if (mcu_data_in[2]) begin
-              \$348  = 1'h0;
-            end
-          end
-    endcase
-    if (\$280 ) begin
-      \$348  = 1'h1;
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$348  = \$257 ;
     if (rst) begin
       \$348  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$349  = dsc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$349  = reset_seen;
     casez (mcu_addr)
       7'h00:
-          /* empty */;
-      7'h01:
-          if (\$264 ) begin
-            \$349  = mcu_data_in[4];
+          if (\$258 ) begin
+            if (mcu_data_in[2]) begin
+              \$349  = 1'h0;
+            end
           end
     endcase
-    if (\$280 ) begin
-      \$349  = 1'h0;
-    end else if (\$281 ) begin
-    end else if (\$283 ) begin
+    if (\$281 ) begin
       \$349  = 1'h1;
     end
     if (rst) begin
@@ -4147,47 +4478,68 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$350  = df;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$350  = dsc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$264 ) begin
-            \$350  = mcu_data_in[5];
+          if (\$265 ) begin
+            \$350  = mcu_data_in[4];
           end
     endcase
-    if (\$280 ) begin
+    if (\$281 ) begin
+      \$350  = 1'h0;
+    end else if (\$282 ) begin
+    end else if (\$284 ) begin
+      \$350  = 1'h1;
+    end
+    if (rst) begin
       \$350  = 1'h0;
     end
-    if (rst) begin
-      \$350  = 1'h0;
-    end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$351  = drdy;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$351  = df;
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$264 ) begin
-            \$351  = mcu_data_in[6];
+          if (\$265 ) begin
+            \$351  = mcu_data_in[5];
           end
     endcase
-    if (\$280 ) begin
+    if (\$281 ) begin
       \$351  = 1'h0;
-    end else if (\$281 ) begin
-    end else if (\$283 ) begin
-      \$351  = 1'h1;
     end
     if (rst) begin
       \$351  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$352  = err_lo;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$352  = drdy;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          if (\$265 ) begin
+            \$352  = mcu_data_in[6];
+          end
+    endcase
+    if (\$281 ) begin
+      \$352  = 1'h0;
+    end else if (\$282 ) begin
+    end else if (\$284 ) begin
+      \$352  = 1'h1;
+    end
+    if (rst) begin
+      \$352  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$353  = err_lo;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4196,20 +4548,20 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$266 ) begin
-            \$352  = mcu_data_in[1:0];
+          if (\$267 ) begin
+            \$353  = mcu_data_in[1:0];
           end
     endcase
-    if (\$280 ) begin
-      \$352  = 2'h0;
+    if (\$281 ) begin
+      \$353  = 2'h0;
     end
     if (rst) begin
-      \$352  = 2'h0;
+      \$353  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$353  = abrt;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$354  = abrt;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4218,20 +4570,20 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$266 ) begin
-            \$353  = mcu_data_in[2];
+          if (\$267 ) begin
+            \$354  = mcu_data_in[2];
           end
     endcase
-    if (\$280 ) begin
-      \$353  = 1'h0;
+    if (\$281 ) begin
+      \$354  = 1'h0;
     end
     if (rst) begin
-      \$353  = 1'h0;
+      \$354  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$354  = sense_key;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$355  = sense_key;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4240,20 +4592,20 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$266 ) begin
-            \$354  = mcu_data_in[7:4];
+          if (\$267 ) begin
+            \$355  = mcu_data_in[7:4];
           end
     endcase
-    if (\$280 ) begin
-      \$354  = 4'h0;
+    if (\$281 ) begin
+      \$355  = 4'h0;
     end
     if (rst) begin
-      \$354  = 4'h0;
+      \$355  = 4'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$355  = lvl_at_read;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$356  = lvl_at_read;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4280,45 +4632,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0a:
           /* empty */;
       7'h0b:
-          if (\$273 ) begin
-            \$355  = { 10'h000, \level$19  };
-          end
-    endcase
-    if (rst) begin
-      \$355  = 16'h0000;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$356  = lvl_read_count;
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          /* empty */;
-      7'h20:
-          /* empty */;
-      7'h07:
-          /* empty */;
-      7'h08:
-          /* empty */;
-      7'h09:
-          /* empty */;
-      7'h0a:
-          /* empty */;
-      7'h0b:
-          if (\$273 ) begin
-            \$356  = \$274 [15:0];
+          if (\$274 ) begin
+            \$356  = { 10'h000, \level$19  };
           end
     endcase
     if (rst) begin
@@ -4326,8 +4641,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$357  = cap_arm;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$357  = lvl_read_count;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4354,52 +4669,17 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0a:
           /* empty */;
       7'h0b:
-          /* empty */;
-      7'h16:
-          /* empty */;
-      7'h17:
-          /* empty */;
-      7'h18:
-          /* empty */;
-      7'h19:
-          /* empty */;
-      7'h1a:
-          /* empty */;
-      7'h1b:
-          /* empty */;
-      7'h1c:
-          /* empty */;
-      7'h0c:
-          /* empty */;
-      7'h0d:
-          /* empty */;
-      7'h0e:
-          /* empty */;
-      7'h0f:
-          /* empty */;
-      7'h10:
-          /* empty */;
-      7'h11:
-          /* empty */;
-      7'h12:
-          /* empty */;
-      7'h14:
-          if (\$276 ) begin
-            (* full_case = 32'd1 *)
-            if (mcu_data_in[0]) begin
-              \$357  = 1'h1;
-            end else begin
-              \$357  = 1'h0;
-            end
+          if (\$274 ) begin
+            \$357  = \$275 [15:0];
           end
     endcase
     if (rst) begin
-      \$357  = 1'h0;
+      \$357  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$358  = cap_run;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$358  = cap_arm;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4456,10 +4736,10 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$276 ) begin
+          if (\$277 ) begin
             (* full_case = 32'd1 *)
             if (mcu_data_in[0]) begin
-              \$358  = 1'h0;
+              \$358  = 1'h1;
             end else begin
               \$358  = 1'h0;
             end
@@ -4470,8 +4750,8 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$359  = cap_wptr;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$359  = cap_run;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4528,19 +4808,22 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$276 ) begin
+          if (\$277 ) begin
+            (* full_case = 32'd1 *)
             if (mcu_data_in[0]) begin
-              \$359  = 10'h000;
+              \$359  = 1'h0;
+            end else begin
+              \$359  = 1'h0;
             end
           end
     endcase
     if (rst) begin
-      \$359  = 10'h000;
+      \$359  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$360  = cap_rptr;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$360  = cap_wptr;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4597,23 +4880,92 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$276 ) begin
+          if (\$277 ) begin
             if (mcu_data_in[0]) begin
-              \$360  = 9'h000;
+              \$360  = 10'h000;
+            end
+          end
+    endcase
+    if (rst) begin
+      \$360  = 10'h000;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$361  = cap_rptr;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          /* empty */;
+      7'h08:
+          /* empty */;
+      7'h09:
+          /* empty */;
+      7'h0a:
+          /* empty */;
+      7'h0b:
+          /* empty */;
+      7'h16:
+          /* empty */;
+      7'h17:
+          /* empty */;
+      7'h18:
+          /* empty */;
+      7'h19:
+          /* empty */;
+      7'h1a:
+          /* empty */;
+      7'h1b:
+          /* empty */;
+      7'h1c:
+          /* empty */;
+      7'h0c:
+          /* empty */;
+      7'h0d:
+          /* empty */;
+      7'h0e:
+          /* empty */;
+      7'h0f:
+          /* empty */;
+      7'h10:
+          /* empty */;
+      7'h11:
+          /* empty */;
+      7'h12:
+          /* empty */;
+      7'h14:
+          if (\$277 ) begin
+            if (mcu_data_in[0]) begin
+              \$361  = 9'h000;
             end
           end
       7'h15:
-          if (\$277 ) begin
-            \$360  = mcu_data_in[8:0];
+          if (\$278 ) begin
+            \$361  = mcu_data_in[8:0];
           end
     endcase
     if (rst) begin
-      \$360  = 9'h000;
+      \$361  = 9'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$361  = dma_mode;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$362  = dma_mode;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4674,25 +5026,25 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$278 ) begin
+          if (\$279 ) begin
             if (wmask[0]) begin
-              \$361 [0] = mcu_data_in[0];
+              \$362 [0] = mcu_data_in[0];
             end
             if (wmask[1]) begin
-              \$361 [1] = mcu_data_in[1];
+              \$362 [1] = mcu_data_in[1];
             end
           end
     endcase
-    if (\$280 ) begin
-      \$361  = 2'h0;
+    if (\$281 ) begin
+      \$362  = 2'h0;
     end
     if (rst) begin
-      \$361  = 2'h0;
+      \$362  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$362  = pio_wr_fc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$363  = pio_wr_fc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4753,22 +5105,22 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$278 ) begin
+          if (\$279 ) begin
             if (wmask[2]) begin
-              \$362  = mcu_data_in[2];
+              \$363  = mcu_data_in[2];
             end
           end
     endcase
-    if (\$280 ) begin
-      \$362  = 1'h0;
+    if (\$281 ) begin
+      \$363  = 1'h0;
     end
     if (rst) begin
-      \$362  = 1'h0;
+      \$363  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$363  = pio_rd_fc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$364  = pio_rd_fc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -4829,46 +5181,46 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$278 ) begin
+          if (\$279 ) begin
             if (wmask[3]) begin
-              \$363  = mcu_data_in[3];
+              \$364  = mcu_data_in[3];
             end
           end
     endcase
-    if (\$280 ) begin
-      \$363  = 1'h0;
+    if (\$281 ) begin
+      \$364  = 1'h0;
     end
     if (rst) begin
-      \$363  = 1'h0;
+      \$364  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$364  = { irq_delay[2:0], command_pend };
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$365  = { irq_delay[2:0], command_pend };
     if (rst) begin
-      \$364  = 4'h0;
+      \$365  = 4'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$365  = post_reset_count[23];
-    if (\$280 ) begin
-      \$365  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$366  = post_reset_count[23];
+    if (\$281 ) begin
+      \$366  = 1'h0;
     end
     if (rst) begin
-      \$365  = 1'h0;
+      \$366  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$3 ) begin end
-    \$366  = post_reset_count;
-    if (\$280 ) begin
-      \$366  = 24'h000000;
-    end else if (\$281 ) begin
-      \$366  = \$284 [23:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$9 ) begin end
+    \$367  = post_reset_count;
+    if (\$281 ) begin
+      \$367  = 24'h000000;
+    end else if (\$282 ) begin
+      \$367  = \$285 [23:0];
     end
     if (rst) begin
-      \$366  = 24'h000000;
+      \$367  = 24'h000000;
     end
   end
   assign fifo_clear = clear;
@@ -4881,7 +5233,7 @@ module \OpenGDEMUCore.dev0 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign mcu_out_r = mcu_data_out;
   assign diag_bus_state = { 3'h0, ide_wr, ide_rd, csn, ide_rstn };
   assign cap_rdata = 16'h0000;
-  assign aux_level = { 6'h00, \port$1721$0  };
+  assign aux_level = { 6'h00, \port$1811$0  };
   assign aux_wdata = mcu_data_in;
   assign mcu_irq = irq_delay[3];
 endmodule
@@ -4987,7 +5339,7 @@ endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev0.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 , w_port__data, level, clk);
-  reg \$auto$verilog_backend.cc:2355:dump_module$4  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$10  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$11 ;
@@ -9183,7 +9535,7 @@ module \OpenGDEMUCore.dev0.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
   always @(posedge clk)
     level <= \$22 ;
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     (* full_case = 32'd1 *)
     if (\$1 ) begin
       consume_next = \$2 [11:0];
@@ -9195,28 +9547,28 @@ module \OpenGDEMUCore.dev0.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     \$18  = \$5 ;
     if (rst) begin
       \$18  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     \$19  = w_port__data;
     if (rst) begin
       \$19  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     \$20  = consume_next;
     if (rst) begin
       \$20  = 12'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     \$21  = w_port__addr;
     if (\$6 ) begin
       \$21  = \$7 [11:0];
@@ -9229,7 +9581,7 @@ module \OpenGDEMUCore.dev0.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$4 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$10 ) begin end
     \$22  = level;
     if (\$11 ) begin
       \$22  = \$12 [12:0];
@@ -9252,7 +9604,7 @@ endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev0.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__data, \clear$4 , level, clk);
-  reg \$auto$verilog_backend.cc:2355:dump_module$5  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$11  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$11 ;
@@ -9384,7 +9736,7 @@ module \OpenGDEMUCore.dev0.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
   always @(posedge clk)
     level <= \$22 ;
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     (* full_case = 32'd1 *)
     if (\$1 ) begin
       consume_next = \$2 [4:0];
@@ -9396,28 +9748,28 @@ module \OpenGDEMUCore.dev0.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     \$18  = \$5 ;
     if (rst) begin
       \$18  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     \$19  = w_port__data;
     if (rst) begin
       \$19  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     \$20  = consume_next;
     if (rst) begin
       \$20  = 5'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     \$21  = w_port__addr;
     if (\$6 ) begin
       \$21  = \$7 [4:0];
@@ -9430,7 +9782,7 @@ module \OpenGDEMUCore.dev0.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$5 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$11 ) begin end
     \$22  = level;
     if (\$11 ) begin
       \$22  = \$12 [5:0];
@@ -9454,14 +9806,14 @@ endmodule
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr, ide_rd, ide_rd_h, ide_wr_h, addr, ide_data_in, ide_dmackn, audio_tick, clk, rst, mcu_cs, ide_iordy, ide_data_out_en, ide_intrq, ide_out, ide_dmarq
 , mcu_data_out, mcu_irq, mcu_rd);
-  reg \$auto$verilog_backend.cc:2355:dump_module$6  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$12  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$100 ;
   wire \$101 ;
-  wire [5:0] \$102 ;
+  wire \$102 ;
   wire [5:0] \$103 ;
-  wire \$104 ;
+  wire [5:0] \$104 ;
   wire \$105 ;
   wire \$106 ;
   wire \$107 ;
@@ -9484,19 +9836,19 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$122 ;
   wire \$123 ;
   wire \$124 ;
-  wire [7:0] \$125 ;
-  wire \$126 ;
+  wire \$125 ;
+  wire [7:0] \$126 ;
   wire \$127 ;
-  wire [8:0] \$128 ;
-  wire \$129 ;
+  wire \$128 ;
+  wire [8:0] \$129 ;
   wire \$13 ;
   wire \$130 ;
   wire \$131 ;
   wire \$132 ;
   wire \$133 ;
   wire \$134 ;
-  wire [7:0] \$135 ;
-  wire \$136 ;
+  wire \$135 ;
+  wire [7:0] \$136 ;
   wire \$137 ;
   wire \$138 ;
   wire \$139 ;
@@ -9575,8 +9927,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$204 ;
   wire \$205 ;
   wire \$206 ;
-  wire [8:0] \$207 ;
-  wire \$208 ;
+  wire \$207 ;
+  wire [8:0] \$208 ;
   wire \$209 ;
   wire \$21 ;
   wire \$210 ;
@@ -9586,8 +9938,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$214 ;
   wire \$215 ;
   wire \$216 ;
-  wire [8:0] \$217 ;
-  wire \$218 ;
+  wire \$217 ;
+  wire [8:0] \$218 ;
   wire \$219 ;
   wire \$22 ;
   wire \$220 ;
@@ -9595,17 +9947,17 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$222 ;
   wire \$223 ;
   wire \$224 ;
-  wire [16:0] \$225 ;
-  wire \$226 ;
+  wire \$225 ;
+  wire [16:0] \$226 ;
   wire \$227 ;
   wire \$228 ;
   wire \$229 ;
   wire \$23 ;
   wire \$230 ;
   wire \$231 ;
-  wire [8:0] \$232 ;
-  wire [16:0] \$233 ;
-  wire \$234 ;
+  wire \$232 ;
+  wire [8:0] \$233 ;
+  wire [16:0] \$234 ;
   wire \$235 ;
   wire \$236 ;
   wire \$237 ;
@@ -9617,17 +9969,17 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$242 ;
   wire \$243 ;
   wire \$244 ;
-  wire [16:0] \$245 ;
-  wire \$246 ;
+  wire \$245 ;
+  wire [16:0] \$246 ;
   wire \$247 ;
-  wire [8:0] \$248 ;
-  wire \$249 ;
+  wire \$248 ;
+  wire [8:0] \$249 ;
   wire \$25 ;
   wire \$250 ;
-  wire [8:0] \$251 ;
-  wire \$252 ;
-  wire [16:0] \$253 ;
-  wire \$254 ;
+  wire \$251 ;
+  wire [8:0] \$252 ;
+  wire \$253 ;
+  wire [16:0] \$254 ;
   wire \$255 ;
   wire \$256 ;
   wire \$257 ;
@@ -9648,8 +10000,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$270 ;
   wire \$271 ;
   wire \$272 ;
-  wire [16:0] \$273 ;
-  wire \$274 ;
+  wire \$273 ;
+  wire [16:0] \$274 ;
   wire \$275 ;
   wire \$276 ;
   wire \$277 ;
@@ -9659,15 +10011,15 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$280 ;
   wire \$281 ;
   wire \$282 ;
-  wire [24:0] \$283 ;
-  reg [2:0] \$284 ;
+  wire \$283 ;
+  wire [24:0] \$284 ;
   reg [2:0] \$285 ;
-  reg [1:0] \$286 ;
+  reg [2:0] \$286 ;
   reg [1:0] \$287 ;
-  reg [15:0] \$288 ;
+  reg [1:0] \$288 ;
   reg [15:0] \$289 ;
   wire \$29 ;
-  reg \$290 ;
+  reg [15:0] \$290 ;
   reg \$291 ;
   reg \$292 ;
   reg \$293 ;
@@ -9681,76 +10033,77 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire \$30 ;
   reg \$300 ;
   reg \$301 ;
-  reg [1:0] \$302 ;
-  reg \$303 ;
-  reg [4:0] \$304 ;
-  reg \$305 ;
-  reg [7:0] \$306 ;
-  reg \$307 ;
+  reg \$302 ;
+  reg [1:0] \$303 ;
+  reg \$304 ;
+  reg [4:0] \$305 ;
+  reg \$306 ;
+  reg [7:0] \$307 ;
   reg \$308 ;
   reg \$309 ;
   wire \$31 ;
-  reg [7:0] \$310 ;
+  reg \$310 ;
   reg [7:0] \$311 ;
-  reg \$312 ;
-  reg [6:0] \$313 ;
-  reg \$314 ;
-  reg [7:0] \$315 ;
-  reg [15:0] \$316 ;
-  reg [7:0] \$317 ;
+  reg [7:0] \$312 ;
+  reg \$313 ;
+  reg [6:0] \$314 ;
+  reg \$315 ;
+  reg [7:0] \$316 ;
+  reg [15:0] \$317 ;
   reg [7:0] \$318 ;
   reg [7:0] \$319 ;
   wire \$32 ;
   reg [7:0] \$320 ;
   reg [7:0] \$321 ;
   reg [7:0] \$322 ;
-  reg \$323 ;
+  reg [7:0] \$323 ;
   reg \$324 ;
   reg \$325 ;
   reg \$326 ;
-  reg [7:0] \$327 ;
+  reg \$327 ;
   reg [7:0] \$328 ;
-  reg [15:0] \$329 ;
+  reg [7:0] \$329 ;
   wire \$33 ;
-  reg [7:0] \$330 ;
+  reg [15:0] \$330 ;
   reg [7:0] \$331 ;
-  reg [15:0] \$332 ;
-  reg [7:0] \$333 ;
+  reg [7:0] \$332 ;
+  reg [15:0] \$333 ;
   reg [7:0] \$334 ;
-  reg [15:0] \$335 ;
+  reg [7:0] \$335 ;
   reg [15:0] \$336 ;
   reg [15:0] \$337 ;
-  reg [1:0] \$338 ;
-  reg \$339 ;
+  reg [15:0] \$338 ;
+  reg [1:0] \$339 ;
   wire \$34 ;
-  reg [7:0] \$340 ;
+  reg \$340 ;
   reg [7:0] \$341 ;
-  reg [1:0] \$342 ;
-  reg \$343 ;
-  reg [15:0] \$344 ;
-  reg \$345 ;
+  reg [7:0] \$342 ;
+  reg [1:0] \$343 ;
+  reg \$344 ;
+  reg [15:0] \$345 ;
   reg \$346 ;
   reg \$347 ;
   reg \$348 ;
   reg \$349 ;
   wire \$35 ;
   reg \$350 ;
-  reg [1:0] \$351 ;
-  reg \$352 ;
-  reg [3:0] \$353 ;
-  reg [15:0] \$354 ;
+  reg \$351 ;
+  reg [1:0] \$352 ;
+  reg \$353 ;
+  reg [3:0] \$354 ;
   reg [15:0] \$355 ;
-  reg \$356 ;
+  reg [15:0] \$356 ;
   reg \$357 ;
-  reg [9:0] \$358 ;
-  reg [8:0] \$359 ;
+  reg \$358 ;
+  reg [9:0] \$359 ;
   wire \$36 ;
-  reg [1:0] \$360 ;
-  reg \$361 ;
+  reg [8:0] \$360 ;
+  reg [1:0] \$361 ;
   reg \$362 ;
-  reg [3:0] \$363 ;
-  reg \$364 ;
-  reg [23:0] \$365 ;
+  reg \$363 ;
+  reg [3:0] \$364 ;
+  reg \$365 ;
+  reg [23:0] \$366 ;
   wire \$37 ;
   wire \$38 ;
   wire \$39 ;
@@ -9830,6 +10183,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   wire audio_tick;
   wire [15:0] aux_ctrl_rd;
   reg aux_ctrl_we;
+  wire [15:0] aux_fmt_rd;
+  reg aux_fmt_we;
   wire [15:0] aux_level;
   reg aux_push;
   wire [15:0] aux_wdata;
@@ -9847,7 +10202,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg [6:0] cmd_seq = 7'h00;
   wire cmd_wr;
   reg [7:0] command = 8'h00;
-  wire \command$135 ;
+  wire \command$137 ;
   reg command_pend = 1'h0;
   input [1:0] csn;
   wire [1:0] csn;
@@ -9894,7 +10249,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   reg [1:0] err_lo = 2'h0;
   wire error;
   reg [7:0] features = 8'h00;
-  wire \features$137 ;
+  wire \features$139 ;
   wire fifo_clear;
   reg hob = 1'h0;
   reg [7:0] host_altstat_rds = 8'h00;
@@ -10108,175 +10463,175 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign \$93  = mcu_cs & mcu_wr;
   assign \$94  = ~ \$93 ;
   assign \$95  = mcu_wr_active_prev & \$94 ;
-  assign \$96  = rd_sync[1] | wr_sync[1];
-  assign \$97  = ~ dmackn_sync[1];
-  assign \$98  = ! rd_burst_left;
-  assign \$99  = \$98  & rd_has_burst;
-  assign \$100  = \$99  & dma_rd_mode;
-  assign \$101  = ! rd_burst_left;
-  assign \$102  = rd_burst_left - 1'h1;
-  assign \$103  = \$101  ? 6'h0f : \$102 ;
-  assign \$104  = ~ dma_rd_mode;
-  assign \$105  = ~ rd_sync[1];
-  assign \$106  = ~ rd_h_sync[1];
-  assign \$107  = \$105  & \$106 ;
-  assign \$108  = ~ wr_sync[1];
-  assign \$109  = \$107  & \$108 ;
-  assign \$110  = | rd_burst_left;
-  assign \$111  = \$110  & r_rdy;
-  assign \$112  = rd_has_burst | \$111 ;
-  assign \$113  = dma_rd_mode & \$112 ;
-  assign \$114  = dma_wr_mode & wr_has_room;
-  assign \$115  = \$113  | \$114 ;
-  assign \$116  = device[4] & \$115 ;
-  assign \$117  = ~ wr_h_sync[1];
-  assign \$118  = wr_sync[2] & \$117 ;
-  assign \$119  = ~ wr_sync[1];
-  assign \$120  = wr_h_sync[1] & \$119 ;
-  assign \$121  = \$118  | \$120 ;
-  assign \$122  = \$121  & decode_data_lat;
-  assign \$123  = \$122  & device[4];
-  assign \$124  = \$123  & w_rdy;
-  assign \$125  = pkt_phase ? 8'h05 : 8'hff;
-  assign \$126  = pio_wr_words == \$125 ;
-  assign \$127  = pio_wr_fc | pkt_phase;
-  assign \$128  = pio_wr_words + 1'h1;
-  assign \$129  = ~ wr_h_sync[1];
-  assign \$130  = wr_sync[2] & \$129 ;
-  assign \$131  = ~ wr_sync[1];
-  assign \$132  = wr_h_sync[1] & \$131 ;
-  assign \$133  = \$130  | \$132 ;
-  assign \$134  = \$133  & decode_device_lat;
-  assign \$135  = cmd_seq + 1'h1;
-  assign \$136  = ~ wr_h_sync[1];
-  assign \$137  = wr_sync[2] & \$136 ;
-  assign \$138  = ~ wr_sync[1];
-  assign \$139  = wr_h_sync[1] & \$138 ;
-  assign \$140  = \$137  | \$139 ;
-  assign \$141  = \$140  & device[4];
-  assign \$142  = \$141  & decode_features_lat;
-  assign \$143  = ~ wr_h_sync[1];
-  assign \$144  = wr_sync[2] & \$143 ;
-  assign \$145  = ~ wr_sync[1];
-  assign \$146  = wr_h_sync[1] & \$145 ;
-  assign \$147  = \$144  | \$146 ;
-  assign \$148  = \$147  & device[4];
-  assign \$149  = \$148  & decode_sector_count_lat;
-  assign \$150  = ~ wr_h_sync[1];
-  assign \$151  = wr_sync[2] & \$150 ;
-  assign \$152  = ~ wr_sync[1];
-  assign \$153  = wr_h_sync[1] & \$152 ;
-  assign \$154  = \$151  | \$153 ;
-  assign \$155  = \$154  & device[4];
-  assign \$156  = \$155  & decode_lba_low_lat;
-  assign \$157  = ~ wr_h_sync[1];
-  assign \$158  = wr_sync[2] & \$157 ;
-  assign \$159  = ~ wr_sync[1];
-  assign \$160  = wr_h_sync[1] & \$159 ;
-  assign \$161  = \$158  | \$160 ;
-  assign \$162  = \$161  & device[4];
-  assign \$163  = \$162  & decode_lba_mid_lat;
-  assign \$164  = ~ wr_h_sync[1];
-  assign \$165  = wr_sync[2] & \$164 ;
-  assign \$166  = ~ wr_sync[1];
-  assign \$167  = wr_h_sync[1] & \$166 ;
-  assign \$168  = \$165  | \$167 ;
-  assign \$169  = \$168  & device[4];
-  assign \$170  = \$169  & decode_lba_high_lat;
-  assign \$171  = ~ wr_h_sync[1];
-  assign \$172  = wr_sync[2] & \$171 ;
-  assign \$173  = ~ wr_sync[1];
-  assign \$174  = wr_h_sync[1] & \$173 ;
-  assign \$175  = \$172  | \$174 ;
-  assign \$176  = \$175  & decode_device_control_lat;
-  assign \$177  = ~ rd_h_sync[1];
-  assign \$178  = rd_sync[2] & \$177 ;
-  assign \$179  = ~ rd_sync[1];
-  assign \$180  = rd_h_sync[1] & \$179 ;
-  assign \$181  = \$178  | \$180 ;
-  assign \$182  = \$181  & decode_rd_status_lat;
-  assign \$183  = \$182  & device[4];
-  assign \$184  = ~ wr_h_sync[1];
-  assign \$185  = wr_sync[2] & \$184 ;
-  assign \$186  = ~ wr_sync[1];
-  assign \$187  = wr_h_sync[1] & \$186 ;
-  assign \$188  = \$185  | \$187 ;
-  assign \$189  = \$188  & device[4];
-  assign \$190  = \$189  & decode_command_lat;
-  assign \$191  = ~ wr_h_sync[1];
-  assign \$192  = wr_sync[2] & \$191 ;
-  assign \$193  = ~ wr_sync[1];
-  assign \$194  = wr_h_sync[1] & \$193 ;
-  assign \$195  = \$192  | \$194 ;
-  assign \$196  = \$195  & device[4];
-  assign \$197  = \$196  & decode_command_lat;
-  assign \$198  = ~ rd_h_sync[1];
-  assign \$199  = rd_sync[2] & \$198 ;
-  assign \$200  = ~ rd_sync[1];
-  assign \$201  = rd_h_sync[1] & \$200 ;
-  assign \$202  = \$199  | \$201 ;
-  assign \$203  = \$202  & device[4];
-  assign \$204  = \$203  & decode_rd_status_lat;
-  assign \$205  = host_status_rds != 8'hff;
-  assign \$206  = \$204  & \$205 ;
-  assign \$207  = host_status_rds + 1'h1;
-  assign \$208  = ~ rd_h_sync[1];
-  assign \$209  = rd_sync[2] & \$208 ;
-  assign \$210  = ~ rd_sync[1];
-  assign \$211  = rd_h_sync[1] & \$210 ;
-  assign \$212  = \$209  | \$211 ;
-  assign \$213  = \$212  & device[4];
-  assign \$214  = \$213  & decode_rd_alt_status_lat;
-  assign \$215  = host_altstat_rds != 8'hff;
-  assign \$216  = \$214  & \$215 ;
-  assign \$217  = host_altstat_rds + 1'h1;
-  assign \$218  = ~ rd_h_sync[1];
-  assign \$219  = rd_sync[2] & \$218 ;
-  assign \$220  = ~ rd_sync[1];
-  assign \$221  = rd_h_sync[1] & \$220 ;
-  assign \$222  = \$219  | \$221 ;
-  assign \$223  = \$222  & device[4];
-  assign \$224  = \$223  & decode_rd_data_lat;
-  assign \$225  = host_data_rds + 1'h1;
-  assign \$226  = ~ wr_h_sync[1];
-  assign \$227  = wr_sync[2] & \$226 ;
-  assign \$228  = ~ wr_sync[1];
-  assign \$229  = wr_h_sync[1] & \$228 ;
-  assign \$230  = \$227  | \$229 ;
-  assign \$231  = \$230  & decode_device_control_lat;
-  assign \$232  = devctl_writes + 1'h1;
-  assign \$233  = diag_free_run + 1'h1;
-  assign \$234  = ~ wr_h_sync[1];
-  assign \$235  = wr_sync[2] & \$234 ;
-  assign \$236  = ~ wr_sync[1];
-  assign \$237  = wr_h_sync[1] & \$236 ;
-  assign \$238  = \$235  | \$237 ;
-  assign \$239  = ~ rd_h_sync[1];
-  assign \$240  = rd_sync[2] & \$239 ;
-  assign \$241  = ~ rd_sync[1];
-  assign \$242  = rd_h_sync[1] & \$241 ;
-  assign \$243  = \$240  | \$242 ;
-  assign \$244  = \$238  | \$243 ;
-  assign \$245  = diag_ide_strobes + 1'h1;
-  assign \$246  = ~ rstn_sync[1];
-  assign \$247  = rstn_clean_prev & \$246 ;
-  assign \$248  = diag_rstn_falls + 1'h1;
-  assign \$249  = ~ rstn_clean_prev;
-  assign \$250  = \$249  & rstn_sync[1];
-  assign \$251  = diag_rstn_rises + 1'h1;
-  assign \$252  = audio_sync[1] ^ audio_clean_prev;
-  assign \$253  = diag_audio_alive + 1'h1;
-  assign \$254  = mcu_cs & mcu_wr;
-  assign \$255  = mcu_cs & mcu_rd;
-  assign \$256  = mcu_cs & mcu_wr;
-  assign \$257  = ~ mcu_data_in[1];
-  assign \$258  = mcu_data_in[14:8] == cmd_seq;
-  assign \$259  = \$257  & \$258 ;
-  assign \$260  = ~ cmd_wr;
-  assign \$261  = \$259  & \$260 ;
-  assign \$262  = mcu_cs & mcu_wr;
-  assign \$263  = \$262  & status_ok;
-  assign \$264  = mcu_cs & mcu_wr;
+  assign \$96  = mcu_cs & mcu_wr;
+  assign \$97  = rd_sync[1] | wr_sync[1];
+  assign \$98  = ~ dmackn_sync[1];
+  assign \$99  = ! rd_burst_left;
+  assign \$100  = \$99  & rd_has_burst;
+  assign \$101  = \$100  & dma_rd_mode;
+  assign \$102  = ! rd_burst_left;
+  assign \$103  = rd_burst_left - 1'h1;
+  assign \$104  = \$102  ? 6'h0f : \$103 ;
+  assign \$105  = ~ dma_rd_mode;
+  assign \$106  = ~ rd_sync[1];
+  assign \$107  = ~ rd_h_sync[1];
+  assign \$108  = \$106  & \$107 ;
+  assign \$109  = ~ wr_sync[1];
+  assign \$110  = \$108  & \$109 ;
+  assign \$111  = | rd_burst_left;
+  assign \$112  = \$111  & r_rdy;
+  assign \$113  = rd_has_burst | \$112 ;
+  assign \$114  = dma_rd_mode & \$113 ;
+  assign \$115  = dma_wr_mode & wr_has_room;
+  assign \$116  = \$114  | \$115 ;
+  assign \$117  = device[4] & \$116 ;
+  assign \$118  = ~ wr_h_sync[1];
+  assign \$119  = wr_sync[2] & \$118 ;
+  assign \$120  = ~ wr_sync[1];
+  assign \$121  = wr_h_sync[1] & \$120 ;
+  assign \$122  = \$119  | \$121 ;
+  assign \$123  = \$122  & decode_data_lat;
+  assign \$124  = \$123  & device[4];
+  assign \$125  = \$124  & w_rdy;
+  assign \$126  = pkt_phase ? 8'h05 : 8'hff;
+  assign \$127  = pio_wr_words == \$126 ;
+  assign \$128  = pio_wr_fc | pkt_phase;
+  assign \$129  = pio_wr_words + 1'h1;
+  assign \$130  = ~ wr_h_sync[1];
+  assign \$131  = wr_sync[2] & \$130 ;
+  assign \$132  = ~ wr_sync[1];
+  assign \$133  = wr_h_sync[1] & \$132 ;
+  assign \$134  = \$131  | \$133 ;
+  assign \$135  = \$134  & decode_device_lat;
+  assign \$136  = cmd_seq + 1'h1;
+  assign \$137  = ~ wr_h_sync[1];
+  assign \$138  = wr_sync[2] & \$137 ;
+  assign \$139  = ~ wr_sync[1];
+  assign \$140  = wr_h_sync[1] & \$139 ;
+  assign \$141  = \$138  | \$140 ;
+  assign \$142  = \$141  & device[4];
+  assign \$143  = \$142  & decode_features_lat;
+  assign \$144  = ~ wr_h_sync[1];
+  assign \$145  = wr_sync[2] & \$144 ;
+  assign \$146  = ~ wr_sync[1];
+  assign \$147  = wr_h_sync[1] & \$146 ;
+  assign \$148  = \$145  | \$147 ;
+  assign \$149  = \$148  & device[4];
+  assign \$150  = \$149  & decode_sector_count_lat;
+  assign \$151  = ~ wr_h_sync[1];
+  assign \$152  = wr_sync[2] & \$151 ;
+  assign \$153  = ~ wr_sync[1];
+  assign \$154  = wr_h_sync[1] & \$153 ;
+  assign \$155  = \$152  | \$154 ;
+  assign \$156  = \$155  & device[4];
+  assign \$157  = \$156  & decode_lba_low_lat;
+  assign \$158  = ~ wr_h_sync[1];
+  assign \$159  = wr_sync[2] & \$158 ;
+  assign \$160  = ~ wr_sync[1];
+  assign \$161  = wr_h_sync[1] & \$160 ;
+  assign \$162  = \$159  | \$161 ;
+  assign \$163  = \$162  & device[4];
+  assign \$164  = \$163  & decode_lba_mid_lat;
+  assign \$165  = ~ wr_h_sync[1];
+  assign \$166  = wr_sync[2] & \$165 ;
+  assign \$167  = ~ wr_sync[1];
+  assign \$168  = wr_h_sync[1] & \$167 ;
+  assign \$169  = \$166  | \$168 ;
+  assign \$170  = \$169  & device[4];
+  assign \$171  = \$170  & decode_lba_high_lat;
+  assign \$172  = ~ wr_h_sync[1];
+  assign \$173  = wr_sync[2] & \$172 ;
+  assign \$174  = ~ wr_sync[1];
+  assign \$175  = wr_h_sync[1] & \$174 ;
+  assign \$176  = \$173  | \$175 ;
+  assign \$177  = \$176  & decode_device_control_lat;
+  assign \$178  = ~ rd_h_sync[1];
+  assign \$179  = rd_sync[2] & \$178 ;
+  assign \$180  = ~ rd_sync[1];
+  assign \$181  = rd_h_sync[1] & \$180 ;
+  assign \$182  = \$179  | \$181 ;
+  assign \$183  = \$182  & decode_rd_status_lat;
+  assign \$184  = \$183  & device[4];
+  assign \$185  = ~ wr_h_sync[1];
+  assign \$186  = wr_sync[2] & \$185 ;
+  assign \$187  = ~ wr_sync[1];
+  assign \$188  = wr_h_sync[1] & \$187 ;
+  assign \$189  = \$186  | \$188 ;
+  assign \$190  = \$189  & device[4];
+  assign \$191  = \$190  & decode_command_lat;
+  assign \$192  = ~ wr_h_sync[1];
+  assign \$193  = wr_sync[2] & \$192 ;
+  assign \$194  = ~ wr_sync[1];
+  assign \$195  = wr_h_sync[1] & \$194 ;
+  assign \$196  = \$193  | \$195 ;
+  assign \$197  = \$196  & device[4];
+  assign \$198  = \$197  & decode_command_lat;
+  assign \$199  = ~ rd_h_sync[1];
+  assign \$200  = rd_sync[2] & \$199 ;
+  assign \$201  = ~ rd_sync[1];
+  assign \$202  = rd_h_sync[1] & \$201 ;
+  assign \$203  = \$200  | \$202 ;
+  assign \$204  = \$203  & device[4];
+  assign \$205  = \$204  & decode_rd_status_lat;
+  assign \$206  = host_status_rds != 8'hff;
+  assign \$207  = \$205  & \$206 ;
+  assign \$208  = host_status_rds + 1'h1;
+  assign \$209  = ~ rd_h_sync[1];
+  assign \$210  = rd_sync[2] & \$209 ;
+  assign \$211  = ~ rd_sync[1];
+  assign \$212  = rd_h_sync[1] & \$211 ;
+  assign \$213  = \$210  | \$212 ;
+  assign \$214  = \$213  & device[4];
+  assign \$215  = \$214  & decode_rd_alt_status_lat;
+  assign \$216  = host_altstat_rds != 8'hff;
+  assign \$217  = \$215  & \$216 ;
+  assign \$218  = host_altstat_rds + 1'h1;
+  assign \$219  = ~ rd_h_sync[1];
+  assign \$220  = rd_sync[2] & \$219 ;
+  assign \$221  = ~ rd_sync[1];
+  assign \$222  = rd_h_sync[1] & \$221 ;
+  assign \$223  = \$220  | \$222 ;
+  assign \$224  = \$223  & device[4];
+  assign \$225  = \$224  & decode_rd_data_lat;
+  assign \$226  = host_data_rds + 1'h1;
+  assign \$227  = ~ wr_h_sync[1];
+  assign \$228  = wr_sync[2] & \$227 ;
+  assign \$229  = ~ wr_sync[1];
+  assign \$230  = wr_h_sync[1] & \$229 ;
+  assign \$231  = \$228  | \$230 ;
+  assign \$232  = \$231  & decode_device_control_lat;
+  assign \$233  = devctl_writes + 1'h1;
+  assign \$234  = diag_free_run + 1'h1;
+  assign \$235  = ~ wr_h_sync[1];
+  assign \$236  = wr_sync[2] & \$235 ;
+  assign \$237  = ~ wr_sync[1];
+  assign \$238  = wr_h_sync[1] & \$237 ;
+  assign \$239  = \$236  | \$238 ;
+  assign \$240  = ~ rd_h_sync[1];
+  assign \$241  = rd_sync[2] & \$240 ;
+  assign \$242  = ~ rd_sync[1];
+  assign \$243  = rd_h_sync[1] & \$242 ;
+  assign \$244  = \$241  | \$243 ;
+  assign \$245  = \$239  | \$244 ;
+  assign \$246  = diag_ide_strobes + 1'h1;
+  assign \$247  = ~ rstn_sync[1];
+  assign \$248  = rstn_clean_prev & \$247 ;
+  assign \$249  = diag_rstn_falls + 1'h1;
+  assign \$250  = ~ rstn_clean_prev;
+  assign \$251  = \$250  & rstn_sync[1];
+  assign \$252  = diag_rstn_rises + 1'h1;
+  assign \$253  = audio_sync[1] ^ audio_clean_prev;
+  assign \$254  = diag_audio_alive + 1'h1;
+  assign \$255  = mcu_cs & mcu_wr;
+  assign \$256  = mcu_cs & mcu_rd;
+  assign \$257  = mcu_cs & mcu_wr;
+  assign \$258  = ~ mcu_data_in[1];
+  assign \$259  = mcu_data_in[14:8] == cmd_seq;
+  assign \$260  = \$258  & \$259 ;
+  assign \$261  = ~ cmd_wr;
+  assign \$262  = \$260  & \$261 ;
+  assign \$263  = mcu_cs & mcu_wr;
+  assign \$264  = \$263  & status_ok;
   assign \$265  = mcu_cs & mcu_wr;
   assign \$266  = mcu_cs & mcu_wr;
   assign \$267  = mcu_cs & mcu_wr;
@@ -10284,193 +10639,194 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign \$269  = mcu_cs & mcu_wr;
   assign \$270  = mcu_cs & mcu_wr;
   assign \$271  = mcu_cs & mcu_wr;
-  assign \$272  = mcu_cs & mcu_rd;
-  assign \$273  = lvl_read_count + 1'h1;
-  assign \$274  = mcu_cs & mcu_wr;
+  assign \$272  = mcu_cs & mcu_wr;
+  assign \$273  = mcu_cs & mcu_rd;
+  assign \$274  = lvl_read_count + 1'h1;
   assign \$275  = mcu_cs & mcu_wr;
   assign \$276  = mcu_cs & mcu_wr;
   assign \$277  = mcu_cs & mcu_wr;
-  assign \$278  = ~ ide_rstn;
-  assign \$279  = \$278  | srst;
-  assign \$280  = ~ post_reset_count[23];
-  assign \$281  = ~ post_reset_done_prev;
-  assign \$282  = post_reset_count[23] & \$281 ;
-  assign \$283  = post_reset_count + 1'h1;
+  assign \$278  = mcu_cs & mcu_wr;
+  assign \$279  = ~ ide_rstn;
+  assign \$280  = \$279  | srst;
+  assign \$281  = ~ post_reset_count[23];
+  assign \$282  = ~ post_reset_done_prev;
+  assign \$283  = post_reset_count[23] & \$282 ;
+  assign \$284  = post_reset_count + 1'h1;
   always @(posedge clk)
-    wr_sync <= \$284 ;
+    wr_sync <= \$285 ;
   always @(posedge clk)
-    rd_sync <= \$285 ;
+    rd_sync <= \$286 ;
   always @(posedge clk)
-    wr_h_sync <= \$286 ;
+    wr_h_sync <= \$287 ;
   always @(posedge clk)
-    rd_h_sync <= \$287 ;
+    rd_h_sync <= \$288 ;
   always @(posedge clk)
-    ide_data_latch_d <= \$288 ;
+    ide_data_latch_d <= \$289 ;
   always @(posedge clk)
-    ide_data_latch <= \$289 ;
+    ide_data_latch <= \$290 ;
   always @(posedge clk)
-    decode_data_lat <= \$290 ;
+    decode_data_lat <= \$291 ;
   always @(posedge clk)
-    decode_device_lat <= \$291 ;
+    decode_device_lat <= \$292 ;
   always @(posedge clk)
-    decode_command_lat <= \$292 ;
+    decode_command_lat <= \$293 ;
   always @(posedge clk)
-    decode_features_lat <= \$293 ;
+    decode_features_lat <= \$294 ;
   always @(posedge clk)
-    decode_sector_count_lat <= \$294 ;
+    decode_sector_count_lat <= \$295 ;
   always @(posedge clk)
-    decode_lba_low_lat <= \$295 ;
+    decode_lba_low_lat <= \$296 ;
   always @(posedge clk)
-    decode_lba_mid_lat <= \$296 ;
+    decode_lba_mid_lat <= \$297 ;
   always @(posedge clk)
-    decode_lba_high_lat <= \$297 ;
+    decode_lba_high_lat <= \$298 ;
   always @(posedge clk)
-    decode_device_control_lat <= \$298 ;
+    decode_device_control_lat <= \$299 ;
   always @(posedge clk)
-    decode_rd_data_lat <= \$299 ;
+    decode_rd_data_lat <= \$300 ;
   always @(posedge clk)
-    decode_rd_status_lat <= \$300 ;
+    decode_rd_status_lat <= \$301 ;
   always @(posedge clk)
-    decode_rd_alt_status_lat <= \$301 ;
+    decode_rd_alt_status_lat <= \$302 ;
   always @(posedge clk)
-    dmackn_sync <= \$302 ;
+    dmackn_sync <= \$303 ;
   always @(posedge clk)
-    dmack_held <= \$303 ;
+    dmack_held <= \$304 ;
   always @(posedge clk)
-    rd_burst_left <= \$304 ;
+    rd_burst_left <= \$305 ;
   always @(posedge clk)
-    ide_dmarq <= \$305 ;
+    ide_dmarq <= \$306 ;
   always @(posedge clk)
-    pio_wr_words <= \$306 ;
+    pio_wr_words <= \$307 ;
   always @(posedge clk)
-    bsy <= \$307 ;
+    bsy <= \$308 ;
   always @(posedge clk)
-    drq <= \$308 ;
+    drq <= \$309 ;
   always @(posedge clk)
-    pkt_phase <= \$309 ;
+    pkt_phase <= \$310 ;
   always @(posedge clk)
-    device <= \$310 ;
+    device <= \$311 ;
   always @(posedge clk)
-    command <= \$311 ;
+    command <= \$312 ;
   always @(posedge clk)
-    command_pend <= \$312 ;
+    command_pend <= \$313 ;
   always @(posedge clk)
-    cmd_seq <= \$313 ;
+    cmd_seq <= \$314 ;
   always @(posedge clk)
-    err <= \$314 ;
+    err <= \$315 ;
   always @(posedge clk)
-    features <= \$315 ;
+    features <= \$316 ;
   always @(posedge clk)
-    \sector_count$62  <= \$316 ;
+    \sector_count$62  <= \$317 ;
   always @(posedge clk)
-    lba_low_prev <= \$317 ;
+    lba_low_prev <= \$318 ;
   always @(posedge clk)
-    \lba_low$63  <= \$318 ;
+    \lba_low$63  <= \$319 ;
   always @(posedge clk)
-    lba_mid_prev <= \$319 ;
+    lba_mid_prev <= \$320 ;
   always @(posedge clk)
-    \lba_mid$65  <= \$320 ;
+    \lba_mid$65  <= \$321 ;
   always @(posedge clk)
-    lba_high_prev <= \$321 ;
+    lba_high_prev <= \$322 ;
   always @(posedge clk)
-    \lba_high$67  <= \$322 ;
+    \lba_high$67  <= \$323 ;
   always @(posedge clk)
-    hob <= \$323 ;
+    hob <= \$324 ;
   always @(posedge clk)
-    srst <= \$324 ;
+    srst <= \$325 ;
   always @(posedge clk)
-    n_ien <= \$325 ;
+    n_ien <= \$326 ;
   always @(posedge clk)
-    intrq_pending <= \$326 ;
+    intrq_pending <= \$327 ;
   always @(posedge clk)
-    prev_status_rds <= \$327 ;
+    prev_status_rds <= \$328 ;
   always @(posedge clk)
-    prev_altstat_rds <= \$328 ;
+    prev_altstat_rds <= \$329 ;
   always @(posedge clk)
-    prev_data_rds <= \$329 ;
+    prev_data_rds <= \$330 ;
   always @(posedge clk)
-    host_status_rds <= \$330 ;
+    host_status_rds <= \$331 ;
   always @(posedge clk)
-    host_altstat_rds <= \$331 ;
+    host_altstat_rds <= \$332 ;
   always @(posedge clk)
-    host_data_rds <= \$332 ;
+    host_data_rds <= \$333 ;
   always @(posedge clk)
-    devctl_last <= \$333 ;
+    devctl_last <= \$334 ;
   always @(posedge clk)
-    devctl_writes <= \$334 ;
+    devctl_writes <= \$335 ;
   always @(posedge clk)
-    mcu_data_out <= \$335 ;
+    mcu_data_out <= \$336 ;
   always @(posedge clk)
-    diag_free_run <= \$336 ;
+    diag_free_run <= \$337 ;
   always @(posedge clk)
-    diag_ide_strobes <= \$337 ;
+    diag_ide_strobes <= \$338 ;
   always @(posedge clk)
-    rstn_sync <= \$338 ;
+    rstn_sync <= \$339 ;
   always @(posedge clk)
-    rstn_clean_prev <= \$339 ;
+    rstn_clean_prev <= \$340 ;
   always @(posedge clk)
-    diag_rstn_falls <= \$340 ;
+    diag_rstn_falls <= \$341 ;
   always @(posedge clk)
-    diag_rstn_rises <= \$341 ;
+    diag_rstn_rises <= \$342 ;
   always @(posedge clk)
-    audio_sync <= \$342 ;
+    audio_sync <= \$343 ;
   always @(posedge clk)
-    audio_clean_prev <= \$343 ;
+    audio_clean_prev <= \$344 ;
   always @(posedge clk)
-    diag_audio_alive <= \$344 ;
+    diag_audio_alive <= \$345 ;
   always @(posedge clk)
-    mcu_wr_active_prev <= \$345 ;
+    mcu_wr_active_prev <= \$346 ;
   always @(posedge clk)
-    mcu_rd_active_prev <= \$346 ;
+    mcu_rd_active_prev <= \$347 ;
   always @(posedge clk)
-    reset_seen <= \$347 ;
+    reset_seen <= \$348 ;
   always @(posedge clk)
-    dsc <= \$348 ;
+    dsc <= \$349 ;
   always @(posedge clk)
-    df <= \$349 ;
+    df <= \$350 ;
   always @(posedge clk)
-    drdy <= \$350 ;
+    drdy <= \$351 ;
   always @(posedge clk)
-    err_lo <= \$351 ;
+    err_lo <= \$352 ;
   always @(posedge clk)
-    abrt <= \$352 ;
+    abrt <= \$353 ;
   always @(posedge clk)
-    sense_key <= \$353 ;
+    sense_key <= \$354 ;
   always @(posedge clk)
-    lvl_at_read <= \$354 ;
+    lvl_at_read <= \$355 ;
   always @(posedge clk)
-    lvl_read_count <= \$355 ;
+    lvl_read_count <= \$356 ;
   always @(posedge clk)
-    cap_arm <= \$356 ;
+    cap_arm <= \$357 ;
   always @(posedge clk)
-    cap_run <= \$357 ;
+    cap_run <= \$358 ;
   always @(posedge clk)
-    cap_wptr <= \$358 ;
+    cap_wptr <= \$359 ;
   always @(posedge clk)
-    cap_rptr <= \$359 ;
+    cap_rptr <= \$360 ;
   always @(posedge clk)
-    dma_mode <= \$360 ;
+    dma_mode <= \$361 ;
   always @(posedge clk)
-    pio_wr_fc <= \$361 ;
+    pio_wr_fc <= \$362 ;
   always @(posedge clk)
-    pio_rd_fc <= \$362 ;
+    pio_rd_fc <= \$363 ;
   always @(posedge clk)
-    irq_delay <= \$363 ;
+    irq_delay <= \$364 ;
   always @(posedge clk)
-    post_reset_done_prev <= \$364 ;
+    post_reset_done_prev <= \$365 ;
   always @(posedge clk)
-    post_reset_count <= \$365 ;
+    post_reset_count <= \$366 ;
   \OpenGDEMUCore.dev1.decode  decode (
     .addr(addr),
     .alt_status(alt_status),
-    .command(\command$135 ),
+    .command(\command$137 ),
     .csn(csn),
     .data(data),
     .debug_testpad(debug_testpad),
     .device(\device$53 ),
     .device_control(device_control),
     .error(error),
-    .features(\features$137 ),
+    .features(\features$139 ),
     .lba_high(lba_high),
     .lba_low(lba_low),
     .lba_mid(lba_mid),
@@ -10500,7 +10856,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     .w_rdy(w_rdy)
   );
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     w_en = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -10530,7 +10886,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     r_en = 1'h0;
     if (\$24 ) begin
       r_en = 1'h1;
@@ -10540,7 +10896,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     \w_en$5  = 1'h0;
     if (\$9 ) begin
       \w_en$5  = 1'h1;
@@ -10550,7 +10906,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     \r_en$6  = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -10580,7 +10936,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     w_data = 16'h0000;
     if (\$9 ) begin
       w_data = ide_data_latch_d;
@@ -10590,14 +10946,14 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     rd_dma_pop = 1'h0;
     if (\$32 ) begin
       rd_dma_pop = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     clear = 1'h0;
     if (cmd_wr) begin
       clear = 1'h1;
@@ -10607,7 +10963,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     ide_out = 16'hffff;
     if (\$52 ) begin
       ide_out = r_data;
@@ -10630,7 +10986,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     mcu_out = 16'h0000;
     casez (mcu_addr)
       7'h00:
@@ -10734,10 +11090,14 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
           mcu_out = 16'h0000;
       7'h1e:
           mcu_out = 16'h0000;
+      7'h1f:
+          /* empty */;
+      7'h21:
+          mcu_out = 16'h0000;
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     status_ok = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -10747,7 +11107,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     \w_data$99  = 16'h0000;
     casez (mcu_addr)
       7'h00:
@@ -10777,7 +11137,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     wmask = 5'h00;
     casez (mcu_addr)
       7'h00:
@@ -10845,7 +11205,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     aux_ctrl_we = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -10913,7 +11273,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     aux_push = 1'h0;
     casez (mcu_addr)
       7'h00:
@@ -10985,302 +11345,376 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     endcase
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$284  = { wr_sync[1:0], ide_wr };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    aux_fmt_we = 1'h0;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          /* empty */;
+      7'h08:
+          /* empty */;
+      7'h09:
+          /* empty */;
+      7'h0a:
+          /* empty */;
+      7'h0b:
+          /* empty */;
+      7'h16:
+          /* empty */;
+      7'h17:
+          /* empty */;
+      7'h18:
+          /* empty */;
+      7'h19:
+          /* empty */;
+      7'h1a:
+          /* empty */;
+      7'h1b:
+          /* empty */;
+      7'h1c:
+          /* empty */;
+      7'h0c:
+          /* empty */;
+      7'h0d:
+          /* empty */;
+      7'h0e:
+          /* empty */;
+      7'h0f:
+          /* empty */;
+      7'h10:
+          /* empty */;
+      7'h11:
+          /* empty */;
+      7'h12:
+          /* empty */;
+      7'h14:
+          /* empty */;
+      7'h15:
+          /* empty */;
+      7'h13:
+          /* empty */;
+      7'h1d:
+          /* empty */;
+      7'h1e:
+          /* empty */;
+      7'h1f:
+          /* empty */;
+      7'h21:
+          aux_fmt_we = \$96 ;
+    endcase
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$285  = { wr_sync[1:0], ide_wr };
     if (rst) begin
-      \$284  = 3'h7;
+      \$285  = 3'h7;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$285  = { rd_sync[1:0], ide_rd };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$286  = { rd_sync[1:0], ide_rd };
     if (rst) begin
-      \$285  = 3'h0;
+      \$286  = 3'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$286  = { wr_h_sync[0], ide_wr_h };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$287  = { wr_h_sync[0], ide_wr_h };
     if (rst) begin
-      \$286  = 2'h3;
+      \$287  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$287  = { rd_h_sync[0], ide_rd_h };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$288  = { rd_h_sync[0], ide_rd_h };
     if (rst) begin
-      \$287  = 2'h0;
+      \$288  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$288  = ide_data_latch;
-    if (rst) begin
-      \$288  = 16'h0000;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     \$289  = ide_data_latch;
-    if (ide_wr) begin
-      \$289  = ide_data_in;
-    end
     if (rst) begin
       \$289  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$290  = decode_data_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$290  = ide_data_latch;
     if (ide_wr) begin
-      \$290  = data;
+      \$290  = ide_data_in;
     end
     if (rst) begin
-      \$290  = 1'h0;
+      \$290  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$291  = decode_device_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$291  = decode_data_lat;
     if (ide_wr) begin
-      \$291  = \device$53 ;
+      \$291  = data;
     end
     if (rst) begin
       \$291  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$292  = decode_command_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$292  = decode_device_lat;
     if (ide_wr) begin
-      \$292  = \command$135 ;
+      \$292  = \device$53 ;
     end
     if (rst) begin
       \$292  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$293  = decode_features_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$293  = decode_command_lat;
     if (ide_wr) begin
-      \$293  = \features$137 ;
+      \$293  = \command$137 ;
     end
     if (rst) begin
       \$293  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$294  = decode_sector_count_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$294  = decode_features_lat;
     if (ide_wr) begin
-      \$294  = sector_count;
+      \$294  = \features$139 ;
     end
     if (rst) begin
       \$294  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$295  = decode_lba_low_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$295  = decode_sector_count_lat;
     if (ide_wr) begin
-      \$295  = lba_low;
+      \$295  = sector_count;
     end
     if (rst) begin
       \$295  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$296  = decode_lba_mid_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$296  = decode_lba_low_lat;
     if (ide_wr) begin
-      \$296  = lba_mid;
+      \$296  = lba_low;
     end
     if (rst) begin
       \$296  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$297  = decode_lba_high_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$297  = decode_lba_mid_lat;
     if (ide_wr) begin
-      \$297  = lba_high;
+      \$297  = lba_mid;
     end
     if (rst) begin
       \$297  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$298  = decode_device_control_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$298  = decode_lba_high_lat;
     if (ide_wr) begin
-      \$298  = device_control;
+      \$298  = lba_high;
     end
     if (rst) begin
       \$298  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$299  = decode_rd_data_lat;
-    if (ide_rd) begin
-      \$299  = data;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$299  = decode_device_control_lat;
+    if (ide_wr) begin
+      \$299  = device_control;
     end
     if (rst) begin
       \$299  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$300  = decode_rd_status_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$300  = decode_rd_data_lat;
     if (ide_rd) begin
-      \$300  = status;
+      \$300  = data;
     end
     if (rst) begin
       \$300  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$301  = decode_rd_alt_status_lat;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$301  = decode_rd_status_lat;
     if (ide_rd) begin
-      \$301  = alt_status;
+      \$301  = status;
     end
     if (rst) begin
       \$301  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$302  = { dmackn_sync[0], ide_dmackn };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$302  = decode_rd_alt_status_lat;
+    if (ide_rd) begin
+      \$302  = alt_status;
+    end
     if (rst) begin
-      \$302  = 2'h3;
+      \$302  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$303  = dmack_held;
-    if (\$96 ) begin
-      \$303  = \$97 ;
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$303  = { dmackn_sync[0], ide_dmackn };
     if (rst) begin
-      \$303  = 1'h0;
+      \$303  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$304  = rd_burst_left;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$304  = dmack_held;
+    if (\$97 ) begin
+      \$304  = \$98 ;
+    end
+    if (rst) begin
+      \$304  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$305  = rd_burst_left;
     if (rd_dma_pop) begin
-      \$304  = \$103 [4:0];
-    end else if (\$100 ) begin
-      \$304  = 5'h10;
+      \$305  = \$104 [4:0];
+    end else if (\$101 ) begin
+      \$305  = 5'h10;
     end
-    if (\$104 ) begin
-      \$304  = 5'h00;
+    if (\$105 ) begin
+      \$305  = 5'h00;
     end
     if (rst) begin
-      \$304  = 5'h00;
+      \$305  = 5'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$305  = ide_dmarq;
-    if (\$109 ) begin
-      \$305  = \$116 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$306  = ide_dmarq;
+    if (\$110 ) begin
+      \$306  = \$117 ;
     end
     if (rst) begin
-      \$305  = 1'h0;
+      \$306  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$306  = pio_wr_words;
-    if (\$124 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$307  = pio_wr_words;
+    if (\$125 ) begin
       (* full_case = 32'd1 *)
-      if (\$126 ) begin
-        \$306  = 8'h00;
+      if (\$127 ) begin
+        \$307  = 8'h00;
       end else begin
-        \$306  = \$128 [7:0];
+        \$307  = \$129 [7:0];
       end
     end
     if (cmd_wr) begin
-      \$306  = 8'h00;
+      \$307  = 8'h00;
     end
-    if (\$279 ) begin
-      \$306  = 8'h00;
+    if (\$280 ) begin
+      \$307  = 8'h00;
     end
     if (rst) begin
-      \$306  = 8'h00;
+      \$307  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$307  = bsy;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        if (\$127 ) begin
-          \$307  = 1'h1;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$308  = bsy;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        if (\$128 ) begin
+          \$308  = 1'h1;
         end
       end
     end
     if (cmd_wr) begin
-      \$307  = 1'h1;
+      \$308  = 1'h1;
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$263 ) begin
-            \$307  = mcu_data_in[7];
+          if (\$264 ) begin
+            \$308  = mcu_data_in[7];
           end
     endcase
-    if (\$279 ) begin
-      \$307  = 1'h1;
-    end else if (\$280 ) begin
-    end else if (\$282 ) begin
-      \$307  = 1'h0;
+    if (\$280 ) begin
+      \$308  = 1'h1;
+    end else if (\$281 ) begin
+    end else if (\$283 ) begin
+      \$308  = 1'h0;
     end
     if (rst) begin
-      \$307  = 1'h1;
+      \$308  = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$308  = drq;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        if (\$127 ) begin
-          \$308  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$309  = drq;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        if (\$128 ) begin
+          \$309  = 1'h0;
         end
-      end
-    end
-    if (cmd_wr) begin
-      \$308  = 1'h0;
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          if (\$263 ) begin
-            \$308  = mcu_data_in[3];
-          end
-    endcase
-    if (\$279 ) begin
-      \$308  = 1'h0;
-    end
-    if (rst) begin
-      \$308  = 1'h0;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$309  = pkt_phase;
-    if (\$124 ) begin
-      if (\$126 ) begin
-        \$309  = 1'h0;
       end
     end
     if (cmd_wr) begin
       \$309  = 1'h0;
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          if (\$264 ) begin
+            \$309  = mcu_data_in[3];
+          end
+    endcase
+    if (\$280 ) begin
+      \$309  = 1'h0;
+    end
+    if (rst) begin
+      \$309  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$310  = pkt_phase;
+    if (\$125 ) begin
+      if (\$127 ) begin
+        \$310  = 1'h0;
+      end
+    end
+    if (cmd_wr) begin
+      \$310  = 1'h0;
     end
     casez (mcu_addr)
       7'h00:
@@ -11342,43 +11776,23 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$277 ) begin
+          if (\$278 ) begin
             if (wmask[4]) begin
-              \$309  = mcu_data_in[4];
+              \$310  = mcu_data_in[4];
             end
           end
     endcase
-    if (\$279 ) begin
-      \$309  = 1'h0;
+    if (\$280 ) begin
+      \$310  = 1'h0;
     end
     if (rst) begin
-      \$309  = 1'h0;
+      \$310  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$310  = device;
-    if (\$134 ) begin
-      \$310  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          if (\$264 ) begin
-            \$310  = mcu_data_in[7:0];
-          end
-    endcase
-    if (rst) begin
-      \$310  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$311  = command;
-    if (cmd_wr) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$311  = device;
+    if (\$135 ) begin
       \$311  = ide_data_latch[7:0];
     end
     casez (mcu_addr)
@@ -11387,11 +11801,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h01:
           /* empty */;
       7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          if (\$266 ) begin
+          if (\$265 ) begin
             \$311  = mcu_data_in[7:0];
           end
     endcase
@@ -11400,67 +11810,91 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$312  = command_pend;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$312  = command;
     if (cmd_wr) begin
-      \$312  = 1'h1;
+      \$312  = ide_data_latch[7:0];
     end
     casez (mcu_addr)
       7'h00:
-          if (\$256 ) begin
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          if (\$267 ) begin
+            \$312  = mcu_data_in[7:0];
+          end
+    endcase
+    if (rst) begin
+      \$312  = 8'h00;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$313  = command_pend;
+    if (cmd_wr) begin
+      \$313  = 1'h1;
+    end
+    casez (mcu_addr)
+      7'h00:
+          if (\$257 ) begin
             (* full_case = 32'd1 *)
             if (mcu_data_in[15]) begin
-              if (\$261 ) begin
-                \$312  = 1'h0;
+              if (\$262 ) begin
+                \$313  = 1'h0;
               end
             end else begin
-              \$312  = mcu_data_in[1];
+              \$313  = mcu_data_in[1];
             end
           end
     endcase
-    if (\$279 ) begin
-      \$312  = 1'h0;
+    if (\$280 ) begin
+      \$313  = 1'h0;
     end
     if (rst) begin
-      \$312  = 1'h0;
+      \$313  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$313  = cmd_seq;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$314  = cmd_seq;
     if (cmd_wr) begin
-      \$313  = \$135 [6:0];
+      \$314  = \$136 [6:0];
     end
     if (rst) begin
-      \$313  = 7'h00;
+      \$314  = 7'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$314  = err;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$315  = err;
     if (cmd_wr) begin
-      \$314  = 1'h0;
+      \$315  = 1'h0;
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$263 ) begin
-            \$314  = mcu_data_in[0];
+          if (\$264 ) begin
+            \$315  = mcu_data_in[0];
           end
     endcase
-    if (\$279 ) begin
-      \$314  = 1'h0;
+    if (\$280 ) begin
+      \$315  = 1'h0;
     end
     if (rst) begin
-      \$314  = 1'h0;
+      \$315  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$315  = features;
-    if (\$142 ) begin
-      \$315  = ide_data_latch[7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$316  = features;
+    if (\$143 ) begin
+      \$316  = ide_data_latch[7:0];
     end
     casez (mcu_addr)
       7'h00:
@@ -11472,49 +11906,20 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h03:
           /* empty */;
       7'h04:
-          if (\$266 ) begin
-            \$315  = mcu_data_in[15:8];
-          end
-    endcase
-    if (rst) begin
-      \$315  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$316  = \sector_count$62 ;
-    if (\$149 ) begin
-      \$316 [15:8] = \sector_count$62 [7:0];
-      \$316 [7:0] = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
           if (\$267 ) begin
-            \$316 [7:0] = mcu_data_in[7:0];
+            \$316  = mcu_data_in[15:8];
           end
     endcase
-    if (\$279 ) begin
-      \$316  = 16'h0001;
-    end
     if (rst) begin
-      \$316  = 16'h0001;
+      \$316  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$317  = lba_low_prev;
-    if (\$156 ) begin
-      \$317  = \lba_low$63 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$317  = \sector_count$62 ;
+    if (\$150 ) begin
+      \$317 [15:8] = \sector_count$62 [7:0];
+      \$317 [7:0] = ide_data_latch[7:0];
     end
     casez (mcu_addr)
       7'h00:
@@ -11528,60 +11933,22 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h04:
           /* empty */;
       7'h05:
-          /* empty */;
-      7'h06:
-          /* empty */;
-      7'h20:
-          /* empty */;
-      7'h07:
-          if (\$270 ) begin
-            \$317  = mcu_data_in[15:8];
-          end
-    endcase
-    if (rst) begin
-      \$317  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$318  = \lba_low$63 ;
-    if (\$156 ) begin
-      \$318  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
           if (\$268 ) begin
-            \$318  = mcu_data_in[7:0];
-          end
-      7'h20:
-          if (\$269 ) begin
-            \$318  = mcu_data_in[7:0];
+            \$317 [7:0] = mcu_data_in[7:0];
           end
     endcase
-    if (\$279 ) begin
-      \$318  = 8'h01;
+    if (\$280 ) begin
+      \$317  = 16'h0001;
     end
     if (rst) begin
-      \$318  = 8'h01;
+      \$317  = 16'h0001;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$319  = lba_mid_prev;
-    if (\$163 ) begin
-      \$319  = \lba_mid$65 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$318  = lba_low_prev;
+    if (\$157 ) begin
+      \$318  = \lba_low$63 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -11601,52 +11968,54 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h20:
           /* empty */;
       7'h07:
-          /* empty */;
-      7'h08:
           if (\$271 ) begin
+            \$318  = mcu_data_in[15:8];
+          end
+    endcase
+    if (rst) begin
+      \$318  = 8'h00;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$319  = \lba_low$63 ;
+    if (\$157 ) begin
+      \$319  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          if (\$269 ) begin
+            \$319  = mcu_data_in[7:0];
+          end
+      7'h20:
+          if (\$270 ) begin
             \$319  = mcu_data_in[7:0];
           end
     endcase
+    if (\$280 ) begin
+      \$319  = 8'h01;
+    end
     if (rst) begin
-      \$319  = 8'h00;
+      \$319  = 8'h01;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$320  = \lba_mid$65 ;
-    if (\$163 ) begin
-      \$320  = ide_data_latch[7:0];
-    end
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          if (\$268 ) begin
-            \$320  = mcu_data_in[15:8];
-          end
-    endcase
-    if (\$279 ) begin
-      \$320  = 8'h00;
-    end
-    if (rst) begin
-      \$320  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$321  = lba_high_prev;
-    if (\$170 ) begin
-      \$321  = \lba_high$67 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$320  = lba_mid_prev;
+    if (\$164 ) begin
+      \$320  = \lba_mid$65 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -11668,19 +12037,50 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h07:
           /* empty */;
       7'h08:
-          if (\$271 ) begin
+          if (\$272 ) begin
+            \$320  = mcu_data_in[7:0];
+          end
+    endcase
+    if (rst) begin
+      \$320  = 8'h00;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$321  = \lba_mid$65 ;
+    if (\$164 ) begin
+      \$321  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          if (\$269 ) begin
             \$321  = mcu_data_in[15:8];
           end
     endcase
+    if (\$280 ) begin
+      \$321  = 8'h00;
+    end
     if (rst) begin
       \$321  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$322  = \lba_high$67 ;
-    if (\$170 ) begin
-      \$322  = ide_data_latch[7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$322  = lba_high_prev;
+    if (\$171 ) begin
+      \$322  = \lba_high$67 ;
     end
     casez (mcu_addr)
       7'h00:
@@ -11700,63 +12100,97 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h20:
           /* empty */;
       7'h07:
-          if (\$270 ) begin
-            \$322  = mcu_data_in[7:0];
+          /* empty */;
+      7'h08:
+          if (\$272 ) begin
+            \$322  = mcu_data_in[15:8];
           end
     endcase
-    if (\$279 ) begin
-      \$322  = 8'h00;
-    end
     if (rst) begin
       \$322  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$323  = hob;
-    if (\$176 ) begin
-      \$323  = ide_data_latch[7];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$323  = \lba_high$67 ;
+    if (\$171 ) begin
+      \$323  = ide_data_latch[7:0];
+    end
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          if (\$271 ) begin
+            \$323  = mcu_data_in[7:0];
+          end
+    endcase
+    if (\$280 ) begin
+      \$323  = 8'h00;
     end
     if (rst) begin
-      \$323  = 1'h0;
+      \$323  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$324  = srst;
-    if (\$176 ) begin
-      \$324  = ide_data_latch[2];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$324  = hob;
+    if (\$177 ) begin
+      \$324  = ide_data_latch[7];
     end
     if (rst) begin
       \$324  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$325  = n_ien;
-    if (\$176 ) begin
-      \$325  = ide_data_latch[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$325  = srst;
+    if (\$177 ) begin
+      \$325  = ide_data_latch[2];
     end
     if (rst) begin
       \$325  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$326  = intrq_pending;
-    if (\$183 ) begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$326  = n_ien;
+    if (\$177 ) begin
+      \$326  = ide_data_latch[1];
+    end
+    if (rst) begin
       \$326  = 1'h0;
     end
-    if (\$190 ) begin
-      \$326  = 1'h0;
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$327  = intrq_pending;
+    if (\$184 ) begin
+      \$327  = 1'h0;
+    end
+    if (\$191 ) begin
+      \$327  = 1'h0;
     end
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$263 ) begin
+          if (\$264 ) begin
             if (mcu_data_in[8]) begin
-              \$326  = 1'h1;
+              \$327  = 1'h1;
             end
           end
       7'h02:
@@ -11798,71 +12232,56 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0c:
           /* empty */;
       7'h0d:
-          if (\$274 ) begin
-            \$326  = mcu_data_in[0];
+          if (\$275 ) begin
+            \$327  = mcu_data_in[0];
           end
     endcase
-    if (\$279 ) begin
-      \$326  = 1'h0;
+    if (\$280 ) begin
+      \$327  = 1'h0;
     end
     if (rst) begin
-      \$326  = 1'h0;
+      \$327  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$327  = prev_status_rds;
-    if (\$197 ) begin
-      \$327  = host_status_rds;
-    end
-    if (rst) begin
-      \$327  = 8'h00;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$328  = prev_altstat_rds;
-    if (\$197 ) begin
-      \$328  = host_altstat_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$328  = prev_status_rds;
+    if (\$198 ) begin
+      \$328  = host_status_rds;
     end
     if (rst) begin
       \$328  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$329  = prev_data_rds;
-    if (\$197 ) begin
-      \$329  = host_data_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$329  = prev_altstat_rds;
+    if (\$198 ) begin
+      \$329  = host_altstat_rds;
     end
     if (rst) begin
-      \$329  = 16'h0000;
+      \$329  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$330  = host_status_rds;
-    (* full_case = 32'd1 *)
-    if (\$197 ) begin
-      \$330  = 8'h00;
-    end else begin
-      if (\$206 ) begin
-        \$330  = \$207 [7:0];
-      end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$330  = prev_data_rds;
+    if (\$198 ) begin
+      \$330  = host_data_rds;
     end
     if (rst) begin
-      \$330  = 8'h00;
+      \$330  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$331  = host_altstat_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$331  = host_status_rds;
     (* full_case = 32'd1 *)
-    if (\$197 ) begin
+    if (\$198 ) begin
       \$331  = 8'h00;
     end else begin
-      if (\$216 ) begin
-        \$331  = \$217 [7:0];
+      if (\$207 ) begin
+        \$331  = \$208 [7:0];
       end
     end
     if (rst) begin
@@ -11870,169 +12289,163 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$332  = host_data_rds;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$332  = host_altstat_rds;
     (* full_case = 32'd1 *)
-    if (\$197 ) begin
-      \$332  = 16'h0000;
+    if (\$198 ) begin
+      \$332  = 8'h00;
     end else begin
-      if (\$224 ) begin
-        \$332  = \$225 [15:0];
+      if (\$217 ) begin
+        \$332  = \$218 [7:0];
       end
     end
     if (rst) begin
-      \$332  = 16'h0000;
+      \$332  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$333  = devctl_last;
-    if (\$231 ) begin
-      \$333  = ide_data_latch[7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$333  = host_data_rds;
+    (* full_case = 32'd1 *)
+    if (\$198 ) begin
+      \$333  = 16'h0000;
+    end else begin
+      if (\$225 ) begin
+        \$333  = \$226 [15:0];
+      end
     end
     if (rst) begin
-      \$333  = 8'h00;
+      \$333  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$334  = devctl_writes;
-    if (\$231 ) begin
-      \$334  = \$232 [7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$334  = devctl_last;
+    if (\$232 ) begin
+      \$334  = ide_data_latch[7:0];
     end
     if (rst) begin
       \$334  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$335  = mcu_out;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$335  = devctl_writes;
+    if (\$232 ) begin
+      \$335  = \$233 [7:0];
+    end
     if (rst) begin
-      \$335  = 16'h0000;
+      \$335  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$336  = \$233 [15:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$336  = mcu_out;
     if (rst) begin
       \$336  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$337  = diag_ide_strobes;
-    if (\$244 ) begin
-      \$337  = \$245 [15:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$337  = \$234 [15:0];
     if (rst) begin
       \$337  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$338  = { rstn_sync[0], ide_rstn };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$338  = diag_ide_strobes;
+    if (\$245 ) begin
+      \$338  = \$246 [15:0];
+    end
     if (rst) begin
-      \$338  = 2'h3;
+      \$338  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$339  = rstn_sync[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$339  = { rstn_sync[0], ide_rstn };
     if (rst) begin
-      \$339  = 1'h1;
+      \$339  = 2'h3;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$340  = diag_rstn_falls;
-    if (\$247 ) begin
-      \$340  = \$248 [7:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$340  = rstn_sync[1];
     if (rst) begin
-      \$340  = 8'h00;
+      \$340  = 1'h1;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$341  = diag_rstn_rises;
-    if (\$250 ) begin
-      \$341  = \$251 [7:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$341  = diag_rstn_falls;
+    if (\$248 ) begin
+      \$341  = \$249 [7:0];
     end
     if (rst) begin
       \$341  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$342  = { audio_sync[0], audio_tick };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$342  = diag_rstn_rises;
+    if (\$251 ) begin
+      \$342  = \$252 [7:0];
+    end
     if (rst) begin
-      \$342  = 2'h0;
+      \$342  = 8'h00;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$343  = audio_sync[1];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$343  = { audio_sync[0], audio_tick };
     if (rst) begin
-      \$343  = 1'h0;
+      \$343  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$344  = diag_audio_alive;
-    if (\$252 ) begin
-      \$344  = \$253 [15:0];
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$344  = audio_sync[1];
     if (rst) begin
-      \$344  = 16'h0000;
+      \$344  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$345  = \$254 ;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$345  = diag_audio_alive;
+    if (\$253 ) begin
+      \$345  = \$254 [15:0];
+    end
     if (rst) begin
-      \$345  = 1'h0;
+      \$345  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
     \$346  = \$255 ;
     if (rst) begin
       \$346  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$347  = reset_seen;
-    casez (mcu_addr)
-      7'h00:
-          if (\$256 ) begin
-            if (mcu_data_in[2]) begin
-              \$347  = 1'h0;
-            end
-          end
-    endcase
-    if (\$279 ) begin
-      \$347  = 1'h1;
-    end
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$347  = \$256 ;
     if (rst) begin
       \$347  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$348  = dsc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$348  = reset_seen;
     casez (mcu_addr)
       7'h00:
-          /* empty */;
-      7'h01:
-          if (\$263 ) begin
-            \$348  = mcu_data_in[4];
+          if (\$257 ) begin
+            if (mcu_data_in[2]) begin
+              \$348  = 1'h0;
+            end
           end
     endcase
-    if (\$279 ) begin
-      \$348  = 1'h0;
-    end else if (\$280 ) begin
-    end else if (\$282 ) begin
+    if (\$280 ) begin
       \$348  = 1'h1;
     end
     if (rst) begin
@@ -12040,47 +12453,68 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$349  = df;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$349  = dsc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$263 ) begin
-            \$349  = mcu_data_in[5];
+          if (\$264 ) begin
+            \$349  = mcu_data_in[4];
           end
     endcase
-    if (\$279 ) begin
+    if (\$280 ) begin
+      \$349  = 1'h0;
+    end else if (\$281 ) begin
+    end else if (\$283 ) begin
+      \$349  = 1'h1;
+    end
+    if (rst) begin
       \$349  = 1'h0;
     end
-    if (rst) begin
-      \$349  = 1'h0;
-    end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$350  = drdy;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$350  = df;
     casez (mcu_addr)
       7'h00:
           /* empty */;
       7'h01:
-          if (\$263 ) begin
-            \$350  = mcu_data_in[6];
+          if (\$264 ) begin
+            \$350  = mcu_data_in[5];
           end
     endcase
-    if (\$279 ) begin
+    if (\$280 ) begin
       \$350  = 1'h0;
-    end else if (\$280 ) begin
-    end else if (\$282 ) begin
-      \$350  = 1'h1;
     end
     if (rst) begin
       \$350  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$351  = err_lo;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$351  = drdy;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          if (\$264 ) begin
+            \$351  = mcu_data_in[6];
+          end
+    endcase
+    if (\$280 ) begin
+      \$351  = 1'h0;
+    end else if (\$281 ) begin
+    end else if (\$283 ) begin
+      \$351  = 1'h1;
+    end
+    if (rst) begin
+      \$351  = 1'h0;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$352  = err_lo;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12089,20 +12523,20 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$265 ) begin
-            \$351  = mcu_data_in[1:0];
+          if (\$266 ) begin
+            \$352  = mcu_data_in[1:0];
           end
     endcase
-    if (\$279 ) begin
-      \$351  = 2'h0;
+    if (\$280 ) begin
+      \$352  = 2'h0;
     end
     if (rst) begin
-      \$351  = 2'h0;
+      \$352  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$352  = abrt;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$353  = abrt;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12111,20 +12545,20 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$265 ) begin
-            \$352  = mcu_data_in[2];
+          if (\$266 ) begin
+            \$353  = mcu_data_in[2];
           end
     endcase
-    if (\$279 ) begin
-      \$352  = 1'h0;
+    if (\$280 ) begin
+      \$353  = 1'h0;
     end
     if (rst) begin
-      \$352  = 1'h0;
+      \$353  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$353  = sense_key;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$354  = sense_key;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12133,20 +12567,20 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h02:
           /* empty */;
       7'h03:
-          if (\$265 ) begin
-            \$353  = mcu_data_in[7:4];
+          if (\$266 ) begin
+            \$354  = mcu_data_in[7:4];
           end
     endcase
-    if (\$279 ) begin
-      \$353  = 4'h0;
+    if (\$280 ) begin
+      \$354  = 4'h0;
     end
     if (rst) begin
-      \$353  = 4'h0;
+      \$354  = 4'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$354  = lvl_at_read;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$355  = lvl_at_read;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12173,45 +12607,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0a:
           /* empty */;
       7'h0b:
-          if (\$272 ) begin
-            \$354  = { 6'h00, \level$19  };
-          end
-    endcase
-    if (rst) begin
-      \$354  = 16'h0000;
-    end
-  end
-  always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$355  = lvl_read_count;
-    casez (mcu_addr)
-      7'h00:
-          /* empty */;
-      7'h01:
-          /* empty */;
-      7'h02:
-          /* empty */;
-      7'h03:
-          /* empty */;
-      7'h04:
-          /* empty */;
-      7'h05:
-          /* empty */;
-      7'h06:
-          /* empty */;
-      7'h20:
-          /* empty */;
-      7'h07:
-          /* empty */;
-      7'h08:
-          /* empty */;
-      7'h09:
-          /* empty */;
-      7'h0a:
-          /* empty */;
-      7'h0b:
-          if (\$272 ) begin
-            \$355  = \$273 [15:0];
+          if (\$273 ) begin
+            \$355  = { 6'h00, \level$19  };
           end
     endcase
     if (rst) begin
@@ -12219,8 +12616,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$356  = cap_arm;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$356  = lvl_read_count;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12247,52 +12644,17 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h0a:
           /* empty */;
       7'h0b:
-          /* empty */;
-      7'h16:
-          /* empty */;
-      7'h17:
-          /* empty */;
-      7'h18:
-          /* empty */;
-      7'h19:
-          /* empty */;
-      7'h1a:
-          /* empty */;
-      7'h1b:
-          /* empty */;
-      7'h1c:
-          /* empty */;
-      7'h0c:
-          /* empty */;
-      7'h0d:
-          /* empty */;
-      7'h0e:
-          /* empty */;
-      7'h0f:
-          /* empty */;
-      7'h10:
-          /* empty */;
-      7'h11:
-          /* empty */;
-      7'h12:
-          /* empty */;
-      7'h14:
-          if (\$275 ) begin
-            (* full_case = 32'd1 *)
-            if (mcu_data_in[0]) begin
-              \$356  = 1'h1;
-            end else begin
-              \$356  = 1'h0;
-            end
+          if (\$273 ) begin
+            \$356  = \$274 [15:0];
           end
     endcase
     if (rst) begin
-      \$356  = 1'h0;
+      \$356  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$357  = cap_run;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$357  = cap_arm;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12349,10 +12711,10 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$275 ) begin
+          if (\$276 ) begin
             (* full_case = 32'd1 *)
             if (mcu_data_in[0]) begin
-              \$357  = 1'h0;
+              \$357  = 1'h1;
             end else begin
               \$357  = 1'h0;
             end
@@ -12363,8 +12725,8 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$358  = cap_wptr;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$358  = cap_run;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12421,19 +12783,22 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$275 ) begin
+          if (\$276 ) begin
+            (* full_case = 32'd1 *)
             if (mcu_data_in[0]) begin
-              \$358  = 10'h000;
+              \$358  = 1'h0;
+            end else begin
+              \$358  = 1'h0;
             end
           end
     endcase
     if (rst) begin
-      \$358  = 10'h000;
+      \$358  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$359  = cap_rptr;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$359  = cap_wptr;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12490,23 +12855,92 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h12:
           /* empty */;
       7'h14:
-          if (\$275 ) begin
+          if (\$276 ) begin
             if (mcu_data_in[0]) begin
-              \$359  = 9'h000;
+              \$359  = 10'h000;
+            end
+          end
+    endcase
+    if (rst) begin
+      \$359  = 10'h000;
+    end
+  end
+  always @* begin
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$360  = cap_rptr;
+    casez (mcu_addr)
+      7'h00:
+          /* empty */;
+      7'h01:
+          /* empty */;
+      7'h02:
+          /* empty */;
+      7'h03:
+          /* empty */;
+      7'h04:
+          /* empty */;
+      7'h05:
+          /* empty */;
+      7'h06:
+          /* empty */;
+      7'h20:
+          /* empty */;
+      7'h07:
+          /* empty */;
+      7'h08:
+          /* empty */;
+      7'h09:
+          /* empty */;
+      7'h0a:
+          /* empty */;
+      7'h0b:
+          /* empty */;
+      7'h16:
+          /* empty */;
+      7'h17:
+          /* empty */;
+      7'h18:
+          /* empty */;
+      7'h19:
+          /* empty */;
+      7'h1a:
+          /* empty */;
+      7'h1b:
+          /* empty */;
+      7'h1c:
+          /* empty */;
+      7'h0c:
+          /* empty */;
+      7'h0d:
+          /* empty */;
+      7'h0e:
+          /* empty */;
+      7'h0f:
+          /* empty */;
+      7'h10:
+          /* empty */;
+      7'h11:
+          /* empty */;
+      7'h12:
+          /* empty */;
+      7'h14:
+          if (\$276 ) begin
+            if (mcu_data_in[0]) begin
+              \$360  = 9'h000;
             end
           end
       7'h15:
-          if (\$276 ) begin
-            \$359  = mcu_data_in[8:0];
+          if (\$277 ) begin
+            \$360  = mcu_data_in[8:0];
           end
     endcase
     if (rst) begin
-      \$359  = 9'h000;
+      \$360  = 9'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$360  = dma_mode;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$361  = dma_mode;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12567,25 +13001,25 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$277 ) begin
+          if (\$278 ) begin
             if (wmask[0]) begin
-              \$360 [0] = mcu_data_in[0];
+              \$361 [0] = mcu_data_in[0];
             end
             if (wmask[1]) begin
-              \$360 [1] = mcu_data_in[1];
+              \$361 [1] = mcu_data_in[1];
             end
           end
     endcase
-    if (\$279 ) begin
-      \$360  = 2'h0;
+    if (\$280 ) begin
+      \$361  = 2'h0;
     end
     if (rst) begin
-      \$360  = 2'h0;
+      \$361  = 2'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$361  = pio_wr_fc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$362  = pio_wr_fc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12646,22 +13080,22 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$277 ) begin
+          if (\$278 ) begin
             if (wmask[2]) begin
-              \$361  = mcu_data_in[2];
+              \$362  = mcu_data_in[2];
             end
           end
     endcase
-    if (\$279 ) begin
-      \$361  = 1'h0;
+    if (\$280 ) begin
+      \$362  = 1'h0;
     end
     if (rst) begin
-      \$361  = 1'h0;
+      \$362  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$362  = pio_rd_fc;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$363  = pio_rd_fc;
     casez (mcu_addr)
       7'h00:
           /* empty */;
@@ -12722,46 +13156,46 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
       7'h15:
           /* empty */;
       7'h13:
-          if (\$277 ) begin
+          if (\$278 ) begin
             if (wmask[3]) begin
-              \$362  = mcu_data_in[3];
+              \$363  = mcu_data_in[3];
             end
           end
     endcase
-    if (\$279 ) begin
-      \$362  = 1'h0;
+    if (\$280 ) begin
+      \$363  = 1'h0;
     end
     if (rst) begin
-      \$362  = 1'h0;
+      \$363  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$363  = { irq_delay[2:0], command_pend };
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$364  = { irq_delay[2:0], command_pend };
     if (rst) begin
-      \$363  = 4'h0;
+      \$364  = 4'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$364  = post_reset_count[23];
-    if (\$279 ) begin
-      \$364  = 1'h0;
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$365  = post_reset_count[23];
+    if (\$280 ) begin
+      \$365  = 1'h0;
     end
     if (rst) begin
-      \$364  = 1'h0;
+      \$365  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$6 ) begin end
-    \$365  = post_reset_count;
-    if (\$279 ) begin
-      \$365  = 24'h000000;
-    end else if (\$280 ) begin
-      \$365  = \$283 [23:0];
+    if (\$auto$verilog_backend.cc:2355:dump_module$12 ) begin end
+    \$366  = post_reset_count;
+    if (\$280 ) begin
+      \$366  = 24'h000000;
+    end else if (\$281 ) begin
+      \$366  = \$284 [23:0];
     end
     if (rst) begin
-      \$365  = 24'h000000;
+      \$366  = 24'h000000;
     end
   end
   assign fifo_clear = clear;
@@ -12777,6 +13211,7 @@ module \OpenGDEMUCore.dev1 (mcu_wr, mcu_addr, mcu_data_in, ide_rstn, csn, ide_wr
   assign cap_rdata = 16'h0000;
   assign aux_ctrl_rd = 16'h0000;
   assign aux_level = 16'h0000;
+  assign aux_fmt_rd = 16'h0000;
   assign aux_wdata = mcu_data_in;
   assign mcu_irq = irq_delay[3];
 endmodule
@@ -12882,7 +13317,7 @@ endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev1.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 , w_port__data, level, clk);
-  reg \$auto$verilog_backend.cc:2355:dump_module$7  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$13  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$11 ;
@@ -14006,7 +14441,7 @@ module \OpenGDEMUCore.dev1.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
   always @(posedge clk)
     level <= \$22 ;
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     (* full_case = 32'd1 *)
     if (\$1 ) begin
       consume_next = \$2 [9:0];
@@ -14018,28 +14453,28 @@ module \OpenGDEMUCore.dev1.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     \$18  = \$5 ;
     if (rst) begin
       \$18  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     \$19  = w_port__data;
     if (rst) begin
       \$19  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     \$20  = consume_next;
     if (rst) begin
       \$20  = 10'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     \$21  = w_port__addr;
     if (\$6 ) begin
       \$21  = \$7 [9:0];
@@ -14052,7 +14487,7 @@ module \OpenGDEMUCore.dev1.read_fifo (rst, r_rdy, r_data, w_en, r_en, \clear$4 ,
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$7 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$13 ) begin end
     \$22  = level;
     if (\$11 ) begin
       \$22  = \$12 [10:0];
@@ -14075,7 +14510,7 @@ endmodule
 
 (* generator = "Amaranth" *)
 module \OpenGDEMUCore.dev1.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__data, \clear$4 , level, clk);
-  reg \$auto$verilog_backend.cc:2355:dump_module$8  = 0;
+  reg \$auto$verilog_backend.cc:2355:dump_module$14  = 0;
   wire \$1 ;
   wire \$10 ;
   wire \$11 ;
@@ -14687,7 +15122,7 @@ module \OpenGDEMUCore.dev1.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
   always @(posedge clk)
     level <= \$22 ;
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     (* full_case = 32'd1 *)
     if (\$1 ) begin
       consume_next = \$2 [8:0];
@@ -14699,28 +15134,28 @@ module \OpenGDEMUCore.dev1.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     \$18  = \$5 ;
     if (rst) begin
       \$18  = 1'h0;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     \$19  = w_port__data;
     if (rst) begin
       \$19  = 16'h0000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     \$20  = consume_next;
     if (rst) begin
       \$20  = 9'h000;
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     \$21  = w_port__addr;
     if (\$6 ) begin
       \$21  = \$7 [8:0];
@@ -14733,7 +15168,7 @@ module \OpenGDEMUCore.dev1.write_fifo (rst, w_rdy, r_data, w_en, r_en, w_port__d
     end
   end
   always @* begin
-    if (\$auto$verilog_backend.cc:2355:dump_module$8 ) begin end
+    if (\$auto$verilog_backend.cc:2355:dump_module$14 ) begin end
     \$22  = level;
     if (\$11 ) begin
       \$22  = \$12 [9:0];

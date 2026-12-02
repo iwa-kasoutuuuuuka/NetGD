@@ -17,6 +17,7 @@ from amaranth import *
 from amaranth.sim import Simulator
 
 from hw.fifo import resolve_target
+from hw import cdda as C
 from hw.cdda import CDDAOutput
 from hw.OpenGDEMU import OpenGDEMUCore
 
@@ -130,6 +131,202 @@ async def tb_odd_word_waits_for_pair(ctx, dut):
     assert any(g[:2] == (0x4444, 0x5555) for g in got), got
 
 
+# -- Slot 33: the serial format (v55q) -----------------------------------------
+
+async def fmt_write(ctx, dut, value):
+    ctx.set(dut.ctrl_wdata, value)
+    ctx.set(dut.fmt_we, 1)
+    await ctx.tick()
+    await ctx.tick()
+    ctx.set(dut.fmt_we, 0)
+    await ctx.tick()
+
+
+async def capture_fmt(ctx, dut, fmt, sck=None, sdat=None, lrck=None):
+    """One frame as a receiver built for `fmt` sees it: SDAT sampled on the
+    SCK edge it does not change on, from the LRCK edge that starts the left
+    half. Returns (bits, lrck_bits). `sck` / `sdat` / `lrck` pick the wires
+    (default: the generated signals)."""
+    sck = dut.sck if sck is None else sck
+    sdat = dut.sdat if sdat is None else sdat
+    lrck = dut.lrck if lrck is None else lrck
+    left = 0 if fmt & C.FMT_LRCK_INV else 1
+    edge = 0 if fmt & C.FMT_SCK_INV else 1       # level after the sampling edge
+    n = 32 if fmt & 3 == C.FMT_JUST_SLOT16 else 64
+    while ctx.get(lrck) == left:
+        await ctx.tick("audio")
+    while ctx.get(lrck) != left:
+        await ctx.tick("audio")
+    bits, lrcks = [], []
+    prev = ctx.get(sck)
+    while len(bits) < n:
+        await ctx.tick("audio")
+        v = ctx.get(sck)
+        if v == edge and prev != edge:
+            bits.append(ctx.get(sdat))
+            lrcks.append(ctx.get(lrck))
+        prev = v
+    return bits, lrcks
+
+
+def decode_fmt(bits, fmt):
+    """(left, right) and the padding bits of a frame captured for `fmt`."""
+    just = fmt & 3
+    half = len(bits) // 2
+    first = {C.FMT_JUST_RIGHT: 16, C.FMT_JUST_LEFT: 0, C.FMT_JUST_I2S: 1, C.FMT_JUST_SLOT16: 0}[just]
+    out, pad = [], []
+    for h in (0, 1):
+        b = bits[h * half:(h + 1) * half]
+        d = b[first:first + 16]
+        if fmt & C.FMT_LSB_FIRST:
+            d = d[::-1]
+        out.append(int("".join(str(x) for x in d), 2))
+        pad += b[:first] + b[first + 16:]
+    return out[0], out[1], pad
+
+
+async def frames_fmt(ctx, dut, fmt, count, **wires):
+    got = []
+    for _ in range(count):
+        bits, lrcks = await capture_fmt(ctx, dut, fmt, **wires)
+        l, r, pad = decode_fmt(bits, fmt)
+        assert not any(pad), f"fmt {fmt:#x}: padding not zero: {bits}"
+        half = len(bits) // 2
+        left = 0 if fmt & C.FMT_LRCK_INV else 1
+        assert lrcks == [left] * half + [1 - left] * half, f"fmt {fmt:#x}: LRCK {lrcks}"
+        got.append((l, r))
+    return got
+
+
+FMT_CASES = [
+    just | (C.FMT_LRCK_INV if li else 0) | (C.FMT_SCK_INV if si else 0) | (C.FMT_LSB_FIRST if lsb else 0)
+    for just in range(4) for li in (0, 1) for si in (0, 1) for lsb in (0, 1)
+]
+
+
+async def tb_formats(ctx, dut):
+    """Every justification / LRCK / SCK edge / bit order: a receiver built
+    for the format gets the pushed pairs, in order, padding zero."""
+    assert ctx.get(dut.fmt_rdata) == 0
+    await ctrl_write(ctx, dut, 0x01)
+    for n, fmt in enumerate(FMT_CASES):
+        await fmt_write(ctx, dut, fmt)
+        assert ctx.get(dut.fmt_rdata) == fmt
+        # Let the frame in flight at the change go by.
+        await frames_fmt_settle(ctx, dut, fmt)
+        a = (0x8001 + 0x1357 * n) & 0xFFFF
+        pairs = [(a, a ^ 0xFFFF), (0x4000 | n, 0x0002 + n), (0xFFFE - n, 0x8000)]
+        for l, r in pairs:
+            await push(ctx, dut, l)
+            await push(ctx, dut, r)
+        got = await frames_fmt(ctx, dut, fmt, 6)
+        assert pairs[0] in got, f"fmt {fmt:#x}: {[(hex(x), hex(y)) for x, y in got]}"
+        i = got.index(pairs[0])
+        assert got[i:i + 3] == pairs, f"fmt {fmt:#x}: {[(hex(x), hex(y)) for x, y in got]}"
+        await ctrl_write(ctx, dut, 0x03)
+
+
+async def frames_fmt_settle(ctx, dut, fmt):
+    for _ in range(2):
+        await capture_fmt(ctx, dut, fmt)
+
+
+async def tb_format_rates(ctx, dut):
+    """SCK periods a frame: 64 (xtal / 4), 32 with 16-bit slots (xtal / 8);
+    the frame is 256 xtal ticks either way."""
+    for fmt, per in ((0, 4), (C.FMT_JUST_LEFT, 4), (C.FMT_JUST_I2S, 4), (C.FMT_JUST_SLOT16, 8)):
+        await fmt_write(ctx, dut, fmt)
+        await frames_fmt_settle(ctx, dut, fmt)
+        ticks = rises = lr = 0
+        prev_s, prev_l = ctx.get(dut.sck), ctx.get(dut.lrck)
+        for _ in range(256 * 4):
+            await ctx.tick("audio")
+            s, l = ctx.get(dut.sck), ctx.get(dut.lrck)
+            rises += s and not prev_s
+            lr += l and not prev_l
+            prev_s, prev_l = s, l
+            ticks += 1
+        assert rises == 4 * 256 // per, f"fmt {fmt:#x}: {rises} SCK in 4 frames"
+        assert lr == 4, f"fmt {fmt:#x}: {lr} LRCK periods in 1024 ticks"
+
+
+async def tb_format_default_is_v55p(ctx, dut):
+    """Slot 33 never written: the stream is iceGDROM's, bit for bit (the
+    old receiver), the balls carry their own signals, EMPH low and driven."""
+    await ctrl_write(ctx, dut, 0x01)
+    for w in (0x1234, 0xABCD):
+        await push(ctx, dut, w)
+    got = [(await capture_frame(ctx, dut))[:2] for _ in range(3)]
+    assert (0x1234, 0xABCD) in got, got
+    for _ in range(600):
+        await ctx.tick("audio")
+        b = ctx.get(dut.ball)
+        assert b & 1 == ctx.get(dut.sck) and (b >> 1) & 1 == ctx.get(dut.sdat)
+        assert (b >> 2) & 1 == ctx.get(dut.lrck) and (b >> 3) & 1 == 0
+        assert ctx.get(dut.ball_oe) == 0xF
+
+
+async def tb_ball_orders(ctx, dut):
+    """All 24 orders of the four signals on the four balls: each ball
+    carries the signal the selector names; a receiver wired to the balls
+    that carry SCK / SDAT / LRCK gets the data; EMPH's level and enable
+    follow its ball."""
+    import itertools
+    await ctrl_write(ctx, dut, 0x01)
+    for n, order in enumerate(itertools.permutations(range(4))):
+        emph = (0, C.FMT_EMPH_HIGH, C.FMT_EMPH_Z)[n % 3]
+        fmt = C.fmt_sel(order) | emph | (C.FMT_JUST_LEFT if n & 1 else 0)
+        if order == (0, 1, 2, 3):
+            assert fmt & 0xFF00 == 0
+        await fmt_write(ctx, dut, fmt)
+        for _ in range(40):
+            await ctx.tick("audio")
+            b = ctx.get(dut.ball)
+            sig = [ctx.get(dut.sck), ctx.get(dut.sdat), ctx.get(dut.lrck), 1 if emph == C.FMT_EMPH_HIGH else 0]
+            for ball in range(4):
+                assert (b >> ball) & 1 == sig[order[ball]], f"order {order} ball {ball}"
+            oe = ctx.get(dut.ball_oe)
+            want = 0xF & ~(1 << order.index(C.SIG_EMPH)) if emph == C.FMT_EMPH_Z else 0xF
+            assert oe == want, f"order {order} emph {emph:#x}: oe {oe:#x}"
+        wires = {name: dut.ball[order.index(sig)]
+                 for name, sig in (("sck", C.SIG_SCK), ("sdat", C.SIG_SDAT), ("lrck", C.SIG_LRCK))}
+        pair = (0x9000 + n, 0x0A00 + n)
+        await push(ctx, dut, pair[0])
+        await push(ctx, dut, pair[1])
+        got = await frames_fmt(ctx, dut, fmt, 4, **wires)
+        assert pair in got, f"order {order}: {got}"
+        await ctrl_write(ctx, dut, 0x03)
+
+
+async def tb_tone(ctx, dut):
+    """The test tone: +-0x2000 on both channels, 50 frames a half period,
+    with the output disabled and the FIFO untouched; no underflow counted."""
+    await push(ctx, dut, 0x1111)
+    await push(ctx, dut, 0x2222)
+    for fmt in (C.FMT_TONE, C.FMT_TONE | C.FMT_JUST_I2S | C.FMT_LRCK_INV):
+        await fmt_write(ctx, dut, fmt)
+        await frames_fmt_settle(ctx, dut, fmt)
+        got = await frames_fmt(ctx, dut, fmt, 2 * C.TONE_HALF_FRAMES + 20)
+        assert set(got) == {(C.TONE_HI, C.TONE_HI), (C.TONE_LO, C.TONE_LO)}, set(got)
+        runs, prev, n = [], got[0], 0
+        for g in got:
+            if g == prev:
+                n += 1
+            else:
+                runs.append(n)
+                prev, n = g, 1
+        assert runs[1:] and all(r == C.TONE_HALF_FRAMES for r in runs[1:]), runs
+    assert ctx.get(dut.level) == 2
+    assert ctx.get(dut.ctrl_rdata) == 0, f"got {ctx.get(dut.ctrl_rdata):#x}"
+    # Tone off: silence again (disabled), then the queued pair once enabled.
+    await fmt_write(ctx, dut, 0)
+    await frames_fmt_settle(ctx, dut, 0)
+    assert (await frames_fmt(ctx, dut, 0, 1)) == [(0, 0)]
+    await ctrl_write(ctx, dut, 0x01)
+    got = await frames_fmt(ctx, dut, 0, 3)
+    assert (0x1111, 0x2222) in got, got
+
+
 # -- Top-level register decode ------------------------------------------------
 
 async def top_mcu_write(ctx, core, addr, data):
@@ -183,6 +380,27 @@ async def tb_top_level_slots(ctx, core):
     assert await top_mcu_read(ctx, core, 30) == 2
     await top_mcu_write(ctx, core, 29, 0x04)
     assert await top_mcu_read(ctx, core, 30) == 0
+    # Slot 33: the format register, primary window only; the ball ports
+    # and the enables follow it.
+    assert await top_mcu_read(ctx, core, 33) == 0
+    assert ctx.get(core.io_DC_AUDIO_OE) == 0xF and ctx.get(core.io_DC_EMPH) == 0
+    await top_mcu_write(ctx, core, 0x80 | 33, 0xFFFF)
+    assert await top_mcu_read(ctx, core, 33) == 0
+    assert await top_mcu_read(ctx, core, 0x80 | 33) == 0
+    v = C.FMT_JUST_I2S | C.FMT_LRCK_INV | C.FMT_EMPH_HIGH
+    await top_mcu_write(ctx, core, 33, v)
+    assert await top_mcu_read(ctx, core, 33) == v
+    assert await top_mcu_read(ctx, core, 29) == 0, "slot 33 must not write slot 29"
+    assert ctx.get(core.io_DC_EMPH) == 1 and ctx.get(core.io_DC_AUDIO_OE) == 0xF
+    await top_mcu_write(ctx, core, 33, C.FMT_EMPH_Z)
+    assert ctx.get(core.io_DC_AUDIO_OE) == 0x7
+    # EMPH undriven and moved to the SCK ball: that ball's enable goes.
+    await top_mcu_write(ctx, core, 33, C.FMT_EMPH_Z | C.fmt_sel((3, 1, 2, 0)))
+    assert ctx.get(core.io_DC_AUDIO_OE) == 0xE
+    await top_mcu_write(ctx, core, 29, 0x01)
+    assert await top_mcu_read(ctx, core, 33) == C.FMT_EMPH_Z | C.fmt_sel((3, 1, 2, 0)), "slot 29 must not write slot 33"
+    await top_mcu_write(ctx, core, 33, 0)
+    assert ctx.get(core.io_DC_AUDIO_OE) == 0xF
 
 
 def run_harness(name, tb):
@@ -227,6 +445,11 @@ def run_top(name, tb):
 TESTS = [
     ("cdda_serialiser", run_harness, tb_serialiser),
     ("cdda_odd_word_waits_for_pair", run_harness, tb_odd_word_waits_for_pair),
+    ("cdda_format_default_is_v55p", run_harness, tb_format_default_is_v55p),
+    ("cdda_formats", run_harness, tb_formats),
+    ("cdda_format_rates", run_harness, tb_format_rates),
+    ("cdda_ball_orders", run_harness, tb_ball_orders),
+    ("cdda_tone", run_harness, tb_tone),
     ("cdda_top_level_slots", run_top, tb_top_level_slots),
 ]
 

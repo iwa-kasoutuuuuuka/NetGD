@@ -3714,9 +3714,9 @@ class B4(unittest.TestCase):
 
     def test_table(self):
         t = psmodel.parse_table_b4()
-        self.assertEqual(t["IMAGE"]["len"], 82373)
-        self.assertEqual(t["IMAGE"]["cksum"], 143098937)
-        self.assertEqual(t["IMAGE_CRC32"], 0xDA7C3F9C)
+        self.assertEqual(t["IMAGE"]["len"], 82944)
+        self.assertEqual(t["IMAGE"]["cksum"], 1706807244)
+        self.assertEqual(t["IMAGE_CRC32"], 0xFF75FF24)
         self.assertEqual(t["IMAGE"]["done_clk"], t["IMAGE"]["hdr_bits"] - 17)
         self.assertEqual(t["NC"], 23)
         self.assertEqual(t["MARK_RUN"].to_bytes(4, "little"), b"B4RN")
@@ -3827,6 +3827,68 @@ class B4Prev(unittest.TestCase):
         txt = "0x0009ff00: " + " ".join(f"{x:08x}" for x in page)
         self.assertEqual(psmodel.prev_words_b4(txt), page)
         self.assertEqual(psmodel.main_b4_prev(t, page), 0)
+
+    def test_b6v3_progress_and_reasons(self):
+        """b6v3: P_PROG (word 30), the HardFault PC, FW_UP / FW_FAULT / FW_TRIP / FW_RSTRUN."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["P_PROG"], t["FW_UP"], t["FW_FAULT"], t["FW_TRIP"], t["FW_RSTRUN"]), (30, 5, 6, 7, 8))
+        for k, v in t.items():
+            if k.startswith("PG_"):
+                self.assertIn(v, psmodel.PG_B4, k)
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_PROG"]] = t["PG_PADS"] | 1 << 8 | (0x8000 | 0b01011) << 16
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertIn("step 12: up: pad check done", r["b6v3 progress"])
+        self.assertIn("from the bring-up", r["b6v3 progress"])
+        self.assertIn("CDCLK moves, SCK moves, SDAT low, LRCK moves, EMPH low", r["b6v3 progress"])
+        self.assertIn("B5 ab 5 cause", r)
+        w[t["P_PROG"]] = t["PG_GRP"]
+        w[t["P_END"]] = 4 << 24 | 13 << 8
+        w[t["P_MODEERR"]] = 0x00081234
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertEqual(r["HardFault PC (b6v3)"], "0x00081234")
+        self.assertIn("at the first CD_PLAY; no pad check", r["b6v3 progress"])
+        self.assertIn("none", psmodel.decode_b4_prog(0))
+        # b6v4: the CD-DA format step (bits 15:9 = step + 1); anchors as common/psload/tests/cdda.rs.
+        tab = psmodel.fmt_table_b6()
+        self.assertEqual(len(tab), 84)
+        self.assertEqual(len(set(tab)), 84)
+        self.assertEqual(tab[:8], [0x0000, 0x0001, 0x0006, 0x0002, 0x0005, 0x0003, 0x0007, 0x0004])
+        self.assertEqual((tab[16], tab[23], tab[27], tab[28], tab[47], tab[48], tab[83]),
+                         (0x0020, 0x0013, 0x0081, 0x3C20, 0x2223, 0x5020, 0xFF21))
+        self.assertEqual((t["PROG_FMT_SHIFT"], t["PROG_FMT_PIN"]), (9, 127))
+        self.assertNotIn("CD-DA format", psmodel.decode_b4_prog(t["PG_PADS"] | 1 << 8))
+        r = psmodel.decode_b4_prog(t["PG_CMD1"] | 1 << 8 | (2 + 1) << 9 | 0x800F << 16)
+        self.assertIn("step 15: first command taken", r)
+        self.assertIn("CD-DA format step 2 (seconds 8..12 of a play from step 0): 0x0006 I2S, LRCK inverted", r)
+        self.assertIn("SDAT moves", r)
+        r = psmodel.decode_b4_prog(t["PG_CMD1"] | (44 + 1) << 9)
+        self.assertIn("step 44 (seconds 176..180", r)
+        self.assertIn("0x2220 right-justified (v55p), FPGA tone; balls SCK<-LRCK SDAT<-SDAT LRCK<-SCK EMPH<-EMPH", r)
+        self.assertIn("pinned", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
+        # b6v5: the default format (psload::cdda::FMT_DEFAULT, asserted 0x0500 there).
+        with open(os.path.join(HERE, "..", "..", "..", "common", "psload", "src", "cdda.rs"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn(f"assert!(FMT_DEFAULT == 0x{psmodel.FMT_DEFAULT_B6:04x})", src)
+        self.assertEqual(psmodel.describe_fmt_b6(psmodel.FMT_DEFAULT_B6),
+                         "right-justified (v55p); balls SCK<-SDAT SDAT<-SCK LRCK<-LRCK EMPH<-EMPH")
+        self.assertIn(psmodel.FMT_DEFAULT_B6 | 0x20, tab, "the sweep tried it with the FPGA tone")
+        self.assertIn("0x0500 right-justified (v55p); balls SCK<-SDAT", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
+        tr = [0xFFFFFFFF] * 32
+        tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 9
+        tr[3] = 8 | 1 << 8 | 1 << 24
+        tr[4], tr[5], tr[6], tr[7], tr[8], tr[9], tr[10] = 1040, 0x200, int.from_bytes(b"RSTC", "little"), 0, 0, 0x100, t["MARK_RUN"]
+        page = w + tr
+        page[63] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in page[:63])) & 0xFFFFFFFF
+        r = dict(psmodel.decode_b4_flash(page))
+        self.assertIn("reset while a run was going", r["written because"])
+        self.assertIn("watchdog", r["the reset that cut the run"])
+        for fw, s in ((5, "early record"), (6, "fault"), (7, "trip")):
+            page[35] = fw | 1 << 24
+            self.assertIn(s, dict(psmodel.decode_b4_flash(page))["written because"])
+
 
 
 if __name__ == "__main__":

@@ -6913,13 +6913,84 @@ def decode_b4_prev(t, w):
         me = g("MODEERR")
         site = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
                 6: "core read"}
-        r.append(("B5 ab 5 cause", "none" if me == 0 else
-                  f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
+        if how == 4:
+            r.append(("HardFault PC (b6v3)", f"0x{me:08x}"))
+        else:
+            r.append(("B5 ab 5 cause", "none" if me == 0 else
+                      f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
+    if "PROG" in P:
+        r.append(("b6v3 progress", decode_b4_prog(g("PROG"))))
     return r
 
 
 FR_MAGIC_B4 = int.from_bytes(b"B4FS", "little")
-FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce"}
+FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce",
+         5: "b6v3 early record (up: groups 1 / 4 / 5 on, before the audio group; the run went on)",
+         6: "b6v3 fault (panic / HardFault / unhandled exception)",
+         7: "b6v3 trip that never reached its end (written from the tick)",
+         8: "b6v3 reset while a run was going (found B4RN at boot; the record is the cut run's)"}
+PG_B4 = {0: "none", 1: "past the boot escapes", 2: "card mounted", 3: "v55p loaded", 4: "SMC bus set up",
+         5: "up: g1gate_p alive", 6: "up: core ready, SECNR written", 7: "up: R14 low, healthy",
+         8: "up: groups 1 / 4 / 5 on and checked (b6v1's bring-up)", 9: "up: early flash record written",
+         10: "up: 0xBE (audio group) issued", 11: "up: audio group and health checked", 12: "up: pad check done",
+         13: "service loop entered", 14: "first health check passed", 15: "first command taken"}
+PG_PADS_B4 = ("CDCLK", "SCK", "SDAT", "LRCK", "EMPH")
+
+
+def fmt_table_b6():
+    """psload::cdda::FMT_TABLE (b6v4): the CD-DA format sweep's register values (v55q slot 33), by step."""
+    import itertools
+    RJ, LJ, I2S, S16, LI, SI, LSB, TONE, EH, EZ = 0, 1, 2, 3, 4, 8, 0x10, 0x20, 0x40, 0x80
+    order = lambda o: sum(((sig ^ ball) & 3) << (8 + 2 * ball) for ball, sig in enumerate(o))
+    base = [RJ, LJ, I2S | LI, I2S, LJ | LI, S16, S16 | LI, RJ | LI]
+    four = [RJ, LJ, I2S | LI, S16]
+    t = base + [b | SI for b in base] + [f | TONE for f in four] + [f | LSB for f in four]
+    t += [EH | RJ, EH | LJ, EZ | RJ, EZ | LJ]
+    perms = list(itertools.permutations(range(4)))
+    t += [order(o) | f | TONE for o in perms if o[3] == 3 and o != (0, 1, 2, 3) for f in four]
+    t += [order(o) | f | TONE for o in perms if o[3] != 3 for f in (RJ, LJ)]
+    return t
+
+
+# psload::cdda::FMT_DEFAULT (b6v5): the slot 33 value HW-verified on 2026-12-02 (v55q), the firmware's
+# default unless a build sets NETGD_B6_SWEEP=1 or NETGD_B6_FMT.
+FMT_DEFAULT_B6 = 0x0500
+
+
+def describe_fmt_b6(code):
+    """A slot 33 value (psload::cdda::FMT_*) as text."""
+    sig = ("SCK", "SDAT", "LRCK", "EMPH")
+    s = ("right-justified (v55p)", "left-justified", "I2S", "16-bit slots")[code & 3]
+    for bit, name in ((4, "LRCK inverted"), (8, "SCK inverted"), (0x10, "LSB first"), (0x20, "FPGA tone"),
+                      (0x40, "EMPH high"), (0x80, "EMPH undriven")):
+        if code & bit:
+            s += ", " + name
+    if code & 0xFF00:
+        s += "; balls " + " ".join(f"{sig[b]}<-{sig[(code >> (8 + 2 * b) & 3) ^ b]}" for b in range(4))
+    return s
+
+
+def decode_b4_prog(v):
+    """psload::b4::P_PROG (b6v3, b6v4's format step) as text."""
+    if v == 0:
+        return "none (a build before b6v3, or before the boot escapes)"
+    s = f"step {v & 0xFF}: {PG_B4.get(v & 0xFF, '?')}; audio group {'from the bring-up' if v >> 8 & 1 else 'at the first CD_PLAY'}"
+    f = v >> 9 & 0x7F
+    if f == 127:
+        s += (f"; CD-DA format pinned, no sweep (b6v5+: 0x{FMT_DEFAULT_B6:04x} {describe_fmt_b6(FMT_DEFAULT_B6)} "
+              "unless NETGD_B6_FMT; b6v4: NETGD_B6_FMT)")
+    elif f:
+        tab = fmt_table_b6()
+        code = tab[f - 1] if f <= len(tab) else None
+        s += (f"; CD-DA format step {f - 1} (seconds {4 * (f - 1)}..{4 * f} of a play from step 0)"
+              + (f": 0x{code:04x} {describe_fmt_b6(code)}" if code is not None else ": outside the table"))
+    pd = v >> 16
+    if pd & 0x8000:
+        st = lambda i: "moves" if pd >> i & 1 else ("high" if pd >> (5 + i) & 1 else "low")
+        s += "; last pad check: " + ", ".join(f"{n} {st(i)}" for i, n in enumerate(PG_PADS_B4))
+    else:
+        s += "; no pad check"
+    return s
 
 
 def decode_b4_flash(w):
@@ -6935,7 +7006,10 @@ def decode_b4_flash(w):
                              f"write {why >> 24} of this boot"),
          ("written at (ms since boot)", str(w[36]))]
     a0, b0, a1, b1 = w[37], w[38], w[39], w[40]
-    if (a0, b0, a1, b1) == (0, 0, 0, 0):
+    if why & 0xFF == 8 and b0 == int.from_bytes(b"RSTC", "little"):
+        r.append(("the reset that cut the run", f"RSTC_SR 0x{a0:08x}: {RSTTYP_B4.get(a0 >> 8 & 7, '?')} "
+                                                "(of the boot that found B4RN; the record above is the run's)"))
+    elif (a0, b0, a1, b1) == (0, 0, 0, 0):
         r.append(("C-1 (warm boot)", "not run (CONF_DONE low at boot)"))
     else:
         pads = lambda a: f"PA1={a >> 1 & 1} PA3..8=0x{a >> 3 & 0x3F:02x}"
@@ -7176,11 +7250,13 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             f"r={ps.get('r')} clk={ps.get('clk')} / {img['done_clk']} ms={ps.get('ms')}")
     up = lg["up"]
     if not esc or esc == 11:
-        add("g1gate_p up: core ready, R14, groups 1 / 4 / 5", up is not None and (up.get("lv2", 0) & 0x7E) == 0x32,
+        # b6v2 on: the audio group (6, CDCLK = the AICA's clock) comes up with them.
+        add("g1gate_p up: core ready, R14, groups 1 / 4 / 5 (and 6 from b6v2)",
+            up is not None and (up.get("lv2", 0) & 0x7E) in (0x32, 0x72),
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6"):
             info(f"PF b4 {tag}", rest)
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))
