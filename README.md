@@ -7,35 +7,122 @@
 A fork of [OpenGDEMU](https://github.com/cepawiel/OpenGDEMU) by Colton Pawielski.
 
 > [!WARNING]
-> **開発中です。NetGD 本体のファームと FPGA コアは、まだ実機で動かしていません。** GDEMU 6.0 で動いたのは、読むだけの診断ファームだけです。
-> （Dreamcast 側のツールは、純正 GDEMU の Dreamcast で試験しました。下の「実機での状況」を参照。）
-> （コード中のコメントには、上流が実機で確認した事柄も書かれています。）
-> 書き込むと純正ファームウェアは消え、元に戻す方法はありません（純正ファームは吸い出せません）。
-> 壊れても構わない基板以外には書き込まないでください。
+> **実験的なソフトウェアです。** GDEMU 6.0（ATSAM3U2E + EP2C5）では、電源投入から GDmenu、GDI / CDI イメージ、CD 音声、dcload-ip、市販ゲームの起動まで実機（Dreamcast + GDEMU 6.0）で動いています（2026-12-02）。ただし読み込みは純正の約 1/5 の速さで、できないことも多くあります（下の「状況」）。
+> **書き込むと純正ファームウェアは消えます。** 純正ファームは吸い出せないので、元に戻す方法はありません。壊れても構わない基板以外には書き込まないでください。
+> 純正ファームウェア、ゲームのダンプ、BIOS、IP.BIN、FPGA ビットストリームのバイト列は、このリポジトリにも issue にも載せないでください（配布しません）。
 >
-> **Work in progress. The main NetGD firmware and FPGA core have not been run on real hardware yet.** Only a read-only diagnostic firmware has run on a GDEMU 6.0.
-> (The Dreamcast-side tools were tested on a Dreamcast with a stock GDEMU; see "Hardware status" below.)
-> (Some code comments describe things upstream verified on hardware.)
-> Flashing erases the stock firmware for good — it cannot be dumped, so there is no way back.
-> Only flash a board you can afford to lose.
+> **Experimental software.** On the GDEMU 6.0 (ATSAM3U2E + EP2C5) it boots to GDmenu at power-on, serves GDI and CDI images, plays CD audio, runs dcload-ip and boots commercial games, all verified on a real Dreamcast with a GDEMU 6.0 board (2026-12-02). Reads are about 5x slower than the stock firmware, and many things are not done (see "Status" below).
+> **Flashing erases the stock firmware for good.** It cannot be dumped, so there is no way back. Only flash a board you can afford to lose.
+> Never post stock firmware, game dumps, BIOS, IP.BIN or FPGA bitstream bytes in this repository or its issues; none of them are distributed here.
+
+## 状況 / Status
+
+2026-12-02、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **b6v7**（feature `b4`）+ FPGA ビットストリーム **v55r**。詳細は [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47（日本語）。
+
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-02. Product firmware **b6v7** (feature `b4`) with FPGA bitstream **v55r**. Details: runs §41–§47 in the file above (Japanese).
+
+| 項目 / Item | 状態 / State | 備考 / Notes |
+|---|---|---|
+| 電源投入で GDmenu / Power-on boot to GDmenu | 動く / Works | SD のフォルダ `01` を自動で起動。arm や Start 操作は不要 / Folder `01` on the SD card boots by itself; no arming, no Start press |
+| GDmenu の一覧と選択 / GDmenu list and select | 動く / Works | GDEMU の `0x52` コマンド（版 5.20.0 を返す）/ GDEMU `0x52` protocol, reports version 5.20.0 |
+| GDI（2048 / 2352 B のトラック）/ GDI images | 動く / Works | |
+| CDI（MIL-CD、Mode 2）/ CDI images | 動く / Works | GDmenu 自体が MIL-CD の CDI / GDmenu itself is a MIL-CD CDI |
+| CD 音声トラック / CD-DA audio tracks | 動く / Works | BIOS の CD プレーヤー（再生・曲送り・一時停止・停止）と KOS で確認。CDCLK を立ち上げから出す必要があり、6.0 基板の SCK / SDAT のボールは v5.5 の表と逆（v55r で修正）。ゲーム中の CD 音声・繰り返しは耳での確認が残る / Checked with the BIOS CD player and KOS. CDCLK must run from bring-up, and the 6.0 board's SCK/SDAT balls differ from the v5.5 pin table (fixed in v55r). In-game CD audio and looping still need an ear check |
+| dcload-ip（BBA）/ dcload-ip over the BBA | 動く / Works | GDmenu から起動、PC からの送信・実行・出力を確認 / Started from GDmenu; upload, run and output verified |
+| 市販ゲーム / Commercial games | 動く（2 本で確認）/ Works (two titles tested) | 利用者自身の Redump のダンプを GDI に変換したもの。cue は未対応なので、cue/bin は GDI に変換が必要 / From the tester's own Redump dumps converted to GDI. cue is not supported, so Redump cue/bin must be converted to GDI first |
+| 逃げ道 / Escapes | 動く / Works | 基板のボタンを押したまま電源を入れるとドライブを駆動しない（SWD 用）。`NETGD.BIT` が無い・おかしい場合や前回が異常終了のときも駆動しない。起動の記録は内蔵フラッシュの最後のページ `0x9FF00` で、`tools/pinfind/psmodel.py` で解読 / Hold the board button at power-on to keep the drive off (for SWD). Also off when `NETGD.BIT` is missing or bad, or the last run ended abnormally. The boot record lives in the last flash page `0x9FF00`, decoded by `tools/pinfind/psmodel.py` |
+| SD の読み込み速度 / SD read throughput | **純正の約 1/5** / **~5x below stock** | 1ST_READ 99 セクタ（約 200 KB）が約 470 ms（約 430 KB/s）、純正は約 2.2 MB/s。CMD18 の経路（b7）は実験中で、実機は未確認 / 99 sectors (~200 KB) take ~470 ms (~430 KB/s) against ~2.2 MB/s stock. The experimental CMD18 path (b7) is not hardware-verified yet |
+| ボタン（動作中）/ Board button while running | 未対応 / Not done | 次のイメージに切り替えず、ドライブを止める / Stops the drive instead of switching images |
+| `GDEMU.ini` | 未対応 / Not done | 読まない。起動フォルダはビルド時の `NETGD_B4_DIR` / Not parsed; the boot folder is the build-time `NETGD_B4_DIR` |
+| イメージの形式・フォルダ / Image formats and folders | 一部 / Partial | cue/bin・MDS/CCD は未対応。フォルダ番号は `01`〜`99` / No cue/bin or MDS/CCD; folder numbers `01`–`99` only |
+| `CD_READ` の変種 / `CD_READ` variants | 未対応 / Not done | MSF 指定・生セクタ・Form 2・`CD_READ2` は拒否 / MSF addressing, raw sectors, Form 2 and `CD_READ2` are refused |
+| 複数枚組の入れ替え / Multi-disc swap | 未対応 / Not done | |
+| ファーム更新 / Firmware update | SWD のみ / SWD only | SD や BBA からの更新（常駐部）は未対応 / No update from SD or BBA (no resident loader) |
+| BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
+
+未対応の項目の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
+
+The plan and priorities for the open items are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
+
+## クイックスタート / Quick start
+
+**必要なもの / You need:** GDEMU 6.0 基板（ATSAM3U2E + EP2C5）、SWD プローブ（Raspberry Pi Pico に `debugprobe` を入れたもの）、Rust、Quartus II 13.0 SP1、FAT32 の SD カード。 / A GDEMU 6.0 board (ATSAM3U2E + EP2C5), an SWD probe (a Raspberry Pi Pico running `debugprobe`), Rust, Quartus II 13.0 SP1, and a FAT32 SD card.
+
+### 1. FPGA ビットストリーム v55r / The FPGA bitstream (v55r)
+
+ビットストリームはリポジトリに入っていません（配布しません）。[`fpga/v55r-ep2c5/`](fpga/v55r-ep2c5/README.md) のソースから Quartus II 13.0 SP1 で作ります（手順は同じ README の §4）。出力 `NETGD.BIT`（= `.rbf`）を SD カードのルートに置きます。
+
+The bitstream is not in the repository. Build it from [`fpga/v55r-ep2c5/`](fpga/v55r-ep2c5/README.md) with Quartus II 13.0 SP1 (see §4 of that README; the file is Japanese) and put the resulting `NETGD.BIT` (the `.rbf`) in the SD card root.
+
+### 2. ファーム b6v7 / The firmware (b6v7)
+
+```sh
+cd mcu/netgd
+# NETGD_B4_DIR = 起動する SD のフォルダ番号（1〜99、省略すると 01） / the SD folder to boot (1-99, default 01)
+NETGD_B4_DIR=01 DEFMT_RTT_BUFFER_SIZE=4096 \
+  cargo build --release --no-default-features --features b4
+```
+
+ほかのビルド時の環境変数（`NETGD_B4_NOP=auto|good|abrt` など）は [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) の `b4` の説明と [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md) にあります。`--target-dir` は変えないでください（下の注意を参照）。
+
+Other build-time variables (e.g. `NETGD_B4_NOP=auto|good|abrt`) are described at the `b4` feature in [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) and in [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md). Do not change `--target-dir` (see the note below).
+
+### 3. ファームとビットストリームの組み合わせ / Matching firmware and bitstream
+
+ファームはビットストリームの長さ・チェックサム・CRC-32 を確かめ、合わないと何も駆動せずに止まります。必ず組み合わせて使ってください。
+
+The firmware checks the image's length, checksum and CRC-32 and drives nothing if they do not match, so the two must be paired:
+
+| ファーム / Firmware | ビットストリーム / Bitstream |
+|---|---|
+| b6v7 以降 / b6v7 and later | v55r |
+| b6v5 / b6v6 | v55q |
+
+### 4. SD カード / The SD card
+
+```
+(SD のルート / card root)
+  NETGD.BIT      FPGA ビットストリーム（v55r）/ the FPGA bitstream
+  01/            GDmenu など、電源投入で起動するイメージ / the image booted at power-on, e.g. GDmenu
+  02/ 03/ ...    ゲーム。フォルダごとに .GDI（無ければ .CDI）を 1 つ / games: one .GDI (else .CDI) per folder
+```
+
+フォルダ番号は `01`〜`99` の 2 桁です。GDmenu の一覧からフォルダを選びます。cue/bin は GDI に変換してから置いてください。GDmenu・IP.BIN・ゲームのデータは各自で用意します（このリポジトリには含まれません）。
+
+Folder names are two digits, `01`–`99`; GDmenu lists them and boots the one you pick. Convert cue/bin images to GDI first. You supply GDmenu, IP.BIN and the game data yourself; none of it is in this repository.
+
+### 5. 書き込み（SWD）/ Flashing over SWD
+
+Pico の `debugprobe`（≥ 2.2.0）を SWD でつなぎます（配線と ERASE の注意は [`INSTALL.md`](INSTALL.md) と [`docs/research/gdemu60-bringup.md`](docs/research/gdemu60-bringup.md)）。純正ファームが残る基板は先に ERASE が必要で、**この操作で純正は永久に消えます**。
+
+```sh
+probe-rs download --chip ATSAM3U2E --protocol swd --speed 100 --binary-format elf \
+  target/thumbv7m-none-eabi/release/netgd
+probe-rs reset    --chip ATSAM3U2E --protocol swd --speed 100
+```
+
+- `--chip ATSAM3U2E --protocol swd --speed 100` を毎回付けます（プローブは 100 kHz で使う）。 / Pass `--chip ATSAM3U2E --protocol swd --speed 100` every time (the probe runs at 100 kHz).
+- ファームが動いている間は Pico の USB が固まることがあります。**基板のボタンを押したまま電源を入れる**と、ドライブを駆動しない状態で SWD が使えます。 / While the firmware runs the Pico's USB can hang. **Power the board on with the button held** to keep the drive off and use SWD.
+- 書き込むとファームは `0x80000` から始まり、純正に戻す手段はありません。 / The firmware is flashed at `0x80000`; there is no way back to the stock firmware.
+- 電源を入れる（Dreamcast から給電）と、SD の読み込み → `NETGD.BIT` のロード → GDmenu の順に動きます。 / Power the Dreamcast on: the board reads the SD card, loads `NETGD.BIT`, and GDmenu boots.
 
 ## 目標 / Goals
 
 | # | 目標 | Goal | 状況 / Status |
 |---|------|------|---------------|
-| **G1** | **GDEMU 6.0 基板で動く**（上流は v5.5 / v5.15b クローンのみ） | **Run on GDEMU 6.0 boards** (upstream targets v5.5 / v5.15b clones only) | 基板を調査済み：MCU は ATSAM3U2E、FPGA は **AGM AG16KDDF256**（v5.5 は Cyclone II）。FPGA の移植が本体。**開発用の 6.0 を ERASE し（純正は消失）、診断ファームの書き込みと実行に成功。NetGD 本体と FPGA は未実行** / **The development 6.0 was erased (stock firmware gone) and a diagnostic firmware now runs on it. The main NetGD firmware and FPGA core have not run yet.** Board surveyed: ATSAM3U2E MCU and an **AGM AG16KDDF256** FPGA instead of Cyclone II; the FPGA port is the main work |
-| **G2** | **ブロードバンドアダプタ（BBA）経由で SD カードにゲームイメージを書き込む**（本家 GDEMU では不可） | **Write game images to the SD card over the Broadband Adapter** (the original GDEMU cannot) | ファーム側（F1〜F8）、PC 側の netgd-send、Dreamcast 側の netgd-recv・netgd-t2・netgd-menu を実装済み。SD への書き込みの全体は実機未検証。BBA の転送の計測は実機で開始（下記） / Firmware fixes F1–F8, the PC tool netgd-send, and the Dreamcast apps netgd-recv, netgd-t2 and netgd-menu are in. The full write path to the SD card is not hardware-tested; BBA transfer measurements have started (below) |
-| **G3** | **本家 GDEMU と同等の機能を持ち、より高性能** | **Match the original GDEMU's features, with better performance** | 番号フォルダ方式、GDmenu / openMenu の切替コマンド `0x52`、`GDEMU.INI` を実装（実機未検証） / Numbered folders, the GDmenu / openMenu image command `0x52`, and `GDEMU.INI` are in (not yet hardware-tested) |
+| **G1** | **GDEMU 6.0 基板で動く**（上流は v5.5 / v5.15b クローンのみ） | **Run on GDEMU 6.0 boards** (upstream targets v5.5 / v5.15b clones only) | **達成（実機確認 2026-12-02）**：MCU は ATSAM3U2E、FPGA は **AGM AG16KDDF256**（ビットストリーム v55r は EP2C5 用で、SD から `NETGD.BIT` として読む）。電源投入から GDmenu、GDI / CDI、CD 音声、市販ゲームまで動く / **Achieved (verified on hardware, 2026-12-02):** ATSAM3U2E MCU; the bitstream v55r is loaded from the SD card as `NETGD.BIT`. Boots to GDmenu at power-on and serves GDI / CDI, CD audio and commercial games |
+| **G2** | **ブロードバンドアダプタ（BBA）経由で SD カードにゲームイメージを書き込む**（本家 GDEMU では不可） | **Write game images to the SD card over the Broadband Adapter** (the original GDEMU cannot) | ファーム側（F1〜F8）、PC 側の netgd-send、Dreamcast 側の netgd-recv・netgd-t2・netgd-menu を実装済み。純正 GDEMU 6.0 上の BBA 転送の計測はあるが、NetGD 本体での SD への書き込みは 6.0 では未検証（dcload-ip の BBA は動く） / Firmware fixes F1–F8, the PC tool netgd-send and the Dreamcast apps netgd-recv, netgd-t2 and netgd-menu are in. BBA transfers were measured on a stock 6.0, but the SD write path is not verified with NetGD on 6.0 (dcload-ip over the BBA does work) |
+| **G3** | **本家 GDEMU と同等の機能を持ち、より高性能** | **Match the original GDEMU's features, with better performance** | 一部：GDmenu 用の `0x52`、番号フォルダは動く。`GDEMU.ini`、ボタンでの切替、複数枚組、読み込み速度（純正の約 1/5）は未達。計画は B7 / Partly: `0x52` for GDmenu and numbered folders work; `GDEMU.ini`, button image switching, multi-disc swap and read speed (~5x below stock) are not there yet. Plan: B7 |
 
 詳細な計画（フェーズ、モデルの役割分担、未解決の課題）は [`docs/PLAN.md`](docs/PLAN.md) にあります。
 
 The full plan (phases, roles, open issues) is in [`docs/PLAN.md`](docs/PLAN.md) (Japanese).
 
-## 実機での状況 / Hardware status
+## 実機での履歴 / Hardware history
 
-2026-11-23 時点。詳しくは [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md)（日本語）にあります。
+純正 GDEMU 6.0 での試験と立ち上げの経過です（2026-11-23 時点）。現在の状態は上の「状況」を見てください。詳しくは [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md)（日本語）にあります。
 
-As of 2026-11-23. Details are in [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md) (Japanese).
+History of the stock-GDEMU tests and the bring-up (as of 2026-11-23); the current state is in "Status" above. Details are in [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md) (Japanese).
 
 ### GDEMU 6.0 の立ち上げ / GDEMU 6.0 bring-up
 
@@ -44,9 +131,9 @@ As of 2026-11-23. Details are in [`docs/research/gdemu60-status-20261123.md`](do
 | ERASE / ERASE | 実施済み。この基板の純正ファームは消え、元に戻せません / Done. This board's stock firmware is gone for good |
 | SWD / SWD | ERASE の後は 100 kHz で接続でき、書き込みも可能 / Connects at 100 kHz after ERASE, and the flash can be written |
 | 診断ファーム census / Diagnostic firmware (census) | 動作。ボタンと SD の検出の線の変化を確認 / Runs. Changes on the button and SD-detect lines were observed |
-| 線の試験 / Line probe | PA25 → PB2 は nCONFIG → nSTATUS の動きと一致。**PA23（DATA0）と PA24（DCLK）は未確認** / PA25 → PB2 matches nCONFIG → nSTATUS. **PA23 (DATA0) and PA24 (DCLK) are unproven** |
-| FPGA のコンフィグ / FPGA configuration | 未実施 / Not done |
-| NetGD 本体の起動 / Booting the main NetGD firmware | 未実施 / Not done |
+| 線の試験 / Line probe | 当時の結果。コンフィグ線はその後実機で通った / Result at the time; the configuration lines have since been proven on hardware |
+| FPGA のコンフィグ / FPGA configuration | 済（B1 以降、SD の `NETGD.BIT` から。のち v55r）/ Done (B1 onward, from `NETGD.BIT` on the SD card; now v55r) |
+| NetGD 本体の起動 / Booting the main NetGD firmware | 済（B4 = 製品の形のファーム、`b4` 機能）/ Done (B4, the product-style `b4` build) |
 
 ### ERASE の前に純正 GDEMU 6.0 で試した Dreamcast 側のツール / Dreamcast tools tested on the stock GDEMU 6.0 before ERASE
 
@@ -59,9 +146,9 @@ As of 2026-11-23. Details are in [`docs/research/gdemu60-status-20261123.md`](do
 | netgd-menu | 起動し、NetGD がないことを正しく表示 / Boots and correctly reports that NetGD is absent |
 | gdprobe seq 25c | 長さちょうどの G1 DMA 20 件がすべて完了 / All 20 exact-length G1 DMA reads completed |
 
-純正ファームが消えたため、**NetGD が起動するまでこの基板では BBA の試験を再開できません。** 次の作業は、FPGA のコンフィグ線の確認（ピン探し）です。
+純正ファームは消えていますが、NetGD は起動するようになりました。BBA は dcload-ip 経由で実機で動いています。NetGD 本体での SD への BBA 書き込みの試験はこれからです。
 
-With the stock firmware gone, **BBA tests on this board cannot resume until NetGD boots.** The next step is proving the FPGA configuration lines (pin finding).
+The stock firmware is gone, but NetGD now boots, and the BBA works on hardware through dcload-ip. Testing the BBA-to-SD write path with NetGD is still to do.
 
 ## 構成 / Layout
 
@@ -73,6 +160,9 @@ common/discimg/     GDI / CDI 解析と ATAPI 応答（no_std、ホストでテ�
 common/lzma/        FPGA ビットストリーム用の LZMA 展開                       LZMA decoder for the FPGA bitstream
 common/gamecfg/     GAME.CFG などの設定ファイルの解析                         Config file parsing
 fpga/amaranth/      FPGA コア（Amaranth HDL）とシミュレーション。`main.py --target ag16k` で AG16K（6.0）用の Verilog を出す   FPGA core (Amaranth HDL) and simulations; `main.py --target ag16k` emits Verilog for the AG16K (6.0)
+fpga/v55r-ep2c5/    GDEMU 6.0 用の FPGA 最上位（ビットストリーム v55r のソース。Quartus II 13.0 SP1）  FPGA top level for the 6.0 (source of bitstream v55r)
+common/psload/      製品ファーム（`b4`）の SD 読み・ビットストリームのロード・ATAPI 応答の純粋な部分（ホストでテスト可能）  Pure logic of the product firmware (SD read, bitstream load, ATAPI replies; host-tested)
+tools/pinfind/      実機の記録の解読（`psmodel.py`）など  Decodes hardware boot records (`psmodel.py`) and more
 fpga/Quartus/       Cyclone II 用 Quartus プロジェクト（v5.5 クローン向け）   Quartus project for Cyclone II (v5.5 clones)
 tools/gdprobe/      純正 GDEMU を調べる読み取り専用プローブ（KallistiOS）     Read-only GD-ROM probe for the stock GDEMU (KallistiOS)
 tools/mksdcard/       調査用 SD カードの中身一式を生成する（Python 標準ライブラリ）     Generates the whole test SD card for the probe (Python stdlib)
@@ -98,9 +188,9 @@ The firmware crate and binary are `netgd` (`mcu/netgd`, `netgd.elf`). The upstre
 
 ## 今のファームウェアにできること / What the firmware does
 
-コード上の内容です。NetGD としては実機で未確認です。
+コード上の内容です。実機で確認済みなのは上の「状況」の表の項目で、それ以外（セカンダリ IDE ディスク、`GDEMU.CFG`、BBA 書き込み、ファーム更新など）は NetGD としては実機で未確認です。製品の `b4` ビルドは GDI / CDI の配信、`0x52`、CD 音声、起動の逃げ道に絞った最小構成で、この表の全部は載っていません。
 
-Per the code; not yet verified on hardware with NetGD.
+Per the code. What is hardware-verified is the "Status" table above; the rest (secondary IDE disk, `GDEMU.CFG`, BBA writes, firmware update, ...) is not yet verified with NetGD. The product `b4` build is a reduced configuration (GDI / CDI serving, `0x52`, CD audio, boot escapes) and does not include everything in this table.
 
 | 機能 | 内容 | Feature |
 |------|------|---------|
@@ -128,13 +218,14 @@ Requirements: Rust (`rustup` installs the toolchain and `thumbv7m-none-eabi` fro
 # ファーム（SAM3U4E、v5.5 クローン） / Firmware for SAM3U4E (v5.5 clones)
 cd mcu/netgd && cargo build --release
 
-# ファーム（SAM3U2E、GDEMU 6.0 の MCU） / Firmware for SAM3U2E (the GDEMU 6.0 MCU)
+# ファーム（SAM3U2E、GDEMU 6.0 の MCU。製品の b4 ビルドは「クイックスタート」を参照） / Firmware for SAM3U2E (the GDEMU 6.0 MCU; for the product `b4` build see "Quick start")
 DEFMT_LOG=off cargo build --release --features sam3u2e
 
 # ホストテスト / Host tests
 (cd common/discimg && cargo test)
 (cd common/lzma && cargo test)
 (cd common/gamecfg && cargo test)
+(cd common/psload && cargo test)
 (cd tools/gdprobe && sh tests/run_tests.sh)
 (cd tools/mksdcard && python tests/test_mksdcard.py)
 (cd tools/netgd-send && python -m unittest discover -s tests -v)
@@ -161,7 +252,7 @@ amaranth_env/bin/python test.py   # test_cdda.py / test_timing.py / test_top.py 
 - CI（`.github/workflows/build.yaml`）が、ファームのビルド、ホストテスト、FPGA シミュ、生成済み Verilog の一致をチェックします。
   CI (`.github/workflows/build.yaml`) builds the firmware and runs the host tests, the FPGA simulations, and a check that the committed Verilog matches its source.
 
-書き込み手順（SWD プローブの準備、純正ファームの消去、書き込み）は [`INSTALL.md`](INSTALL.md) を参照してください（v5.5 クローン向け）。
+書き込み手順（SWD プローブの準備、純正ファームの消去、書き込み）の詳細は [`INSTALL.md`](INSTALL.md)（v5.5 クローン向け、6.0 の注意つき）を参照してください。
 
 Flashing (SWD probe setup, erasing the stock firmware, writing NetGD) is in [`INSTALL.md`](INSTALL.md) (English, for v5.5 clones).
 
@@ -174,7 +265,10 @@ Flashing (SWD probe setup, erasing the stock firmware, writing NetGD) is in [`IN
 | [`docs/PLAN.md`](docs/PLAN.md) | 計画：目標、フェーズ、役割分担、既知の地雷 | Plan: goals, phases, roles, known pitfalls |
 | [`docs/research/LOG.md`](docs/research/LOG.md) | **すべての調査・レビュー・判断の記録** | **Log of every investigation, review and decision** |
 | [`docs/research/`](docs/research/) | GDEMU 6.0 と本家機能の調査、web 調査（openMenu の `0x52`、AG16K、KOS g1ata など）、純正 GDEMU の調査フロー | Research on GDEMU 6.0 and the original's features, web findings, the stock-GDEMU probing workflow |
-| [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md) | **GDEMU 6.0 の実機の最新状況** | **Latest GDEMU 6.0 hardware status** |
+| [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) | **B1〜B6 の実機の記録（§41〜§47）：電源投入の起動、GDmenu、CD 音声、v55r** | **Hardware runs B1–B6 (§41–§47): power-on boot, GDmenu, CD audio, v55r** |
+| [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) | 純正 5.20 との差と B7（読み込み速度ほか）の計画 | Gaps against stock 5.20 and the B7 plan (read speed and more) |
+| [`fpga/v55r-ep2c5/README.md`](fpga/v55r-ep2c5/README.md) | ビットストリーム v55r のソースとビルド | Source and build of bitstream v55r |
+| [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md) | GDEMU 6.0 立ち上げ期（2026-11-23）の実機の状況 | GDEMU 6.0 hardware status during bring-up (2026-11-23) |
 | [`docs/research/hw-runbook.md`](docs/research/hw-runbook.md) | 純正 GDEMU での実機試験の手順と結果 | Test procedure and results on the stock GDEMU |
 | [`docs/research/g2-transport.md`](docs/research/g2-transport.md) | BBA の転送（KOS の TCP の修正と g2x）の比較 | BBA transport: the KOS TCP fix compared with g2x |
 | [`docs/research/gdemu60-install-routes.md`](docs/research/gdemu60-install-routes.md) | GDEMU 6.0 に書き込む経路の検討 | Possible install routes for the GDEMU 6.0 |
