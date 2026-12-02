@@ -2878,6 +2878,25 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：ab=5 の HW の例は 1 回（場所の記録なし）なので、原因は**推測**（コードと FPGA のソースで成り立つことは確認済み）。実機での確認方法は ag16k-ps-runs §46。
 - 書き込み前のレビュー（Sonnet）はまだ。
 
+### R203 v55r：SCK / SDAT のボールを FPGA の最上位で直し、b6v7 で slot 33 の既定を 0 に戻す。CD-DA の語数の読みと ab 5 の場所も（Opus）
+
+- 担当：Opus（FPGA・ローカルの Quartus・シミュレーション・ファーム・ホストテスト・文書）。ブランチ build/netgd-b4（b5d84e29 の上、push しない）。実機には触れていない。
+- **v55r**（`fpga/v55r-ep2c5/`）：v55q.v の `core_oe` / `core_val` で g1gate のボール 20（A3）と 21（B3）の入力を入れ替えただけ（A3 ← コアの SDAT、B3 ← コアの SCK。値と出力許可）。`pad_in` はボールごとのまま（衝突の見張りは各ボールの自分の値と比べる）。g1gate_p.v は `cmp` で v55q と同一、qsf はボール・IO 規格・プルアップ・バスホールド・駆動の強さを変えていない（名前と注だけ）。コア（`fpga/amaranth/out/OpenGDEMUCore.v`）は v55q と同じ（作り直して同一）。slot 33 の選択（bit 15:8）は v55r の並びに対するもの。
+  - Quartus II 13.0 SP1（ローカル）：4,175 / 4,608 LE（91 %）、レジスタ 2,323、メモリ 102,400 bit。Slow setup CLK_48_MHz +0.792 ns、n/a +3.584 ns、CLK_11 +75.282 ns、Slow hold +0.499 ns、Fast hold +0.215 ns、違反なし。Critical Warning は v55q と同じ 1 件（CDDA の FIFO の MIF の深さ）。`ep2c5gate.py --v55g --table ep2c5_v55s.csv` PASS。`.pin` は v55q と `CHIP "v55r"` の 1 行以外同じ。レポートは tools/pinfind/out/v55r-local/。
+  - `out/v55r/NETGD.BIT`（コミットしない）：82,818 B、sha256 `e44dc0bb489e6d0c59668bd3119884772033db0b8096792c9089548b23caca83`、cksum 373,157,603、CRC-32 0xBD73A0C7、header bits 662,544、ff tail 82,771（v55q より 126 B 短い。この EP2C5 の rbf は圧縮で長さが変わる）。
+- **b6v7**（ファーム）：
+  - `psload::b4::IMAGE` / `IMAGE_CRC32` を v55r に。g1gate_p の VERSION は 0x0002 のままなので、v55q と v55r を見分けるのはこの照合（v55q のカードでは esc）。
+  - `psload::cdda::FMT_DEFAULT` = 0（`fmt_order([SCK, SDAT, LRCK, EMPH])`、コンパイル時に確認）、`FMT_V55Q` = 0x0500（b6v5 / b6v6 の既定、記録用）。`NETGD_B6_FMT`・`NETGD_B6_SWEEP` はそのまま。
+  - (a) CD-DA の FIFO の語数（slot 30）：`b4_cdda::level` を `psload::cdda::level_read`（`crd_live` を `LEVEL_ROUNDS` = 4 回、一致しなければ `MS_SOFT` を数えて読み直し、最後にだけ従来の `crd`）に。
+  - (b) 原因の記録のなかった ab=5：`health_p` の ST_WRAP（4 か所の呼び出しを `health_ck` に。`MS_ST_WRAP` = 8、wrapper 0x02 の値）、`up()` の ID の確認（`up_id_check`、`MS_UP_ID` = 9、slot 0x8c / 0x00 / 0x80 の最初に違ったもの）、`up()` の起動後の Status 待ち（`up_ready_modeerr`、`MS_UP_READY` = 10、slot 0x01）。`b4_bus::mode_err_word` が P_MODEERR に書く。psmodel の `decode_b4_modeerr` が名前で表示する（site 8 は wrapper のアドレス）。
+  - ELF（コミットしない）：`tools/pinfind/out/b6v7-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、`cargo clean -p netgd --release` の後、sha256 71ff5516ef72d2ac1a65d8acc935c4e0f38d0984d7945f4da9d4324ddc931e9b、1,322,400 B、2 回のビルドで同じ）、`tools/pinfind/out/b6v7-d01.elf`（`NETGD_B4_AUTOQ_S` なし、製品、sha256 0e5c6a3ead9a84e41d86d52bf3373d698f80fb60cf6b75f497f02ecee4db544f、1,320,328 B）。
+- 根拠：
+  - `fpga/amaranth/test_cdda.py` 9 件（新しい `cdda_board_v55r`：6.0 の基板の配線の受信モデルで、v55r + 0 と v55q + 0x0500 は 64 SCK / フレームでサンプルが戻り、v55r + 0x0500 と v55q + 0 は AICA の SCK がデータ）、test.py 44 / test_fifo.py 10 / test_timing.py 27 / test_top.py 6 件は変更なしで PASS。
+  - `fpga/v55r-ep2c5/tb/tb_v55r.v`（Icarus、WSL、実コア）：SMC 推奨値ときつい値（1/6/12、2/12/18）で TB PASS。v55q.v（入れ替えなし）をかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）はこの項目を書いた時点で 40 分以上実行中（g1gate_p.v は v55q と同一で、変わったのはコアの出力の入れ替えだけ。結果は報告に書く）。
+  - `cargo test`（psload 全部、289 件。`tests/b4.rs` の b6v7_* 2 本と `image_is_not_v55q`、`image_file_matches_when_present` は out/v55r/NETGD.BIT と照合、`tests/cdda.rs` の `fmt_default_b6v7`）、`python -m unittest discover -s tools/pinfind/tests`（210 本 OK、skip 25）。
+- 戻し方：v55q（SD に `NETGD.V5Q` として残す）+ b6v6。手順は ag16k-ps-runs §47。
+- 信頼度：ビルド・シミュレーション・ホストテストは確認済み。**v55r と b6v7 は実機未確認**（A3 / B3 の配線は §45 の音からの推定のまま）。書き込み前のレビュー（Sonnet）はまだ。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2940,3 +2959,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-02 | B6 の CD-DA の形式は slot 33 = 0x0500（SCK と SDAT のボールを入れ替え、右詰め、反転なし、EMPH Low）を既定にし、立ち上げと毎回の CD_PLAY で書く。順に試すのは `NETGD_B6_SWEEP=1` のビルドだけ | v55q と 0x0500 で実機で鳴った（ag16k-ps-runs §45）。ボールの入れ替えを FPGA で直すのは次のビットストリームで（R201） | Opus（実機の結果はユーザー） |
 | 2026-12-02 | グループ 6（CDCLK）は立ち上げから有効（U-B6-2） | CDCLK は AICA のマスタークロック。CD_PLAY で有効にした b6v0 / b6v1 は無音（R201） | ユーザー |
 | 2026-12-02 | b4 のファームは SysTick ごとに RTT の上りチャネルを非ブロッキングに戻す（probe が付いていても待たない） | probe-rs の detach の後に flags 2 が残り、ファームが永久に止まった。上書きでログが欠ける危険は受け入れる（R201） | Opus |
+| 2026-12-02 | v55r で SCK / SDAT のボールを FPGA の最上位（v55r.v）で入れ替え、b6v7 で slot 33 の既定を 0 に戻す。v55q + b6v6 を戻し先として残す（SD の `NETGD.V5Q`） | qsf と g1gate_p を変えずに、リセット値のまま鳴る組にする（R201 の次にやること）。v55q の 0x0500 は実機で鳴った組なので戻せるようにする（R203） | Opus（依頼はユーザー） |

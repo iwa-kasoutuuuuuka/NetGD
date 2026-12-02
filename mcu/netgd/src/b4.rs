@@ -156,7 +156,7 @@ pub(crate) const AUDIO_EARLY: bool = match option_env!("NETGD_B6_AUDIO") {
     None => true,
 };
 
-/// `NETGD_B6_FMT=0xNNNN` (or decimal) at build time: v55q's CD-DA format
+/// `NETGD_B6_FMT=0xNNNN` (or decimal) at build time: v55q / v55r's CD-DA format
 /// register (core slot 33, `psload::cdda::FMT_*`) held at this value instead
 /// of the default, no sweep.
 pub(crate) const FMT_PIN: Option<u16> = match option_env!("NETGD_B6_FMT") {
@@ -167,7 +167,8 @@ pub(crate) const FMT_PIN: Option<u16> = match option_env!("NETGD_B6_FMT") {
 /// b6v4 sweep (`psload::cdda::FMT_TABLE`, a step every 4 s of audio played
 /// since the CD_PLAY; `NETGD_B6_FMT_START`, `NETGD_B6_FMT_CONT`,
 /// `NETGD_B6_LOOP` need it). Unset (product and normal test builds): slot 33
-/// holds `psload::cdda::FMT_DEFAULT` (0x0500, HW 2026-12-02), written at the
+/// holds `psload::cdda::FMT_DEFAULT` (b6v7: 0 with v55r; b6v5 / b6v6: 0x0500
+/// with v55q, HW 2026-12-02), written at the
 /// bring-up and at every CD_PLAY. `NETGD_B6_FMT` wins over both.
 pub(crate) const SWEEP: bool = match option_env!("NETGD_B6_SWEEP") {
     Some(s) => match s.as_bytes() {

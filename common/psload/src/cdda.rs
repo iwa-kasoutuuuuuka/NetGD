@@ -571,15 +571,47 @@ pub const fn fmt_balls(code: u16) -> [u8; 4] {
     o
 }
 
-/// b6v5: the format the firmware writes at the bring-up and at every CD_PLAY
+/// b6v7: rounds of `b4_bus::crd_live` (each up to `b4::AGREE_TRIES` + 1
+/// reads) for the FIFO level (slot 30, drained by the audio clock while the
+/// output is on) before the strict read.
+pub const LEVEL_ROUNDS: u32 = 4;
+/// Slot 30's level bits (the FIFO holds up to 768 words).
+pub const LEVEL_MASK: u16 = 0x3FF;
+/// b6v7: the CD-DA FIFO level read (`b4_cdda::level`). `live` is a
+/// `crd_live` round: None if no two reads in a row agreed (the soft miss is
+/// counted in the record, not a stop); after `LEVEL_ROUNDS` such rounds,
+/// `strict` (`crd`: an agreement, or an ab 5 stop with its cause recorded,
+/// i.e. b6v6's behaviour, now only for a bus that never settles).
+pub fn level_read<E>(
+    mut live: impl FnMut() -> Result<Option<u16>, E>,
+    strict: impl FnOnce() -> Result<u16, E>,
+) -> Result<u32, E> {
+    for _ in 0..LEVEL_ROUNDS {
+        if let Some(v) = live()? {
+            return Ok((v & LEVEL_MASK) as u32);
+        }
+    }
+    Ok((strict()? & LEVEL_MASK) as u32)
+}
+const _: () = assert!(FIFO_WORDS <= LEVEL_MASK as u32);
+
+/// b6v7: the format the firmware writes at the bring-up and at every CD_PLAY
 /// unless a build asks for the sweep (`NETGD_B6_SWEEP=1`) or another value
-/// (`NETGD_B6_FMT`). HW 2026-12-02 (v55q, b6v4p0500): the only clean CD-DA
-/// (a 440 / 660 Hz test tone): SCK's ball carries SDAT and SDAT's ball SCK
-/// (the v5.5 T144 table has the two swapped), LRCK and EMPH on their own
-/// balls, right-justified 16 bits in a 32-bit half frame, MSB first, no
-/// inversion, EMPH driven low.
-pub const FMT_DEFAULT: u16 = fmt_order([SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH]) | FMT_RJ;
-const _: () = assert!(FMT_DEFAULT == 0x0500);
+/// (`NETGD_B6_FMT`): 0, the core's reset value. v55r (fpga/v55r-ep2c5, the
+/// image of [`crate::b4::IMAGE`] since b6v7) puts the core's SCK output on
+/// the B3 ball and SDAT on A3, which is how the GDEMU 6.0 board is wired (HW
+/// 2026-12-02, v55q + [`FMT_V55Q`]): right-justified 16 bits in a 32-bit
+/// half frame, MSB first, no inversion, EMPH driven low, every ball its own
+/// signal. The selectors (bits 15:8) are relative to v55r's order.
+pub const FMT_DEFAULT: u16 = fmt_order([SIG_SCK, SIG_SDAT, SIG_LRCK, SIG_EMPH]) | FMT_RJ;
+const _: () = assert!(FMT_DEFAULT == 0x0000);
+/// b6v5 / b6v6 (the v55q image): SCK's ball carries SDAT and SDAT's ball SCK
+/// (v55q's A3 / B3 follow the v5.5 T144 table, which has the two swapped on
+/// the 6.0 board): the only clean CD-DA on v55q (HW 2026-12-02, b6v4p0500).
+/// On v55r it swaps them back (silent). Kept for the record and for a
+/// `NETGD_B6_FMT=0x0500` build; the firmware itself never writes it.
+pub const FMT_V55Q: u16 = fmt_order([SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH]) | FMT_RJ;
+const _: () = assert!(FMT_V55Q == 0x0500);
 /// The slot 33 value the firmware writes for sweep step `idx`: a build's
 /// `NETGD_B6_FMT` (`pin`) first, then the sweep's table when the build asked
 /// for it (`sweep`), else [`FMT_DEFAULT`] (product and normal test builds:

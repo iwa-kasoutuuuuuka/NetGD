@@ -58,6 +58,19 @@ MCU window (primary device, decoded in ide_device.py):
                        3 EMPH) XOR the ball's own number, so 0 = every
                        ball its own signal. `fmt_sel(order)` below.
 
+           The "SCK ball" here is the core's io_DC_SCK port, i.e. g1gate
+           ball 20 in v55q and ball 21 in v55r (below): the selectors are
+           relative to the wrapper's order.
+
+The GDEMU 6.0 board (HW 2026-12-02, docs/research/ag16k-ps-runs-20261124.md
+section 45): the v5.5 T144 table's SCK ball (A3, g1gate ball 20) is wired to
+the AICA's SDAT and its SDAT ball (B3, ball 21) to the AICA's SCK. v55q
+(fpga/v55q-ep2c5) feeds ball 20 + n from the core's ball n, so it plays only
+with slot 33 = 0x0500 (SCK / SDAT selectors swapped). v55r (fpga/v55r-ep2c5)
+feeds ball 20 from ball[1] and ball 21 from ball[0] (value and enable), so
+slot 33 = 0 plays. `BOARD_AICA`, `WRAP_V55Q`, `WRAP_V55R` below; the core is
+the same for both.
+
 SCK and LRCK free-run regardless of enable, like a real drive; with the
 output disabled SDAT carries zeros.
 
@@ -94,6 +107,15 @@ SIG_SCK, SIG_SDAT, SIG_LRCK, SIG_EMPH = range(4)
 TONE_HALF_FRAMES = 50
 TONE_HI = 0x2000
 TONE_LO = 0xE000
+
+
+# The 6.0 board: which g1gate audio ball (0 = ball 20 / A3, 1 = 21 / B3,
+# 2 = 22 / F3, 3 = 23 / D8) each AICA input is wired to (HW 2026-12-02).
+BOARD_AICA = {"sck": 1, "sdat": 0, "lrck": 2}
+# The wrappers: for each g1gate audio ball (0..3 as above), the core ball
+# port (`ball` bit / io_DC_SCK, SDAT, LRCK, EMPH) that drives it.
+WRAP_V55Q = (0, 1, 2, 3)
+WRAP_V55R = (1, 0, 2, 3)
 
 
 def fmt_sel(order) -> int:

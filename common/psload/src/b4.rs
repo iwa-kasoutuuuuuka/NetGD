@@ -1,7 +1,7 @@
 //! `b4`: boot stage B4 (`docs/research/ag16k-b4-plan.md`), the pure part of
 //! the first production-style NetGD build for the GDEMU 6.0 (`board-v60` +
 //! feature `b4` in `mcu/netgd`): at power-on, with no SWD arm, the MCU reads
-//! the SD card, loads the v55p image from `NETGD.BIT` by PS, enables
+//! the SD card, loads the v55p image (v55q since b6v4, v55r since b6v7) from `NETGD.BIT` by PS, enables
 //! g1gate_p once and serves the GDI of one folder to the Dreamcast BIOS the
 //! way the B3 harness did on hardware (`run6h::plan_h`, E2's table).
 //!
@@ -16,27 +16,31 @@ use crate::run4::{Image, ST_ALIVE, ST_CORE_RUN, ST_FAULT, ST_MASTER, ST_MDROP, S
 use crate::run6h;
 use crate::sweep10 as s10;
 
-// ---- the image (v55q, fpga/v55q-ep2c5, local Quartus II 13.0 SP1 build 2026-12-01) --------------
+// ---- the image (v55r, fpga/v55r-ep2c5, local Quartus II 13.0 SP1 build 2026-12-02) --------------
 
-/// `v55q.rbf` (b6v4): v55p plus the CD-DA serial format register, core slot
-/// 33 (fpga/v55q-ep2c5/README.md; 4,139 LE, timing met, `ep2c5gate --v55g`
-/// PASS, the .pin equal to v55p's). The card's `NETGD.BIT` must be this
-/// file, byte for byte (length, POSIX cksum, CRC-32): a card with v55p's
-/// (b6v3 and before: len 82,373, cksum 143,098,937, sha256 88c19ea6...,
-/// CRC-32 0xDA7C3F9C, CI run 46223541657) escapes with nothing driven.
+/// `v55r.rbf` (b6v7): v55q with the SCK / SDAT balls put right in the top
+/// level (fpga/v55r-ep2c5/README.md; A3 takes the core's SDAT, B3 its SCK,
+/// as the 6.0 board is wired; 4,175 LE, timing met, `ep2c5gate --v55g`
+/// PASS, the .pin equal to v55q's, g1gate_p.v byte for byte v55q's). The
+/// card's `NETGD.BIT` must be this file, byte for byte (length, POSIX
+/// cksum, CRC-32): a card with v55q's (b6v4..b6v6: len 82,944, cksum
+/// 1,706,807,244, sha256 dc17807b..., CRC-32 0xFF75FF24) or v55p's (b6v3
+/// and before: len 82,373, cksum 143,098,937, CRC-32 0xDA7C3F9C) escapes
+/// with nothing driven. g1gate_p's VERSION stays 0x0002 (the file is not
+/// touched): this check is what tells v55r from v55q.
 /// `hdr_bits`: the u32 at 0x15 of the file; `ff_tail`: the length without
 /// the trailing 0xFF run; `done_clk`: `hdr_bits` - 17, as for every EP2C5
-/// image so far (sweep 10, v55g, v55s, v55p).
+/// image so far (sweep 10, v55g, v55s, v55p, v55q).
 pub const IMAGE: Image = Image {
-    len: 82_944,
-    cksum: 1_706_807_244,
-    sha256: "dc17807bf8ce12f6e67fe461370ca80648a91712705999e662a9cdbe1c65e23b",
-    hdr_bits: 663_552,
-    ff_tail: 82_897,
-    done_clk: 663_535,
+    len: 82_818,
+    cksum: 373_157_603,
+    sha256: "e44dc0bb489e6d0c59668bd3119884772033db0b8096792c9089548b23caca83",
+    hdr_bits: 662_544,
+    ff_tail: 82_771,
+    done_clk: 662_527,
 };
 /// zlib CRC-32 of the whole file (`b1::crc32`).
-pub const IMAGE_CRC32: u32 = 0xFF75_FF24;
+pub const IMAGE_CRC32: u32 = 0xBD73_A0C7;
 /// 512-byte sectors of the file (one CRC each is kept at the check).
 pub const SECTORS: usize = (IMAGE.len + 511) / 512;
 const _: () = {
@@ -574,6 +578,51 @@ pub const MS_CRD: u32 = 6;
 /// = how many (saturating). A hard site (1..=6, an `AB_MODE` stop)
 /// overwrites it; a soft miss never overwrites a hard site.
 pub const MS_SOFT: u32 = 7;
+/// b6v7: `health_p`'s `ST_WRAP` case (the wrapper status read in wrapper
+/// mode says g1gate_p is not in wrapper mode): slot = `run4::W_ST` (a
+/// wrapper address), value = the status word. Before b6v7 an ab 5 with no
+/// cause recorded.
+pub const MS_ST_WRAP: u32 = 8;
+/// b6v7: `up()`'s ID check after `to_core`: slot = the first of
+/// `run6::DEV1_ID` / `SL_HW` / `DEV1` that is wrong, value = what it read.
+pub const MS_UP_ID: u32 = 9;
+/// b6v7: `up()`'s wait for the core's post-reset Status
+/// (`run6::ST_CORE_READY`) ran out: slot = `run6::SL_STATUS`, value = the
+/// last Status.
+pub const MS_UP_READY: u32 = 10;
+/// The `P_MODEERR` word of a hard site: site | slot << 8 | value << 16.
+pub const fn modeerr_word(site: u32, a: u8, v: u16) -> u32 {
+    site | (a as u32) << 8 | (v as u32) << 16
+}
+/// b6v7: the `P_MODEERR` word for a wrapper status whose `health_p` is
+/// `AB_MODE` (`MS_ST_WRAP`); None for any other verdict (those have their
+/// own ab).
+pub const fn health_modeerr(st: u16) -> Option<u32> {
+    match health_p(st) {
+        Some(AB_MODE) => Some(modeerr_word(MS_ST_WRAP, crate::run4::W_ST, st)),
+        _ => None,
+    }
+}
+/// b6v7: `up()`'s ID check on the core (slot 0 = HW of device 0, 0x80 = HW
+/// of device 1, 0x8C = device 1's ID): None when the core is v5.5's with
+/// device 0 the GD drive and the ACK-by-sequence bit on; else the
+/// `P_MODEERR` word (`MS_UP_ID`) naming the first wrong slot.
+pub const fn up_id_check(hw: u16, hw1: u16, id1: u16) -> Option<u32> {
+    use crate::run6 as r6;
+    if id1 != r6::CORE_ID {
+        Some(modeerr_word(MS_UP_ID, r6::DEV1_ID, id1))
+    } else if hw & r6::HW_DEV_ID != 0 || hw & r6::HW_ACK_BY_SEQ == 0 {
+        Some(modeerr_word(MS_UP_ID, r6::SL_HW, hw))
+    } else if hw1 & r6::HW_DEV_ID == 0 {
+        Some(modeerr_word(MS_UP_ID, r6::DEV1, hw1))
+    } else {
+        None
+    }
+}
+/// b6v7: the `P_MODEERR` word when `up()`'s post-reset wait runs out.
+pub const fn up_ready_modeerr(status: u16) -> u32 {
+    modeerr_word(MS_UP_READY, crate::run6::SL_STATUS, status)
+}
 
 // ---- b6v6: reads that must agree (ab 5) -----------------------------------------------------------
 

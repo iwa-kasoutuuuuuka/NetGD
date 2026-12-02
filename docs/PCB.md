@@ -167,6 +167,7 @@ Note (GDEMU 6.0, EP2C5F256, 2026-12-02): this table is the v5.5 (T144) board's. 
 F256 balls (A3 = SCK, B3 = SDAT), SCK and SDAT come out swapped: CD-DA played with SDAT on A3 and SCK on B3 (v55q
 slot 33 = 0x0500; every format tried on the original order was silent; inferred from the audio, continuity not measured). CDCLK (E1) is proven; EMPH (D8) is
 unknown. Whether the v5.5 board itself has them swapped is not known. See `docs/research/ag16k-ps-runs-20261124.md` §45.
+v55r (`fpga/v55r-ep2c5`) swaps the two in its top level (same ports, same qsf), so slot 33 = 0 puts SCK on B3 (§47).
 
 ### Cyclone 2 <-> Misc
 | Cyclone Pin | Connection          |

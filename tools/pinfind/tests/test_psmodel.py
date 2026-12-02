@@ -3714,9 +3714,9 @@ class B4(unittest.TestCase):
 
     def test_table(self):
         t = psmodel.parse_table_b4()
-        self.assertEqual(t["IMAGE"]["len"], 82944)
-        self.assertEqual(t["IMAGE"]["cksum"], 1706807244)
-        self.assertEqual(t["IMAGE_CRC32"], 0xFF75FF24)
+        self.assertEqual(t["IMAGE"]["len"], 82818)
+        self.assertEqual(t["IMAGE"]["cksum"], 373157603)
+        self.assertEqual(t["IMAGE_CRC32"], 0xBD73A0C7)
         self.assertEqual(t["IMAGE"]["done_clk"], t["IMAGE"]["hdr_bits"] - 17)
         self.assertEqual(t["NC"], 23)
         self.assertEqual(t["MARK_RUN"].to_bytes(4, "little"), b"B4RN")
@@ -3848,6 +3848,25 @@ class B4Prev(unittest.TestCase):
         r = dict(psmodel.decode_b4_prev(t, w))
         self.assertIn("2, the last at slot 0x0b (write FIFO level)", r["B5 ab 5 cause"])
 
+    def test_b6v7_modeerr_sites(self):
+        """b6v7: the three ab 5 returns that recorded nothing before have sites (MS_ST_WRAP / MS_UP_ID / MS_UP_READY)."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["MS_ST_WRAP"], t["MS_UP_ID"], t["MS_UP_READY"]), (8, 9, 10))
+        for k in ("MS_ST_WRAP", "MS_UP_ID", "MS_UP_READY"):
+            self.assertIn(t[k], psmodel.MS_SITE_B4, k)
+        self.assertNotIn(t["MS_SOFT"], psmodel.MS_SITE_B4)
+        self.assertEqual(psmodel.decode_b4_modeerr(t["MS_ST_WRAP"] | 0x02 << 8 | 0x003E << 16),
+                         "health: wrapper status without ST_WRAP at wrapper 0x02 (status), last value 0x003e")
+        self.assertEqual(psmodel.decode_b4_modeerr(t["MS_UP_ID"] | 0x8C << 8 | 0xFFFF << 16),
+                         "up: core ID check at slot 0x8c (device 1 ID), last value 0xffff")
+        self.assertEqual(psmodel.decode_b4_modeerr(t["MS_UP_ID"] | 0x00 << 8 | 0x0001 << 16),
+                         "up: core ID check at slot 0x00 (HW), last value 0x0001")
+        self.assertEqual(psmodel.decode_b4_modeerr(t["MS_UP_READY"] | 0x01 << 8 | 0x0080 << 16),
+                         "up: post-reset Status wait at slot 0x01 (STATUS), last value 0x0080")
+        # The CD-DA level's soft misses (b6v7 reads slot 30 live).
+        r = psmodel.decode_b4_modeerr(t["MS_SOFT"] | 0x1E << 8 | 3 << 16)
+        self.assertIn(": 3, the last at slot 0x1e (CD-DA FIFO level)", r)
+
     def test_b6v3_progress_and_reasons(self):
         """b6v3: P_PROG (word 30), the HardFault PC, FW_UP / FW_FAULT / FW_TRIP / FW_RSTRUN."""
         t = psmodel.parse_table_b4()
@@ -3888,14 +3907,20 @@ class B4Prev(unittest.TestCase):
         self.assertIn("step 44 (seconds 176..180", r)
         self.assertIn("0x2220 right-justified (v55p), FPGA tone; balls SCK<-LRCK SDAT<-SDAT LRCK<-SCK EMPH<-EMPH", r)
         self.assertIn("pinned", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
-        # b6v5: the default format (psload::cdda::FMT_DEFAULT, asserted 0x0500 there).
+        # b6v7: the default format (psload::cdda::FMT_DEFAULT, asserted 0x0000 there, v55r);
+        # b6v5 / b6v6's 0x0500 (FMT_V55Q, v55q).
         with open(os.path.join(HERE, "..", "..", "..", "common", "psload", "src", "cdda.rs"), encoding="utf-8") as f:
             src = f.read()
         self.assertIn(f"assert!(FMT_DEFAULT == 0x{psmodel.FMT_DEFAULT_B6:04x})", src)
-        self.assertEqual(psmodel.describe_fmt_b6(psmodel.FMT_DEFAULT_B6),
+        self.assertIn(f"assert!(FMT_V55Q == 0x{psmodel.FMT_V55Q_B6:04x})", src)
+        self.assertEqual(psmodel.FMT_DEFAULT_B6, 0)
+        self.assertEqual(psmodel.describe_fmt_b6(psmodel.FMT_DEFAULT_B6), "right-justified (v55p)")
+        self.assertEqual(psmodel.describe_fmt_b6(psmodel.FMT_V55Q_B6),
                          "right-justified (v55p); balls SCK<-SDAT SDAT<-SCK LRCK<-LRCK EMPH<-EMPH")
-        self.assertIn(psmodel.FMT_DEFAULT_B6 | 0x20, tab, "the sweep tried it with the FPGA tone")
-        self.assertIn("0x0500 right-justified (v55p); balls SCK<-SDAT", psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9))
+        self.assertIn(psmodel.FMT_V55Q_B6 | 0x20, tab, "the sweep tried it with the FPGA tone")
+        r = psmodel.decode_b4_prog(t["PG_CMD1"] | 127 << 9)
+        self.assertIn("b6v7+: 0x0000 right-justified (v55p) on v55r", r)
+        self.assertIn("b6v5 / b6v6: 0x0500 right-justified (v55p); balls SCK<-SDAT", r)
         tr = [0xFFFFFFFF] * 32
         tr[0], tr[1], tr[2] = psmodel.FR_MAGIC_B4, 1 | 64 << 16, 9
         tr[3] = 8 | 1 << 8 | 1 << 24

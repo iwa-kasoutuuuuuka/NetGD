@@ -895,16 +895,29 @@ fn fmt_step_clock() {
     assert_eq!(fmt_step(0, 17 * 176_400), 4);
 }
 
-/// b6v5: the HW-verified format (2026-12-02, v55q) is the default.
+/// b6v7: with v55r the default is 0 (the core's reset value, every ball its
+/// own signal); v55q's HW-verified 0x0500 (2026-12-02) is kept as `FMT_V55Q`.
 #[test]
-fn fmt_default_b6v5() {
-    assert_eq!(FMT_DEFAULT, 0x0500);
-    assert_eq!(fmt_balls(FMT_DEFAULT), [SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH], "SCK / SDAT swapped");
-    assert_eq!(FMT_DEFAULT & 3, FMT_RJ);
-    let flags = FMT_LRCK_INV | FMT_SCK_INV | FMT_LSB | FMT_TONE | FMT_EMPH_HI | FMT_EMPH_Z;
-    assert_eq!(FMT_DEFAULT & flags, 0, "no inversion, MSB first, FIFO samples, EMPH low");
-    // The sweep tried it with the FPGA tone (one of its ball orders).
-    assert!(FMT_TABLE.contains(&(FMT_DEFAULT | FMT_TONE)));
+fn fmt_default_b6v7() {
+    assert_eq!(FMT_DEFAULT, 0x0000);
+    assert_eq!(fmt_balls(FMT_DEFAULT), [SIG_SCK, SIG_SDAT, SIG_LRCK, SIG_EMPH], "v55r: every ball its own");
+    assert_eq!(FMT_V55Q, 0x0500);
+    assert_eq!(fmt_balls(FMT_V55Q), [SIG_SDAT, SIG_SCK, SIG_LRCK, SIG_EMPH], "v55q: SCK / SDAT swapped");
+    // v55r's A3 / B3 swap composed with FMT_DEFAULT is v55q with FMT_V55Q:
+    // A3 (v55q's "SCK ball") gets SDAT, B3 gets SCK either way.
+    let v55r_wrap = [1usize, 0, 2, 3];
+    let r = fmt_balls(FMT_DEFAULT);
+    let q = fmt_balls(FMT_V55Q);
+    for ball in 0..4 {
+        assert_eq!(r[v55r_wrap[ball]], q[ball], "ball {ball}");
+    }
+    for code in [FMT_DEFAULT, FMT_V55Q] {
+        assert_eq!(code & 3, FMT_RJ);
+        let flags = FMT_LRCK_INV | FMT_SCK_INV | FMT_LSB | FMT_TONE | FMT_EMPH_HI | FMT_EMPH_Z;
+        assert_eq!(code & flags, 0, "no inversion, MSB first, FIFO samples, EMPH low");
+    }
+    // The sweep tried 0x0500 with the FPGA tone (one of its ball orders).
+    assert!(FMT_TABLE.contains(&(FMT_V55Q | FMT_TONE)));
     // No sweep, no pin: the same value at the bring-up and every CD_PLAY,
     // whatever step / start the caller passes.
     for idx in 0..=255u8 {
