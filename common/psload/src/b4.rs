@@ -569,6 +569,69 @@ pub const MS_CORE_ID: u32 = 3;
 pub const MS_WRD: u32 = 4;
 pub const MS_WLIVE: u32 = 5;
 pub const MS_CRD: u32 = 6;
+/// b6v6: not a stop. Live core reads (a FIFO level the host is moving)
+/// that never agreed and were read again: slot = the last such slot, value
+/// = how many (saturating). A hard site (1..=6, an `AB_MODE` stop)
+/// overwrites it; a soft miss never overwrites a hard site.
+pub const MS_SOFT: u32 = 7;
+
+// ---- b6v6: reads that must agree (ab 5) -----------------------------------------------------------
+
+/// Reads of one register until two in a row agree on `m` (B4: 5 reads; B5:
+/// 17).
+pub const AGREE_TRIES: u32 = 16;
+/// Two reads in a row (of `tries + 1`) whose bits `m` agree: the later
+/// one. `m = 0`: one read as is. The MCU's `b4_bus` runs this on the SMC;
+/// the host tests run it on a model of a live register.
+#[inline(always)]
+pub fn agree_by<F: FnMut() -> u16>(mut rd: F, m: u16, tries: u32) -> Option<u16> {
+    let mut p = rd();
+    if m == 0 {
+        return Some(p);
+    }
+    for _ in 0..tries {
+        let w = rd();
+        if (w ^ p) & m == 0 {
+            return Some(w);
+        }
+        p = w;
+    }
+    None
+}
+/// b6v6: the bits of a core slot a strict read (`crd`) must see agree.
+/// Slot 24 is two counters since the last Command write: Status reads (low
+/// byte, the one B4 judges) and AltStatus reads (high byte). The host
+/// spins on AltStatus while BSY / waiting for INTRQ, so the high byte can
+/// move between any two SMC reads (250 ns apart): a full-word agreement
+/// there races the host's polling, and B4 / B5 turned a lost race into an
+/// `AB_MODE` stop. Slot 25 (host Data reads, a diagnostic): one read.
+pub const fn crd_mask(a: u8) -> u16 {
+    match a {
+        crate::run6::SL_HOSTRD => 0x00FF,
+        crate::run6::SL_HOSTDATA => 0,
+        _ => 0xFFFF,
+    }
+}
+/// b6v6: the FIFO levels (slot 10 while the host pops PIO data, slot 11
+/// while it writes SET_MODE data, the CD-DA level while the audio clock
+/// drains it) move under the MCU's reads: in a wait loop they are read
+/// with `crd_live` (no agreement = read again, counted as [`MS_SOFT`]),
+/// never as a stop.
+pub const fn crd_is_level(a: u8) -> bool {
+    a == crate::run6::SL_RLVL || a == crate::run6::SL_WLVL || a == crate::cdda::SL_LEVEL
+}
+/// `P_MODEERR` after a soft miss at slot `a`: the count goes up (to
+/// 0xFFFF); a hard site already there (an `AB_MODE` cause, or b6v3's
+/// HardFault PC written at the end) is kept.
+pub const fn modeerr_soft(prev: u32, a: u8) -> u32 {
+    let site = prev & 0xFF;
+    if prev != 0 && site != MS_SOFT {
+        return prev;
+    }
+    let n = if site == MS_SOFT { prev >> 16 } else { 0 };
+    let n = if n < 0xFFFF { n + 1 } else { n };
+    MS_SOFT | (a as u32) << 8 | n << 16
+}
 /// b6v3: the progress word (HW b6v2 neither served nor left a record, and
 /// SWD could not connect: where did it get to). Bits 7:0 the furthest step
 /// (`PG_*`), bit 8 the build drives the audio group from the bring-up

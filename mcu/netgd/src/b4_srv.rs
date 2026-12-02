@@ -34,7 +34,7 @@
 //! rstn`, `PF b4 sum` every `SUM_MS`, `PF b4 stop` (psmodel `--b4`).
 
 use super::au;
-use super::bus::{self, cmd, cpop, crd, cwr, level, to_core, to_wrap, wlive};
+use super::bus::{self, cmd, cpop, crd, crd_live, cwr, level, to_core, to_wrap, wlive};
 use super::card;
 use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
@@ -627,6 +627,14 @@ fn health() -> R<()> {
 fn lvl2() -> R<(u16, u16)> {
     let (a, b) = (crd(r6::SL_WLVL)?, crd(r6::SL_WLVL)?);
     Ok(if a < b { (a, b) } else { (b, a) })
+}
+/// b6v6: `lvl2` while the host may still be writing: None (read again) if
+/// a level did not hold for two reads.
+fn lvl2_live() -> R<Option<(u16, u16)>> {
+    let (Some(a), Some(b)) = (crd_live(r6::SL_WLVL)?, crd_live(r6::SL_WLVL)?) else {
+        return Ok(None);
+    };
+    Ok(Some(if a < b { (a, b) } else { (b, a) }))
 }
 
 /// The command's registers with the number read on both sides
@@ -1283,7 +1291,9 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         }
         x.irq = irq_wait(c1)?;
         let c2 = ms();
-        while crd(r6::SL_RLVL)? != 0 {
+        // b6v6: the host pops while this reads: a level that did not hold
+        // for two reads is read again (B4 / B5: ab 5).
+        while crd_live(r6::SL_RLVL)? != Some(0) {
             if gone(seq)? {
                 x.nd = t::ND_DGONE;
                 break 'blk false;
@@ -1325,12 +1335,13 @@ fn data_out(tok: u16, off: u8, n: u8, x: &mut X) -> R<bool> {
     x.irq = irq_wait(c0)?;
     let c1 = ms();
     loop {
-        let (lo, hi) = lvl2()?;
-        if hi > nw {
-            return Err(t::AB_OUT);
-        }
-        if lo == nw {
-            break;
+        if let Some((lo, hi)) = lvl2_live()? {
+            if hi > nw {
+                return Err(t::AB_OUT);
+            }
+            if lo == nw {
+                break;
+            }
         }
         if gone(seq)? {
             return Ok(false);

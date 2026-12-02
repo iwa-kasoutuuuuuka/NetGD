@@ -349,25 +349,17 @@ fn smc_wr(a: u8, v: u16) {
 
 /// B5: a register read that never agreed, or a mode switch that did not
 /// read back (`AB_MODE`): kept in the boot record (`P_MODEERR`) so a HW stop
-/// says where (HW run 64 stopped with ab 5 at 90.4 s, cause unknown).
+/// says where (HW run 64 stopped with ab 5 at 90.4 s, cause unknown; b6v6:
+/// most likely a live slot read with `crd`, see `psload::b4::crd_mask`).
 fn mode_err(site: u32, a: u8, v: u16) -> u8 {
     super::prev::set(t::P_MODEERR, site | (a as u32) << 8 | (v as u32) << 16);
     t::AB_MODE
 }
-/// Reads of one register until two in a row agree on `m` (B4: 5 reads; B5:
-/// 17 -- a live register the host is changing can take more than five).
-const AGREE_TRIES: u32 = 16;
+/// Reads of one register until two in a row agree on `m`
+/// (`psload::b4::agree_by`, `AGREE_TRIES`).
 #[inline(always)]
 fn agree(a: u8, m: u16) -> Option<u16> {
-    let mut p = smc_rd(a);
-    for _ in 0..AGREE_TRIES {
-        let w = smc_rd(a);
-        if (w ^ p) & m == 0 {
-            return Some(w);
-        }
-        p = w;
-    }
-    None
+    t::agree_by(|| smc_rd(a), m, t::AGREE_TRIES)
 }
 /// A mode switch is retried this many times (each with the settle time)
 /// before it stops with `AB_MODE`.
@@ -444,13 +436,30 @@ pub fn cmd(a: u8) -> Result<(), u8> {
     cortex_m::asm::delay(cyc(10));
     Ok(())
 }
-/// A core register read (never slot 9): two equal reads in a row.
+/// A core register read (never slot 9): two reads in a row equal on the
+/// slot's stable bits (`psload::b4::crd_mask`; b6v6: slot 24's AltStatus
+/// byte and slot 25 move with the host's polling and are not compared).
 pub fn crd(a: u8) -> Result<u16, u8> {
     live()?;
     if MODE.load(Relaxed) != MODE_CORE || !core_read_ok(a) || a == r6::SL_FIFO {
         return Err(t::AB_GUARD);
     }
-    agree(a, 0xFFFF).ok_or_else(|| mode_err(t::MS_CRD, a, smc_rd(a)))
+    agree(a, t::crd_mask(a)).ok_or_else(|| mode_err(t::MS_CRD, a, smc_rd(a)))
+}
+/// b6v6: a FIFO level in a wait loop (`psload::b4::crd_is_level`: the host
+/// or the audio clock moves it under the reads). None if no two reads in a
+/// row agreed: not a stop (B4 / B5 stopped with ab 5), the caller reads
+/// again; counted in the record (`P_MODEERR` = `MS_SOFT`).
+pub fn crd_live(a: u8) -> Result<Option<u16>, u8> {
+    live()?;
+    if MODE.load(Relaxed) != MODE_CORE || !t::crd_is_level(a) || !core_read_ok(a) {
+        return Err(t::AB_GUARD);
+    }
+    let v = agree(a, 0xFFFF);
+    if v.is_none() {
+        super::prev::with(|w| w[t::P_MODEERR] = t::modeerr_soft(w[t::P_MODEERR], a));
+    }
+    Ok(v)
 }
 /// A live core read (the read FIFO level while Holly pops): None if no two
 /// reads in four agreed (not a stop: read again).
