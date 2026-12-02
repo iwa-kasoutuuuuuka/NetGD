@@ -6921,13 +6921,18 @@ def decode_b4_prev(t, w):
 
 
 MS_SITE_B4 = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
-              6: "core read"}
+              6: "core read",
+              # b6v7: the ab 5 returns that recorded nothing before (psload::b4::MS_ST_WRAP / MS_UP_ID / MS_UP_READY).
+              8: "health: wrapper status without ST_WRAP", 9: "up: core ID check", 10: "up: post-reset Status wait"}
+# b6v7: sites whose slot is a wrapper address (g1gate_p's map), not a core slot.
+MS_WRAPPER_SITES_B4 = {8: {0x02: "status"}}
 # b6v6: psload::b4::MS_SOFT -- no stop; live FIFO-level reads that never
 # agreed and were read again (slot = the last one, value = how many).
 MS_SOFT_B4 = 7
 SLOT_NAME_B4 = {0x00: "HW", 0x01: "STATUS", 0x06: "SECNR", 0x0a: "read FIFO level", 0x0b: "write FIFO level",
                 0x0c: "ID", 0x0d: "INTRQ", 0x18: "host Status / AltStatus reads",
-                0x19: "host Data reads", 0x1d: "CD-DA control", 0x1e: "CD-DA FIFO level"}
+                0x19: "host Data reads", 0x1d: "CD-DA control", 0x1e: "CD-DA FIFO level",
+                0x80: "device 1 HW", 0x8c: "device 1 ID"}
 
 
 def decode_b4_modeerr(me):
@@ -6935,8 +6940,12 @@ def decode_b4_modeerr(me):
     if me == 0:
         return "none"
     site, slot, val = me & 0xFF, me >> 8 & 0xFF, me >> 16
-    name = SLOT_NAME_B4.get(slot, "")
-    sl = f"slot 0x{slot:02x}" + (f" ({name})" if name else "")
+    if site in MS_WRAPPER_SITES_B4:
+        name = MS_WRAPPER_SITES_B4[site].get(slot, "")
+        sl = f"wrapper 0x{slot:02x}" + (f" ({name})" if name else "")
+    else:
+        name = SLOT_NAME_B4.get(slot, "")
+        sl = f"slot 0x{slot:02x}" + (f" ({name})" if name else "")
     if site == MS_SOFT_B4:
         return (f"no ab 5 stop; b6v6 live level reads that never agreed (read again, not a stop): {val}, "
                 f"the last at {sl}")
@@ -6972,9 +6981,12 @@ def fmt_table_b6():
     return t
 
 
-# psload::cdda::FMT_DEFAULT (b6v5): the slot 33 value HW-verified on 2026-12-02 (v55q), the firmware's
-# default unless a build sets NETGD_B6_SWEEP=1 or NETGD_B6_FMT.
-FMT_DEFAULT_B6 = 0x0500
+# psload::cdda::FMT_DEFAULT (b6v7): 0, the core's reset value -- v55r puts the core's SCK on B3 and SDAT on
+# A3, as the 6.0 board is wired. The firmware's default unless a build sets NETGD_B6_SWEEP=1 or NETGD_B6_FMT.
+FMT_DEFAULT_B6 = 0x0000
+# psload::cdda::FMT_V55Q (b6v5 / b6v6's default): the value HW-verified on 2026-12-02 with v55q (A3 / B3 as the
+# v5.5 table has them, so SCK / SDAT swapped in the core). Silent on v55r.
+FMT_V55Q_B6 = 0x0500
 
 
 def describe_fmt_b6(code):
@@ -6997,7 +7009,8 @@ def decode_b4_prog(v):
     s = f"step {v & 0xFF}: {PG_B4.get(v & 0xFF, '?')}; audio group {'from the bring-up' if v >> 8 & 1 else 'at the first CD_PLAY'}"
     f = v >> 9 & 0x7F
     if f == 127:
-        s += (f"; CD-DA format pinned, no sweep (b6v5+: 0x{FMT_DEFAULT_B6:04x} {describe_fmt_b6(FMT_DEFAULT_B6)} "
+        s += (f"; CD-DA format pinned, no sweep (b6v7+: 0x{FMT_DEFAULT_B6:04x} {describe_fmt_b6(FMT_DEFAULT_B6)} "
+              f"on v55r; b6v5 / b6v6: 0x{FMT_V55Q_B6:04x} {describe_fmt_b6(FMT_V55Q_B6)} on v55q; "
               "unless NETGD_B6_FMT; b6v4: NETGD_B6_FMT)")
     elif f:
         tab = fmt_table_b6()

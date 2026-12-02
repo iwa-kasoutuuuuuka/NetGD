@@ -72,7 +72,7 @@ offsets are the slot number times two, for comparison with the old version of th
 | 29 | 0x3A | CDDA_CTRL | R/W | CDDA enable, clear underflow, flush (primary device only) |
 | 30 | 0x3C | CDDA_LEVEL | RO | CDDA sample FIFO level, in words (primary device only) |
 | 31 | 0x3E | CDDA_PUSH | W (edge) | One PCM word per write, left then right (primary device only) |
-| 33 | 0x42 | CDDA_FMT | R/W | CD-DA serial format and ball order (v55q; primary device only; 0 = v55p's) |
+| 33 | 0x42 | CDDA_FMT | R/W | CD-DA serial format and ball order (v55q; primary device only; 0 = v55p's; v55r: 0 = the 6.0 board's SCK / SDAT) |
 
 ## Slot details
 
@@ -355,8 +355,12 @@ original ball order was silent): the SCK ball (A3) carries SDAT and the SDAT
 ball (B3) carries SCK, right-justified, MSB first, no inversion, EMPH driven low. The ball names (from the v5.5 T144
 table) have SCK and SDAT swapped on this board (inferred from the audio, continuity not measured; CDCLK E1 proven by
 the BIOS jingle; EMPH D8 unknown). From b6v5 the firmware writes 0x0500 at the bring-up and at every CD_PLAY
-(`psload::cdda::FMT_DEFAULT`); the b6v4 sweep is a `NETGD_B6_SWEEP=1` build only. A later bitstream should swap
-the two balls in the top level so that 0 plays.
+(`psload::cdda::FMT_DEFAULT`); the b6v4 sweep is a `NETGD_B6_SWEEP=1` build only.
+
+v55r (2026-12-02, `fpga/v55r-ep2c5/README.md`): the top level feeds A3 from the core's SDAT and B3 from its SCK,
+so **0 plays** on v55r and the selectors (bits 15:8) are relative to that order (the core's "SCK ball" is B3);
+0x0500 swaps them back and is silent on v55r. From b6v7 the firmware writes 0 (`FMT_DEFAULT`; v55q's 0x0500 is
+`psload::cdda::FMT_V55Q`). v55r not yet tried on HW; v55q + b6v6 (0x0500) is the fallback pair.
 
 ## Discrepancies and open points
 

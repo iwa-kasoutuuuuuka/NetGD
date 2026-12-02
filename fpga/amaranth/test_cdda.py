@@ -327,6 +327,46 @@ async def tb_tone(ctx, dut):
     assert (0x1111, 0x2222) in got, got
 
 
+# -- The 6.0 board: v55q / v55r wrappers ---------------------------------------
+
+async def tb_board_v55r(ctx, dut):
+    """A receiver wired as the AICA is on the 6.0 board (`C.BOARD_AICA`,
+    HW 2026-12-02) behind each wrapper (`C.WRAP_V55Q` / `C.WRAP_V55R`): v55r
+    plays at slot 33 = 0 (reset, the firmware's default from b6v7), v55q at
+    0x0500 (b6v5 / b6v6); the crossed pairs put data, not the bit clock, on
+    the AICA's SCK."""
+    assert C.fmt_sel((C.SIG_SDAT, C.SIG_SCK, C.SIG_LRCK, C.SIG_EMPH)) == 0x0500
+    await ctrl_write(ctx, dut, 0x01)
+    cases = [("v55r", C.WRAP_V55R, 0x0000, True), ("v55q", C.WRAP_V55Q, 0x0500, True),
+             ("v55r", C.WRAP_V55R, 0x0500, False), ("v55q", C.WRAP_V55Q, 0x0000, False)]
+    for n, (name, wrap, sel, plays) in enumerate(cases):
+        wires = {sig: dut.ball[wrap[ball]] for sig, ball in C.BOARD_AICA.items()}
+        # Bit clock check with the test tone (data never all-zero): 64 rises
+        # a frame on the AICA's SCK only when the pairing is right.
+        await fmt_write(ctx, dut, sel | C.FMT_TONE)
+        await frames_fmt_settle(ctx, dut, 0)
+        rises, prev = 0, ctx.get(wires["sck"])
+        for _ in range(256 * 4):
+            await ctx.tick("audio")
+            v = ctx.get(wires["sck"])
+            rises += v and not prev
+            prev = v
+        if plays:
+            assert rises == 4 * 64, f"{name} {sel:#06x}: {rises} SCK rises in 4 frames"
+        else:
+            assert rises <= 16, f"{name} {sel:#06x}: {rises} rises on the AICA's SCK (a clock?)"
+            continue
+        # The FIFO's samples, decoded by the AICA-wired receiver.
+        await fmt_write(ctx, dut, sel)
+        await frames_fmt_settle(ctx, dut, 0)
+        pair = (0x7A00 + n, 0x85FF - n)
+        await push(ctx, dut, pair[0])
+        await push(ctx, dut, pair[1])
+        got = await frames_fmt(ctx, dut, sel, 4, **wires)
+        assert pair in got, f"{name} {sel:#06x}: {got}"
+        await ctrl_write(ctx, dut, 0x03)
+
+
 # -- Top-level register decode ------------------------------------------------
 
 async def top_mcu_write(ctx, core, addr, data):
@@ -450,6 +490,7 @@ TESTS = [
     ("cdda_format_rates", run_harness, tb_format_rates),
     ("cdda_ball_orders", run_harness, tb_ball_orders),
     ("cdda_tone", run_harness, tb_tone),
+    ("cdda_board_v55r", run_harness, tb_board_v55r),
     ("cdda_top_level_slots", run_top, tb_top_level_slots),
 ]
 

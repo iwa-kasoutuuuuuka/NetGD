@@ -314,9 +314,10 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let hw = crd(r6::SL_HW).map_err(pre)?;
     let hw1 = crd(r6::DEV1).map_err(pre)?;
     let id1 = crd(r6::DEV1_ID).map_err(pre)?;
-    if id1 != r6::CORE_ID || hw & r6::HW_DEV_ID != 0 || hw & r6::HW_ACK_BY_SEQ == 0 || hw1 & r6::HW_DEV_ID == 0 {
+    if let Some(w) = t::up_id_check(hw, hw1, id1) {
         info!("PF b4 up hw=0x{=u16:04x} hw1=0x{=u16:04x} id1=0x{=u16:04x}", hw, hw1, id1);
-        return Err((false, t::AB_MODE));
+        // b6v7: the cause into the record (MS_UP_ID), as every other ab 5.
+        return Err((false, bus::mode_err_word(w)));
     }
     // The core's post-reset BSY (0x80 -> 0x50; longer while DC_RSTn holds it).
     let t_rel = ms();
@@ -327,7 +328,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         }
         if ms().wrapping_sub(t_rel) > t::READY_WAIT_MS + t::SRST_WAIT_MS {
             info!("PF b4 up s1=0x{=u16:04x}", s1);
-            return Err((false, t::AB_MODE));
+            return Err((false, bus::mode_err_word(t::up_ready_modeerr(s1))));
         }
         check().map_err(pre)?;
     }
@@ -343,7 +344,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     }
     cortex_m::asm::delay(cyc(r6::MASTER_SETTLE_US));
     let st2 = wlive(r4::W_ST, 0x0FF0).map_err(pre)?;
-    if let Some(ab) = t::health_p(st2) {
+    if let Some(ab) = health_ck(st2) {
         info!("PF b4 up st2=0x{=u16:04x}", st2);
         return Err((false, ab));
     }
@@ -363,7 +364,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
         info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2b, stb);
         return Err((true, t::AB_MASTER));
     }
-    if let Some(ab) = t::health_p(stb) {
+    if let Some(ab) = health_ck(stb) {
         info!("PF b4 hl lv2=0x{=u16:04x} st=0x{=u16:04x}", lv2b, stb);
         return Err((true, ab));
     }
@@ -401,7 +402,7 @@ pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     if !t::grp_ok_pa(lv2, false, super::AUDIO_EARLY) {
         return Err((true, t::AB_MASTER));
     }
-    if let Some(ab) = t::health_p(st3) {
+    if let Some(ab) = health_ck(st3) {
         return Err((true, ab));
     }
     if super::AUDIO_EARLY {
@@ -567,6 +568,15 @@ fn secnr_check() -> R<()> {
     wr_check(r6::SL_SECNR, (s6 & 0xFF00) | (secnr() & 0x00FF), 0x00FF)
 }
 
+/// `psload::b4::health_p`, with b6v7's cause for its ab 5 (`ST_WRAP` clear:
+/// `MS_ST_WRAP` and the status word into `P_MODEERR`).
+fn health_ck(st: u16) -> Option<u8> {
+    match t::health_modeerr(st) {
+        Some(w) => Some(bus::mode_err_word(w)),
+        None => t::health_p(st),
+    }
+}
+
 /// The wrapper's view (between commands; not in a data phase): g1gate_p's
 /// health, the groups, DMACKn / DMARQ at rest, the DC_RSTn / DMACK falls.
 fn health() -> R<()> {
@@ -574,7 +584,7 @@ fn health() -> R<()> {
     count(t::C_NHEALTH, 1);
     to_wrap()?;
     let st = wlive(r4::W_ST, r4::ST_FAULT | r4::ST_MASTER | r4::ST_ALIVE | r4::ST_CORE_RUN | r4::ST_MDROP)?;
-    if let Some(ab) = t::health_p(st) {
+    if let Some(ab) = health_ck(st) {
         info!("PF b4 hl st=0x{=u16:04x}", st);
         return Err(ab);
     }

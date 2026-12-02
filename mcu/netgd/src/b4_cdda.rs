@@ -37,6 +37,11 @@
 //! (`NETGD_B6_SWEEP=1`); `NETGD_B6_FMT` still overrides. `pin=` in the logs
 //! (and `PROG_FMT_PIN` in the record) now means "held, no sweep".
 //!
+//! b6v7 (v55r): the image puts the core's SCK on B3 and SDAT on A3 (the
+//! 6.0 board's wiring), so `FMT_DEFAULT` is 0 (the core's reset value);
+//! 0x0500 (`FMT_V55Q`) is v55q's and silent on v55r. The FIFO level (slot
+//! 30) is read live (`level`).
+//!
 //! Every stop of the service releases R14 first (`b4.rs` `fpga_off`): the
 //! audio balls go with the other groups; nothing here survives a stop.
 
@@ -243,9 +248,13 @@ fn fmt_tick() -> R<()> {
     Ok(())
 }
 
-/// The FPGA FIFO's level in words.
+/// The FPGA FIFO's level in words. b6v7: slot 30 moves with the audio
+/// clock under the reads, so it is a live read (`bus::crd_live`: no
+/// agreement = read again, a soft miss in the record), and only after
+/// `psload::cdda::LEVEL_ROUNDS` such rounds the strict `crd` (an ab 5 stop
+/// with its cause, b6v6's only path).
 fn level() -> R<u32> {
-    Ok(crd(c::SL_LEVEL)? as u32 & 0x3FF)
+    c::level_read(|| bus::crd_live(c::SL_LEVEL), || crd(c::SL_LEVEL))
 }
 
 /// The position up to the sample going out now; the level read.

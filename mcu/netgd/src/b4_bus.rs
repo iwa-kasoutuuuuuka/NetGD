@@ -352,7 +352,12 @@ fn smc_wr(a: u8, v: u16) {
 /// says where (HW run 64 stopped with ab 5 at 90.4 s, cause unknown; b6v6:
 /// most likely a live slot read with `crd`, see `psload::b4::crd_mask`).
 fn mode_err(site: u32, a: u8, v: u16) -> u8 {
-    super::prev::set(t::P_MODEERR, site | (a as u32) << 8 | (v as u32) << 16);
+    mode_err_word(t::modeerr_word(site, a, v))
+}
+/// b6v7: an ab 5 stop whose cause word was made elsewhere
+/// (`psload::b4::health_modeerr`, `up_id_check`, `up_ready_modeerr`).
+pub fn mode_err_word(w: u32) -> u8 {
+    super::prev::set(t::P_MODEERR, w);
     t::AB_MODE
 }
 /// Reads of one register until two in a row agree on `m`

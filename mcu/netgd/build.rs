@@ -208,7 +208,7 @@ fn main() {
     if b1 {
         b1_rtt();
     }
-    // `b4` (boot stage B4) reads its image (v55p; v55q since b6v4) from NETGD.BIT on the SD card: embed
+    // `b4` (boot stage B4) reads its image (v55p; v55q since b6v4; v55r since b6v7) from NETGD.BIT on the SD card: embed
     // nothing. Its log is the only view of a run: the same RTT rule as B1.
     let b4 = std::env::var_os("CARGO_FEATURE_B4").is_some();
     if b4 {

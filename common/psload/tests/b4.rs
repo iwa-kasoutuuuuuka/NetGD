@@ -1,4 +1,4 @@
-//! `psload::b4`: the pinned image (v55q since b6v4), the SMC registers, the backup
+//! `psload::b4`: the pinned image (v55q since b6v4, v55r since b6v7), the SMC registers, the backup
 //! register words, the escapes, g1gate_p's health rule, the counters.
 //! (`load_keep` against `load_measure`: `tests/sweep10.rs`.)
 
@@ -10,8 +10,8 @@ use psload::{b1, run4, run6, run6h};
 /// (no hash crate), the header bit count and the 0xFF tail.
 #[test]
 fn image_file_matches_when_present() {
-    // b6v4: v55q, the local build kept at out/v55q/NETGD.BIT of this tree.
-    let path = std::env::var("NETGD_V55Q_RBF").unwrap_or_else(|_| "../../out/v55q/NETGD.BIT".into());
+    // b6v7: v55r, the local build kept at out/v55r/NETGD.BIT of this tree.
+    let path = std::env::var("NETGD_V55R_RBF").unwrap_or_else(|_| "../../out/v55r/NETGD.BIT".into());
     let Ok(d) = std::fs::read(&path) else {
         eprintln!("skip: {path} not here");
         return;
@@ -37,7 +37,18 @@ fn image_is_not_v55s() {
     assert_ne!(IMAGE.len, run4::V55S.len);
     assert_ne!(IMAGE.cksum, run4::V55S.cksum);
     assert_ne!(IMAGE_CRC32, b1::IMAGE_CRC32);
-    assert!(IMAGE.sha256.starts_with("dc17807b"));
+    assert!(IMAGE.sha256.starts_with("e44dc0bb"));
+}
+
+/// b6v7: v55r, not v55q (b6v4..b6v6's image, the fallback pair with b6v6).
+#[test]
+fn image_is_not_v55q() {
+    assert_ne!(IMAGE.len, 82_944);
+    assert_ne!(IMAGE.cksum, 1_706_807_244);
+    assert_ne!(IMAGE_CRC32, 0xFF75_FF24);
+    assert!(!IMAGE.sha256.starts_with("dc17807b"));
+    assert_eq!(IMAGE.done_clk + 17, IMAGE.hdr_bits);
+    assert_eq!(IMAGE.hdr_bits as usize, IMAGE.len * 8);
 }
 
 #[test]
@@ -587,4 +598,119 @@ fn b6v6_modeerr_soft_tally() {
     assert_eq!(modeerr_soft(sw, run6::SL_RLVL), sw);
     // The sites stay distinct.
     assert!(![MS_WRAP_ID, MS_WRAP_VER, MS_CORE_ID, MS_WRD, MS_WLIVE, MS_CRD].contains(&MS_SOFT));
+}
+
+// ---- b6v7 -------------------------------------------------------------------------------------
+
+/// The CD-DA FIFO level (slot 30) drained by the audio clock under the
+/// reads: `crd_live` rounds (soft misses counted) give the level; the strict
+/// read is only the last resort and is not called when a round agrees.
+#[test]
+fn b6v7_cdda_level_is_read_live() {
+    use psload::cdda::{level_read, LEVEL_MASK, LEVEL_ROUNDS, SL_LEVEL};
+    assert!(crd_is_level(SL_LEVEL));
+    // Moves on every read for the first 25 reads (more than one round of
+    // AGREE_TRIES + 1 = 17), then holds: b6v6's strict crd stopped (ab 5).
+    let drain = |moves: u32| {
+        let mut lv = 700u16;
+        let mut n = 0u32;
+        move || {
+            let v = lv | 0xFC00; // bits above the level are not part of it
+            n += 1;
+            if n <= moves {
+                lv -= 1;
+            }
+            v
+        }
+    };
+    let mut strict = drain(25);
+    assert_eq!(agree_by(&mut strict, 0xFFFF, AGREE_TRIES), None, "b6v6's strict read stops here");
+    let mut rd = drain(25);
+    let mut me = 0u32;
+    let mut strict_called = false;
+    let r: Result<u32, u8> = level_read(
+        || {
+            let v = agree_by(&mut rd, 0xFFFF, AGREE_TRIES);
+            if v.is_none() {
+                me = modeerr_soft(me, SL_LEVEL);
+            }
+            Ok(v)
+        },
+        || {
+            strict_called = true;
+            Err(AB_MODE)
+        },
+    );
+    assert_eq!(r, Ok(700 - 25));
+    assert!(!strict_called);
+    assert_eq!(me & 0xFF, MS_SOFT);
+    assert_eq!(me >> 8 & 0xFF, SL_LEVEL as u32);
+    assert_eq!(me >> 16, 1, "one round of 17 moving reads missed, the second agreed");
+    assert!(r.unwrap() <= LEVEL_MASK as u32);
+    // Never agreeing: LEVEL_ROUNDS live rounds, then the strict read decides
+    // (b6v6's path: its ab 5 and recorded cause).
+    let mut rounds = 0;
+    let r: Result<u32, u8> = level_read(
+        || {
+            rounds += 1;
+            Ok(None)
+        },
+        || Err(AB_MODE),
+    );
+    assert_eq!((r, rounds), (Err(AB_MODE), LEVEL_ROUNDS));
+    let r: Result<u32, u8> = level_read(|| Ok(None), || Ok(0xFC12));
+    assert_eq!(r, Ok(0x012));
+    // A guard error from a round is returned as is, no further reads.
+    let mut rounds = 0;
+    let r: Result<u32, u8> = level_read(
+        || {
+            rounds += 1;
+            Err(AB_GUARD)
+        },
+        || Ok(0),
+    );
+    assert_eq!((r, rounds), (Err(AB_GUARD), 1));
+}
+
+/// The three ab 5 returns that left no cause before b6v7 now have sites.
+#[test]
+fn b6v7_ab5_sites() {
+    use run4::{ST_ALIVE, ST_CORE_RUN, ST_FAULT, ST_MASTER, ST_MDROP, ST_WRAP};
+    let sites = [MS_WRAP_ID, MS_WRAP_VER, MS_CORE_ID, MS_WRD, MS_WLIVE, MS_CRD, MS_SOFT, MS_ST_WRAP, MS_UP_ID, MS_UP_READY];
+    for (i, a) in sites.iter().enumerate() {
+        assert!(*a < 0x100 && *a != 0);
+        for b in &sites[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    assert_eq!(modeerr_word(MS_CRD, 0x18, 0x1203), MS_CRD | 0x18 << 8 | 0x1203 << 16);
+    // health_p's ST_WRAP case.
+    let ok = ST_MASTER | ST_ALIVE | ST_CORE_RUN | ST_WRAP;
+    assert_eq!(health_p(ok), None);
+    assert_eq!(health_modeerr(ok), None);
+    let st = ok & !ST_WRAP;
+    assert_eq!(health_p(st), Some(AB_MODE));
+    assert_eq!(health_modeerr(st), Some(MS_ST_WRAP | (run4::W_ST as u32) << 8 | (st as u32) << 16));
+    // The other verdicts keep their own ab and record nothing.
+    for bad in [ok | ST_FAULT, ok & !ST_MASTER, ok | ST_MDROP, ok & !ST_ALIVE, ok & !ST_CORE_RUN] {
+        assert!(health_p(bad).is_some() && health_p(bad) != Some(AB_MODE));
+        assert_eq!(health_modeerr(bad), None);
+        assert_eq!(health_modeerr(bad & !ST_WRAP), None, "a fault etc. wins over ST_WRAP");
+    }
+    // up(): the core's IDs.
+    let hw = run6::HW_ACK_BY_SEQ;
+    let hw1 = run6::HW_DEV_ID;
+    assert_eq!(up_id_check(hw, hw1, run6::CORE_ID), None);
+    assert_eq!(up_id_check(hw, hw1, 0xFFFF), Some(MS_UP_ID | (run6::DEV1_ID as u32) << 8 | 0xFFFF << 16));
+    assert_eq!(up_id_check(hw | run6::HW_DEV_ID, hw1, run6::CORE_ID), Some(modeerr_word(MS_UP_ID, run6::SL_HW, hw | run6::HW_DEV_ID)));
+    assert_eq!(up_id_check(0, hw1, run6::CORE_ID), Some(modeerr_word(MS_UP_ID, run6::SL_HW, 0)));
+    assert_eq!(up_id_check(hw, 0, run6::CORE_ID), Some(modeerr_word(MS_UP_ID, run6::DEV1, 0)));
+    // The ID wins when several are wrong (the first the firmware logs).
+    assert_eq!(up_id_check(0, 0, 0).map(|w| w >> 8 & 0xFF), Some(run6::DEV1_ID as u32));
+    // up(): the post-reset Status wait.
+    assert_eq!(up_ready_modeerr(0x80), MS_UP_READY | (run6::SL_STATUS as u32) << 8 | 0x80 << 16);
+    // A soft miss never overwrites the new hard sites.
+    for w in [health_modeerr(st).unwrap(), up_ready_modeerr(0x80), up_id_check(0, hw1, run6::CORE_ID).unwrap()] {
+        assert_eq!(modeerr_soft(w, run6::SL_RLVL), w);
+    }
 }
