@@ -6770,7 +6770,7 @@ ESC_B4 = {1: "GPBR4 = B4RN (the last run was reset while it may have been drivin
           9: "no usable .GDI, or (no .GDI) no usable .CDI in the folder", 10: "a track file is missing",
           11: "the bus / g1gate_p set-up before any group"}
 AB_B4 = {1: "g1gate_p fault (a ball's collision)", 2: "R14 / the groups lost", 3: "H16 not alive",
-         4: "core_run gone", 5: "a mode switch did not read back (wrapper ID / VERSION or 0xC0DE)", 6: "bus guard",
+         4: "core_run gone", 5: "a register read never agreed or a mode switch did not read back (site: B5 ab 5 cause)", 6: "bus guard",
          7: "a core write did not take", 8: "the heartbeat (the service hung)", 9: "SRST",
          10: "a core reset without RESET_SEEN", 11: "DMACKn low / DMARQ high outside a data phase",
          12: "the FIFO level rose in a DMA drain", 13: "tripped", 14: "a packet's words did not count",
@@ -6911,16 +6911,36 @@ def decode_b4_prev(t, w):
                   f"folder now {gd & 0xFF:02d}, switches {gd >> 8 & 0xFFF}, refused {gd >> 20}"))
     if "MODEERR" in P:
         me = g("MODEERR")
-        site = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
-                6: "core read"}
         if how == 4:
             r.append(("HardFault PC (b6v3)", f"0x{me:08x}"))
         else:
-            r.append(("B5 ab 5 cause", "none" if me == 0 else
-                      f"{site.get(me & 0xFF, me & 0xFF)} at slot 0x{me >> 8 & 0xFF:02x}, last value 0x{me >> 16:04x}"))
+            r.append(("B5 ab 5 cause", decode_b4_modeerr(me)))
     if "PROG" in P:
         r.append(("b6v3 progress", decode_b4_prog(g("PROG"))))
     return r
+
+
+MS_SITE_B4 = {1: "to_wrap ID", 2: "to_wrap VERSION", 3: "to_core 0xC0DE", 4: "wrapper read", 5: "wrapper live read",
+              6: "core read"}
+# b6v6: psload::b4::MS_SOFT -- no stop; live FIFO-level reads that never
+# agreed and were read again (slot = the last one, value = how many).
+MS_SOFT_B4 = 7
+SLOT_NAME_B4 = {0x00: "HW", 0x01: "STATUS", 0x06: "SECNR", 0x0a: "read FIFO level", 0x0b: "write FIFO level",
+                0x0c: "ID", 0x0d: "INTRQ", 0x18: "host Status / AltStatus reads",
+                0x19: "host Data reads", 0x1d: "CD-DA control", 0x1e: "CD-DA FIFO level"}
+
+
+def decode_b4_modeerr(me):
+    """P_MODEERR (word 29): an ab 5 stop's site, or (b6v6) the soft-miss tally."""
+    if me == 0:
+        return "none"
+    site, slot, val = me & 0xFF, me >> 8 & 0xFF, me >> 16
+    name = SLOT_NAME_B4.get(slot, "")
+    sl = f"slot 0x{slot:02x}" + (f" ({name})" if name else "")
+    if site == MS_SOFT_B4:
+        return (f"no ab 5 stop; b6v6 live level reads that never agreed (read again, not a stop): {val}, "
+                f"the last at {sl}")
+    return f"{MS_SITE_B4.get(site, site)} at {sl}, last value 0x{val:04x}"
 
 
 FR_MAGIC_B4 = int.from_bytes(b"B4FS", "little")

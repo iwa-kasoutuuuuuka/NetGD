@@ -3,7 +3,7 @@
 //! (`load_keep` against `load_measure`: `tests/sweep10.rs`.)
 
 use psload::b4::*;
-use psload::{b1, run4, run6h};
+use psload::{b1, run4, run6, run6h};
 
 /// The pinned image, when the build's output is on this machine (never in the
 /// repository): length, POSIX cksum, CRC-32, sha256 is not recomputed here
@@ -480,4 +480,111 @@ fn btn_recheck_byte() {
     assert_eq!(btn_rec(5, 5), 0xD5);
     assert!(btn_rec(5, 5) <= 0xFF);
     assert!(BTN_RECHECK_MS >= 500 && BTN_RECHECK_MS < 3000);
+}
+
+// ---- b6v6: ab 5 (reads that must agree) ------------------------------------------------------------
+
+/// Slot 24 as the host's polling moves it: the Status-read count (low byte)
+/// fixed, the AltStatus-read count (high byte) +1 every `every` MCU reads
+/// (1: the host polls AltStatus at least as fast as the SMC reads, 250 ns).
+struct HostRd {
+    st: u8,
+    alt: u8,
+    n: u32,
+    every: u32,
+}
+impl HostRd {
+    fn read(&mut self) -> u16 {
+        self.n += 1;
+        if self.n % self.every == 0 {
+            self.alt = self.alt.wrapping_add(1);
+        }
+        (self.alt as u16) << 8 | self.st as u16
+    }
+}
+
+#[test]
+fn b6v6_full_word_read_of_slot24_races_altstatus_polling() {
+    // B4 (5 reads) and B5 (17 reads) compared all 16 bits: with the host
+    // spinning on AltStatus every read differs -> no agreement -> AB_MODE.
+    for tries in [4, AGREE_TRIES] {
+        let mut h = HostRd { st: 3, alt: 0, n: 0, every: 1 };
+        assert_eq!(agree_by(|| h.read(), 0xFFFF, tries), None, "tries {tries}");
+    }
+    // b6v6: only the Status-read byte is compared: agrees on the first pair.
+    let mut h = HostRd { st: 3, alt: 0, n: 0, every: 1 };
+    let v = agree_by(|| h.read(), crd_mask(run6::SL_HOSTRD), AGREE_TRIES).expect("masked read agrees");
+    assert_eq!(v & 0xFF, 3);
+    assert_eq!(h.n, 2);
+}
+
+#[test]
+fn b6v6_retries_help_only_when_the_host_is_slower_than_the_reads() {
+    // A change every 2nd read: some pair agrees, the retries find it.
+    let mut h = HostRd { st: 0, alt: 0, n: 1, every: 2 };
+    assert!(agree_by(|| h.read(), 0xFFFF, 4).is_some());
+    // A change on every read: no retry count finds a pair (B5's 5 -> 17
+    // reads could not fix this; the mask does).
+    let mut h = HostRd { st: 0, alt: 0, n: 0, every: 1 };
+    assert!(agree_by(|| h.read(), 0xFFFF, 1000).is_none());
+}
+
+#[test]
+fn b6v6_masks() {
+    assert_eq!(crd_mask(run6::SL_HOSTRD), 0x00FF);
+    assert_eq!(crd_mask(run6::SL_HOSTDATA), 0);
+    for a in [run6::SL_HW, run6::SL_STATUS, run6::SL_SECNR, run6::SL_ID, run6::SL_INTRQ, run6::SL_RLVL, run6::SL_WLVL] {
+        assert_eq!(crd_mask(a), 0xFFFF, "slot {a}");
+    }
+    assert!(crd_is_level(run6::SL_RLVL) && crd_is_level(run6::SL_WLVL) && crd_is_level(psload::cdda::SL_LEVEL));
+    assert!(!crd_is_level(run6::SL_HW) && !crd_is_level(run6::SL_HOSTRD) && !crd_is_level(run6::SL_ID));
+    // m = 0: one read, whatever it is.
+    let mut n = 0u16;
+    assert_eq!(agree_by(|| { n += 1; n }, 0, AGREE_TRIES), Some(1));
+}
+
+#[test]
+fn b6v6_pio_drain_level_is_read_again_not_stopped() {
+    // The host pops one word per MCU read until the FIFO is empty: a strict
+    // read of the level never agrees while it drains (B4 / B5: ab 5); the
+    // b6v6 loop reads again (a soft miss) and ends when 0 holds.
+    let mut lv = 40u16;
+    let mut rd = || {
+        let v = lv;
+        lv = lv.saturating_sub(1);
+        v
+    };
+    assert_eq!(agree_by(&mut rd, 0xFFFF, AGREE_TRIES), None);
+    let mut me = 0u32;
+    let mut loops = 0;
+    loop {
+        loops += 1;
+        match agree_by(&mut rd, 0xFFFF, AGREE_TRIES) {
+            Some(0) => break,
+            Some(_) => {}
+            None => me = modeerr_soft(me, run6::SL_RLVL),
+        }
+        assert!(loops < 10);
+    }
+    assert_eq!(me & 0xFF, MS_SOFT);
+    assert_eq!(me >> 8 & 0xFF, run6::SL_RLVL as u32);
+    assert!(me >> 16 >= 1);
+}
+
+#[test]
+fn b6v6_modeerr_soft_tally() {
+    let me = modeerr_soft(0, run6::SL_RLVL);
+    assert_eq!(me, MS_SOFT | (run6::SL_RLVL as u32) << 8 | 1 << 16);
+    let me = modeerr_soft(me, run6::SL_WLVL);
+    assert_eq!(me, MS_SOFT | (run6::SL_WLVL as u32) << 8 | 2 << 16);
+    // Saturates.
+    let full = MS_SOFT | 0xFFFF << 16;
+    assert_eq!(modeerr_soft(full, 10) >> 16, 0xFFFF);
+    // A hard ab 5 site is never overwritten by a soft miss.
+    let hard = MS_CRD | (run6::SL_HOSTRD as u32) << 8 | 0x1203 << 16;
+    assert_eq!(modeerr_soft(hard, run6::SL_RLVL), hard);
+    let sw = MS_CORE_ID | 12 << 8;
+    assert_eq!(modeerr_soft(sw, run6::SL_RLVL), sw);
+    // The sites stay distinct.
+    assert!(![MS_WRAP_ID, MS_WRAP_VER, MS_CORE_ID, MS_WRD, MS_WLIVE, MS_CRD].contains(&MS_SOFT));
 }

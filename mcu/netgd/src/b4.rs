@@ -729,7 +729,7 @@ pub async fn run() -> ! {
         t::FLASH_REC_ADDR
     );
     info!(
-        "PF b4 b6 v3 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records)",
+        "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
         if AUDIO_EARLY { "early" } else { "late" },
         EARLY_REC
     );

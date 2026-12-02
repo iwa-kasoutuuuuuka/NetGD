@@ -2856,6 +2856,28 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：0x0500 で鳴ったことは実機で確認済み（b6v4p0500）。b6v5 そのものと RTT の修正は実機未確認（ホストテストとビルドだけ）。書き込み前のレビュー（Sonnet）はまだ。
 - 次にやること（任意）：ボールの入れ替えを FPGA の最上位（v55q.v のボールの割り当て、または g1gate_p の表）で直し、slot 33 の既定を 0 に戻せるビットストリームを作る（今は作らない）。
 
+### R202 ab=5（`AB_MODE`）の原因：ホストが動かしているレジスタを全ビット一致で読んでいた。b6v6 で直す（Opus）
+
+- 担当：Opus（調査・ファーム・ホストテスト・ビルド・文書）。ブランチ build/netgd-b4（c0489c8d の上、push しない）。実機には触れていない（probe-rs なし）。
+- 問い：ab=5（「モード切替の読み返し違い」）はどこで、なぜ起きるのか。自動静止（ab 18）の時に止まるのか。
+- 証拠（確認済み）：`tools/pinfind/out` の記録をすべて `psmodel --b4-prev` で読んだ。
+  - ab=5 は **1 回だけ**：b4-11-flash（実行 64、b4v4b-d01、2026-11-30）。90.4 s、記録の理由は「stop」（自動静止ではない）、コマンド 103（最後は GET_SCD 0x40 = PIO データ入力）、DC_RSTn・SRST 0。B5 より前なので P_MODEERR（場所）はない。
+  - B5 以降の記録（b5-1〜b5-10、b6-3〜b6-13 の flash / ram）と b6-1〜b6-13 の RTT に ab=5 はない。終わりのある記録はどれも ab=18（自動静止）、ほかは途中で切れた回か逃げ道。
+  - 自動静止の道でも止まる道でもモードは切り替えない：`stop()` / `end()` は `fpga_off()`（R14 を先に放し、`bus::quiesce` は PA26 を下げるだけで読み返さない）。ab は止まる前に `run_inner` が返した値。実行 64 の 90.4 s は、最後の CD_READ（49.6 s）から 90 s の自動静止（139.6 s 以降）とも、サービス開始（1.2 s）+ 90 s（91.2 s）とも合わない。
+- 原因（コードで確認、実機では未確認）：`AB_MODE` は `to_wrap` / `to_core` だけでなく、`crd` / `wrd` / `wlive` の「2 回続けて一致しない」も同じ番号。`to_wrap` / `to_core` が読むのは定数（g1gate_p の ID / VERSION は組み合わせ回路の定数、0xC0DE も定数）で、競合はない。問題は `crd` が**ホストが動かしている語を全 16 ビットの一致で読む**こと：
+  - slot 24（`SL_HOSTRD`）= 前の Command 書き込みからの Status 読み回数（下位）| **AltStatus 読み回数（上位）**。ホストは BSY / INTRQ を待つ間 AltStatus を回し読みするので、上位バイトは SMC の 2 回の読み（250 ns 間隔）の間に変わりうる。ファームが使うのは下位バイトだけ（`& 0xFF`）なのに、`post()`・`data_in`・`data_out`・`xchg`・DMA の終わりで全ビット一致を求めていた。
+  - slot 10（読み FIFO の語数）を PIO データ入力の引き取り待ち（`while crd(SL_RLVL) != 0`）で、slot 11（書き FIFO）を SET_MODE のデータ待ち（`lvl2`）で全ビット一致で読んでいた。ホストが 1 語読む / 書くごとに変わる。DMA ではすでに `level()`（一致しなければ読み直す、止めない）にしていた。
+  - ホストの 1 回の読みが SMC の読み 1 回より速ければ、何回読み直しても一致しない（B5 の 5 → 17 回では直らない）。実行 64 は GDmenu の GET_SCD（PIO）の繰り返しの最中。
+- 直したこと（b6v6、ファームだけ。ビットストリームは v55q のまま）：
+  - `psload::b4::agree_by`（読みの一致の論理、ファームとホストテストで共通）、`crd_mask`（slot 24 は下位バイトだけ、slot 25 は 1 回読み、他は全ビット）、`crd_is_level`（slot 10 / 11 / CD-DA の 30）、`modeerr_soft`、`MS_SOFT = 7`。
+  - `b4_bus::crd` は `crd_mask` で比べる。`crd_live`：FIFO の語数を待ちのループで読む。一致しなければ None（止めない、読み直す）、P_MODEERR に `MS_SOFT | slot << 8 | 回数 << 16` を数える（ab 5 の場所 1〜6 と HardFault の PC は上書きしない）。
+  - `b4_srv`：PIO データ入力の引き取り待ちと SET_MODE のデータ待ちを `crd_live` に。止め方（R14 を先に放す）、g1gate_p の監視、逃げ道（何も駆動しない）、ガードの許可リストは変えていない。
+  - psmodel：`decode_b4_modeerr`（slot の名前つき、`MS_SOFT` の表示）、ab 5 の説明を「読みが一致しない、またはモード切替の読み返し違い」に。
+- 根拠：`cargo test`（psload 全部、`tests/b4.rs` の b6v6_* 5 本：AltStatus の回し読みで全ビットの一致が 5 回でも 17 回でも失敗し、下位バイトのマスクでは最初の 2 回で通る／引き取り中の語数は厳密な読みでは失敗し、読み直しのループは 0 で終わる／記録の数え方）、`python -m unittest discover -s tests`（tools/pinfind、209 本 OK、skip 25）。
+- ELF（コミットしない）：`tools/pinfind/out/b6v6-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=120 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 a9489dad73a47f0079c94207983155e5019dae7196b1b4a813e23a9f1a264089、1,317,316 B、2 回のビルドで同じ）、`tools/pinfind/out/b6v6-d01.elf`（`NETGD_B4_AUTOQ_S` なし、製品、sha256 b17725d1af5c28dd5b98c7bf624d8540e6f6b263c9e926487503191894a4820d、1,315,252 B）。
+- 信頼度：ab=5 の HW の例は 1 回（場所の記録なし）なので、原因は**推測**（コードと FPGA のソースで成り立つことは確認済み）。実機での確認方法は ag16k-ps-runs §46。
+- 書き込み前のレビュー（Sonnet）はまだ。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

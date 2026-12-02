@@ -3828,6 +3828,26 @@ class B4Prev(unittest.TestCase):
         self.assertEqual(psmodel.prev_words_b4(txt), page)
         self.assertEqual(psmodel.main_b4_prev(t, page), 0)
 
+    def test_b6v6_modeerr_decode(self):
+        """b6v6: word 29 = an ab 5 site, or the soft-miss tally (MS_SOFT) of live FIFO-level reads."""
+        t = psmodel.parse_table_b4()
+        self.assertEqual(t["MS_SOFT"], psmodel.MS_SOFT_B4)
+        for k in ("MS_WRAP_ID", "MS_WRAP_VER", "MS_CORE_ID", "MS_WRD", "MS_WLIVE", "MS_CRD"):
+            self.assertIn(t[k], psmodel.MS_SITE_B4, k)
+        self.assertEqual(psmodel.decode_b4_modeerr(0), "none")
+        r = psmodel.decode_b4_modeerr(t["MS_CRD"] | 0x18 << 8 | 0x1203 << 16)
+        self.assertEqual(r, "core read at slot 0x18 (host Status / AltStatus reads), last value 0x1203")
+        r = psmodel.decode_b4_modeerr(t["MS_SOFT"] | 0x0A << 8 | 37 << 16)
+        self.assertIn("no ab 5 stop", r)
+        self.assertIn(": 37, the last at slot 0x0a (read FIFO level)", r)
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        w[t["P_END"]] = 2 << 24 | 18 << 8
+        w[t["P_MODEERR"]] = t["MS_SOFT"] | 0x0B << 8 | 2 << 16
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertIn("2, the last at slot 0x0b (write FIFO level)", r["B5 ab 5 cause"])
+
     def test_b6v3_progress_and_reasons(self):
         """b6v3: P_PROG (word 30), the HardFault PC, FW_UP / FW_FAULT / FW_TRIP / FW_RSTRUN."""
         t = psmodel.parse_table_b4()
