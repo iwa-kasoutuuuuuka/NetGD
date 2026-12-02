@@ -2892,7 +2892,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
   - ELF（コミットしない）：`tools/pinfind/out/b6v7-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、`cargo clean -p netgd --release` の後、sha256 71ff5516ef72d2ac1a65d8acc935c4e0f38d0984d7945f4da9d4324ddc931e9b、1,322,400 B、2 回のビルドで同じ）、`tools/pinfind/out/b6v7-d01.elf`（`NETGD_B4_AUTOQ_S` なし、製品、sha256 0e5c6a3ead9a84e41d86d52bf3373d698f80fb60cf6b75f497f02ecee4db544f、1,320,328 B）。
 - 根拠：
   - `fpga/amaranth/test_cdda.py` 9 件（新しい `cdda_board_v55r`：6.0 の基板の配線の受信モデルで、v55r + 0 と v55q + 0x0500 は 64 SCK / フレームでサンプルが戻り、v55r + 0x0500 と v55q + 0 は AICA の SCK がデータ）、test.py 44 / test_fifo.py 10 / test_timing.py 27 / test_top.py 6 件は変更なしで PASS。
-  - `fpga/v55r-ep2c5/tb/tb_v55r.v`（Icarus、WSL、実コア）：SMC 推奨値ときつい値（1/6/12、2/12/18）で TB PASS。v55q.v（入れ替えなし）をかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）はこの項目を書いた時点で 40 分以上実行中（g1gate_p.v は v55q と同一で、変わったのはコアの出力の入れ替えだけ。結果は報告に書く）。
+  - `fpga/v55r-ep2c5/tb/tb_v55r.v`（Icarus、WSL、実コア）：SMC 推奨値ときつい値（1/6/12、2/12/18）で TB PASS。v55q.v（入れ替えなし）をかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）も TB PASS（約 50 分）。
   - `cargo test`（psload 全部、289 件。`tests/b4.rs` の b6v7_* 2 本と `image_is_not_v55q`、`image_file_matches_when_present` は out/v55r/NETGD.BIT と照合、`tests/cdda.rs` の `fmt_default_b6v7`）、`python -m unittest discover -s tools/pinfind/tests`（210 本 OK、skip 25）。
 - 戻し方：v55q（SD に `NETGD.V5Q` として残す）+ b6v6。手順は ag16k-ps-runs §47。
 - 信頼度：ビルド・シミュレーション・ホストテストは確認済み。**v55r と b6v7 は実機未確認**（A3 / B3 の配線は §45 の音からの推定のまま）。書き込み前のレビュー（Sonnet）はまだ。

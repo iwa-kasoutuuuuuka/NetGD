@@ -38,7 +38,7 @@
   test_timing.py・test_top.py は変更なしで通る。
 - `tb/tb_v55r.v`（Icarus、実コア）：v55q の tb の全部（SMC の推奨値ときつい値、グループ、DC_RSTn、H16、衝突、R14）+ slot 0 で B3 に
   SCK の速さ（256 ± 6 / 4 フレーム）・A3 は動かない（無音）、テスト音（0x0020）でデータが A3 に出て SCK は B3、0x0520 で SCK が A3 に戻る。
-  v55q.v（入れ替えなし）をこの tb にかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）はコミットの時点で実行中（LOG R203）。
+  v55q.v（入れ替えなし）をこの tb にかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）も TB PASS。
 
 ## 4. ビルド
 
