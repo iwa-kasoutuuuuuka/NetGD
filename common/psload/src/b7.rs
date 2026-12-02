@@ -129,3 +129,91 @@ pub const fn sectors_per_gather(ss: u32, user_off: u32, left: u32, want: u32) ->
 /// read.
 pub const SCRATCH_BLOCKS: u32 = 5;
 const _: () = assert!((511 + 2048 + 511) / 512 <= SCRATCH_BLOCKS);
+
+// ---- b7v1: raw sectors batched in the window --------------------------------------------------
+//
+// HW 2026-12-02 (b7-1, MvC2's 2352-byte HD track): one CMD18 + CMD12 per
+// 2352-byte sector reached ~120 ms a sector late in the run (25 sectors in
+// ~3 s, the host gave up), against ~4.7 ms a sector for b6v7's CMD17s. b7v1
+// takes several raw sectors a read (fewer CMD18 / CMD12 pairs), straight
+// into the free part of the window, and moves the user data down in place;
+// the firmware also times every gather and goes back to CMD17 for good when
+// one is slow (`b4_card.rs`).
+
+/// Card blocks covering the user data of `k` (>= 1) consecutive stored
+/// sectors of `ss` bytes whose first user byte is `a` bytes into its block:
+/// from that block to the end of the last sector's 2048 user bytes.
+pub const fn raw_blocks(a: u32, ss: u32, k: u32) -> u32 {
+    (a + (k - 1) * ss + 2048 + 511) / 512
+}
+
+/// The most sectors (at most `k_max`) one read of at most `room` blocks
+/// covers ([`raw_blocks`]); 0 when not even one fits.
+pub const fn raw_fit(a: u32, ss: u32, room: u32, k_max: u32) -> u32 {
+    let mut k = 0;
+    while k < k_max && raw_blocks(a, ss, k + 1) <= room {
+        k += 1;
+    }
+    k
+}
+
+/// Up to `k` (>= 1) consecutive sectors of a track with stored sectors of
+/// `ss` bytes, the first one's user data at byte `at` of the mapped file,
+/// into `dst` (`dst.len()` bytes free from a word-aligned start, a multiple
+/// of 512; sector `j` of the result at `j * 2048`). Ok((reads, sectors)):
+/// sectors >= 1 loaded.
+///
+/// `ss` 2048: [`gather`] of `k` * 2048 bytes (user data contiguous).
+/// Else, when 2 or more sectors fit in one read (the extent, `dst`,
+/// [`MAX_RUN_BLOCKS`]): one read of their [`raw_blocks`] into `dst`, then
+/// each sector's 2048 bytes moved down to `j * 2048` (a source never lies
+/// below its destination, nor below a later sector's: in order, in place).
+/// Otherwise one sector by [`gather`] (through the scratch).
+pub fn gather_sectors<C: Card>(
+    c: &mut C,
+    at: u32,
+    ss: u32,
+    k: u32,
+    dst: &mut [u8],
+    scratch: &mut [u8],
+) -> Result<(u32, u32), GatherErr> {
+    if k == 0 || dst.len() % 512 != 0 || dst.len() < 2048 {
+        return Err(GatherErr::Args);
+    }
+    if ss == 2048 {
+        let k = k.min(dst.len() as u32 / 2048);
+        let n = gather(c, at, &mut dst[..(k * 2048) as usize], scratch)?;
+        return Ok((n, k));
+    }
+    if ss < 2048 {
+        return Err(GatherErr::Args);
+    }
+    let (lba, a, avail) = c.locate(at).ok_or(GatherErr::Locate)?;
+    if avail == 0 || a >= 512 {
+        return Err(GatherErr::Locate);
+    }
+    let room = (dst.len() as u32 / 512).min(avail).min(MAX_RUN_BLOCKS);
+    let kk = raw_fit(a, ss, room, k);
+    if kk < 2 {
+        let n = gather(c, at, &mut dst[..2048], scratch)?;
+        return Ok((n, 1));
+    }
+    let nb = raw_blocks(a, ss, kk);
+    if !c.read(lba, &mut dst[..(nb * 512) as usize]) {
+        return Err(GatherErr::Read);
+    }
+    for j in 0..kk {
+        let s = (a + j * ss) as usize;
+        dst.copy_within(s..s + 2048, (j * 2048) as usize);
+    }
+    Ok((1, kk))
+}
+
+/// b7v1's guard: a gather of `k` sectors that took longer than this is no
+/// faster than CMD17 (b6v7: ~4.7 ms a 2352-byte sector, push included), and
+/// the firmware reads by CMD17 from then on (until the next power-on).
+pub const GUARD_US_BASE: u32 = 4_000;
+pub const GUARD_US_PER_SECTOR: u32 = 4_000;
+pub const fn gather_slow(us: u32, k: u32) -> bool {
+    us > GUARD_US_BASE + GUARD_US_PER_SECTOR * k
+}

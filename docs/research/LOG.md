@@ -2909,6 +2909,21 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 実機の確かめ方：ag16k-b7-plan.md §3.4（GDmenu → gd_b0hello の 1ST_READ の時間と CRC、`PF b4 sdm fallback=0`）。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**（6.0 の基板で CMD18 を使うのは初めて）。
 
+### R205 b7v1：HD 領域の 2352 B 読みの遅さ（CMD18 を 1 セクタずつ）、まとめ読みとガード、ホストが打ち切った読みの後の NOP（Opus）
+
+- 担当：Opus。問い：b7v0 の実機（2026-12-02、b7-1、MvC2 の GDI、track03 = 2352 B Mode 1、LBA 45000）でオープニングの後に止まった理由と直し方（b6v7 は同じゲームが動く）。
+- 実機の事実（`tools/pinfind/out/b7-1-flash.txt` / `b7-1-rtt.txt`）：DMA 読み 51 回中 50 回完了、最後は FAD 478295 × 25。最後の CD_READ 2 本が +3.01 s / +2.88 s、2 本目はホストが打ち切り（DMA read ended）、その 86 ms 後の ATA NOP feat=1 に GOOD（GDI の auto）を返し、以後コマンドなし。`PF b4 sdm nrd=4903 nsec=4903 fallback=0`（2352 B のセクタ 1 つに CMD18 1 本、失敗 0）。25 セクタで約 3 s ≒ **1 セクタ約 120 ms**（b6v7 の CMD17：約 4.7 ms/セクタ、§41.1）。
+- 原因の調べ（コード）：`hsmci::read_blocks_dma_raw` に固定の待ち（delay・タイマ）は無い。待ちはどれも完了フラグのポーリング（NOTBUSY・DMAC ch1・XFRDONE・CMD12 の CMDRDY）で、上限は 10M / 50M 回（1 回 10 サイクル以上 ≒ 1 s / 5 s 以上）。上限に達すればエラーになり `fallback` に数えるが 0 なので、**120 ms はハードの完了（カードか HSMCI）を正常に待った時間**。CMD17 の道との違いは CMD18 + CMD12（R1b のビジー、BCNT の後もカードが送り続ける間の RDPROOF のクロック停止）だけ。ファーム側で桁の合う定数は DTOR（15 × 1,048,576 MCK = 96 MHz で 164 ms）くらいだが、データのタイムアウトなら DTOE でエラーになるはずで、確定できない。GDmenu の 1ST_READ（292 セクタ、2352 B 相当で 1 セクタ 1 本）は 4.7 s 以内（≤ 16 ms/セクタ）だったので、常に遅いわけではない（位置かカードの状態による）。6.0 の基板で CMD18 を使ったのは b7v0 が初めて。**どの待ちかは未確定**、次の実機で `PF b4 sdt` の `ph_max` が決める。
+- b7v1（実装）：
+  - `psload::b7`：`raw_blocks` / `raw_fit` / `gather_sectors`。2352 / 2336 B のセクタを、窓の空き（行き先のスロットから窓の終わりまで）に生のまま 1 本の CMD18 で読み、各セクタの 2048 B を前へ詰める（元は常に行き先と後のセクタの行き先より後ろなので、順に in place で安全）。空の窓（5 セクタ、20 ブロック）なら 4 セクタ（19 ブロック以下）+ 1 セクタ（スクラッチ経由）= **CMD18 2 本 / 5 セクタ**（b7v0 は 5 本）。連続領域・`MAX_RUN_BLOCKS` を越えない。2048 B のトラックは今までどおり 1 本。
+  - ガード（既定 `NETGD_B7_SD` なし = auto）：gather ごとに DWT で時間を測り、`b7::gather_slow`（4 ms + 4 ms × セクタ数 を超える、= CMD17 より速くない）か失敗なら、**電源を切るまで CMD17（b6v7 の道）に切り替える**。`error` の `PF b4 sdm slow fad k nrd us ph=[…]` を 1 回出す。`NETGD_B7_SD=18` はガードなし（CMD18 だけを測る）、`=17` は CMD17 だけ。
+  - 計測：`hsmci::RB_PHASE`（最後の CMD18 の各段のサイクル：前の NOTBUSY・データ（DMAC）・XFRDONE・CMD12 の応答）。`PF b4 sdt g g_us g_max g_max_k trips ph_max=[4 段の最悪 us] s17 s17_us s17_max`（`PF b4 sum` の後）。
+  - NOP：`psload::b4::nop_abrt_now`。auto で、**直前の DMA 読みがホスト側の理由で完了なしに終わった（RES_HOST / START / STALL / LONG / FIFO）後の NOP は GDI でも ABRT**（パケットが来たら忘れる、`PF b4 nop abrt: after a host-ended read` を出す）。根拠：b7-1 で GOOD の後にホストが黙った。f0-bios-trace §10.2 の 5（MIL-CD の打ち切りの NOP に GOOD を返すと BIOS の待ちのループで止まり、ABRT なら進む）と同じ形。flycast の GD-ROM はどの NOP にも ABRT。GDI に GOOD としたのは「GD の起動の道で NOP が来ない」ことだけが理由で、GDI で NOP に GOOD が効いた例は無い。`NETGD_B4_NOP=good` のビルドは GOOD のまま。旧 `ide.rs` の「ABRT だと BIOS がくり返す」は v5.5 の未確認のメモ。
+- 期待：まとめ読みでも 1 本あたりの固定費が b7-1 の 120 ms なら 5 セクタ 240 ms でガードが 1 回目で切れ、以後 CMD17（約 4 ms/セクタ、b6v7 と同じ）。1 本が数 ms なら 2352 B で約 1〜2 ms/セクタ（12 MHz 4 ビットで 19 ブロック ≈ 1.6 ms + 固定費、見積もり、未測定）。
+- 根拠：`cargo test`（psload）302 件（`tests/b7.rs` に 6 件：`raw_blocks_and_fit`、`raw_window_loads_are_exact_and_batched`（Mode 1 2352 の全オフセット × 窓の状態、Mode 2 2352・2336・2048 の CDI 風のずれ）、`raw_window_loads_fragmented`、`raw_window_errors`、`guard_budget`、`nop_after_a_host_ended_read`）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v1-d01q.elf`（コミットしない、`cargo clean -p netgd --release` の後、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 1f08499741ca164f0e5e216eb6e72a73d1fda950a5b38e2db8aad7fd9c1eb569、1,386,512 B、2 回のビルドで同じ、ロード 74,744 B（b7v0 73,380 B））。
+- 実機で見るもの：MvC2 で止まらないこと。RTT の `PF b4 sdm slow …`（出たらその `us` と `ph` の 4 つ：どの段で待ったか）、`PF b4 sdt`（`g_us / g` と `s17_us / s17`、`g_max`、`ph_max`、`trips`）、`PF b4 nop abrt`。読みがまた打ち切られても、NOP の後にコマンドが続くか（flash の last commands で NOP → ABRT、その後の TUR / CD_READ）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。120 ms の原因（どの待ちか）は未確定。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

@@ -108,6 +108,9 @@ struct Srv {
     /// B5: `0x52` switches done / refused.
     ngd: u16,
     ngd_bad: u16,
+    /// b7v1: the last DMA read ended without its completion on the host's
+    /// side (its abort is an ATA NOP: `t::nop_abrt_now`); a packet clears it.
+    host_end: bool,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -129,6 +132,7 @@ static mut SRV: Srv = Srv {
     cfg: t::cfg(0, 1),
     ngd: 0,
     ngd_bad: 0,
+    host_end: false,
 };
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
@@ -735,7 +739,22 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             ev = v;
             a
         }
-        None => h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms()),
+        None => {
+            // b7v1: the NOP after a read the host ended gets ABRT under auto
+            // (HW b7-1: GOOD there, and the host never sent another command).
+            let mut var = sv.var;
+            if cmd == h::ATA_NOP
+                && var & h::VH_NOP_ABRT == 0
+                && t::nop_abrt_now(&sv.cfg, super::DEFAULT_NOP, disc.cdi, sv.host_end)
+            {
+                var |= h::VH_NOP_ABRT;
+                info!("PF b4 nop abrt: after a host-ended read");
+            }
+            if cmd == e::PACKET {
+                sv.host_end = false;
+            }
+            h::plan_h(&mut sv.d, disc, var, sv.ndone, cmd, feat, bc, &pk, ms())
+        }
     };
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
         ev = c::Ev::Stop;
@@ -1458,7 +1477,10 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         count(t::C_NSEC, cnt);
     }
     match q[h::R_RES] as u8 {
-        h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => count(t::C_NHOST, 1),
+        h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => {
+            count(t::C_NHOST, 1);
+            sv.host_end = true;
+        }
         h::RES_SD => count(t::C_NSDERR, 1),
         h::RES_PUSH => count(t::C_NPUSHBAD, 1),
         _ => {}
@@ -1665,6 +1687,25 @@ pub fn log_sum() {
             card::SD_NRD.load(Relaxed),
             card::SD_NSEC.load(Relaxed),
             card::SD_FALLBACK.load(Relaxed)
+        );
+        // b7v1: gathers (count, us sum / worst with its sectors, guard trips,
+        // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,
+        // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
+        let ph = |i: usize| card::SD_PH_MAX[i].load(Relaxed);
+        info!(
+            "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32}",
+            card::SD_G_N.load(Relaxed),
+            card::SD_G_US.load(Relaxed),
+            card::SD_G_MAX.load(Relaxed),
+            card::SD_G_MAX_K.load(Relaxed),
+            card::SD_TRIP.load(Relaxed),
+            ph(0),
+            ph(1),
+            ph(2),
+            ph(3),
+            card::SD17_N.load(Relaxed),
+            card::SD17_US.load(Relaxed),
+            card::SD17_MAX.load(Relaxed)
         );
     }
     au::log_sum();

@@ -198,3 +198,150 @@ fn refused_read_moves_head() {
     h::plan_h(&mut d, &hd, v, 0, h::PACKET, 0, 0, &rd(23_328, 0), 0);
     assert_eq!(d.head, 150);
 }
+
+// ---- b7v1: raw sectors batched in the window ----
+
+/// Loads sectors `first .. first + want` of a track (stored `ss`, user data
+/// at `uo`, the track at file byte `base`) the way `b4_card::win_load` does:
+/// into a window of `win` sectors, `have` already there, by
+/// `gather_sectors`; checks every byte and returns the reads.
+fn load_window(sim: &mut Sim, base: u32, ss: u32, uo: u32, first: u32, have: u32, want: u32, win: u32) -> u32 {
+    let mut w = vec![0xEEu8; (win * 2048) as usize];
+    let mut sc = vec![0u8; (SCRATCH_BLOCKS * 512) as usize];
+    let mut got = have;
+    let mut nrd = 0;
+    while got < have + want {
+        let at = base + (first + got - have) * ss + uo;
+        let (n, k) = gather_sectors(sim, at, ss, have + want - got, &mut w[(got * 2048) as usize..], &mut sc).expect("gather_sectors");
+        assert!(k >= 1 && got + k <= have + want);
+        got += k;
+        nrd += n;
+    }
+    for j in 0..want {
+        let at = base + (first + j) * ss + uo;
+        for i in 0..2048u32 {
+            assert_eq!(w[((have + j) * 2048 + i) as usize], sim.file_byte(at + i), "sector {} byte {i}", first + j);
+        }
+    }
+    // What was there before stays.
+    assert!(w[..(have * 2048) as usize].iter().all(|&b| b == 0xEE));
+    nrd
+}
+
+#[test]
+fn raw_blocks_and_fit() {
+    // 2352 Mode 1, aligned start: 4 blocks for one sector (16 + 2048 fits in 5 only past 0).
+    assert_eq!(raw_blocks(0, 2352, 1), 4);
+    assert_eq!(raw_blocks(16, 2352, 1), 5);
+    assert_eq!(raw_blocks(16, 2352, 4), (16 + 3 * 2352 + 2048 + 511) / 512);
+    // A 5-sector window (20 blocks) takes 4 raw 2352 sectors a read, whatever `a`.
+    for a in (0..512).step_by(16) {
+        assert_eq!(raw_fit(a, 2352, 20, 5), 4, "a={a}");
+        assert_eq!(raw_fit(a, 2352, 16, 5), 3, "a={a}");
+        assert!(raw_fit(a, 2352, 8, 5) >= 1);
+    }
+    assert_eq!(raw_fit(500, 2352, 4, 5), 0);
+    assert_eq!(raw_fit(0, 2352, 4, 5), 1);
+    assert_eq!(raw_fit(16, 2352, 100, 2), 2);
+    // 2336 (user data at 8).
+    assert_eq!(raw_fit(8, 2336, 20, 5), 4);
+}
+
+#[test]
+fn raw_window_loads_are_exact_and_batched() {
+    // MvC2's case: a 2352 Mode 1 track deep in a contiguous file; every
+    // window state (sectors already held) and every start sector modulo 32
+    // (all the in-block offsets of the user data).
+    let mut s = Sim::new(vec![(40_000, 4000)]);
+    for first in 0..64u32 {
+        for have in 0..5u32 {
+            s.reads.clear();
+            let want = 5 - have;
+            let n = load_window(&mut s, 0, 2352, 16, first, have, want, 5);
+            // A whole window: 2 reads (4 sectors + 1), not 5.
+            if have == 0 {
+                assert_eq!(n, 2, "first {first}");
+            }
+            assert!(n <= want);
+            assert!(s.reads.iter().all(|&(_, nb)| nb as u32 <= MAX_RUN_BLOCKS));
+        }
+    }
+    // Mode 2 2352 (24) and 2336 (8), at an odd file base (a CDI track).
+    let mut s = Sim::new(vec![(7_000, 3000)]);
+    for first in 0..40u32 {
+        load_window(&mut s, 777, 2352, 24, first, 0, 5, 5);
+        load_window(&mut s, 1234, 2336, 8, first, 1, 4, 5);
+    }
+    // 2048 tracks: one read for the window.
+    let mut s = Sim::new(vec![(9_000, 3000)]);
+    assert_eq!(load_window(&mut s, 0, 2048, 0, 3, 0, 5, 5), 1);
+}
+
+#[test]
+fn raw_window_loads_fragmented() {
+    // Extents that cut sectors anywhere: never a read across one, bytes exact.
+    let mut ext = Vec::new();
+    let mut lba = 500u32;
+    for (i, n) in [3u32, 17, 1, 9, 30, 2, 5, 64, 11, 4, 19, 7, 200].iter().enumerate() {
+        ext.push((lba, *n));
+        lba += n + 5 + i as u32;
+    }
+    let mut s = Sim::new(ext);
+    let size = s.size();
+    for base in [0u32, 16, 300] {
+        for first in 0..((size - base) / 2352 - 6) {
+            for have in [0u32, 2, 4] {
+                load_window(&mut s, base, 2352, 16, first, have, 5 - have, 5);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_window_errors() {
+    let mut s = Sim::new(vec![(10, 100)]);
+    let mut w = vec![0u8; 5 * 2048];
+    let mut sc = vec![0u8; 2560];
+    // A failed batched read is an error (the firmware then reads by CMD17).
+    s.fail_at = Some(1);
+    assert_eq!(gather_sectors(&mut s, 16, 2352, 4, &mut w, &mut sc), Err(GatherErr::Read));
+    // Past the file.
+    s.fail_at = None;
+    assert_eq!(gather_sectors(&mut s, 100 * 512, 2352, 2, &mut w, &mut sc), Err(GatherErr::Locate));
+    // Bad arguments: no sectors, a window slice too small or not whole blocks.
+    assert_eq!(gather_sectors(&mut s, 16, 2352, 0, &mut w, &mut sc), Err(GatherErr::Args));
+    assert_eq!(gather_sectors(&mut s, 16, 2352, 1, &mut w[..1024], &mut sc), Err(GatherErr::Args));
+    assert_eq!(gather_sectors(&mut s, 16, 2352, 1, &mut w[..2100], &mut sc), Err(GatherErr::Args));
+    // One free slot: one sector through the scratch.
+    s.reads.clear();
+    assert_eq!(gather_sectors(&mut s, 16, 2352, 3, &mut w[..2048], &mut sc), Ok((1, 1)));
+    assert_eq!(s.reads, vec![(10, 5)]);
+}
+
+#[test]
+fn guard_budget() {
+    // HW b7-1: 25 sectors in ~3 s (one gather a sector, ~120 ms each): slow.
+    assert!(gather_slow(120_000, 1));
+    assert!(gather_slow(30_000, 4));
+    // A CMD17-like 4 ms a sector or better is not.
+    assert!(!gather_slow(8_000, 1));
+    assert!(!gather_slow(15_000, 4));
+    assert!(gather_slow(20_001, 4));
+}
+
+#[test]
+fn nop_after_a_host_ended_read() {
+    use psload::b4::*;
+    let c = Cfg { host: false, dir: 1, t2: false, nop_abrt: false };
+    // Auto: CDI ABRT, GDI GOOD, unless the last DMA read was ended by the host.
+    assert!(nop_abrt_now(&c, NOP_AUTO, true, false));
+    assert!(!nop_abrt_now(&c, NOP_AUTO, false, false));
+    assert!(nop_abrt_now(&c, NOP_AUTO, false, true));
+    // Explicit builds keep their answer.
+    assert!(!nop_abrt_now(&c, NOP_GOOD, false, true));
+    assert!(!nop_abrt_now(&c, NOP_GOOD, true, true));
+    assert!(nop_abrt_now(&c, NOP_ABRT, false, false));
+    // GPBR5's request always wins.
+    let c = Cfg { nop_abrt: true, ..c };
+    assert!(nop_abrt_now(&c, NOP_GOOD, false, false));
+}

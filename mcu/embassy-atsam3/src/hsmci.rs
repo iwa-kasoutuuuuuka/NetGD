@@ -1060,6 +1060,18 @@ unsafe fn abort_dma() {
 /// single CD_READ needs.
 pub const MAX_BLOCKS_PER_READ: usize = 128;
 
+/// b7v1: the last [`read_blocks_dma_raw`]'s phases in CPU cycles (the DWT
+/// cycle counter; all 0 when the caller has not switched it on): NOTBUSY
+/// before CMD18 (the card's busy left by the previous command, e.g. a CMD12's
+/// R1b), CMD18 to the DMAC's last word, then to XFRDONE, then CMD12 to its
+/// response. HW b7-1 saw ~120 ms per 5-block CMD18 with no error; these say
+/// which wait it was.
+pub static RB_PHASE: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+#[inline(always)]
+fn cyc() -> u32 {
+    unsafe { core::ptr::read_volatile(0xE000_1004 as *const u32) }
+}
+
 /// CMD18 READ_MULTIPLE_BLOCK straight into `dst` over DMAC channel 1.
 ///
 /// One command and one DMAC transfer cover the whole run, which is the point:
@@ -1079,6 +1091,10 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
     }
     let nblocks = (dst.len() / 512) as u16;
 
+    let t0 = cyc();
+    for p in RB_PHASE.iter() {
+        p.store(0, Ordering::Relaxed);
+    }
     let mut wait = 0u32;
     while h.sr.read().notbusy().bit_is_clear() {
         wait = wait.wrapping_add(1);
@@ -1088,6 +1104,8 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
         }
     }
     while dmac.chsr.read().ena1().bit_is_set() {}
+    let t1 = cyc();
+    RB_PHASE[0].store(t1.wrapping_sub(t0), Ordering::Relaxed);
 
     h.dma.write(|w| w.dmaen().set_bit().chksize()._4());
     h.blkr
@@ -1145,6 +1163,8 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
             break;
         }
     }
+    let t2 = cyc();
+    RB_PHASE[1].store(t2.wrapping_sub(t1), Ordering::Relaxed);
 
     if err.is_none() {
         let mut wait = 0u32;
@@ -1161,6 +1181,8 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
             }
         }
     }
+    let t3 = cyc();
+    RB_PHASE[2].store(t3.wrapping_sub(t2), Ordering::Relaxed);
 
     // CMD18's response errors (RTOE/RCRCE/...) stay set until the next CMDR
     // write, and the CMD12 below is one: look now.
@@ -1197,6 +1219,7 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
             break;
         }
     }
+    RB_PHASE[3].store(cyc().wrapping_sub(t3), Ordering::Relaxed);
     acc |= stop_sr & SR_DATA_ERR;
     h.dma.write(|w| unsafe { w.bits(0) });
 

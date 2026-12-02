@@ -707,21 +707,44 @@ fn map_track(ti: usize) -> Option<(&'static [Extent], u32)> {
     Some((&ext[..], base))
 }
 
-/// B7: `NETGD_B7_SD=17` at build time: the window by CMD17 only (B4..B6's
-/// path); unset / `18`: multi-block reads ([`read_sectors`]).
-const SD_MULTI: bool = match option_env!("NETGD_B7_SD") {
-    None => true,
+/// B7 / b7v1: `NETGD_B7_SD` at build time. Unset / `auto`: multi-block
+/// reads ([`read_sectors`], raw sectors batched in the window), timed, and
+/// CMD17 from the first slow or failed gather on (`b7::gather_slow`; HW b7-1:
+/// ~120 ms a per-sector CMD18 on MvC2's HD track). `18`: the same without
+/// the guard (to measure CMD18 alone). `17`: CMD17 only (B4..B6's path).
+const SD_MODE: u8 = match option_env!("NETGD_B7_SD") {
+    None => 0,
     Some(v) => match v.as_bytes() {
-        b"" | b"18" => true,
-        b"17" => false,
-        _ => panic!("NETGD_B7_SD: 17 or 18"),
+        b"" | b"auto" => 0,
+        b"18" => 18,
+        b"17" => 17,
+        _ => panic!("NETGD_B7_SD: auto, 17 or 18"),
     },
 };
+/// Gathers are off for good (the guard tripped, or `NETGD_B7_SD=17`).
+static SD18_OFF: AtomicBool = AtomicBool::new(SD_MODE == 17);
 /// B7: gathers that failed and were read again by CMD17 ([`read_sectors`]),
 /// card reads the gathers took, sectors they loaded (`PF b4 sum`).
 pub static SD_FALLBACK: AtomicU32 = AtomicU32::new(0);
 pub static SD_NRD: AtomicU32 = AtomicU32::new(0);
 pub static SD_NSEC: AtomicU32 = AtomicU32::new(0);
+/// b7v1 timing (`PF b4 sdt`): gathers, their us (sum, worst, and the worst
+/// one's sectors), guard trips; the CMD18 phases' worst us
+/// (`hsmci::RB_PHASE`: NOTBUSY before, data, XFRDONE, CMD12); CMD17
+/// sectors and their us (sum, worst).
+pub static SD_G_N: AtomicU32 = AtomicU32::new(0);
+pub static SD_G_US: AtomicU32 = AtomicU32::new(0);
+pub static SD_G_MAX: AtomicU32 = AtomicU32::new(0);
+pub static SD_G_MAX_K: AtomicU32 = AtomicU32::new(0);
+pub static SD_TRIP: AtomicU32 = AtomicU32::new(0);
+pub static SD_PH_MAX: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+pub static SD17_N: AtomicU32 = AtomicU32::new(0);
+pub static SD17_US: AtomicU32 = AtomicU32::new(0);
+pub static SD17_MAX: AtomicU32 = AtomicU32::new(0);
+const CYC_US: u32 = MCK_HZ / 1_000_000;
+fn us_of(cyc: u32) -> u32 {
+    cyc / CYC_US
+}
 
 /// `psload::b7::Card` over the mapped track file: CMD17 for one block, CMD18
 /// (`hsmci::read_blocks_dma_raw`, DMAC channel 1; the SMC pushes use
@@ -741,37 +764,82 @@ impl b7::Card for Gc<'_> {
             let d: &mut [u8; 512] = dst.try_into().unwrap();
             return unsafe { hsmci::read_block(lba, d) }.is_ok();
         }
-        unsafe { hsmci::read_blocks_dma_raw(lba, dst) }.is_ok()
+        let ok = unsafe { hsmci::read_blocks_dma_raw(lba, dst) }.is_ok();
+        for (m, p) in SD_PH_MAX.iter().zip(hsmci::RB_PHASE.iter()) {
+            m.fetch_max(us_of(p.load(Relaxed)), Relaxed);
+        }
+        ok
     }
 }
 
-/// B7: `k` sectors from `fad` (one track's, consecutive in its file:
-/// `b7::sectors_per_gather`) into `dst` (`k` * 1024 words, word-aligned), by
-/// [`b7::gather`]. A gather that fails is read again sector by sector the
-/// B4 way ([`read_sector`], counted in [`SD_FALLBACK`]).
-fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> bool {
+/// B7 / b7v1: up to `k` sectors from `fad` (one track's, consecutive in its
+/// file) into `dst` (the window's free words from a sector slot on,
+/// word-aligned) by [`b7::gather_sectors`]: a 2048-byte track's run in one
+/// read, a 2352 / 2336 one's raw sectors several a read (moved down in
+/// place). Some(sectors loaded), None: no sector. Timed; in auto mode a
+/// slow or failed gather turns gathers off for good. A gather that fails is
+/// read again the B4 way, one sector ([`read_sector`], [`SD_FALLBACK`]).
+fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> Option<u32> {
     let hd = disc();
-    let Some((ti, off)) = h::locate(hd, fad) else { return false };
-    let Some((ext, base)) = map_track(ti) else { return false };
-    let Some(at) = base.checked_add(off) else { return false };
-    let n = (k * h::SECTOR_WORDS) as usize;
+    let (ti, off) = h::locate(hd, fad)?;
+    let ss = hd.track_at(fad)?.ss as u32;
+    let (ext, base) = map_track(ti)?;
+    let at = base.checked_add(off)?;
+    let n = dst.len() & !(h::SECTOR_WORDS as usize - 1);
     let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2) };
-    match b7::gather(&mut Gc { ext }, at, bytes, scr()) {
-        Ok(nrd) => {
+    let c0 = super::dwt::now();
+    let r = b7::gather_sectors(&mut Gc { ext }, at, ss, k, bytes, scr());
+    let us = us_of(super::dwt::now().wrapping_sub(c0));
+    match r {
+        Ok((nrd, got)) => {
             SD_NRD.fetch_add(nrd, Relaxed);
-            SD_NSEC.fetch_add(k, Relaxed);
-            true
+            SD_NSEC.fetch_add(got, Relaxed);
+            SD_G_N.fetch_add(1, Relaxed);
+            SD_G_US.fetch_add(us, Relaxed);
+            if us > SD_G_MAX.load(Relaxed) {
+                SD_G_MAX.store(us, Relaxed);
+                SD_G_MAX_K.store(got, Relaxed);
+            }
+            if SD_MODE == 0 && b7::gather_slow(us, got) {
+                SD18_OFF.store(true, Relaxed);
+                SD_TRIP.fetch_add(1, Relaxed);
+                let ph = |i: usize| us_of(hsmci::RB_PHASE[i].load(Relaxed));
+                error!(
+                    "PF b4 sdm slow fad={=u32} k={=u32} nrd={=u32} us={=u32} ph=[{=u32},{=u32},{=u32},{=u32}]: CMD17 from now on",
+                    fad,
+                    got,
+                    nrd,
+                    us,
+                    ph(0),
+                    ph(1),
+                    ph(2),
+                    ph(3)
+                );
+            }
+            Some(got)
         }
         Err(e) => {
             if SD_FALLBACK.fetch_add(1, Relaxed) == 0 {
-                error!("PF b4 sdm gather fad={=u32} k={=u32} err={=u8}: CMD17 again", fad, k, e as u8);
+                error!("PF b4 sdm gather fad={=u32} k={=u32} err={=u8} us={=u32}: CMD17 again", fad, k, e as u8, us);
             }
-            (0..k).all(|i| {
-                let a = (i * h::SECTOR_WORDS) as usize;
-                read_sector(fad + i, &mut dst[a..a + h::SECTOR_WORDS as usize])
-            })
+            if SD_MODE == 0 {
+                SD18_OFF.store(true, Relaxed);
+                SD_TRIP.fetch_add(1, Relaxed);
+            }
+            read_sector_t(fad, &mut dst[..h::SECTOR_WORDS as usize]).then_some(1)
         }
     }
+}
+
+/// [`read_sector`], timed (`PF b4 sdt`'s CMD17 figures).
+fn read_sector_t(fad: u32, dst: &mut [u16]) -> bool {
+    let c0 = super::dwt::now();
+    let ok = read_sector(fad, dst);
+    let us = us_of(super::dwt::now().wrapping_sub(c0));
+    SD17_N.fetch_add(1, Relaxed);
+    SD17_US.fetch_add(us, Relaxed);
+    SD17_MAX.fetch_max(us, Relaxed);
+    ok
 }
 
 /// Sector `fad`'s 2048 bytes into `dst` (1024 words), from its track file.
@@ -870,22 +938,21 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
         }
         let a = (have * h::SECTOR_WORDS) as usize;
         let fad = fad0 + have;
-        // B7: as many sectors a gather as the track's layout allows.
-        let k = match disc().track_at(fad) {
-            Some(t) if SD_MULTI => b7::sectors_per_gather(t.ss as u32, t.user_off(), t.end_fad() - fad, ns - have),
-            _ => 1,
+        // B7 / b7v1: as many sectors a gather as the track and the window
+        // allow (the gather says how many it loaded), unless gathers are off.
+        let got = match disc().track_at(fad) {
+            Some(t) if !SD18_OFF.load(Relaxed) => {
+                let k = (t.end_fad() - fad).min(ns - have);
+                if k == 0 { None } else { read_sectors(fad, k, &mut w[a..]) }
+            }
+            _ => read_sector_t(fad, &mut w[a..a + h::SECTOR_WORDS as usize]).then_some(1),
         };
-        let good = if SD_MULTI && k >= 1 {
-            read_sectors(fad, k, &mut w[a..a + (k * h::SECTOR_WORDS) as usize])
-        } else {
-            read_sector(fad, &mut w[a..a + h::SECTOR_WORDS as usize])
-        };
-        if !good {
+        let Some(k) = got else {
             ok = false;
             have = 0;
             break;
-        }
-        have += k.max(1);
+        };
+        have += k;
     }
     WIN_N.store(have, Relaxed);
     SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);

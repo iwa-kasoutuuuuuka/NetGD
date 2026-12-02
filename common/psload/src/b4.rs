@@ -194,6 +194,17 @@ pub const NOP_ABRT: u8 = 2;
 pub const fn nop_abrt_for(c: &Cfg, nop_def: u8, cdi: bool) -> bool {
     c.nop_abrt || nop_def == NOP_ABRT || (nop_def == NOP_AUTO && cdi)
 }
+/// b7v1: the NOP answer for the command at hand. `host_ended`: the last
+/// DMA read ended without its completion because the host stopped it (the
+/// BIOS's abort of a read is an ATA NOP). Auto then answers ABRT on a GDI
+/// too: HW b7-1 (MvC2, 2026-12-02) answered GOOD to the NOP after a read the
+/// game gave up on and the host never sent another command, the same as the
+/// BIOS's wait loop after GOOD in flycast's MIL-CD abort (f0-bios-trace
+/// §10.2, ABRT goes on), and flycast's GD-ROM answers every NOP with ABRT.
+/// An explicit `NETGD_B4_NOP=good` keeps GOOD.
+pub const fn nop_abrt_now(c: &Cfg, nop_def: u8, cdi: bool, host_ended: bool) -> bool {
+    nop_abrt_for(c, nop_def, cdi) || (nop_def == NOP_AUTO && host_ended)
+}
 /// B5's variant word for the disc served (`cdi`): [`plan_var`]'s with the
 /// NOP rule of [`nop_abrt_for`] and the GDEMU menu command on.
 pub const fn plan_var_disc(c: &Cfg, nop_def: u8, cdi: bool) -> u32 {
