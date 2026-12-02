@@ -1656,6 +1656,17 @@ pub fn log_sum() {
         sv.d.head,
         &sv.c[..]
     );
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        // B7: the window's multi-block reads (gathers' card reads, sectors,
+        // gathers read again by CMD17).
+        info!(
+            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32}",
+            card::SD_NRD.load(Relaxed),
+            card::SD_NSEC.load(Relaxed),
+            card::SD_FALLBACK.load(Relaxed)
+        );
+    }
     au::log_sum();
 }
 /// Which mode the bus was in, for the stop line.

@@ -2897,6 +2897,18 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 戻し方：v55q（SD に `NETGD.V5Q` として残す）+ b6v6。手順は ag16k-ps-runs §47。
 - 信頼度：ビルド・シミュレーション・ホストテストは確認済み。**v55r と b6v7 は実機未確認**（A3 / B3 の配線は §45 の音からの推定のまま）。書き込み前のレビュー（Sonnet）はまだ。
 
+### R204 B7：純正 5.20 との差の一覧と計画、b7v0（窓の CMD18、待機中の REQ_STAT / GET_SCD）（Opus）
+
+- 担当：Opus。問い：実用（市販ゲーム）に向けて、NetGD（b6v7）は純正 GDEMU 5.20 と何が違うか、どれから直すか。
+- 結論：`docs/research/ag16k-b7-plan.md`。価値の順に (1) 読み込みの速さ（純正 2,279 KiB/s・R124 に対し、1ST_READ 99 セクタ 469 ms ≈ 430 KB/s・runs §41.1）、(2) 応答中のボタン（純正は次のイメージ、NetGD は止まる）、(3) 切替の窓と UA、(4) GDEMU.ini・`reset_goto`（B4 は読まない）、(5) 断片化（32 領域）・フォルダの桁数・GDI の名前、(6) CD_READ の変種、(7) 常駐部（= 0x80000 の復旧・更新部、R60・R79・R83。B4 は単独で 0x80000）ほか。
+- b7v0（実装）：
+  - `psload::b7`：`gather`（ブロック境界なら行き先へ直接、そうでなければ 5 ブロックのスクラッチ経由。読みは 1 つの連続領域の中、最大 64 ブロック）、`sectors_per_gather`（2048 B のトラックはまとめて、2352 / 2336 B は 1 セクタずつ）。
+  - `b4_card.rs`：窓を `gather` で読む（2 ブロック以上は `hsmci::read_blocks_dma_raw` = CMD18、DMAC チャネル 1）。失敗したら CMD17 の道で読み直し、`PF b4 sdm` に数える。`NETGD_B7_SD=17` で以前の道。窓とスクラッチは 4 B 境界、SRAM1 13,060 → 15,108 B。
+  - `cdda.rs` `reply_c` / `stat_head`：待機中も GET_SCD はヘッドの Q、REQ_STAT のバイト 2〜4 はヘッドの規則（`discimg::atapi` と一致、R130・R172〜R179）。`run6h.rs` `rd`：5/21/00・5/64/00 で拒否した CD_READ もヘッドを開始 FAD に（R172）。
+- 根拠：`cargo test`（psload）296 件（新規 `tests/b7.rs` 7 件、`tests/cdda.rs` の待機中の照合）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v0-d01q.elf`（コミットしない、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、v55r を期待）。
+- 実機の確かめ方：ag16k-b7-plan.md §3.4（GDmenu → gd_b0hello の 1ST_READ の時間と CRC、`PF b4 sdm fallback=0`）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**（6.0 の基板で CMD18 を使うのは初めて）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

@@ -613,13 +613,20 @@ fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct 
         4 => Some(TM_MODE2),
         _ => return ck(d, ASC_BAD_FIELD),
     };
+    // B7: a read refused for its range or its sector type still moves the
+    // head to its start (stock R172 / R174, `discimg::atapi::
+    // read_head_start`: REQ_STAT / GET_SCD then report that FAD).
     let t = match hd.track_at(fad) {
         Some(t) if fad + cnt <= t.end_fad() => *t,
-        _ => return ck(d, ASC_RANGE),
+        _ => {
+            d.head = fad;
+            return ck(d, ASC_RANGE);
+        }
     };
     // A GDI's data tracks are Mode 1; a CDI's as its descriptor says
     // (`discimg::atapi::cd_read_type_mismatch`).
     if !t.data() || matches!(want, Some(m) if m != t.tmode()) {
+        d.head = fad;
         return ck(d, ASC_BAD_MODE);
     }
     if feat & 1 != 0 {
