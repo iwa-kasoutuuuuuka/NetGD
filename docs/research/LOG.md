@@ -3005,6 +3005,12 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`）：`tools/pinfind/out/b7v5-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 2c79ef54dfcebaf98f59f782f33001bd501cbf8f24758f877d7496dc6dd7f93f、flash の終わり 0x94FB8、2 回のビルドで同じ）、`b7v5-d01.elf`（製品、sha256 4afb4e48ee5b94861e9b558e3462b3448cf2a5b159543bad0bb6b9274e233dae、flash の終わり 0x94F08。b7v4 から +2.4 KB、記録のページ 0x9FF00 より下）。SRAM0 の静的領域 7,156 B（+48 B、スタック約 9.2 KB）、SRAM1 15,108 B（変わらず、`.b4keep` まで 1,020 B）。
 - 実機で見るもの：§2.1 の b7v5（下の手順）。`PF b4 rt` の `kibps` と `crc_out`、`PF b4 tp`、CRC が今まで通り GDI と一致すること（`psmodel --b4` の照合）。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。CRC の約 9 ms は記録の残りと逆アセンブルの見積もりの一致による（v4 のビルドなら `crc_out` で直接見える）。
+- 実機（2026-12-03、b7v5-d01q + v55r、GDmenu → Crazy Taxi、RTT 5 分）：
+  1. Crazy Taxi の 1ST_READ（FAD 548433 × 717）：**855 ms・1,678 KiB/s**（b7v4 は 2,606 ms・550 KiB/s、約 3 倍）。内訳 sd 477 ms・push 125 ms・wait 140 ms・crc 244 ms（うち crc_out 110 ms）。
+  2. 32 セクタの読み（FAD 497777〜）：1 回 38〜39 ms・1,630〜1,710 KiB/s（b7v4 は 115〜118 ms）。
+  3. 全体：`PF b4 tp n=434 big=370 bytes=25.6 MB kibps=1451`（sd 8.4 s・push 2.2 s・wait 4.7 s・crc 4.2 s・crc_out 1.9 s）、`sdt trips=0`、`sdm fallback=0`、ab なし。ユーザー：「少し早くなった気がする」、遊べた。
+  4. GDmenu の 1ST_READ（CDI 2336 B、FAD 181 × 292）は 2,559 ms のうち wait が 2,291 ms：本体側の引き取り（MIL-CD の小さい DMA のくり返し）が律速で、ファームの側ではない。
+  5. 残り：SD が約 1/3、CRC の残り（crc_out）が約 1/10。次は SD 24 MHz（未検証、`NETGD_B7_SD_HZ=24`）か CRC の残りを減らす。
 
 ## 判断の記録（Decisions）
 
