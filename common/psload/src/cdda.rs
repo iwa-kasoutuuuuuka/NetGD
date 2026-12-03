@@ -329,23 +329,44 @@ pub fn fail(pl: &mut Play, d: &mut Drv) {
 
 // ---- the replies -----------------------------------------------------------------------------------
 
-/// Reply `gen` for packet `p`: `run6h::reply_h`'s while standby; with CD-DA
-/// active the head is the play's position, REQ_STAT's low nibble of byte 1
-/// the repeats owed while playing, GET_SCD the Q of the position.
+/// Reply `gen` for packet `p`: `run6h::reply_h`'s; the head is the play's
+/// position while CD-DA is active, the drive's (`Drv::head`) in standby;
+/// REQ_STAT's low nibble of byte 1 the repeats owed while playing, GET_SCD
+/// the Q of the head. B7: standby too -- GET_SCD the Q of the head (was E2's
+/// all-zero Q), REQ_STAT's CTRL / track / index by the head rules
+/// ([`stat_head`]; stock R130 / R172-R179).
 pub fn reply_c(pl: &Play, d: &Drv, hd: &HDisc, gen: u8, p: &[u8; 12], o: &mut [u8; h::REPLY_MAX]) -> usize {
-    if !pl.active() {
-        return h::reply_h(d, hd, gen, p, o);
-    }
+    let fad = if pl.active() { pl.fad() } else { d.head };
     if gen == h::GEN_SCD {
-        return scd(pl.au, pl.fad(), hd, p[1] & 0xF, o);
+        return scd(pl.au, fad, hd, p[1] & 0xF, o);
     }
     let mut d2 = *d;
-    d2.head = pl.fad();
+    d2.head = fad;
     let n = h::reply_h(&d2, hd, gen, p, o);
-    if gen == h::GEN_STAT && pl.au == Au::Playing {
-        o[1] = hd.fmt() | pl.rep & 0xF;
+    if gen == h::GEN_STAT {
+        stat_head(hd, fad, o);
+        if pl.au == Au::Playing {
+            o[1] = hd.fmt() | pl.rep & 0xF;
+        }
     }
     n
+}
+
+/// B7: REQ_STAT's bytes 2..4 (CTRL/ADR, track, index) for a head at `fad`
+/// (`discimg::atapi::req_stat_reply`): the [`head_track`] (the track whose
+/// sectors hold it, else the next, else the last), its CTRL on its sectors
+/// or pregap ([`head_on`]) else 0x41, index 0 in the pregap ([`index_rel`]).
+/// Not kept: stock's "off every track, the number the previous query
+/// reported" (`head_position`'s `last_tno`); NetGD reports the next track
+/// there (B6 and before: the previous one, index always 1).
+pub fn stat_head(hd: &HDisc, fad: u32, o: &mut [u8]) {
+    let (ca, no, idx) = match head_track(hd, fad) {
+        Some(t) => (if head_on(t, fad) { t.ctrl << 4 | 1 } else { 0x41 }, t.no, index_rel(t, fad).0),
+        None => (0x41, 1, 1),
+    };
+    o[2] = ca;
+    o[3] = no;
+    o[4] = idx;
 }
 
 /// `discimg::atapi::head_track` over the disc: the track holding `fad`, else

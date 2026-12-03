@@ -2892,10 +2892,127 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
   - ELF（コミットしない）：`tools/pinfind/out/b6v7-d01q.elf`（`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、`cargo clean -p netgd --release` の後、sha256 71ff5516ef72d2ac1a65d8acc935c4e0f38d0984d7945f4da9d4324ddc931e9b、1,322,400 B、2 回のビルドで同じ）、`tools/pinfind/out/b6v7-d01.elf`（`NETGD_B4_AUTOQ_S` なし、製品、sha256 0e5c6a3ead9a84e41d86d52bf3373d698f80fb60cf6b75f497f02ecee4db544f、1,320,328 B）。
 - 根拠：
   - `fpga/amaranth/test_cdda.py` 9 件（新しい `cdda_board_v55r`：6.0 の基板の配線の受信モデルで、v55r + 0 と v55q + 0x0500 は 64 SCK / フレームでサンプルが戻り、v55r + 0x0500 と v55q + 0 は AICA の SCK がデータ）、test.py 44 / test_fifo.py 10 / test_timing.py 27 / test_top.py 6 件は変更なしで PASS。
-  - `fpga/v55r-ep2c5/tb/tb_v55r.v`（Icarus、WSL、実コア）：SMC 推奨値ときつい値（1/6/12、2/12/18）で TB PASS。v55q.v（入れ替えなし）をかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）はこの項目を書いた時点で 40 分以上実行中（g1gate_p.v は v55q と同一で、変わったのはコアの出力の入れ替えだけ。結果は報告に書く）。
+  - `fpga/v55r-ep2c5/tb/tb_v55r.v`（Icarus、WSL、実コア）：SMC 推奨値ときつい値（1/6/12、2/12/18）で TB PASS。v55q.v（入れ替えなし）をかけると FAIL 7 行（変異の確認）。`-DLONG`（3 s、コアは stub）も TB PASS（約 50 分）。
   - `cargo test`（psload 全部、289 件。`tests/b4.rs` の b6v7_* 2 本と `image_is_not_v55q`、`image_file_matches_when_present` は out/v55r/NETGD.BIT と照合、`tests/cdda.rs` の `fmt_default_b6v7`）、`python -m unittest discover -s tools/pinfind/tests`（210 本 OK、skip 25）。
 - 戻し方：v55q（SD に `NETGD.V5Q` として残す）+ b6v6。手順は ag16k-ps-runs §47。
 - 信頼度：ビルド・シミュレーション・ホストテストは確認済み。**v55r と b6v7 は実機未確認**（A3 / B3 の配線は §45 の音からの推定のまま）。書き込み前のレビュー（Sonnet）はまだ。
+
+### R204 B7：純正 5.20 との差の一覧と計画、b7v0（窓の CMD18、待機中の REQ_STAT / GET_SCD）（Opus）
+
+- 担当：Opus。問い：実用（市販ゲーム）に向けて、NetGD（b6v7）は純正 GDEMU 5.20 と何が違うか、どれから直すか。
+- 結論：`docs/research/ag16k-b7-plan.md`。価値の順に (1) 読み込みの速さ（純正 2,279 KiB/s・R124 に対し、1ST_READ 99 セクタ 469 ms ≈ 430 KB/s・runs §41.1）、(2) 応答中のボタン（純正は次のイメージ、NetGD は止まる）、(3) 切替の窓と UA、(4) GDEMU.ini・`reset_goto`（B4 は読まない）、(5) 断片化（32 領域）・フォルダの桁数・GDI の名前、(6) CD_READ の変種、(7) 常駐部（= 0x80000 の復旧・更新部、R60・R79・R83。B4 は単独で 0x80000）ほか。
+- b7v0（実装）：
+  - `psload::b7`：`gather`（ブロック境界なら行き先へ直接、そうでなければ 5 ブロックのスクラッチ経由。読みは 1 つの連続領域の中、最大 64 ブロック）、`sectors_per_gather`（2048 B のトラックはまとめて、2352 / 2336 B は 1 セクタずつ）。
+  - `b4_card.rs`：窓を `gather` で読む（2 ブロック以上は `hsmci::read_blocks_dma_raw` = CMD18、DMAC チャネル 1）。失敗したら CMD17 の道で読み直し、`PF b4 sdm` に数える。`NETGD_B7_SD=17` で以前の道。窓とスクラッチは 4 B 境界、SRAM1 13,060 → 15,108 B。
+  - `cdda.rs` `reply_c` / `stat_head`：待機中も GET_SCD はヘッドの Q、REQ_STAT のバイト 2〜4 はヘッドの規則（`discimg::atapi` と一致、R130・R172〜R179）。`run6h.rs` `rd`：5/21/00・5/64/00 で拒否した CD_READ もヘッドを開始 FAD に（R172）。
+- 根拠：`cargo test`（psload）296 件（新規 `tests/b7.rs` 7 件、`tests/cdda.rs` の待機中の照合）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v0-d01q.elf`（コミットしない、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、v55r を期待）。
+- 実機の確かめ方：ag16k-b7-plan.md §3.4（GDmenu → gd_b0hello の 1ST_READ の時間と CRC、`PF b4 sdm fallback=0`）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**（6.0 の基板で CMD18 を使うのは初めて）。
+
+### R205 b7v1：HD 領域の 2352 B 読みの遅さ（CMD18 を 1 セクタずつ）、まとめ読みとガード、ホストが打ち切った読みの後の NOP（Opus）
+
+- 担当：Opus。問い：b7v0 の実機（2026-12-02、b7-1、MvC2 の GDI、track03 = 2352 B Mode 1、LBA 45000）でオープニングの後に止まった理由と直し方（b6v7 は同じゲームが動く）。
+- 実機の事実（`tools/pinfind/out/b7-1-flash.txt` / `b7-1-rtt.txt`）：DMA 読み 51 回中 50 回完了、最後は FAD 478295 × 25。最後の CD_READ 2 本が +3.01 s / +2.88 s、2 本目はホストが打ち切り（DMA read ended）、その 86 ms 後の ATA NOP feat=1 に GOOD（GDI の auto）を返し、以後コマンドなし。`PF b4 sdm nrd=4903 nsec=4903 fallback=0`（2352 B のセクタ 1 つに CMD18 1 本、失敗 0）。25 セクタで約 3 s ≒ **1 セクタ約 120 ms**（b6v7 の CMD17：約 4.7 ms/セクタ、§41.1）。
+- 原因の調べ（コード）：`hsmci::read_blocks_dma_raw` に固定の待ち（delay・タイマ）は無い。待ちはどれも完了フラグのポーリング（NOTBUSY・DMAC ch1・XFRDONE・CMD12 の CMDRDY）で、上限は 10M / 50M 回（1 回 10 サイクル以上 ≒ 1 s / 5 s 以上）。上限に達すればエラーになり `fallback` に数えるが 0 なので、**120 ms はハードの完了（カードか HSMCI）を正常に待った時間**。CMD17 の道との違いは CMD18 + CMD12（R1b のビジー、BCNT の後もカードが送り続ける間の RDPROOF のクロック停止）だけ。ファーム側で桁の合う定数は DTOR（15 × 1,048,576 MCK = 96 MHz で 164 ms）くらいだが、データのタイムアウトなら DTOE でエラーになるはずで、確定できない。GDmenu の 1ST_READ（292 セクタ、2352 B 相当で 1 セクタ 1 本）は 4.7 s 以内（≤ 16 ms/セクタ）だったので、常に遅いわけではない（位置かカードの状態による）。6.0 の基板で CMD18 を使ったのは b7v0 が初めて。**どの待ちかは未確定**、次の実機で `PF b4 sdt` の `ph_max` が決める。
+- b7v1（実装）：
+  - `psload::b7`：`raw_blocks` / `raw_fit` / `gather_sectors`。2352 / 2336 B のセクタを、窓の空き（行き先のスロットから窓の終わりまで）に生のまま 1 本の CMD18 で読み、各セクタの 2048 B を前へ詰める（元は常に行き先と後のセクタの行き先より後ろなので、順に in place で安全）。空の窓（5 セクタ、20 ブロック）なら 4 セクタ（19 ブロック以下）+ 1 セクタ（スクラッチ経由）= **CMD18 2 本 / 5 セクタ**（b7v0 は 5 本）。連続領域・`MAX_RUN_BLOCKS` を越えない。2048 B のトラックは今までどおり 1 本。
+  - ガード（既定 `NETGD_B7_SD` なし = auto）：gather ごとに DWT で時間を測り、`b7::gather_slow`（4 ms + 4 ms × セクタ数 を超える、= CMD17 より速くない）か失敗なら、**電源を切るまで CMD17（b6v7 の道）に切り替える**。`error` の `PF b4 sdm slow fad k nrd us ph=[…]` を 1 回出す。`NETGD_B7_SD=18` はガードなし（CMD18 だけを測る）、`=17` は CMD17 だけ。
+  - 計測：`hsmci::RB_PHASE`（最後の CMD18 の各段のサイクル：前の NOTBUSY・データ（DMAC）・XFRDONE・CMD12 の応答）。`PF b4 sdt g g_us g_max g_max_k trips ph_max=[4 段の最悪 us] s17 s17_us s17_max`（`PF b4 sum` の後）。
+  - NOP：`psload::b4::nop_abrt_now`。auto で、**直前の DMA 読みがホスト側の理由で完了なしに終わった（RES_HOST / START / STALL / LONG / FIFO）後の NOP は GDI でも ABRT**（パケットが来たら忘れる、`PF b4 nop abrt: after a host-ended read` を出す）。根拠：b7-1 で GOOD の後にホストが黙った。f0-bios-trace §10.2 の 5（MIL-CD の打ち切りの NOP に GOOD を返すと BIOS の待ちのループで止まり、ABRT なら進む）と同じ形。flycast の GD-ROM はどの NOP にも ABRT。GDI に GOOD としたのは「GD の起動の道で NOP が来ない」ことだけが理由で、GDI で NOP に GOOD が効いた例は無い。`NETGD_B4_NOP=good` のビルドは GOOD のまま。旧 `ide.rs` の「ABRT だと BIOS がくり返す」は v5.5 の未確認のメモ。
+- 期待：まとめ読みでも 1 本あたりの固定費が b7-1 の 120 ms なら 5 セクタ 240 ms でガードが 1 回目で切れ、以後 CMD17（約 4 ms/セクタ、b6v7 と同じ）。1 本が数 ms なら 2352 B で約 1〜2 ms/セクタ（12 MHz 4 ビットで 19 ブロック ≈ 1.6 ms + 固定費、見積もり、未測定）。
+- 根拠：`cargo test`（psload）302 件（`tests/b7.rs` に 6 件：`raw_blocks_and_fit`、`raw_window_loads_are_exact_and_batched`（Mode 1 2352 の全オフセット × 窓の状態、Mode 2 2352・2336・2048 の CDI 風のずれ）、`raw_window_loads_fragmented`、`raw_window_errors`、`guard_budget`、`nop_after_a_host_ended_read`）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v1-d01q.elf`（コミットしない、`cargo clean -p netgd --release` の後、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 1f08499741ca164f0e5e216eb6e72a73d1fda950a5b38e2db8aad7fd9c1eb569、1,386,512 B、2 回のビルドで同じ、ロード 74,744 B（b7v0 73,380 B））。
+- 実機で見るもの：MvC2 で止まらないこと。RTT の `PF b4 sdm slow …`（出たらその `us` と `ph` の 4 つ：どの段で待ったか）、`PF b4 sdt`（`g_us / g` と `s17_us / s17`、`g_max`、`ph_max`、`trips`）、`PF b4 nop abrt`。読みがまた打ち切られても、NOP の後にコマンドが続くか（flash の last commands で NOP → ABRT、その後の TUR / CD_READ）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。120 ms の原因（どの待ちか）は未確定。
+
+### R206 b7v2：NOP は auto で全ディスク ABRT、PIO の打ち切りも host_end、DMAC ch1 の待ちに上限、読みごとの SD 時間（Opus）
+
+- 担当：Opus（Fable の b7v0 の止まりの独立デバッグを受けて）。
+- R205 の訂正（Fable）：「CMD18 1 本で約 120 ms/セクタ」は読み違い。flash の trace の時間（`b4_srv.rs` `tr_dt`）は take から次の take までで、ホストが黙っている時間を含む。最後に打ち切られた読みは実際には約 86 ms で約 24 セクタを積んでいた。止まりの原因は、打ち切りの後の ATA NOP に GDI の auto が GOOD を返したこと（BIOS が待ちのループで止まる、f0-bios-trace §10.2）。b7v1 の「ホストが打ち切った DMA 読みの後の NOP は ABRT」が直し。
+- NOP の規則の証拠（flash の記録を `psmodel --b4-prev` で全部読み直した）：
+  - 実機で BIOS が送った NOP はどれも **feat 0x01 で CD_READ の直後**（読みの打ち切り）。ABRT を返した別々の起動 5 件（flash seq 5 / 6 / 7 / 21 / 28 = b5-2〜4、b5-5 / 8 / 9、b6-3、b6-14、b7-1 の after[0]、すべて GDmenu の CDI）は、どれもその後に TUR が続いた（NOP のくり返しはない。after[1] = TUR）。GOOD を返した 1 件（b7-1 の last[10]、MvC2 の GDI）だけが以後コマンドなし。
+  - この 5 件の NOP はどれも**完了した**読み（GDmenu の 1ST_READ、FAD 181 × 292、res 0、292 セクタ）の直後のコマンドで、時間のある 4 件（seq 6 以降）では 3.3〜3.7 s 後（flycast §10.2 では同じ読みが途中で打ち切られていた）。つまり「読みがホスト側で終わったか」は NOP が打ち切りかどうかの目印にならない（b7v1 の規則では GDI のこの形に GOOD を返して止まりうる）。
+  - GD の起動では実機で NOP が来ていない（b6-x の RTT の `PF b4 sum` c[5] は GDmenu の 1 回だけ、b7-1 は GDmenu の 1 + MvC2 の 1）。「GDI は GOOD で起動する」（B3 / B4）は GOOD が使われていない起動だった。
+  - flycast の GD-ROM はどの NOP にも ABRT（それで GD も MIL-CD も起動する）。ATA でも NOP は ABRT で終わるコマンド。`ide.rs` の「ABRT だと BIOS が永久にくり返す」（v5.5、記録なし）は、上の 5 件の実機の記録と逆。
+- 選んだ規則（いちばん小さく安全）：**`NETGD_B4_NOP=auto` は全ディスクで NOP に ABRT**（`psload::b4::nop_abrt_for(c, nop_def) = c.nop_abrt || nop_def != NOP_GOOD`、`plan_var_disc` から円盤の種類の引数を外した、`nop_abrt_now` は削除）。`NETGD_B4_NOP=good` で GOOD に戻せる。GPBR5 の `HOST_NOP_ABRT` は今まで通り。
+- 実装：
+  1. `b4_srv.rs`：NOP の答えは変数語のまま（打ち切りの判定はもう使わない）。NOP ごとに `PF b4 nop feat abrt after_host_end last_rd_ms` を出す。`host_end` は PIO の CD_READ がホスト側で終わったとき（`ND_DGONE` / `ND_DPOST` / `ND_NOREAD` / `ND_NODRAIN` / `ND_FIFO`）も立てる（今は診断だけ）。
+  2. `embassy-atsam3/src/hsmci.rs`：`read_blocks_dma_raw`（旧 1106 行）と `read_block_dma_arm`（旧 924 行、同じ形）の `while dmac.chsr.ena1() {}` を `ch1_idle()`（10M 回で `abort_dma` してエラー）に。残る無制限の待ちは初期化の 74 クロック（`cmdrdy`、190 行）だけ。
+  3. 読みごとの SD 時間：`PF b4 r` は以前から `w[13]` = `R_SD_US`（DMA の読みの SD の us）を持つ。`PF b4 x` の末尾に `sd_us=`（DMA と PIO の CD_READ）。`PF b4 sum` の後に `PF b4 sdl n= w=[…]`：最後の 6 本の CD_READ（DMA / PIO）を古い順に 4 語ずつ（FAD、セクタ数 | PIO << 15 | 終わり方（DMA は `RES_*`、PIO は `ND_*`、0 = 完了）<< 16、SD の us、読みの開始から終わりまでの us）。b7-1 の RTT は 4 KB のバッファで最後の 3 行しか残らなかったので、`sum` の近くに置いた。**flash の trace には入れない**：64 語がすべて割り当て済み（`FR_TR`〜`FR_CRC`、項目も 32 ビット全部使用）で、形を変えずに入る場所がない。
+- 根拠：`cargo test`（psload）302 件（`tests/b7.rs` `nop_after_a_host_ended_read` を `nop_rule_cases` に置き換え：`nop_abrt_for` / `plan_var_disc` の auto・good・abrt・GPBR5、`plan_h` に通して GDI（MvC2 の形、track 3 Mode 1 2352）で DMA の CD_READ の後・読みが完了（ndone 1）・ホストが打ち切り（ndone 0）、CDI で読みなし、feat 0 / 1 のすべてで auto と abrt は ABRT 0x04 / 0x51、good は GOOD。`tests/b4.rs` `b5_variant_and_autoq` を新しい規則に）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v2-d01q.elf`（コミットしない、`cargo clean -p netgd --release` の後、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 e71038955c8663ab5f43c95d33636db760cdae98e1bab88b478390bd4221688d、1,391,080 B、2 回のビルドで同じ、ロード 75,420 B（b7v1 74,744 B））。
+- 実機で見るもの：MvC2 で止まらないこと。GDmenu（CDI）の起動が今まで通り（NOP → ABRT → TUR）。`PF b4 nop`（`abrt=true`、`after_host_end`、`last_rd_ms`）、`PF b4 sdl`（打ち切られた読みの `sd_us` と `us`）、`PF b4 sdt`。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。GD の起動で NOP が打ち切り以外の意味で来る例は記録にない（来たら ABRT。flycast と同じ）。
+- 実機（2026-12-03、b7v2-d01q + v55r）：MvC2 が b7v0 で止まったオープニングのメニューの先まで進んだ（NOP はすべて ABRT）。RTT 25 s：`sdt g=9062 g_us=13.1 s trips=0`、エラーなし。453 セクタの読みで SD 0.32 s / 全体 1.54 s（SD は約 2 割）。製品 b7v2-d01 で GDmenu・ゲームとも問題なし。
+
+### R207 b7v3：ボタンで次のディスク（純正の切替の窓と UA つき）、長押し 3 s で止める（Opus）
+
+- 担当：Opus。計画は `ag16k-b7-plan.md` §2.2・§2.3。
+- 振る舞い（既定、`NETGD_B7_BTN=switch`）：
+  - **短く押す**（3 s 未満、離したとき）：応答中なら、今のフォルダの次の番号で `.GDI` / `.CDI` のあるフォルダへ（`h::gd_target(Gd::Next)`。無いフォルダは飛ばし、最後の次は 01。ほかに無ければ何もしない）。切替はコマンドの間だけ（ループの `pend` が無いとき。データ相の中では決してしない）。読み込めなかったら元のディスクに戻して窓なし（元も読めなければ空のドライブで窓）。CD-DA の再生は先に止める。
+  - 切替のあとは純正の窓（`psload::b7sw::Sw`）：SECNR `0x06`（すぐ）→ `open_ms` 後 `0x00` → さらに `detect_ms` 後に形式 | 1（一時停止）。その間の TUR・REQ_STAT・GET_TOC・REQ_SES 0・CD_PLAY・CD_READ・GET_SCD は 2/3A/00 → 2/04/01、REQ_SES 1 以上は 5/24/00、ほかは通常。窓の後の最初の通常のコマンドに UA 6/28/00 を 1 回、そのあと READY。REQUEST SENSE / REQ_ERROR は窓を進めず UA も取らない、`0x52` は UA を残す（`discimg::atapi` のモデル・`ide.rs` `drive_not_ready` と同じ規則）。空のフォルダなら UA なしで 2/3A/00 のまま（SECNR 0x07）。窓の中の ATA DEVICE RESET は検出からやり直し（open なし、`detect_ms`）。窓の外の DEVICE RESET は今まで通り。Dreamcast のリセット（`health` で DC_RSTn の立ち下がりを見たとき）は窓を終わらせ、UA を残す。
+  - 窓の長さ：B4 は GDEMU.ini を読まないので、キーが無いときの純正の 500 + 250 ms（R135）。`NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS` でビルド時に変えられる。
+  - **長押し 3 s**（`b7sw::LONG_MS`、押している間に 1 回）：以前の止まり（`AB_QUIESCE`、R14 を放してから）。A-1 の逃げ道はそのまま。
+  - `NETGD_B7_BTN=quiesce` でビルドすると以前のボタン（どの押しでも止まる）。
+  - `52 82` / `52 81`（GDmenu）の道は変えていない。窓や UA が残っていれば `gdemu_switch` で消すだけ（1 行）。
+- 実装：
+  1. `common/psload/src/b7sw.rs`（新規、純粋）：`Sw`（`start` / `tick` / `gate` / `device_reset` / `cancel` / `clear` / `secnr_held`）、`not_ready_answer`・`advances`・`phase_at`・`done_secnr`、ボタンの `Press`（`b4::Btn` と同じ 10 ms・5 回の見張りで押し・離しを取り、`Ev::Short(ms)` / `Ev::Long(ms)`）、flash の `FR_BTN` の新しいビット（`fr_btn_sw`）。
+  2. `mcu/netgd/src/b4_srv.rs`：`serve` の最初に `sw_gate`（窓の CHECK は `e::check` で作るので REQ_ERROR に同じセンスが出る）。ループで `sw_step`（相の変わり目で SECNR を書く。`secnr_check` の「lost」に数えない）、ボタンの切替 `btn_switch`。SECNR の下位バイトは `secnr_lo()`（窓の間は最後の tick の相の値）に統一（`secnr` / `secnr_now` / `xchg` / `devrst`）。
+  3. `mcu/netgd/src/b4.rs`：`NETGD_B7_BTN`・`NETGD_B7_OPEN_MS`・`NETGD_B7_DETECT_MS`、`btn_ev`、`btn_sw_note`、起動時の `PF b4 b7 v3 btn= long_ms= open_ms= detect_ms=`。
+  4. RTT：`PF b4 btn press ms= t= -> switch|long -> quiesce`、`PF b4 btn sw from= to= ok= empty= r= press_ms= rm_ms= t0= open_ms= detect_ms= ... secnr= final=`（`to=none` / `same` / `ok=false back=true` も）、`PF b4 btn win phase= t= dt= secnr=`、`PF b4 btn win done how= t= dt= medium= ua= secnr=`、`PF b4 btn win redetect`、切替のあと 12 個のコマンドの `PF b4 btn cmd dt= cmd= op= phase= gate= ua=`（gate = key << 16 | ASC << 8 | ASCQ、0 = 通常の答え）。
+  5. flash の記録：`FR_BTN` のビット 10〜15 = この起動のボタン切替の回数（63 で止まる）、16〜22 = 最後の行き先のフォルダ、23 = 空で終わった。ビット 0〜9 は今まで通り（9 は止まりがボタン）。`psmodel.py` `decode_b4_flash` がこの欄を出す（古い記録は 0 で何も出ない）。`--b4` は `PF b4 b7` / `PF b4 btn` 行を表示。
+- 根拠：`cargo test`（psload）319 件（新しい `tests/b7sw.rs` 17 件：相・ASC・SECNR を `discimg::atapi::swap_phase` / `not_ready_asc` / `swap_secnr` と 1 ms ごとに照合（500/250・150/150・600/300・0/250）、`not_ready_answer` と `advances_swap_window` を全 opcode で照合、10 ms ごとの TUR の並び 2/3A/00 → 2/04/01 → 750 ms で 6/28/00 → 760 ms で GOOD、空のフォルダは UA なし、センスの読みは窓を閉じない、`0x52` は UA を残す、DEVICE RESET の再検出は `device_reset_window` と同じ、押し 300 ms は離したときに 1 回の Short、5 s の押しは 3 s で 1 回の Long だけ、30 ms のチャタリングは無視、idle が low の基板）。`tools/pinfind` unittest 210 件（skip 25）。ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`）：`b7v3-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 b1f3f17228232753fdd64e7633076f2a11a4e06c2edb7dd361fa34d39faa34cf）、`b7v3-d01.elf`（製品、sha256 5c7c589f481909109cccea12fa8e0c4304de3032a4de2d89d245e2ab041e2f0c）。flash の終わり 0x93368（b7v2 0x926BC、記録のページ 0x9FF00 より下）。
+- 実機で見るもの：BIOS の CD プレーヤー（14 の音声 CD）でボタン → 15 へ、本体がディスクの入れ替えを見ること。GDmenu（01）からボタン → 02（dcload-ip）。`PF b4 btn` の並び、長押しで今まで通り止まること、GDmenu の起動と `52 82` が変わらないこと。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。BIOS が窓の SECNR `0x06` をどう扱うか（純正では R144 で同じ値）、切替中のカードの読み（フォルダの走査とイメージの読み直し、`52 82` と同じ関数）がコマンドの待ちとして長すぎないかは実機で見る。
+- 実機（2026-12-03、b7v3-d01q + v55r）：応答中のボタンは PA20 で読める（診断 `diag/btn-pa20`：押したまま電源投入で 4 段階とも Low 1000/1000、応答中に 4 回押して 01→02→03→04→05）。cdtest v2b（15）で押す → 16、音が止まり KOS が ERR_DISC_CHG（r=2）。BIOS の CD プレーヤー（15→16）：TUR/REQUEST SENSE の見張りに 2/3A/00 → 0.5 s で 2/04/01 → 0.75 s で UA 6/28/00、そのあと BIOS が REQ_MODE・0x70・0x71・TOC・IP.BIN を読み直し、**CD の絵柄が Crazy Taxi に替わった**。長押し 3 s で静止（ab 17）。GDmenu の画面では GDmenu がドライブを見ないので何も起きない。製品 b7v3-d01 で GDmenu・ゲームとも問題なし。
+
+### R208 b7v4：GDEMU.ini を起動時に読む（`open_time`・`detect_time`・`reset_goto`）、Dreamcast のリセットで `reset_goto` に戻す（Opus）
+
+- 担当：Opus。計画は `ag16k-b7-plan.md` §2.4（§2.3 の窓）。純正の振る舞いは自前の記録だけ（R119・R129・R135・R160）。
+- 振る舞い（`psload::b7ini` の純粋な規則）：
+  - **読み方**：NETGD.BIT の確認の後、ルートの `GDEMU.INI`（8.3 名。`GDEMU.ini` も同じ）を 1 回だけ読む。読み込みは最大 4,096 B（`READ_MAX`、FAT のクラスタを順にたどる。長い分は読まない）、行バッファ 160 B（長い行はその行だけ捨てる）。切った最後の途中の行は捨てる（`reset_goto=12` が 1 にならない）。解析は `gamecfg::ini`（どんな中身でも失敗しない。BOM・CR / LF / CRLF・Shift-JIS のコメント可）。知らないキーは数えて無視、数でない値は無視（ログ）、範囲外は寄せる（ログ）。**ファイルが無ければ b7v3 とまったく同じ**。
+  - **窓の長さ**：ビルドの `NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS` ＞ GDEMU.ini の `open_time` / `detect_time` ＞ 純正のキーなしの値 500 / 250 ms（R135）。どれも 150〜5,000 ms に寄せる。キーは片方だけでもよい。ボタンの切替とリセットの切替に効く（`52 82` には窓なしのまま）。
+  - **電源投入時のフォルダ**：GPBR5 のフォルダ指定（SWD のホスト、デバッグ用。代わりなし＝以前どおり）＞ `reset_goto`（1〜99 のとき。そのフォルダが読めなければビルドのフォルダに代える＝**ini のせいで起動時に空のドライブにはしない**）＞ ビルドの `NETGD_B4_DIR`（無ければ 01）。`reset_goto` が 0・無い・100〜9999 はビルドのフォルダ。`52 82 0` は今まで通り GPBR5 / ビルドのフォルダ（`reset_goto` ではない）。
+  - **Dreamcast のリセット**（応答中に DC_RSTn が立ち下がる、`health` の数え）：`reset_goto` があり（1〜99）、起動のフォルダが GPBR5 でなく、ビルドが `NETGD_B7_RESET_GOTO=1`（既定）のときだけ、`reset_goto` のフォルダへ窓つきで切り替える（ボタンと同じ `win_switch`：再生を止める、読めなければ元のディスクのまま窓なし）。すでにそのフォルダなら何もしない（R160 と同じ）。`reset_goto` があるときは SRST（RESET_SEEN）の直後に `health` を 1 回よけいに呼び、BIOS の最初のコマンドより前に切り替える。切替はコマンドの間だけ（データ相の中ではしない。来ていたコマンドは BSY のまま待つ。`52 82` の読み直しと同じ）。
+  - 既定を on にした理由：電源投入時と同じくファイル（`reset_goto` の有無）で決まり、ファイルが無い・`reset_goto` が無いカードは b7v3 のまま。GDmenu の起動では DC_RSTn は 0 回（`b5-10-ram.txt` の語 17）なので GDmenu の道は壊れない見込み。実機で試すにはこの機能入りの ELF が要る。困れば ini から `reset_goto` を消す（書き換えなし）か `NETGD_B7_RESET_GOTO=0` でビルド。
+- 実装：
+  1. `common/gamecfg/src/ini.rs`：`Diag`（読んだバイト・取れたキー・数でない値・寄せた値・非 ASCII・`=` なし・長すぎる行・切った最後の行）と `Ini::parse_reader_diag(buf, read, tail)`。`Ini` 自体と既存の解析結果は変えていない（`bytes_vs_str.rs` の 20 万件の照合がそのまま通る）。
+  2. `common/psload/src/b7ini.rs`（新規、純粋）：`window`・`len_ms`・`boot`・`boot_mount`・`host_dir`・`goto_dir`・`reset_target`・`reset_act`・`ini_in`・`fr_ini`。
+  3. `mcu/netgd/src/b4_card.rs`：`mount` を `mount_card`（SD・FAT・NETGD.BIT）と `mount_dir`（GDI / CDI、毎回きれいな状態から）に分けた。`read_ini`（読み込みだけ、上限つき）。
+  4. `mcu/netgd/src/b4.rs`：`NETGD_B7_RESET_GOTO`、`SW_OPEN_ENV` / `SW_DETECT_ENV`（b7v3 の `SW_OPEN_MS` / `SW_DETECT_MS` の代わり）、`ini_boot`（ログ・窓・リセットの行き先・起動のフォルダ）、起動の読み込みを `b7ini::boot_mount` で（どちらも読めなければ以前どおりそのフォルダのエスケープ）。
+  5. `mcu/netgd/src/b4_srv.rs`：`ini_set`、`btn_switch` の読み直しと窓を `win_switch` に切り出し（ボタンの振る舞い・ログは同じ）、`rst_goto`、`health` で `rst_pend`、`srst` の後の `health`。
+  6. flash の記録：`FR_BTN` のビット 24 = GDEMU.ini があった、25 = リセットの切替が有効、26 = 起動のフォルダが `reset_goto`、27 = そのフォルダが読めず代えた、28〜31 = この起動のリセットの切替の回数（15 で止まる）。`psmodel.py` `decode_b4_flash` が「GDEMU.INI (b7v4)」として出す（古い記録は 0 で出ない）。`--b4` は `PF b4 ini` / `PF b4 rst` 行も表示。
+- RTT：`PF b4 b7 v4 btn= long_ms= open_env= detect_env= rst_goto=`、`PF b4 ini found=true size= read= cut= rd_err= keys= bad= clamped= unknown= nonascii= noeq= long= cut_tail= ms=`（無ければ `PF b4 ini found=false`）、`PF b4 ini keys open_time= set= detect_time= set= reset_goto= image_tests= high_speed= read_limit=`、問題があれば `PF b4 ini note: ...`、`PF b4 ini eff open_ms= (src) detect_ms= (src) boot= src=ini|build|gpbr5 fallback= rst_goto= build_dir= gpbr5_dir=`、代えたとき `PF b4 ini boot dir= failed (gdi r= esc=) -> fallback dir=`。リセット：`PF b4 rstn n= t= st=`（以前から）の後に `PF b4 rst goto from= to= ok= empty= r= rm_ms= t0= fall_t= open_ms= detect_ms= cdi= nt= secnr=`、または `PF b4 rst goto to= same`、`... ok=false r= back=true`。続く窓は `PF b4 btn win ...` / `PF b4 btn cmd ...`（ボタンと共通）。
+- 根拠：`cargo test`：gamecfg 35 + 6 + 9 件（新しい 4 件：`diag_counts_what_was_ignored`・`cut_tail_drops_the_partial_last_line`・`overlong_lines_are_counted`・`arbitrary_bytes_never_panic`）、psload 328 件（新しい `tests/b7ini.rs` 9 件：ファイルなし・キーなしは b7v3、R119 / R129 / R135 の ini の窓、寄せとビルドの優先、起動のフォルダの優先（GPBR5・`reset_goto`・ビルド、0 / 100 / 9999 / 10000 / 数でない）、代わりのフォルダ（読めなければ 01、両方だめならエスケープ、余計な読み込みなし）、リセットの行き先、4 KB を超えるファイル・切れた行・3,000 B の行・乱数のバイト列、flash のビット）、discimg 172 件、`tools/pinfind` unittest 210 件（skip 25）。主ファーム（既定の feature）の `cargo check --release` も通る。
+- ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`）：`tools/pinfind/out/b7v4-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 8b6d41fd22318f4f537b7fd184a0f3baa2a4d38cc39d1e75b9772093b2ab9183、flash の終わり 0x94648）、`b7v4-d01.elf`（製品、sha256 793af4325449ba6fb24011db59750d019ee5459902de7bb1b5bc70d1e2aa5dc1、flash の終わり 0x945A0。b7v3 0x93368 から +4.7 KB、記録のページ 0x9FF00 より下）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。ゲーム中のリセット（A+B+X+Y+Start、`arch_reboot`）で DC_RSTn が出るかは未確認（§2.4 (1)）。
+- 実機（2026-12-03、b7v4-d01q + v55r、ユーザーの GDEMU.ini = `open_time = 150`・`detect_time = 150`・`reset_goto = 1`）：
+  1. ini を読んだ：`keys=3 bad=0 clamped=0`、`eff open_ms=150 detect_ms=150 boot=1 src=ini rst_goto=Some(1)`。GDmenu から Crazy Taxi（16）の起動では DC_RSTn は 0 回。
+  2. Crazy Taxi のゲーム中に A+B+X+Y+Start → `PF b4 rstn n=1` → `rst goto from=16 to=1 ok=true rm_ms=5`、窓 150 / 150 ms、最初の TUR に UA 6/28/00、BIOS が REQ_MODE・0x70・0x71・TOC を読み直して **GDmenu に戻った**。ab なし。
+  3. `reset_goto = 16`：電源投入で GDmenu を通らず **Crazy Taxi が直接起動**（`boot=16 src=ini`）。タイトル画面で A+B+X+Y+Start → **DC_RSTn は出ず**（`rstn` なし）、純正の本体メニューに戻った（GET_SCD の見張りだけ）。→ ゲームのソフトリセットは DC_RSTn を出す場合と出さない場合がある（場面によるとみられる）。出ないときは切替しない（同じフォルダでも同じ）。
+出なければリセットの切替は起きないだけ（ログに `PF b4 rstn` が出ない）。リセット直後の BIOS が窓（SECNR 0x06 → 0x00 → UA）をどう扱うかも実機で見る（純正がリセット時に窓を出すかは記録なし）。
+- 関連：R119、R129、R135、R160、R207、`common/psload/src/b7ini.rs`、`common/psload/tests/b7ini.rs`、`common/gamecfg/src/ini.rs`、`mcu/netgd/src/b4.rs`・`b4_card.rs`・`b4_srv.rs`、`tools/pinfind/psmodel.py`。
+
+### R209 b7v5：CD_READ の速さの内訳（CRC が 2/3）、表引きの CRC を引き取りの間に、CYCCNT を読みごとに（Opus）
+
+- 担当：Opus。計画は `ag16k-b7-plan.md` §2.1（実機の内訳・b7v5）。
+- 実機の内訳（2026-12-03 の RTT、`PF b4 r` の 23 語）：b7v2 の MvC2（2352 B）で大きな読み 22 本が 587 KiB/s。満杯のチャンク 8,160 B が 13.5 ms：SD 2.86、押し込み 0.69、ホストの引き取り 0.65、**測っていない約 9.3 ms**。これはチャンクの CRC-32（`run6e::crc_word` のビット演算、呼び出し 1 回ずつ、約 210 サイクル/語、逆アセンブルで確認）を押し込みと arm の間に直列で計算していた時間（1 セクタの読みでも 2.2 us/語で同じ）。b7v3 / b7v4（Crazy Taxi、2048 B）は 1 チャンク 13.0 ms（ms の欄から）、1ST_READ 717 セクタ 2.61 s = 550 KiB/s。ロード中のホストの間は壁時間の 8〜18 %。**律速はファームの CRC で、ゲーム側の待ちではない**。
+- 見つけたこと：b7v3 / b7v4 の RTT（`r1.log`・`r2.log`・`t2b.log` の後半）は us の欄がすべて 0。probe-rs のセッションが DEMCR を 0 にして CYCCNT が止まっていた（sweep 9 と同じ）。その間は H_START / H_STALL（5 s）、DMAC の 1 片の上限、gather のガード（`b7::gather_slow`）が効いていなかった（ms の `h_max_ms` と `tripped` だけ）。probe なしの製品では起動時の `dwt::on()` が生きているので製品の振る舞いは変わらない。
+- b7v5（実装）：
+  1. `common/psload/src/b7.rs`：`CRC_TAB`（256 語、const）・`crc_words`（`crc_word` と同じ値）・`CRC_SLICE` = 256・`crc_slice`、`Split`（us、SD、押し込み、引き取りの待ち、CRC、待ちの外の CRC、`other`）・`kibps`・`Tp`（完了した読みの数と、16 セクタ以上の読みの合計・最良・最悪）・`TP_BIG` = 16。
+  2. `mcu/netgd/src/b4_srv.rs` `dma_inner`：CRC を押し込みの後でなく、arm の後の引き取りのループで 256 語ずつ（`check()` の後、レベルの読みの前）、残りはループの後（窓を読み直す前）。`R_W0` は最初の語のまま。PIO の data-in / data-out の CRC も表引き（`crc1`）。`NETGD_B7_RD=v4` で b7v4 の道（直列のビット演算、時間は測る）。`R_DRAIN_MAX_US` は v5 では待ちの中の CRC の片も含む（最大で 1 片ぶん）。
+  3. `dma_read`・`data_in` の最初に `dwt::on()`。
+  4. `mcu/netgd/src/b4_card.rs`：`NETGD_B7_SD_HZ`（`12` 既定 / `24`）。24 MHz は 6.0 の基板で未確認なので既定は 12 MHz のまま。
+  5. RTT：起動時 `PF b4 b7 v5 rd= sd_hz=`。16 セクタ以上の完了した DMA 読みごとに `PF b4 rt i= fad= cnt= us= kibps= sd= push= wait= crc= crc_out= other= nch=`（us は take から DMA off まで、wait は各チャンクの arm → 空の合計で中の CRC の片を含む、crc_out は待ちの外の CRC＝律速の分）。`PF b4 sum` の後に `PF b4 tp rd= sd_hz= n= big= bytes= us= kibps= sd= push= wait= crc= crc_out= other= best= worst=`。`psmodel.py --b4` は `tp`・`sdt` 行と `rt` の数・最後の 1 行を表示。
+- 期待：1 チャンク 13.5 → 約 4.9 ms（SD 2.86 + 押し込み 0.69 + 引き取り約 1.0（CRC 約 1 ms がこの中）+ 残り約 0.3）。b7v2 / b7v4 の記録に当てると大きな読みは MvC2 587 → 約 1,610 KiB/s、Crazy Taxi 550 → 約 1,370 KiB/s（純正の PIO 2,279 KiB/s に近づく）。CD-DA：DMA のデータ相の間はもともとポンプしない（`au_pump`）、gather の長さは変えていない。
+- 根拠：`cargo test`（psload）330 件（`tests/b7.rs` に 2 件：`table_crc_is_the_bitwise_crc`（zlib の検査値 0xCBF43926、0〜12,247 語の乱数で全体と片ずつ（途中で引き取りが終わった形も）がビット演算と一致、表の値）、`throughput_split_and_sums`（KiB/s、`other` の飽和、小さな読みは数えるだけ、最良・最悪・合計））、discimg 172 件、`tools/pinfind` unittest 210 件（skip 25）。`NETGD_B7_RD=v4 NETGD_B7_SD_HZ=24` のビルドと主ファーム（既定の feature）の `cargo check --release` も通る。
+- ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`）：`tools/pinfind/out/b7v5-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 2c79ef54dfcebaf98f59f782f33001bd501cbf8f24758f877d7496dc6dd7f93f、flash の終わり 0x94FB8、2 回のビルドで同じ）、`b7v5-d01.elf`（製品、sha256 4afb4e48ee5b94861e9b558e3462b3448cf2a5b159543bad0bb6b9274e233dae、flash の終わり 0x94F08。b7v4 から +2.4 KB、記録のページ 0x9FF00 より下）。SRAM0 の静的領域 7,156 B（+48 B、スタック約 9.2 KB）、SRAM1 15,108 B（変わらず、`.b4keep` まで 1,020 B）。
+- 実機で見るもの：§2.1 の b7v5（下の手順）。`PF b4 rt` の `kibps` と `crc_out`、`PF b4 tp`、CRC が今まで通り GDI と一致すること（`psmodel --b4` の照合）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。CRC の約 9 ms は記録の残りと逆アセンブルの見積もりの一致による（v4 のビルドなら `crc_out` で直接見える）。
+- 実機（2026-12-03、b7v5-d01q + v55r、GDmenu → Crazy Taxi、RTT 5 分）：
+  1. Crazy Taxi の 1ST_READ（FAD 548433 × 717）：**855 ms・1,678 KiB/s**（b7v4 は 2,606 ms・550 KiB/s、約 3 倍）。内訳 sd 477 ms・push 125 ms・wait 140 ms・crc 244 ms（うち crc_out 110 ms）。
+  2. 32 セクタの読み（FAD 497777〜）：1 回 38〜39 ms・1,630〜1,710 KiB/s（b7v4 は 115〜118 ms）。
+  3. 全体：`PF b4 tp n=434 big=370 bytes=25.6 MB kibps=1451`（sd 8.4 s・push 2.2 s・wait 4.7 s・crc 4.2 s・crc_out 1.9 s）、`sdt trips=0`、`sdm fallback=0`、ab なし。ユーザー：「少し早くなった気がする」、遊べた。
+  4. GDmenu の 1ST_READ（CDI 2336 B、FAD 181 × 292）は 2,559 ms のうち wait が 2,291 ms：本体側の引き取り（MIL-CD の小さい DMA のくり返し）が律速で、ファームの側ではない。
+  5. 残り：SD が約 1/3、CRC の残り（crc_out）が約 1/10。次は SD 24 MHz（未検証、`NETGD_B7_SD_HZ=24`）か CRC の残りを減らす。
 
 ## 判断の記録（Decisions）
 
@@ -2960,3 +3077,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-02 | グループ 6（CDCLK）は立ち上げから有効（U-B6-2） | CDCLK は AICA のマスタークロック。CD_PLAY で有効にした b6v0 / b6v1 は無音（R201） | ユーザー |
 | 2026-12-02 | b4 のファームは SysTick ごとに RTT の上りチャネルを非ブロッキングに戻す（probe が付いていても待たない） | probe-rs の detach の後に flags 2 が残り、ファームが永久に止まった。上書きでログが欠ける危険は受け入れる（R201） | Opus |
 | 2026-12-02 | v55r で SCK / SDAT のボールを FPGA の最上位（v55r.v）で入れ替え、b6v7 で slot 33 の既定を 0 に戻す。v55q + b6v6 を戻し先として残す（SD の `NETGD.V5Q`） | qsf と g1gate_p を変えずに、リセット値のまま鳴る組にする（R201 の次にやること）。v55q の 0x0500 は実機で鳴った組なので戻せるようにする（R203） | Opus（依頼はユーザー） |
+| 2026-12-03 | `NETGD_B4_NOP=auto` は GDI でも全ての NOP に ABRT（b7v2）。GOOD は `=good` のときだけ | 実機の NOP はどれも読みの打ち切り（feat 1）で、ABRT の 5 件（別々の起動）は続き、GOOD の 1 件（MvC2）で止まった。完了した読みの後にも NOP が来る。flycast と ATA も ABRT（R206） | Opus（Fable の提案） |
+| 2026-12-03 | 応答中のボタンは短い押しで次のディスク（純正の窓 500 + 250 ms と UA）、3 s の長押しで以前の止まり（b7v3）。`NETGD_B7_BTN=quiesce` で以前のまま | 複数枚組のゲームではボタンだけが頼り（§2.2）。止まりの逃げ道は長押しで残す（R207） | Opus（計画 §2.2） |
+| 2026-12-03 | GDEMU.ini を起動時に読む（b7v4）。窓はビルド ＞ ini ＞ 500/250、起動のフォルダは GPBR5 ＞ `reset_goto`（読めなければビルドのフォルダ）＞ ビルド、Dreamcast のリセットで `reset_goto` に窓つきで戻す（`NETGD_B7_RESET_GOTO=1` が既定、ini に `reset_goto` があるときだけ） | 純正と同じ意味（R129・R135）。ファイルが無いカードは b7v3 のまま。ini のせいで起動時に空のドライブにはしない（R208） | Opus（計画 §2.4） |
+| 2026-12-03 | CD_READ の CRC を表引きにし、引き取りの間に計算（b7v5、既定）。`NETGD_B7_RD=v4` で以前の道、SD 24 MHz は `NETGD_B7_SD_HZ=24` だけ（既定 12 MHz） | 実機の記録で読みの時間の約 2/3 がビット演算の CRC（R209）。値は同じでホストテストで照合でき、危険が小さい。24 MHz は 6.0 の線で未確認 | Opus（計画 §2.1） |

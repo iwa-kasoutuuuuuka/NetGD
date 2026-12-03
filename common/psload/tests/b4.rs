@@ -358,12 +358,12 @@ fn led_patterns() {
 fn b5_variant_and_autoq() {
     let c0 = cfg(0, 1);
     let ch = cfg(HOST_MAGIC | HOST_NOP_ABRT, 1);
-    assert_eq!(plan_var_disc(&c0, NOP_AUTO, true), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
-    assert_eq!(plan_var_disc(&c0, NOP_AUTO, false), run6h::VH_GDEMU);
-    assert_eq!(plan_var_disc(&c0, NOP_GOOD, true), run6h::VH_GDEMU);
-    assert_eq!(plan_var_disc(&c0, NOP_ABRT, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
-    assert_eq!(plan_var_disc(&ch, NOP_GOOD, false), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
-    for v in [plan_var_disc(&c0, NOP_AUTO, true), plan_var_disc(&c0, NOP_AUTO, false)] {
+    // b7v2: auto ABRTs every NOP, on a GDI too (`nop_abrt_for`).
+    assert_eq!(plan_var_disc(&c0, NOP_AUTO), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&c0, NOP_GOOD), run6h::VH_GDEMU);
+    assert_eq!(plan_var_disc(&c0, NOP_ABRT), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    assert_eq!(plan_var_disc(&ch, NOP_GOOD), run6h::VH_GDEMU | run6h::VH_NOP_ABRT);
+    for v in [plan_var_disc(&c0, NOP_AUTO), plan_var_disc(&c0, NOP_GOOD)] {
         assert!(run6h::variant_ok_h(v));
     }
     assert!(autoq_ok(0) && autoq_ok(90) && autoq_ok(180));

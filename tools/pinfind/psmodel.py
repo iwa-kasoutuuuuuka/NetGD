@@ -6775,7 +6775,7 @@ AB_B4 = {1: "g1gate_p fault (a ball's collision)", 2: "R14 / the groups lost", 3
          10: "a core reset without RESET_SEEN", 11: "DMACKn low / DMARQ high outside a data phase",
          12: "the FIFO level rose in a DMA drain", 13: "tripped", 14: "a packet's words did not count",
          15: "a SET_MODE data-out did not count", 16: "a PIO data-in push did not land",
-         17: "quiesce: the board button pressed while serving (b4v4)",
+         17: "quiesce: the board button pressed while serving (b4v4; from b7v3 held 3 s, a short press switches the disc)",
          18: "auto-quiesce: no CD_READ for NETGD_B4_AUTOQ_S seconds (b4v4 diagnostic)"}
 
 
@@ -7052,7 +7052,19 @@ def decode_b4_flash(w):
     bl = bt & 0xFF
     bls = f"{bl & 0xF} (rechecked at 1 s: lows {bl >> 4 & 7})" if bl & 0x80 else f"{bl}"
     r.append(("button", f"boot lows {bls}, idle {'high' if bt >> 8 & 1 else 'low'}, "
-                        f"pressed while serving {'yes' if bt >> 9 & 1 else 'no'}"))
+                        f"quiesce by the button {'yes' if bt >> 9 & 1 else 'no'}"))
+    # b7v3 (psload::b7sw::fr_btn_sw): bits 10..15 button switches, 16..22 the last one's folder, 23 it ended empty.
+    if bt >> 10 & 0x3FFF:
+        r.append(("button switches (b7v3)", f"{bt >> 10 & 0x3F}{'+' if bt >> 10 & 0x3F == 63 else ''}, "
+                                           f"last to folder {bt >> 16 & 0x7F:02d}{' (no image: empty drive)' if bt >> 23 & 1 else ''}"))
+    # b7v4 (psload::b7ini::fr_ini): 24 GDEMU.INI found, 25 reset switch armed, 26 boot folder = reset_goto,
+    # 27 reset_goto's folder did not mount (fallback served), 28..31 Dreamcast-reset switches (15 = 15 or more).
+    if bt >> 24 & 0xFF:
+        r.append(("GDEMU.INI (b7v4)", f"{'found' if bt >> 24 & 1 else 'absent'}, "
+                                      f"reset switch {'armed' if bt >> 25 & 1 else 'off'}, "
+                                      f"boot folder {'= reset_goto' if bt >> 26 & 1 else 'the build / GPBR5 one'}"
+                                      f"{' (reset_goto did not mount: fallback)' if bt >> 27 & 1 else ''}, "
+                                      f"reset switches {bt >> 28 & 0xF}{'+' if bt >> 28 & 0xF == 15 else ''}"))
     r.append(("GPBR4 at the write", f"0x{w[42]:08x}"))
     return r
 
@@ -7289,8 +7301,12 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6", "sdm", "b7", "btn", "ini", "rst", "sdt", "tp"):
             info(f"PF b4 {tag}", rest)
+    # b7v5: one PF b4 rt line per big DMA read (>= 16 sectors): how many, the last.
+    rts = [r_ for tg, r_ in lg["other"] if tg == "rt"]
+    if rts:
+        info("PF b4 rt (big DMA reads: us, KiB/s, sd / push / wait / crc split)", f"{len(rts)} lines; last: {rts[-1]}")
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))
     # The commands.

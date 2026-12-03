@@ -256,13 +256,50 @@ fn replies_follow_the_play() {
     let mut d = drv_gd();
     let stat = pkt(&[0x10, 0, 0, 0, 10]);
     let scd1 = pkt(&[0x40, 1, 0, 0, 14]);
-    // Standby: exactly run6h's (GET_SCD E2's zeros, 0x15).
+    // Standby: REQ_SES / REQ_MODE run6h's; B7: GET_SCD the Q of the head
+    // (0x15), REQ_STAT's CTRL / track / index by the head rules -- both as
+    // `discimg::atapi` builds them (stock R130 / R172-R179).
     let pl = PLAY0;
-    for (gen, p) in [(h::GEN_STAT, stat), (h::GEN_SCD, scd1), (h::GEN_SCD, pkt(&[0x40, 0, 0, 0, 100])), (h::GEN_SES, pkt(&[0x15, 0, 0, 0, 6]))] {
+    for (gen, p) in [(h::GEN_SES, pkt(&[0x15, 0, 0, 0, 6])), (h::GEN_MODE, pkt(&[0x11, 0, 0, 0, 32]))] {
         let (mut a, mut b) = ([0u8; h::REPLY_MAX], [0u8; h::REPLY_MAX]);
         let na = reply_c(&pl, &d, &hd, gen, &p, &mut a);
         let nb = h::reply_h(&d, &hd, gen, &p, &mut b);
         assert_eq!(a[..na], b[..nb]);
+    }
+    let (_, v) = disc();
+    let d0 = d;
+    for fad in [150u32, 160, 182, 183, 300, 449, 600, 905, 1506, 23_328, 45_000, 45_149, 45_150, 45_181, 45_250, 46_082, 449_850, 449_999, 450_098, 450_099, 450_200] {
+        let mut d = d0;
+        d.head = fad;
+        let tr = atapi::head_track(&v[..], fad);
+        for fmt in [0u8, 1] {
+            let mut want = [0u8; 100];
+            let wn = atapi::get_scd_reply(fmt, atapi::AudioState::Standby, fad, tr, &mut want);
+            let mut o = [0u8; h::REPLY_MAX];
+            let n = reply_c(&pl, &d, &hd, h::GEN_SCD, &pkt(&[0x40, fmt, 0, 0, 100]), &mut o);
+            assert_eq!(o[..n], want[..wn], "scd {fad} {fmt}");
+        }
+        let want = atapi::req_stat_reply(atapi::AudioState::Standby, d.drv, 0x80, 0, fad, tr);
+        let mut o = [0u8; h::REPLY_MAX];
+        assert_eq!(reply_c(&pl, &d, &hd, h::GEN_STAT, &stat, &mut o), 10);
+        assert_eq!(o[1..10], want[1..10], "stat {fad}");
+        assert_eq!(o[0], d.drv);
+    }
+    // After a switch to a GDI (stock R130): REQ_STAT `01 8f 41 03 01 00 b0
+    // 5e`, GET_SCD_1 `00 15 00 0e 41 03 01 00 00 00 00 00 b0 5e`.
+    {
+        let mut d = d0;
+        d.head = 45_150;
+        d.drv = h::DRIVE_PAUSE;
+        let mut o = [0u8; h::REPLY_MAX];
+        reply_c(&pl, &d, &hd, h::GEN_STAT, &stat, &mut o);
+        assert_eq!(&o[..10], &[0x01, 0x8F, 0x41, 0x03, 0x01, 0x00, 0xB0, 0x5E, 0, 0]);
+        reply_c(&pl, &d, &hd, h::GEN_SCD, &scd1, &mut o);
+        assert_eq!(&o[..14], &[0x00, 0x15, 0x00, 0x0E, 0x41, 0x03, 0x01, 0, 0, 0, 0, 0x00, 0xB0, 0x5E]);
+        // In track 3's pregap: index 0, CTRL 4, counting down.
+        d.head = 45_100;
+        reply_c(&pl, &d, &hd, h::GEN_STAT, &stat, &mut o);
+        assert_eq!(&o[2..5], &[0x41, 0x03, 0x00]);
     }
     // Playing T4 (FAD 45332..46082), 3 repeats, 2 sectors out.
     let mut pl = PLAY0;

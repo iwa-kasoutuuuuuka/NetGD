@@ -40,6 +40,9 @@ use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
+use psload::b7 as b7r;
+use psload::b7ini;
+use psload::b7sw as w7;
 use psload::cdda as c;
 use psload::run4 as r4;
 use psload::run6 as r6;
@@ -74,8 +77,10 @@ struct X {
     sec: u16,
     /// B5v2: where an exchange without completion ended (`t::ND_*`).
     nd: u8,
+    /// b7v2: a CD_READ's SD read time (us; DMA: the `PF b4 r` record's).
+    sd: u32,
 }
-const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN };
+const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN, sd: 0 };
 /// `PF b4 x a=` for a DMA read / DEVICE RESET (E2's codes are below 8).
 const ACT_DMA: u8 = g::ACT_DMA;
 const ACT_DEVRST: u8 = 9;
@@ -108,6 +113,25 @@ struct Srv {
     /// B5: `0x52` switches done / refused.
     ngd: u16,
     ngd_bad: u16,
+    /// b7v1: the last read (DMA, b7v2 PIO too) ended without its completion
+    /// on the host's side (the BIOS aborts a read with an ATA NOP); a packet
+    /// clears it. b7v2: only for the `PF b4 nop` line (auto ABRTs every NOP,
+    /// `t::nop_abrt_for`).
+    host_end: bool,
+    /// b7v3: the button's disc-change window and its UA (`psload::b7sw`).
+    sw: w7::Sw,
+    /// b7v3: a short press waiting for the gap between commands (its ms).
+    btn_pend: Option<u32>,
+    /// b7v3: commands still to log after a button switch, and its start.
+    sw_log: u8,
+    sw_t0: u32,
+    /// b7v3: SECNR to rewrite at the next `sw_step` (a window ended where
+    /// the core could not be written: `health`, in wrapper mode).
+    sw_dirty: bool,
+    /// b7v4: the folder a Dreamcast reset switches to (GDEMU.INI
+    /// `reset_goto`, `b7ini::reset_target`), and a fall waiting for the gap.
+    goto: Option<u8>,
+    rst_pend: Option<u32>,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -129,7 +153,23 @@ static mut SRV: Srv = Srv {
     cfg: t::cfg(0, 1),
     ngd: 0,
     ngd_bad: 0,
+    host_end: false,
+    sw: w7::Sw::new(w7::OPEN_MS, w7::DETECT_MS),
+    btn_pend: None,
+    sw_log: 0,
+    sw_t0: 0,
+    sw_dirty: false,
+    goto: None,
+    rst_pend: None,
 };
+/// b7v4: the window's lengths and the reset's folder (`b4.rs` `ini_boot`,
+/// before `up`).
+pub fn ini_set(open_ms: u32, detect_ms: u32, goto: Option<u8>) {
+    let sv = s();
+    sv.sw.open_ms = open_ms;
+    sv.sw.detect_ms = detect_ms;
+    sv.goto = goto;
+}
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
 }
@@ -209,7 +249,15 @@ fn au_event(ev: c::Ev) -> R<()> {
 /// SECNR's low byte to the drive's state now (the byte count byte kept).
 fn secnr_now() -> R<()> {
     let s6 = crd(r6::SL_SECNR)?;
-    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | e::secnr_lo(&s().d) as u16, 0x00FF)
+    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | secnr_lo() as u16, 0x00FF)
+}
+
+/// b7v3: SECNR's low byte: the button window's (open `0x06`, detecting
+/// `0x00`, as of its last tick: `sw_step` / `sw_gate` move it) while one
+/// runs, else the drive's (`e::secnr_lo`).
+fn secnr_lo() -> u8 {
+    let sv = s();
+    sv.sw.secnr_held().unwrap_or_else(|| e::secnr_lo(&sv.d))
 }
 
 /// b6v2: the audio balls' pad readback (wrapper mode, group 6 on):
@@ -260,7 +308,7 @@ fn wait_ms(n: u32) -> R<()> {
 
 /// The drive's SECNR word (status, format, the ATAPI signature's 0x14).
 fn secnr() -> u16 {
-    e::secnr_word(&s().d)
+    (e::secnr_word(&s().d) & 0xFF00) | secnr_lo() as u16
 }
 
 // ---- bring-up -----------------------------------------------------------------------------------
@@ -272,7 +320,7 @@ fn secnr() -> u16 {
 pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let sv = s();
     sv.cfg = *cfg;
-    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP);
     sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     let pre = |ab: u8| (false, ab);
     let t0 = ms();
@@ -455,9 +503,26 @@ static LAST_RD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// releases R14 first, as every stop).
 fn quiesce_check() -> R<()> {
     let now = ms();
-    if super::btn_poll(now) {
-        info!("PF b4 quiesce btn t={=u32}", now);
-        return Err(t::AB_QUIESCE);
+    if !super::BTN_SWITCH {
+        if super::btn_poll(now) {
+            info!("PF b4 quiesce btn t={=u32}", now);
+            return Err(t::AB_QUIESCE);
+        }
+    } else {
+        // b7v3: a short press is the switch (done between commands, `run_inner`),
+        // a press held `w7::LONG_MS` the old quiesce.
+        match super::btn_ev(now) {
+            w7::Ev::None => {}
+            w7::Ev::Short(held) => {
+                info!("PF b4 btn press ms={=u32} t={=u32} -> switch", held, now);
+                s().btn_pend = Some(held);
+            }
+            w7::Ev::Long(held) => {
+                info!("PF b4 btn press ms={=u32} t={=u32} long -> quiesce", held, now);
+                info!("PF b4 quiesce btn t={=u32}", now);
+                return Err(t::AB_QUIESCE);
+            }
+        }
     }
     if t::autoq_due(now, LAST_RD.load(core::sync::atomic::Ordering::Relaxed), super::AUTOQ_S) {
         info!("PF b4 quiesce auto s={=u32} t={=u32}", super::AUTOQ_S, now);
@@ -489,9 +554,26 @@ fn run_inner() -> R<()> {
             seq_last = 0xFF;
             continue;
         }
+        sw_step()?;
         secnr_check()?;
+        // b7v4: a Dreamcast reset back to `reset_goto`, between commands
+        // (a command that came meanwhile waits on BSY, as through a `52 82`
+        // remount).
+        if let Some(t_fall) = s().rst_pend.take() {
+            rst_goto(t_fall)?;
+            continue;
+        }
         let seq = r6::cmd_seq(hw);
-        if hw & r6::HW_CMD_PEND != 0 && seq != seq_last {
+        let pend = hw & r6::HW_CMD_PEND != 0 && seq != seq_last;
+        if !pend {
+            // b7v3: the button's switch only in the gap between commands
+            // (never in a data phase: every exchange has ended here).
+            if let Some(held) = s().btn_pend.take() {
+                btn_switch(held)?;
+                continue;
+            }
+        }
+        if pend {
             seq_last = seq;
             let k = s().ntot;
             s().ntot += 1;
@@ -547,6 +629,12 @@ fn srst() -> R<()> {
     if crd(r6::SL_HW)? & r6::HW_RESET_SEEN != 0 {
         return Err(t::AB_SRST);
     }
+    // b7v4: with a `reset_goto` armed, look at the DC_RSTn counter now (a
+    // Dreamcast reset shows here first as RESET_SEEN), so the switch comes
+    // before the BIOS's first command rather than up to HEALTH_MS later.
+    if s().goto.is_some() {
+        health()?;
+    }
     Ok(())
 }
 
@@ -595,6 +683,17 @@ fn health() -> R<()> {
         info!("PF b4 rstn n={=u16} t={=u32} st=0x{=u16:04x}", rst, now, st);
         sv.rst_n = rst;
         sv.t_rst = now;
+        // b7v3: no window survives a Dreamcast reset (`ide.rs`
+        // `service_hard_reset`); a medium gets its UA now. SECNR follows in
+        // the loop (`sw_step`).
+        if sv.sw.cancel() {
+            sw_closed(now, 1);
+            sv.sw_dirty = true;
+        }
+        // b7v4: back to `reset_goto` in the loop's next pass (`rst_goto`).
+        if sv.goto.is_some() {
+            sv.rst_pend = Some(now);
+        }
     }
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
     if !t::grp_ok_pa(lv2, sv.dmarq, au::grp()) {
@@ -730,12 +829,38 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // plan_h's; a read, a switch, DEVICE RESET end a play before they run.
     au::sync()?;
     let mut ev = c::Ev::None;
-    let mut ha = match c::plan_au(au::play_mut(), &mut sv.d, disc, cmd, &pk) {
-        Some((a, v)) => {
-            ev = v;
-            a
+    // b7v3: the button's window first (NOT READY / its UA), as stock's
+    // `drive_not_ready` before any table (`psload::b7sw::Sw::gate`).
+    let gate = sw_gate(cmd, &pk);
+    let mut ha = if let w7::Gate::Check(k, a, q) = gate {
+        if cmd == e::PACKET {
+            sv.host_end = false;
         }
-        None => h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms()),
+        h::HAct::E2(e::check(&mut sv.d, k, a, q))
+    } else {
+        match c::plan_au(au::play_mut(), &mut sv.d, disc, cmd, &pk) {
+            Some((a, v)) => {
+                ev = v;
+                a
+            }
+            None => {
+                // b7v2: the NOP's answer is the variant's (auto: ABRT for every
+                // disc, `t::nop_abrt_for`); the line says what came before it.
+                if cmd == h::ATA_NOP {
+                    info!(
+                        "PF b4 nop feat=0x{=u8:02x} abrt={=bool} after_host_end={=bool} last_rd_ms={=u32}",
+                        feat,
+                        sv.var & h::VH_NOP_ABRT != 0,
+                        sv.host_end,
+                        ms().wrapping_sub(LAST_RD.load(core::sync::atomic::Ordering::Relaxed))
+                    );
+                }
+                if cmd == e::PACKET {
+                    sv.host_end = false;
+                }
+                h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
+            }
+        }
     };
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
         ev = c::Ev::Stop;
@@ -825,7 +950,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok(), p);
     prev_sync();
     info!(
-        "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
+        "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x} sd_us={=u32}",
         k,
         p.t,
         p.w[0],
@@ -837,7 +962,8 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         x.ck,
         x.crc,
         x.irq,
-        x.sec
+        x.sec,
+        x.sd
     );
     res
 }
@@ -961,10 +1087,13 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
             }
         }
     }
-    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP);
     let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
     sv.d = e::drv_new(ev);
     sv.ndone = 0;
+    // b7v3: a `52 82` switch keeps its own path (no window, no UA): a
+    // button window still running, or its UA, ends here.
+    sv.sw.clear();
     sv.ngd = sv.ngd.saturating_add(1);
     tr().sw_ms = ms().wrapping_sub(t0);
     info!(
@@ -987,6 +1116,249 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     } else {
         e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0)
     }
+}
+
+// ---- b7v3: the button's switch and its window -----------------------------------------------------
+
+/// The window closed at `now` (`how`: 0 its end, 1 a Dreamcast reset):
+/// the drive paused with a medium (stock's `0xX1`), SECNR rewritten by the
+/// caller (`sw_step`) or the command's completion.
+fn sw_closed(now: u32, how: u8) {
+    let sv = s();
+    if sv.sw.medium {
+        sv.d.drv = e::DRIVE_PAUSE;
+    }
+    info!(
+        "PF b4 btn win done how={=u8} t={=u32} dt={=u32} medium={=bool} ua={=bool} secnr=0x{=u8:02x}",
+        how,
+        now,
+        now.wrapping_sub(sv.sw_t0),
+        sv.sw.medium,
+        sv.sw.ua,
+        e::secnr_lo(&sv.d)
+    );
+}
+
+/// Between commands: the window's phase; SECNR follows each change.
+fn sw_step() -> R<()> {
+    let sv = s();
+    if sv.sw_dirty {
+        sv.sw_dirty = false;
+        secnr_now()?;
+    }
+    if !sv.sw.on {
+        return Ok(());
+    }
+    let now = ms();
+    match sv.sw.tick(now) {
+        None => return Ok(()),
+        Some(w7::Phase::Done) => sw_closed(now, 0),
+        Some(p) => info!(
+            "PF b4 btn win phase={=u8} t={=u32} dt={=u32} secnr=0x{=u8:02x}",
+            p.code(),
+            now,
+            now.wrapping_sub(sv.sw_t0),
+            secnr_lo()
+        ),
+    }
+    secnr_now()
+}
+
+/// The window's answer to a command (and DEVICE RESET's re-detect); the
+/// first commands after a switch are logged with it.
+fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
+    let sv = s();
+    let now = ms();
+    if cmd == h::ATA_DEVICE_RESET && sv.sw.device_reset(now) {
+        info!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
+    }
+    let was_on = sv.sw.on;
+    let g = sv.sw.gate(now, cmd, pk);
+    if was_on && !sv.sw.on {
+        sw_closed(now, 0);
+    }
+    if sv.sw_log > 0 {
+        sv.sw_log -= 1;
+        info!(
+            "PF b4 btn cmd dt={=u32} cmd=0x{=u8:02x} op=0x{=u8:02x} phase={=u8} gate=0x{=u32:06x} ua={=bool}",
+            now.wrapping_sub(sv.sw_t0),
+            cmd,
+            if cmd == e::PACKET { pk[0] } else { 0 },
+            sv.sw.phase(now).code(),
+            g.code(),
+            sv.sw.ua
+        );
+    }
+    g
+}
+
+/// Commands logged after a button switch (`PF b4 btn cmd`).
+const SW_LOG_N: u8 = 12;
+
+/// b7v3: the short press: the next numbered folder with an image after the
+/// one served (`h::gd_target(Next)`, wrapping to 01), then stock's window.
+/// The same folder (no other image): nothing. A target that does not mount:
+/// the disc served before stays (no window), or, if that is gone too, the
+/// drive is empty (window, then no medium). Card reads only; the heartbeat
+/// beats around them. A play is stopped first.
+fn btn_switch(held: u32) -> R<()> {
+    let sv = s();
+    let t_in = ms();
+    let cur = card::cur_dir();
+    let was_empty = card::is_empty();
+    beat();
+    let tgt = h::gd_target(h::Gd::Next, cur, sv.cfg.dir, |n| {
+        beat();
+        card::has_image(n)
+    });
+    beat();
+    let Some(n) = tgt else {
+        info!("PF b4 btn sw from={=u8} to=none press_ms={=u32} ms={=u32}", cur, held, ms().wrapping_sub(t_in));
+        return Ok(());
+    };
+    if n == cur {
+        info!("PF b4 btn sw from={=u8} to={=u8} same press_ms={=u32} empty={=bool}", cur, n, held, was_empty);
+        return Ok(());
+    }
+    let w = match win_switch(cur, n, was_empty)? {
+        Ok(w) => w,
+        Err((r_code, ms_)) => {
+            info!(
+                "PF b4 btn sw from={=u8} to={=u8} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
+                cur,
+                n,
+                r_code,
+                held,
+                ms_
+            );
+            return Ok(());
+        }
+    };
+    super::btn_sw_note(n, w.empty);
+    let (o, d) = sv.sw.lens();
+    info!(
+        "PF b4 btn sw from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
+        cur,
+        n,
+        w.ok,
+        w.empty,
+        w.r,
+        held,
+        w.rm_ms,
+        w.now,
+        o,
+        d,
+        card::disc().cdi,
+        card::disc().nt,
+        sv.var,
+        crd(r6::SL_SECNR)?,
+        w7::done_secnr(!w.empty, e::secnr_lo(&sv.d))
+    );
+    Ok(())
+}
+
+/// A window switch done (`win_switch`).
+struct SwDone {
+    ok: bool,
+    empty: bool,
+    /// `card::last_r` of the remount.
+    r: u8,
+    rm_ms: u32,
+    now: u32,
+}
+
+/// b7v3 / b7v4: serve folder `n` instead of `cur`, then stock's window
+/// (the button's switch, a Dreamcast reset's). A play is stopped first.
+/// `n` does not mount: the disc served before comes back with no window
+/// (Ok(Err((r, ms)))), or, if that is gone too (or there was none), the
+/// drive is empty (window, then no medium). Card reads only; the heartbeat
+/// beats around them.
+fn win_switch(cur: u8, n: u8, was_empty: bool) -> R<Result<SwDone, (u8, u32)>> {
+    let sv = s();
+    if c::stop(au::play_mut(), &mut sv.d) {
+        au_event(c::Ev::Stop)?;
+    }
+    let t0 = ms();
+    let r = card::remount(n);
+    beat();
+    let ok = r.is_ok();
+    let r_code = card::last_r();
+    let mut empty = false;
+    if !ok {
+        tr().rm_fail(n, r_code);
+        let back = if was_empty { false } else { card::remount(cur).is_ok() };
+        beat();
+        if back {
+            return Ok(Err((r_code, ms().wrapping_sub(t0))));
+        }
+        card::set_empty(n);
+        empty = true;
+    }
+    let rm_ms = ms().wrapping_sub(t0);
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP);
+    let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
+    sv.d = e::drv_new(ev);
+    sv.ndone = 0;
+    sv.host_end = false;
+    let now = ms();
+    sv.sw.start(now, !empty);
+    sv.sw_t0 = now;
+    sv.sw_log = SW_LOG_N;
+    secnr_now()?;
+    LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+    prev::with(|w| w[t::P_GD] = (w[t::P_GD] & !0xFF) | card::cur_dir() as u32);
+    Ok(Ok(SwDone { ok, empty, r: r_code, rm_ms, now }))
+}
+
+/// b7v4: a Dreamcast reset (DC_RSTn fell at `t_fall`, seen by `health`)
+/// with GDEMU.INI's `reset_goto` armed: back to that folder with stock's
+/// window (`b7ini::reset_act`): already served, nothing; it does not mount,
+/// the disc served stays (no window).
+fn rst_goto(t_fall: u32) -> R<()> {
+    let sv = s();
+    let cur = card::cur_dir();
+    let was_empty = card::is_empty();
+    let n = match b7ini::reset_act(sv.goto, cur, was_empty) {
+        b7ini::RstAct::Off => return Ok(()),
+        b7ini::RstAct::Same => {
+            info!("PF b4 rst goto to={=u8} same t={=u32} fall_t={=u32}", cur, ms(), t_fall);
+            return Ok(());
+        }
+        b7ini::RstAct::Go(n) => n,
+    };
+    super::rst_goto_note();
+    let w = match win_switch(cur, n, was_empty)? {
+        Ok(w) => w,
+        Err((r_code, ms_)) => {
+            info!(
+                "PF b4 rst goto from={=u8} to={=u8} ok=false r={=u8} back=true ms={=u32} fall_t={=u32}",
+                cur,
+                n,
+                r_code,
+                ms_,
+                t_fall
+            );
+            return Ok(());
+        }
+    };
+    let (o, d) = sv.sw.lens();
+    info!(
+        "PF b4 rst goto from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} rm_ms={=u32} t0={=u32} fall_t={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} secnr=0x{=u16:04x}",
+        cur,
+        n,
+        w.ok,
+        w.empty,
+        w.r,
+        w.rm_ms,
+        w.now,
+        t_fall,
+        o,
+        d,
+        card::disc().cdi,
+        card::disc().nt,
+        crd(r6::SL_SECNR)?
+    );
+    Ok(())
 }
 
 /// `PF b4 gd cmd=`: 0x82 << 12 | the number, 0x81 << 12 | 0x55 / 0x44.
@@ -1158,7 +1530,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     }
     e::after(&mut sv.d, a, pk, sent);
     // SECNR: the status the table set, read back.
-    let want = e::secnr_lo(&sv.d) as u16;
+    let want = secnr_lo() as u16;
     let s6 = crd(r6::SL_SECNR)?;
     if s6 & 0xFF != want {
         wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
@@ -1203,7 +1575,7 @@ fn devrst(tok: u16, x: &mut X) -> R<()> {
         return Ok(());
     }
     x.st |= t::XS_ACK;
-    let want = e::secnr_lo(&s().d) as u16;
+    let want = secnr_lo() as u16;
     let s6 = crd(r6::SL_SECNR)?;
     if s6 & 0xFF != want {
         wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
@@ -1239,6 +1611,9 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let nw = e::in_words(n);
     let mut w0 = 0u32;
     let mut crc = e::CRC_INIT;
+    dwt::on();
+    let c_rd = dwt::now();
+    let _ = card::take_sd_us();
     cwr(r6::SL_XFER, r6::XFER_PIO_RD)?;
     let ok = 'blk: loop {
         if w0 >= nw {
@@ -1251,7 +1626,9 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         let bw = (nw - w0).min(1024);
         if let Src::Sec(fad) = src {
             card::win_reset();
-            if !card::win_load(fad + w0 / 1024, 1, &mut || check())? {
+            let ok = card::win_load(fad + w0 / 1024, 1, &mut || check())?;
+            x.sd += card::take_sd_us();
+            if !ok {
                 count(t::C_NSDERR, 1);
                 x.nd = t::ND_SD;
                 break false;
@@ -1286,7 +1663,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
                 }
                 return Err(t::AB_PIO);
             }
-            crc = e::crc_word(crc, w);
+            crc = crc1(crc, w);
         }
         byte_count((bw * 2) as u16, &mut x.rt)?;
         if w0 == 0 {
@@ -1319,6 +1696,15 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         w0 += bw;
         x.n = w0 * 2;
     };
+    // b7v2: a PIO CD_READ cut short on the host's side (a newer command,
+    // the host never drained, a FIFO not empty) is a host-ended read, as the
+    // DMA path's RES_HOST / START / STALL / LONG / FIFO (`PF b4 nop`).
+    if let Src::Sec(fad) = src {
+        if !ok && matches!(x.nd, t::ND_DGONE | t::ND_DPOST | t::ND_NOREAD | t::ND_NODRAIN | t::ND_FIFO) {
+            s().host_end = true;
+        }
+        sd_last(fad, n / e::SECTOR_BYTES, true, if ok { 0 } else { x.nd }, x.sd, us_since(c_rd));
+    }
     // BSY before the flow control goes (its BSY lasts only while armed).
     // Not after a newer command / a reset: STATUS is theirs then.
     if ok {
@@ -1370,7 +1756,7 @@ fn data_out(tok: u16, off: u8, n: u8, x: &mut X) -> R<bool> {
             return Err(t::AB_OUT);
         }
         let w = cpop()?;
-        crc = e::crc_word(crc, w);
+        crc = crc1(crc, w);
         if (2 * i as usize + 1) < b.len() {
             b[2 * i as usize] = w as u8;
             b[2 * i as usize + 1] = (w >> 8) as u8;
@@ -1447,7 +1833,17 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
     q[h::R_CNT] = cnt;
     q[h::R_T] = ms();
     count(t::C_NREAD, 1);
-    let res = dma_inner(tok, fad, cnt, x, &mut q);
+    // b7v5: CYCCNT on again (a probe-rs session's end writes DEMCR = 0:
+    // HW b7v3 / b7v4 RTT runs logged every us field as 0, and the us-based
+    // limits (H_START / H_STALL, the DMAC piece limit, the gather guard)
+    // never fired there).
+    dwt::on();
+    let c_rd = dwt::now();
+    let mut sp = b7r::Split::default();
+    let res = dma_inner(tok, fad, cnt, x, &mut q, &mut sp);
+    let us_rd = us_since(c_rd);
+    x.sd = q[h::R_SD_US];
+    sd_last(fad, cnt, false, q[h::R_RES] as u8, q[h::R_SD_US], us_rd);
     let sv = s();
     let i = sv.nserved;
     sv.nserved += 1;
@@ -1456,9 +1852,34 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         sv.ndone += 1;
         count(t::C_NREAD_OK, 1);
         count(t::C_NSEC, cnt);
+        sp.bytes = q[h::R_PUSHED] * 2;
+        sp.us = us_rd;
+        sp.sd = q[h::R_SD_US];
+        sp.push = q[h::R_PUSH_US];
+        // b7v5: a big read's split (`PF b4 rt`), the run's sums (`PF b4 tp`).
+        if tp().add(cnt, &sp) {
+            info!(
+                "PF b4 rt i={=u32} fad={=u32} cnt={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} nch={=u32}",
+                sv.nserved - 1,
+                fad,
+                cnt,
+                sp.us,
+                b7r::kibps(sp.bytes, sp.us),
+                sp.sd,
+                sp.push,
+                sp.wait,
+                sp.crc,
+                sp.crc_out,
+                sp.other(),
+                q[h::R_NCHUNK]
+            );
+        }
     }
     match q[h::R_RES] as u8 {
-        h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => count(t::C_NHOST, 1),
+        h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => {
+            count(t::C_NHOST, 1);
+            sv.host_end = true;
+        }
         h::RES_SD => count(t::C_NSDERR, 1),
         h::RES_PUSH => count(t::C_NPUSHBAD, 1),
         _ => {}
@@ -1499,13 +1920,44 @@ fn prev_sync() {
     });
 }
 
-fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R<bool> {
+/// b7v5: `NETGD_B7_RD` at build time. Unset / `v5`: each chunk's CRC by
+/// table ([`b7r::crc_words`]), in slices while the host drains the chunk
+/// (it was ~9 ms of every 13.5 ms chunk, bit-wise, before the arming).
+/// `v4`: b7v4's path (the bit-wise CRC of the whole chunk between its push
+/// and its arming), timed the same way for comparison.
+pub(super) const RD_V4: bool = match option_env!("NETGD_B7_RD") {
+    None => false,
+    Some(v) => match v.as_bytes() {
+        b"" | b"v5" => false,
+        b"v4" => true,
+        _ => panic!("NETGD_B7_RD: v5 or v4"),
+    },
+};
+/// The CRC-32 of one pushed word (PIO data-in / data-out): the table unless
+/// `NETGD_B7_RD=v4` (both give `run6e::crc_word`'s value).
+#[inline(always)]
+fn crc1(c: u32, w: u16) -> u32 {
+    if RD_V4 { e::crc_word(c, w) } else { b7r::crc_words(c, &[w]) }
+}
+/// b7v5: the run's DMA read sums (`PF b4 tp`).
+static mut TP: b7r::Tp = b7r::Tp::new();
+fn tp() -> &'static mut b7r::Tp {
+    unsafe { &mut *core::ptr::addr_of_mut!(TP) }
+}
+fn cyc_us(c: u32) -> u32 {
+    c / (bootcore::part::MCK_HZ / 1_000_000)
+}
+
+fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: &mut b7r::Split) -> R<bool> {
     let seq = r6::cmd_seq(tok);
     let nw = cnt * h::SECTOR_WORDS;
     let mut crc = e::CRC_INIT;
     let mut done = 0u32;
     let mut armed = false;
     let mut ca = 0u32;
+    // b7v5: cycles of all CRC / of the CRC outside the drain waits / of the
+    // drain waits (arming to empty, the CRC slices in them included).
+    let (mut crc_c, mut crc_o, mut wait_c) = (0u32, 0u32, 0u32);
     bsy(tok)?;
     if crd(r6::SL_RLVL)? != 0 {
         return end_h(q, false, h::RES_FIFO);
@@ -1544,11 +1996,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         }
         q[h::R_NSMC] += 1;
         q[h::R_PUSH_US] += us_since(cp);
-        for (j, &w) in wds.iter().enumerate() {
-            crc = e::crc_word(crc, w);
-            if done == 0 && j == 0 {
-                q[h::R_W0] = w as u32;
+        if done == 0 {
+            q[h::R_W0] = wds.first().map_or(0, |&w| w as u32);
+        }
+        // b7v4: the whole chunk's CRC now; b7v5: in slices in the drain wait
+        // (`cpos` = words of this chunk in the CRC so far).
+        let mut cpos = 0u32;
+        if RD_V4 {
+            let c = dwt::now();
+            for &w in wds {
+                crc = e::crc_word(crc, w);
             }
+            let d = dwt::now().wrapping_sub(c);
+            crc_c = crc_c.wrapping_add(d);
+            crc_o = crc_o.wrapping_add(d);
+            cpos = n;
         }
         q[h::R_NCHUNK] += 1;
         if !armed {
@@ -1579,6 +2041,13 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         let mut it = 0u32;
         let res = loop {
             check()?;
+            if cpos < n {
+                let (a, b) = b7r::crc_slice(cpos, n);
+                let c = dwt::now();
+                crc = b7r::crc_words(crc, &wds[a as usize..b as usize]);
+                crc_c = crc_c.wrapping_add(dwt::now().wrapping_sub(c));
+                cpos = b;
+            }
             it = it.wrapping_add(1);
             if it % 64 == 0 && gone(seq)? {
                 break h::RES_HOST;
@@ -1614,10 +2083,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
                 break h::RES_OK;
             }
         };
-        q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(us_since(cm0));
+        let dw = dwt::now().wrapping_sub(cm0);
+        wait_c = wait_c.wrapping_add(dw);
+        q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(cyc_us(dw));
         if res != h::RES_OK {
             q[h::R_PUSHED] = done + n;
             return end_h(q, true, res);
+        }
+        // b7v5: what the drain left of this chunk's CRC (the window is
+        // reloaded next).
+        if cpos < n {
+            let c = dwt::now();
+            crc = b7r::crc_words(crc, &wds[cpos as usize..n as usize]);
+            let d = dwt::now().wrapping_sub(c);
+            crc_c = crc_c.wrapping_add(d);
+            crc_o = crc_o.wrapping_add(d);
         }
         done += n;
         q[h::R_PUSHED] = done;
@@ -1626,6 +2106,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         }
         xfer(r6::XFER_OFF)?;
     }
+    sp.wait = cyc_us(wait_c);
+    sp.crc = cyc_us(crc_c);
+    sp.crc_out = cyc_us(crc_o);
     q[h::R_EMPTY_US] = us_since(ca);
     q[h::R_CRC] = !crc;
     let _ = c0;
@@ -1637,6 +2120,19 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
     x.n = done * 2;
     x.crc = !crc;
     Ok(true)
+}
+
+/// b7v2: the last [`SDL_N`] CD_READs (DMA or PIO, oldest first in `PF b4
+/// sdl`): FAD, sectors | PIO << 15 | the end (DMA `RES_*`, PIO `ND_*`; 0
+/// = completed) << 16, the SD read us, the read's us from its start to its
+/// end (SD, pushes and the host's drain). Not in the flash page: its 64
+/// words are all assigned (`FR_TR` .. `FR_CRC`, entries full).
+const SDL_N: usize = 6;
+static mut SDL: ([[u32; 4]; SDL_N], u32) = ([[0; 4]; SDL_N], 0);
+fn sd_last(fad: u32, cnt: u32, pio: bool, end: u8, sd_us: u32, us: u32) {
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(SDL) };
+    l.0[l.1 as usize % SDL_N] = [fad, cnt.min(0x7FFF) | (pio as u32) << 15 | (end as u32) << 16, sd_us, us];
+    l.1 = l.1.wrapping_add(1);
 }
 
 // ---- the log ------------------------------------------------------------------------------------
@@ -1656,6 +2152,65 @@ pub fn log_sum() {
         sv.d.head,
         &sv.c[..]
     );
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        // B7: the window's multi-block reads (gathers' card reads, sectors,
+        // gathers read again by CMD17).
+        info!(
+            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32}",
+            card::SD_NRD.load(Relaxed),
+            card::SD_NSEC.load(Relaxed),
+            card::SD_FALLBACK.load(Relaxed)
+        );
+        // b7v1: gathers (count, us sum / worst with its sectors, guard trips,
+        // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,
+        // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
+        let ph = |i: usize| card::SD_PH_MAX[i].load(Relaxed);
+        info!(
+            "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32}",
+            card::SD_G_N.load(Relaxed),
+            card::SD_G_US.load(Relaxed),
+            card::SD_G_MAX.load(Relaxed),
+            card::SD_G_MAX_K.load(Relaxed),
+            card::SD_TRIP.load(Relaxed),
+            ph(0),
+            ph(1),
+            ph(2),
+            ph(3),
+            card::SD17_N.load(Relaxed),
+            card::SD17_US.load(Relaxed),
+            card::SD17_MAX.load(Relaxed)
+        );
+        // b7v2: the last CD_READs, oldest first, 4 words each (`SDL`).
+        let l = unsafe { &*core::ptr::addr_of!(SDL) };
+        let n = (l.1 as usize).min(SDL_N);
+        let mut w = [0u32; 4 * SDL_N];
+        for i in 0..n {
+            let j = (l.1 as usize - n + i) % SDL_N;
+            w[4 * i..4 * i + 4].copy_from_slice(&l.0[j]);
+        }
+        info!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
+        // b7v5: completed DMA reads, the big ones' (>= 16 sectors) sums.
+        let p = *tp();
+        info!(
+            "PF b4 tp rd={=str} sd_hz={=u32} n={=u32} big={=u32} bytes={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} best={=u32} worst={=u32}",
+            if RD_V4 { "v4" } else { "v5" },
+            card::SD_HZ,
+            p.n,
+            p.big,
+            p.sum.bytes,
+            p.sum.us,
+            b7r::kibps(p.sum.bytes, p.sum.us),
+            p.sum.sd,
+            p.sum.push,
+            p.sum.wait,
+            p.sum.crc,
+            p.sum.crc_out,
+            p.sum.other(),
+            p.best,
+            p.worst
+        );
+    }
     au::log_sum();
 }
 /// Which mode the bus was in, for the stop line.
