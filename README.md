@@ -2,9 +2,13 @@
 
 **Dreamcast の GD-ROM ドライブを置き換える基板（GDEMU 系）向けの、オープンソースのファームウェアと FPGA コア。**
 [OpenGDEMU](https://github.com/cepawiel/OpenGDEMU)（Colton Pawielski 氏）のフォークです。
+NetGD は **GDEMU 6.0（ATSAM3U2E + EP2C5）専用**に作り直したもので、6.0 の基板に合わせた起動・ピン配置・FPGA コアと、読み込みの高速化（SD のまとめ読み、表引きの CRC など）を加えています。開発と実機での確認は 6.0 だけで行っています（上流から引き継いだ v5.5 クローン向けのビルドも残っていますが、保守していません）。
+**ホームブリュー（自作ソフト）向け**に開発しています。自作のディスクイメージ、GDmenu、dcload-ip などを Dreamcast で動かすためのものです。
 
 **Open-source firmware and FPGA core for GDEMU-style boards that replace the Dreamcast's GD-ROM drive.**
 A fork of [OpenGDEMU](https://github.com/cepawiel/OpenGDEMU) by Colton Pawielski.
+NetGD is reworked **for the GDEMU 6.0 (ATSAM3U2E + EP2C5) only**: boot, pin map and FPGA core are adapted to the 6.0 board, and reads are sped up (batched SD reads, table CRC and more). Development and hardware testing are done on the 6.0 only (the v5.5-clone build inherited from upstream is still in the tree but not maintained).
+It is developed **for homebrew**: running your own disc images, GDmenu, dcload-ip and similar on a Dreamcast.
 
 > [!WARNING]
 > **実験的なソフトウェアです。** GDEMU 6.0（ATSAM3U2E + EP2C5）では、電源投入から GDmenu、GDI / CDI イメージ、CD 音声、dcload-ip、市販ゲームの起動、ボタンでのディスク切替、`GDEMU.ini` まで実機（Dreamcast + GDEMU 6.0）で動いています（2026-12-03）。ただし読み込みは純正の約 2/3 の速さで、できないことも多くあります（下の「状況」）。
