@@ -182,22 +182,33 @@ pub const fn plan_var(c: &Cfg) -> u32 {
         0
     }
 }
-/// B5: the build's ATA NOP answer (`NETGD_B4_NOP`): per disc type
-/// (default), or GOOD / ABRT for every disc.
+/// B5: the build's ATA NOP answer (`NETGD_B4_NOP`): auto (the default;
+/// b7v2: ABRT for every disc), or GOOD / ABRT for every disc.
 pub const NOP_AUTO: u8 = 0;
 pub const NOP_GOOD: u8 = 1;
 pub const NOP_ABRT: u8 = 2;
-/// B5's NOP rule: ABRT for a CDI (MIL-CD: HW run 64 and flycast boot with
-/// ABRT, hang with GOOD), GOOD for a GDI (HW B3 / B4 boots with GOOD; the
-/// BIOS sends no NOP on the GD path in flycast), unless the build says
-/// otherwise; GPBR5's `HOST_NOP_ABRT` always asks for ABRT.
-pub const fn nop_abrt_for(c: &Cfg, nop_def: u8, cdi: bool) -> bool {
-    c.nop_abrt || nop_def == NOP_ABRT || (nop_def == NOP_AUTO && cdi)
+/// b7v2's NOP rule: auto answers every ATA NOP with ABRT, on a GDI as on a
+/// CDI (B5..b7v1: GOOD on a GDI, b7v1 ABRT there only after a host-ended DMA
+/// read). Evidence (LOG R206): every NOP the BIOS sent on HW was feat 0x01
+/// right after a CD_READ, the BIOS's abort of a read (f0-bios-trace §10.2):
+/// five boots' flash records (seq 5..28, GDmenu's CDI) answered ABRT and the
+/// BIOS went on with a TUR (no repeat); the one GOOD (b7-1, MvC2's GDI,
+/// after a read the host had ended) and flycast's GOOD on a MIL-CD hang in
+/// the BIOS's wait loop. In those five the NOP came right after a read that
+/// had *completed* (GDmenu's 1ST_READ, +3.3..3.7 s), so the read's end is
+/// no test. GD boots on HW sent no NOP at all (`PF b4 sum` c[5]), so GOOD on a
+/// GDI was never exercised; flycast's GD-ROM ABRTs every NOP and ATA defines
+/// NOP to complete with ABRT. The old `ide.rs` note ("ABRT makes the BIOS
+/// retry forever", v5.5) has no record behind it and the HW records show
+/// the contrary. `NETGD_B4_NOP=good` keeps GOOD; GPBR5's `HOST_NOP_ABRT`
+/// always asks for ABRT.
+pub const fn nop_abrt_for(c: &Cfg, nop_def: u8) -> bool {
+    c.nop_abrt || nop_def != NOP_GOOD
 }
-/// B5's variant word for the disc served (`cdi`): [`plan_var`]'s with the
-/// NOP rule of [`nop_abrt_for`] and the GDEMU menu command on.
-pub const fn plan_var_disc(c: &Cfg, nop_def: u8, cdi: bool) -> u32 {
-    run6h::VH_GDEMU | if nop_abrt_for(c, nop_def, cdi) { run6h::VH_NOP_ABRT } else { 0 }
+/// B5's variant word for the disc served: [`plan_var`]'s with the NOP rule
+/// of [`nop_abrt_for`] and the GDEMU menu command on.
+pub const fn plan_var_disc(c: &Cfg, nop_def: u8) -> u32 {
+    run6h::VH_GDEMU | if nop_abrt_for(c, nop_def) { run6h::VH_NOP_ABRT } else { 0 }
 }
 /// Diagnostic builds' auto-quiesce (`NETGD_B4_AUTOQ_S`): 0 (off, the product)
 /// or at least this many seconds (the BIOS waits ~44 s before a MIL-CD's
