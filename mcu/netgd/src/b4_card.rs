@@ -108,9 +108,10 @@ fn read_block(lba: u32, buf: &mut [u8; 512]) -> bool {
     unsafe { hsmci::read_block(lba, buf) }.is_ok()
 }
 
-/// The card, NETGD.BIT and the GDI of folder `dir` (nothing of the FPGA is
-/// touched here). Err: the `psload::b4::ESC_*` reason (logged).
-pub async fn mount(dir: u8) -> Result<(), u8> {
+/// The card and NETGD.BIT (nothing of the FPGA is touched here); the disc
+/// is `mount_dir`'s (b7v4: GDEMU.INI is read between the two). Err: the
+/// `psload::b4::ESC_*` reason (logged).
+pub async fn mount_card() -> Result<(), u8> {
     unsafe {
         HD = h::HDISC0;
         FILES = [(0, 0, 0); h::NTRK_H];
@@ -169,10 +170,93 @@ pub async fn mount(dir: u8) -> Result<(), u8> {
     };
     info!("PF b4 fat r=0 spc={=u32} root={=u32}", g.blocks_per_cluster, g.root_cluster);
     card().geom = Some(g);
-    bit(&g)?;
+    bit(&g)
+}
+
+/// The boot's disc: the GDI / CDI of folder `dir` (a clean disc first, so a
+/// second try after a failed one starts from nothing). Err: `gdi`'s escape.
+pub fn mount_dir(dir: u8) -> Result<(), u8> {
+    let Some(g) = card().geom else { return Err(t::ESC_SD) };
+    unsafe {
+        HD = h::HDISC0;
+        FILES = [(0, 0, 0); h::NTRK_H];
+    }
     gdi(&g, dir)?;
     CUR_DIR.store(dir, Relaxed);
     Ok(())
+}
+
+// ---- b7v4: GDEMU.INI ----------------------------------------------------------------------------
+
+/// GDEMU.INI in the root, read once at boot (read only, at most
+/// `b7ini::READ_MAX` bytes through `b7ini::LINE_MAX` of line buffer;
+/// `gamecfg::ini` never fails on any content). None: no such file (or the
+/// card is not mounted).
+pub struct IniRead {
+    pub ini: gamecfg::ini::Ini,
+    pub diag: gamecfg::ini::Diag,
+    pub size: u32,
+    /// The file is longer than `READ_MAX` (the rest ignored).
+    pub cut: bool,
+    /// A card / FAT read failed part-way (what was read is kept).
+    pub rd_err: bool,
+}
+pub fn read_ini() -> Option<IniRead> {
+    use psload::b7ini::{LINE_MAX, READ_MAX};
+    let g = card().geom?;
+    let mut blk = [0u8; 512];
+    let name = ShortFileName::create_from_str("GDEMU.INI").ok()?;
+    let e = fat::find_in_dir(&g, g.root_cluster, &name, &mut blk).filter(|e| !e.is_dir)?;
+    let lim = e.size.min(READ_MAX);
+    let cut = e.size > lim;
+    let mut fbuf = [0u8; 512];
+    let mut cached = 0u32;
+    let mut cl = e.first_cluster;
+    let mut bi = 0u32; // block within the cluster
+    let mut have = 0usize; // valid bytes in blk
+    let mut at = 0usize; // next byte of blk
+    let mut done = 0u32; // bytes handed over
+    let mut rd_err = false;
+    let mut line = [0u8; LINE_MAX];
+    let (ini, diag) = gamecfg::ini::Ini::parse_reader_diag(
+        &mut line,
+        |out| {
+            if done >= lim || rd_err {
+                return 0;
+            }
+            if at >= have {
+                if bi == g.blocks_per_cluster {
+                    match fat::fat_next(&g, cl, &mut cached, &mut fbuf) {
+                        Ok(Some(n)) => {
+                            cl = n;
+                            bi = 0;
+                        }
+                        _ => {
+                            rd_err = true;
+                            return 0;
+                        }
+                    }
+                }
+                match g.cluster_lba(cl) {
+                    Some(base) if read_block(base + bi, &mut blk) => {}
+                    _ => {
+                        rd_err = true;
+                        return 0;
+                    }
+                }
+                bi += 1;
+                at = 0;
+                have = (lim - done).min(512) as usize;
+            }
+            let n = out.len().min(have - at);
+            out[..n].copy_from_slice(&blk[at..at + n]);
+            at += n;
+            done += n as u32;
+            n
+        },
+        !cut,
+    );
+    Some(IniRead { ini, diag, size: e.size, cut, rd_err })
 }
 
 // ---- B5: the GDEMU-compatible menu's disc switch ---------------------------------------------

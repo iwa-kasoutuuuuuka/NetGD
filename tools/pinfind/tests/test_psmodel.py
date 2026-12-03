@@ -3824,6 +3824,14 @@ class B4Prev(unittest.TestCase):
         self.assertIn("PA1=1", r["C-1 before nCONFIG low"])
         self.assertIn("CONF_DONE=0", r["C-1 100 ms after"])
         self.assertIn("idle high", r["button"])
+        self.assertNotIn("GDEMU.INI (b7v4)", r)
+        # b7v4: FR_BTN bits 24..31 (psload::b7ini::fr_ini).
+        p2 = list(page)
+        p2[41] = 0x100 | 1 << 24 | 1 << 25 | 1 << 26 | 1 << 27 | 2 << 28
+        p2[63] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in p2[:63])) & 0xFFFFFFFF
+        g = dict(psmodel.decode_b4_flash(p2))["GDEMU.INI (b7v4)"]
+        for s_ in ("found", "armed", "= reset_goto", "fallback", "reset switches 2"):
+            self.assertIn(s_, g)
         txt = "0x0009ff00: " + " ".join(f"{x:08x}" for x in page)
         self.assertEqual(psmodel.prev_words_b4(txt), page)
         self.assertEqual(psmodel.main_b4_prev(t, page), 0)

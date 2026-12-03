@@ -72,6 +72,7 @@
 - 分かっていること：GDmenu がゲームを起動する流れでは DC_RSTn は 0 回（`tools/pinfind/out/b5-10-ram.txt` の語 17 = 0）。なので「DC_RSTn でフォルダ `reset_goto` に戻す」を入れても GDmenu からの起動は壊れない見込み。ゲーム中のリセット（A+B+X+Y+Start、`arch_reboot`）で DC_RSTn が出るかは未確認（LOG の G2 の項で残っている問い）。
 - 計画：(1) 実機で確かめる：gd_b0hello を起動してから本体のリセット操作をし、記録の語 17（DC_RSTn | SRST << 16）を見る。(2) GDEMU.ini を `common/gamecfg::ini` で読む（`reset_goto` を起動のフォルダに、窓の時間）。(3) DC_RSTn で `reset_goto` に切り替え（窓つき）。
 - 手間：S（読むだけ）〜M（リセットの扱い）。
+- b7v4（R208）：実装した。起動時にルートの GDEMU.ini を読む（最大 4 KB、どんな中身でも止まらない。無ければ b7v3 のまま）。窓の長さはビルドの `NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS` ＞ `open_time` / `detect_time` ＞ 500 / 250 ms（150〜5,000 に寄せる）。電源投入時のフォルダは GPBR5 ＞ `reset_goto`（1〜99、読めなければビルドのフォルダ）＞ `NETGD_B4_DIR`（無ければ 01）。応答中の DC_RSTn の立ち下がりで `reset_goto` に窓つきで戻す（`NETGD_B7_RESET_GOTO=1` が既定、ini に `reset_goto` があり起動のフォルダが GPBR5 でないときだけ、同じフォルダなら何もしない）。`52 82` / `52 81` は変えていない（`52 82 0` も GPBR5 / ビルドのフォルダのまま）。規則は `psload::b7ini`。**実機未確認**（(1) のリセットで DC_RSTn が出るかも、この ELF の `PF b4 rstn` で見られる）。
 
 ### 2.5 イメージの形・フォルダ
 

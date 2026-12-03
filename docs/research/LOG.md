@@ -2962,6 +2962,33 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 実機で見るもの：BIOS の CD プレーヤー（14 の音声 CD）でボタン → 15 へ、本体がディスクの入れ替えを見ること。GDmenu（01）からボタン → 02（dcload-ip）。`PF b4 btn` の並び、長押しで今まで通り止まること、GDmenu の起動と `52 82` が変わらないこと。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。BIOS が窓の SECNR `0x06` をどう扱うか（純正では R144 で同じ値）、切替中のカードの読み（フォルダの走査とイメージの読み直し、`52 82` と同じ関数）がコマンドの待ちとして長すぎないかは実機で見る。
 
+### R208 b7v4：GDEMU.ini を起動時に読む（`open_time`・`detect_time`・`reset_goto`）、Dreamcast のリセットで `reset_goto` に戻す（Opus）
+
+- 担当：Opus。計画は `ag16k-b7-plan.md` §2.4（§2.3 の窓）。純正の振る舞いは自前の記録だけ（R119・R129・R135・R160）。
+- 振る舞い（`psload::b7ini` の純粋な規則）：
+  - **読み方**：NETGD.BIT の確認の後、ルートの `GDEMU.INI`（8.3 名。`GDEMU.ini` も同じ）を 1 回だけ読む。読み込みは最大 4,096 B（`READ_MAX`、FAT のクラスタを順にたどる。長い分は読まない）、行バッファ 160 B（長い行はその行だけ捨てる）。切った最後の途中の行は捨てる（`reset_goto=12` が 1 にならない）。解析は `gamecfg::ini`（どんな中身でも失敗しない。BOM・CR / LF / CRLF・Shift-JIS のコメント可）。知らないキーは数えて無視、数でない値は無視（ログ）、範囲外は寄せる（ログ）。**ファイルが無ければ b7v3 とまったく同じ**。
+  - **窓の長さ**：ビルドの `NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS` ＞ GDEMU.ini の `open_time` / `detect_time` ＞ 純正のキーなしの値 500 / 250 ms（R135）。どれも 150〜5,000 ms に寄せる。キーは片方だけでもよい。ボタンの切替とリセットの切替に効く（`52 82` には窓なしのまま）。
+  - **電源投入時のフォルダ**：GPBR5 のフォルダ指定（SWD のホスト、デバッグ用。代わりなし＝以前どおり）＞ `reset_goto`（1〜99 のとき。そのフォルダが読めなければビルドのフォルダに代える＝**ini のせいで起動時に空のドライブにはしない**）＞ ビルドの `NETGD_B4_DIR`（無ければ 01）。`reset_goto` が 0・無い・100〜9999 はビルドのフォルダ。`52 82 0` は今まで通り GPBR5 / ビルドのフォルダ（`reset_goto` ではない）。
+  - **Dreamcast のリセット**（応答中に DC_RSTn が立ち下がる、`health` の数え）：`reset_goto` があり（1〜99）、起動のフォルダが GPBR5 でなく、ビルドが `NETGD_B7_RESET_GOTO=1`（既定）のときだけ、`reset_goto` のフォルダへ窓つきで切り替える（ボタンと同じ `win_switch`：再生を止める、読めなければ元のディスクのまま窓なし）。すでにそのフォルダなら何もしない（R160 と同じ）。`reset_goto` があるときは SRST（RESET_SEEN）の直後に `health` を 1 回よけいに呼び、BIOS の最初のコマンドより前に切り替える。切替はコマンドの間だけ（データ相の中ではしない。来ていたコマンドは BSY のまま待つ。`52 82` の読み直しと同じ）。
+  - 既定を on にした理由：電源投入時と同じくファイル（`reset_goto` の有無）で決まり、ファイルが無い・`reset_goto` が無いカードは b7v3 のまま。GDmenu の起動では DC_RSTn は 0 回（`b5-10-ram.txt` の語 17）なので GDmenu の道は壊れない見込み。実機で試すにはこの機能入りの ELF が要る。困れば ini から `reset_goto` を消す（書き換えなし）か `NETGD_B7_RESET_GOTO=0` でビルド。
+- 実装：
+  1. `common/gamecfg/src/ini.rs`：`Diag`（読んだバイト・取れたキー・数でない値・寄せた値・非 ASCII・`=` なし・長すぎる行・切った最後の行）と `Ini::parse_reader_diag(buf, read, tail)`。`Ini` 自体と既存の解析結果は変えていない（`bytes_vs_str.rs` の 20 万件の照合がそのまま通る）。
+  2. `common/psload/src/b7ini.rs`（新規、純粋）：`window`・`len_ms`・`boot`・`boot_mount`・`host_dir`・`goto_dir`・`reset_target`・`reset_act`・`ini_in`・`fr_ini`。
+  3. `mcu/netgd/src/b4_card.rs`：`mount` を `mount_card`（SD・FAT・NETGD.BIT）と `mount_dir`（GDI / CDI、毎回きれいな状態から）に分けた。`read_ini`（読み込みだけ、上限つき）。
+  4. `mcu/netgd/src/b4.rs`：`NETGD_B7_RESET_GOTO`、`SW_OPEN_ENV` / `SW_DETECT_ENV`（b7v3 の `SW_OPEN_MS` / `SW_DETECT_MS` の代わり）、`ini_boot`（ログ・窓・リセットの行き先・起動のフォルダ）、起動の読み込みを `b7ini::boot_mount` で（どちらも読めなければ以前どおりそのフォルダのエスケープ）。
+  5. `mcu/netgd/src/b4_srv.rs`：`ini_set`、`btn_switch` の読み直しと窓を `win_switch` に切り出し（ボタンの振る舞い・ログは同じ）、`rst_goto`、`health` で `rst_pend`、`srst` の後の `health`。
+  6. flash の記録：`FR_BTN` のビット 24 = GDEMU.ini があった、25 = リセットの切替が有効、26 = 起動のフォルダが `reset_goto`、27 = そのフォルダが読めず代えた、28〜31 = この起動のリセットの切替の回数（15 で止まる）。`psmodel.py` `decode_b4_flash` が「GDEMU.INI (b7v4)」として出す（古い記録は 0 で出ない）。`--b4` は `PF b4 ini` / `PF b4 rst` 行も表示。
+- RTT：`PF b4 b7 v4 btn= long_ms= open_env= detect_env= rst_goto=`、`PF b4 ini found=true size= read= cut= rd_err= keys= bad= clamped= unknown= nonascii= noeq= long= cut_tail= ms=`（無ければ `PF b4 ini found=false`）、`PF b4 ini keys open_time= set= detect_time= set= reset_goto= image_tests= high_speed= read_limit=`、問題があれば `PF b4 ini note: ...`、`PF b4 ini eff open_ms= (src) detect_ms= (src) boot= src=ini|build|gpbr5 fallback= rst_goto= build_dir= gpbr5_dir=`、代えたとき `PF b4 ini boot dir= failed (gdi r= esc=) -> fallback dir=`。リセット：`PF b4 rstn n= t= st=`（以前から）の後に `PF b4 rst goto from= to= ok= empty= r= rm_ms= t0= fall_t= open_ms= detect_ms= cdi= nt= secnr=`、または `PF b4 rst goto to= same`、`... ok=false r= back=true`。続く窓は `PF b4 btn win ...` / `PF b4 btn cmd ...`（ボタンと共通）。
+- 根拠：`cargo test`：gamecfg 35 + 6 + 9 件（新しい 4 件：`diag_counts_what_was_ignored`・`cut_tail_drops_the_partial_last_line`・`overlong_lines_are_counted`・`arbitrary_bytes_never_panic`）、psload 328 件（新しい `tests/b7ini.rs` 9 件：ファイルなし・キーなしは b7v3、R119 / R129 / R135 の ini の窓、寄せとビルドの優先、起動のフォルダの優先（GPBR5・`reset_goto`・ビルド、0 / 100 / 9999 / 10000 / 数でない）、代わりのフォルダ（読めなければ 01、両方だめならエスケープ、余計な読み込みなし）、リセットの行き先、4 KB を超えるファイル・切れた行・3,000 B の行・乱数のバイト列、flash のビット）、discimg 172 件、`tools/pinfind` unittest 210 件（skip 25）。主ファーム（既定の feature）の `cargo check --release` も通る。
+- ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4`）：`tools/pinfind/out/b7v4-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 8b6d41fd22318f4f537b7fd184a0f3baa2a4d38cc39d1e75b9772093b2ab9183、flash の終わり 0x94648）、`b7v4-d01.elf`（製品、sha256 793af4325449ba6fb24011db59750d019ee5459902de7bb1b5bc70d1e2aa5dc1、flash の終わり 0x945A0。b7v3 0x93368 から +4.7 KB、記録のページ 0x9FF00 より下）。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。ゲーム中のリセット（A+B+X+Y+Start、`arch_reboot`）で DC_RSTn が出るかは未確認（§2.4 (1)）。
+- 実機（2026-12-03、b7v4-d01q + v55r、ユーザーの GDEMU.ini = `open_time = 150`・`detect_time = 150`・`reset_goto = 1`）：
+  1. ini を読んだ：`keys=3 bad=0 clamped=0`、`eff open_ms=150 detect_ms=150 boot=1 src=ini rst_goto=Some(1)`。GDmenu から Crazy Taxi（16）の起動では DC_RSTn は 0 回。
+  2. Crazy Taxi のゲーム中に A+B+X+Y+Start → `PF b4 rstn n=1` → `rst goto from=16 to=1 ok=true rm_ms=5`、窓 150 / 150 ms、最初の TUR に UA 6/28/00、BIOS が REQ_MODE・0x70・0x71・TOC を読み直して **GDmenu に戻った**。ab なし。
+  3. `reset_goto = 16`：電源投入で GDmenu を通らず **Crazy Taxi が直接起動**（`boot=16 src=ini`）。タイトル画面で A+B+X+Y+Start → **DC_RSTn は出ず**（`rstn` なし）、純正の本体メニューに戻った（GET_SCD の見張りだけ）。→ ゲームのソフトリセットは DC_RSTn を出す場合と出さない場合がある（場面によるとみられる）。出ないときは切替しない（同じフォルダでも同じ）。
+出なければリセットの切替は起きないだけ（ログに `PF b4 rstn` が出ない）。リセット直後の BIOS が窓（SECNR 0x06 → 0x00 → UA）をどう扱うかも実機で見る（純正がリセット時に窓を出すかは記録なし）。
+- 関連：R119、R129、R135、R160、R207、`common/psload/src/b7ini.rs`、`common/psload/tests/b7ini.rs`、`common/gamecfg/src/ini.rs`、`mcu/netgd/src/b4.rs`・`b4_card.rs`・`b4_srv.rs`、`tools/pinfind/psmodel.py`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3027,3 +3054,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-02 | v55r で SCK / SDAT のボールを FPGA の最上位（v55r.v）で入れ替え、b6v7 で slot 33 の既定を 0 に戻す。v55q + b6v6 を戻し先として残す（SD の `NETGD.V5Q`） | qsf と g1gate_p を変えずに、リセット値のまま鳴る組にする（R201 の次にやること）。v55q の 0x0500 は実機で鳴った組なので戻せるようにする（R203） | Opus（依頼はユーザー） |
 | 2026-12-03 | `NETGD_B4_NOP=auto` は GDI でも全ての NOP に ABRT（b7v2）。GOOD は `=good` のときだけ | 実機の NOP はどれも読みの打ち切り（feat 1）で、ABRT の 5 件（別々の起動）は続き、GOOD の 1 件（MvC2）で止まった。完了した読みの後にも NOP が来る。flycast と ATA も ABRT（R206） | Opus（Fable の提案） |
 | 2026-12-03 | 応答中のボタンは短い押しで次のディスク（純正の窓 500 + 250 ms と UA）、3 s の長押しで以前の止まり（b7v3）。`NETGD_B7_BTN=quiesce` で以前のまま | 複数枚組のゲームではボタンだけが頼り（§2.2）。止まりの逃げ道は長押しで残す（R207） | Opus（計画 §2.2） |
+| 2026-12-03 | GDEMU.ini を起動時に読む（b7v4）。窓はビルド ＞ ini ＞ 500/250、起動のフォルダは GPBR5 ＞ `reset_goto`（読めなければビルドのフォルダ）＞ ビルド、Dreamcast のリセットで `reset_goto` に窓つきで戻す（`NETGD_B7_RESET_GOTO=1` が既定、ini に `reset_goto` があるときだけ） | 純正と同じ意味（R129・R135）。ファイルが無いカードは b7v3 のまま。ini のせいで起動時に空のドライブにはしない（R208） | Opus（計画 §2.4） |
