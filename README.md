@@ -11,19 +11,19 @@ NetGD is reworked **for the GDEMU 6.0 (ATSAM3U2E + EP2C5) only**: boot, pin map 
 It is developed **for homebrew**: running your own disc images, GDmenu, dcload-ip and similar on a Dreamcast.
 
 > [!WARNING]
-> **実験的なソフトウェアです。** GDEMU 6.0（ATSAM3U2E + EP2C5）では、電源投入から GDmenu、GDI / CDI イメージ、CD 音声、dcload-ip、市販ゲームの起動、ボタンでのディスク切替、`GDEMU.ini` まで実機（Dreamcast + GDEMU 6.0）で動いています（2026-12-03）。ただし読み込みは純正の約 2/3 の速さで、できないことも多くあります（下の「状況」）。
+> **実験的なソフトウェアです。** GDEMU 6.0（ATSAM3U2E + EP2C5）では、電源投入から GDmenu、GDI / CDI イメージ、CD 音声、dcload-ip、市販ゲームの起動、ボタンでのディスク切替、`GDEMU.ini` まで実機（Dreamcast + GDEMU 6.0）で動いています（2026-12-03）。ただし読み込みは純正の約 7〜9 割の速さで、できないことも多くあります（下の「状況」）。
 > **書き込むと純正ファームウェアは消えます。** 純正ファームは吸い出せないので、元に戻す方法はありません。壊れても構わない基板以外には書き込まないでください。
 > 純正ファームウェア、ゲームのダンプ、BIOS、IP.BIN、FPGA ビットストリームのバイト列は、このリポジトリにも issue にも載せないでください（配布しません）。
 >
-> **Experimental software.** On the GDEMU 6.0 (ATSAM3U2E + EP2C5) it boots to GDmenu at power-on, serves GDI and CDI images, plays CD audio, runs dcload-ip, boots commercial games, switches discs with the board button and reads `GDEMU.ini`, all verified on a real Dreamcast with a GDEMU 6.0 board (2026-12-03). Reads run at about 2/3 of the stock firmware's speed, and many things are not done (see "Status" below).
+> **Experimental software.** On the GDEMU 6.0 (ATSAM3U2E + EP2C5) it boots to GDmenu at power-on, serves GDI and CDI images, plays CD audio, runs dcload-ip, boots commercial games, switches discs with the board button and reads `GDEMU.ini`, all verified on a real Dreamcast with a GDEMU 6.0 board (2026-12-03). Reads run at about 70–90 % of the stock firmware's speed, and many things are not done (see "Status" below).
 > **Flashing erases the stock firmware for good.** It cannot be dumped, so there is no way back. Only flash a board you can afford to lose.
 > Never post stock firmware, game dumps, BIOS, IP.BIN or FPGA bitstream bytes in this repository or its issues; none of them are distributed here.
 
 ## 状況 / Status
 
-2026-12-03、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **b7v5**（feature `b4`）+ FPGA ビットストリーム **v55r**。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v5）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R209 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-03、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **b7v6**（feature `b4`）+ FPGA ビットストリーム **v55r**。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v5）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R210 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmware **b7v5** (feature `b4`) with FPGA bitstream **v55r**. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v5) in LOG entries R205–R209 and the B7 plan (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmware **b7v6** (feature `b4`) with FPGA bitstream **v55r**. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v5) in LOG entries R205–R210 and the B7 plan (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -35,7 +35,7 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmwar
 | dcload-ip（BBA）/ dcload-ip over the BBA | 動く / Works | GDmenu から起動、PC からの送信・実行・出力を確認 / Started from GDmenu; upload, run and output verified |
 | 市販ゲーム / Commercial games | 動く（2 本で確認）/ Works (two titles tested) | Crazy Taxi と Marvel vs. Capcom 2 が起動して遊べた。利用者自身の Redump のダンプを GDI に変換したもの。cue は未対応なので、cue/bin は GDI に変換が必要。MvC2 のオープニングのメニューの後の止まりは b7v2 で直した（BIOS が読みを打ち切った後の ATA NOP にはすべて ABRT を返す）/ Crazy Taxi and Marvel vs. Capcom 2 boot and play. From the tester's own Redump dumps converted to GDI. cue is not supported, so Redump cue/bin must be converted to GDI first. A MvC2 hang after its opening menu was fixed in b7v2 (every ATA NOP, i.e. the BIOS aborting a read, is answered ABRT) |
 | 逃げ道 / Escapes | 動く / Works | 基板のボタンを押したまま電源を入れるとドライブを駆動しない（SWD 用）。`NETGD.BIT` が無い・おかしい場合や前回が異常終了のときも駆動しない。起動の記録は内蔵フラッシュの最後のページ `0x9FF00` で、`tools/pinfind/psmodel.py` で解読 / Hold the board button at power-on to keep the drive off (for SWD). Also off when `NETGD.BIT` is missing or bad, or the last run ended abnormally. The boot record lives in the last flash page `0x9FF00`, decoded by `tools/pinfind/psmodel.py` |
-| 読み込み速度 / Read throughput | **純正の約 2/3** / **~2/3 of stock** | b7v5 で約 3 倍に：チャンクごとのビット演算の CRC が読みの時間の約 2/3 だったので、表引きの CRC をホストの引き取りの間に計算。Crazy Taxi の 1ST_READ（717 セクタ）が 2.6 s → 0.86 s、大きな読みの平均 1,451 KiB/s（純正 約 2,279 KiB/s）。SD の読みは CMD18 のまとめ読み（遅い・失敗したら CMD17 に戻すガードつき、b7v2）。残りは SD が約 1/3。SD 24 MHz（`NETGD_B7_SD_HZ=24`）は未確認で、次に試す / ~3x faster in b7v5: the per-chunk bit-wise CRC was ~2/3 of read time, so a table CRC now runs while the host drains the FIFO. Crazy Taxi's 1ST_READ (717 sectors) went from 2.6 s to 0.86 s; large reads average 1,451 KiB/s (stock ≈ 2,279 KiB/s). SD reads are batched CMD18 with a guard that falls back to CMD17 (b7v2). The SD itself is now ~1/3 of the time; SD at 24 MHz (`NETGD_B7_SD_HZ=24`) is untested and next |
+| 読み込み速度 / Read throughput | **純正の約 7〜9 割** / **~70–90 % of stock** | b7v5 で約 3 倍に：チャンクごとのビット演算の CRC が読みの時間の約 2/3 だったので、表引きの CRC をホストの引き取りの間に計算。b7v6 で SD を 12 → 24 MHz（実機確認、読み直し 0 回）。Crazy Taxi の 1ST_READ（717 セクタ）が 2.6 s → 0.70 s、大きな読みの平均 1,630 KiB/s（純正 約 2,279 KiB/s）。下の表を参照。SD の読みは CMD18 のまとめ読み（遅い・失敗したら CMD17 に戻すガードつき、b7v2） / ~3x faster in b7v5: the per-chunk bit-wise CRC was ~2/3 of read time, so a table CRC now runs while the host drains the FIFO. b7v6 runs the SD at 24 MHz instead of 12 MHz (verified on hardware, no re-reads). Crazy Taxi's 1ST_READ (717 sectors) went from 2.6 s to 0.70 s; large reads average 1,630 KiB/s (stock ≈ 2,279 KiB/s). See the table below. SD reads are batched CMD18 with a guard that falls back to CMD17 (b7v2) |
 | ボタン（動作中）/ Board button while running | 動く / Works | 短く押すと次の番号のフォルダのイメージへ（b7v3）。純正と同じ切替の窓（ディスクなし → 準備中 → Unit Attention 6/28/00）を出し、BIOS の CD プレーヤーが新しいディスクを読み直した。3 s の長押しでドライブを止める（以前の動き）/ A short press switches to the next numbered folder's image (b7v3), with a stock-like disc-change window (no medium → becoming ready → Unit Attention 6/28/00); the BIOS CD player re-read the new disc. Holding it 3 s stops the drive (the old behaviour) |
 | `GDEMU.ini` | 動く / Works | 起動時に読む（b7v4）：`open_time` / `detect_time`（切替の窓の長さ）、`reset_goto`（電源投入時のフォルダ。読めなければビルド時のフォルダ）。ほかのキーは使わない / Read at boot (b7v4): `open_time` / `detect_time` (the change window) and `reset_goto` (the power-on folder, falling back to the build-time folder if it cannot be loaded). Other keys are not used |
 | Dreamcast のリセット / Dreamcast reset | 動く / Works | リセット（DC_RSTn）で `reset_goto` のフォルダに戻る（b7v4）。ゲーム中のソフトリセットで GDmenu に戻った。ただしタイトル画面などでのソフトリセットは DC_RSTn を出さず、本体のメニューに行くだけ / A reset (DC_RSTn) switches back to the `reset_goto` folder (b7v4); an in-game soft reset returned to GDmenu. Some soft resets (e.g. on a title screen) do not pull DC_RSTn and just go to the BIOS menu |
@@ -46,9 +46,24 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmwar
 | 堅牢性 / Robustness | 一部 / Partial | SD の読み誤りや止まった後の復帰などは B7 の計画の残り / Recovery from SD errors and from stalls is still on the B7 plan |
 | BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
 
-残り（イメージの形式、`CD_READ` の変種、常駐部、堅牢性、純正に届かない読み込み速度。次は SD 24 MHz）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
 
-The plan and priorities for what remains (image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and read speed still below stock; SD at 24 MHz is next) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
+### 読み込みの速さ / Read speed
+
+2026-12-03、実機（Dreamcast + GDEMU 6.0 + v55r）、Crazy Taxi を GDmenu から起動して RTT で測定（[`docs/research/LOG.md`](docs/research/LOG.md) R209・R210）。
+Measured on hardware (Dreamcast + GDEMU 6.0 + v55r) on 2026-12-03, booting Crazy Taxi from GDmenu, timed over RTT (LOG R209, R210).
+
+| 読み / Read | b7v4 | b7v5（表引き CRC / table CRC、SD 12 MHz） | **b7v6（SD 24 MHz）** | 純正 / Stock 5.20 |
+|---|---|---|---|---|
+| 1ST_READ 717 セクタ / sectors（約 1.4 MB） | 2,606 ms（550 KiB/s） | 855 ms（1,678 KiB/s） | **696 ms（2,061 KiB/s）** | — |
+| 32 セクタの読み 1 回 / one 32-sector read | 115〜118 ms | 38〜39 ms | **31 ms（2,060 KiB/s）** | — |
+| 大きな読みの平均 / average of large reads | 約 / ~560 KiB/s | 1,451 KiB/s | **1,630 KiB/s** | 約 / ~2,279 KiB/s |
+
+純正の値は 16 セクタの PIO 読み 64 回の測定（LOG R119・R124）で、条件は同じではありません。残りの時間は SD（約 1/3）と CRC の残りが主です。
+The stock figure comes from 64 PIO reads of 16 sectors (LOG R119, R124), so the conditions differ. What remains is mostly the SD (~1/3) and the leftover CRC.
+
+残り（イメージの形式、`CD_READ` の変種、常駐部、堅牢性、純正に届かない読み込み速度）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
+
+The plan and priorities for what remains (image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
 
 ## クイックスタート / Quick start
 
@@ -60,7 +75,7 @@ The plan and priorities for what remains (image formats, `CD_READ` variants, the
 
 The bitstream is not in the repository. Build it from [`fpga/v55r-ep2c5/`](fpga/v55r-ep2c5/README.md) with Quartus II 13.0 SP1 (see §4 of that README; the file is Japanese) and put the resulting `NETGD.BIT` (the `.rbf`) in the SD card root.
 
-### 2. ファーム b7v5 / The firmware (b7v5)
+### 2. ファーム b7v6 / The firmware (b7v6)
 
 ```sh
 cd mcu/netgd
@@ -69,9 +84,9 @@ NETGD_B4_DIR=01 DEFMT_RTT_BUFFER_SIZE=4096 \
   cargo build --release --no-default-features --features b4
 ```
 
-ほかのビルド時の環境変数（`NETGD_B4_NOP=auto|good|abrt` など）は [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) の `b4` の説明と [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md) に、B7 のもの（`NETGD_B7_BTN`・`NETGD_B7_RESET_GOTO`・`NETGD_B7_RD`・`NETGD_B7_SD_HZ` など）は [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R209 にあります。`--target-dir` は変えないでください（下の注意を参照）。
+ほかのビルド時の環境変数（`NETGD_B4_NOP=auto|good|abrt` など）は [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) の `b4` の説明と [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md) に、B7 のもの（`NETGD_B7_BTN`・`NETGD_B7_RESET_GOTO`・`NETGD_B7_RD`・`NETGD_B7_SD_HZ` など）は [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R210 にあります。`--target-dir` は変えないでください（下の注意を参照）。
 
-Other build-time variables (e.g. `NETGD_B4_NOP=auto|good|abrt`) are described at the `b4` feature in [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) and in [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md); the B7 ones (`NETGD_B7_BTN`, `NETGD_B7_RESET_GOTO`, `NETGD_B7_RD`, `NETGD_B7_SD_HZ`, ...) in LOG entries R205–R209. Do not change `--target-dir` (see the note below).
+Other build-time variables (e.g. `NETGD_B4_NOP=auto|good|abrt`) are described at the `b4` feature in [`mcu/netgd/Cargo.toml`](mcu/netgd/Cargo.toml) and in [`docs/research/ag16k-b4-plan.md`](docs/research/ag16k-b4-plan.md); the B7 ones (`NETGD_B7_BTN`, `NETGD_B7_RESET_GOTO`, `NETGD_B7_RD`, `NETGD_B7_SD_HZ`, ...) in LOG entries R205–R210. Do not change `--target-dir` (see the note below).
 
 ### 3. ファームとビットストリームの組み合わせ / Matching firmware and bitstream
 
@@ -119,7 +134,7 @@ probe-rs reset    --chip ATSAM3U2E --protocol swd --speed 100
 |---|------|------|---------------|
 | **G1** | **GDEMU 6.0 基板で動く**（上流は v5.5 / v5.15b クローンのみ） | **Run on GDEMU 6.0 boards** (upstream targets v5.5 / v5.15b clones only) | **達成（実機確認 2026-12-02）**：MCU は ATSAM3U2E、FPGA は **AGM AG16KDDF256**（ビットストリーム v55r は EP2C5 用で、SD から `NETGD.BIT` として読む）。電源投入から GDmenu、GDI / CDI、CD 音声、市販ゲームまで動く / **Achieved (verified on hardware, 2026-12-02):** ATSAM3U2E MCU; the bitstream v55r is loaded from the SD card as `NETGD.BIT`. Boots to GDmenu at power-on and serves GDI / CDI, CD audio and commercial games |
 | **G2** | **ブロードバンドアダプタ（BBA）経由で SD カードにゲームイメージを書き込む**（本家 GDEMU では不可） | **Write game images to the SD card over the Broadband Adapter** (the original GDEMU cannot) | ファーム側（F1〜F8）、PC 側の netgd-send、Dreamcast 側の netgd-recv・netgd-t2・netgd-menu を実装済み。純正 GDEMU 6.0 上の BBA 転送の計測はあるが、NetGD 本体での SD への書き込みは 6.0 では未検証（dcload-ip の BBA は動く） / Firmware fixes F1–F8, the PC tool netgd-send and the Dreamcast apps netgd-recv, netgd-t2 and netgd-menu are in. BBA transfers were measured on a stock 6.0, but the SD write path is not verified with NetGD on 6.0 (dcload-ip over the BBA does work) |
-| **G3** | **本家 GDEMU と同等の機能を持ち、より高性能** | **Match the original GDEMU's features, with better performance** | 一部（2026-12-03）：GDmenu 用の `0x52`、番号フォルダ、ボタンでの次のディスク（純正と同じ切替の窓）、`GDEMU.ini`（`open_time`・`detect_time`・`reset_goto`）、リセットで `reset_goto` に戻ることは実機で動く。読み込み速度は b7v5 で約 3 倍になったが純正の約 2/3。残りはイメージの形式、`CD_READ` の変種、常駐部（ブートローダー）、堅牢性、速度（次は SD 24 MHz）。計画は B7 / Partly (2026-12-03): `0x52` for GDmenu, numbered folders, next-disc on the button (with a stock-like change window), `GDEMU.ini` (`open_time`, `detect_time`, `reset_goto`) and returning to `reset_goto` on reset work on hardware. Reads got ~3x faster in b7v5 but are still ~2/3 of stock. Remaining: image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and speed (SD at 24 MHz next). Plan: B7 |
+| **G3** | **本家 GDEMU と同等の機能を持ち、より高性能** | **Match the original GDEMU's features, with better performance** | 一部（2026-12-03）：GDmenu 用の `0x52`、番号フォルダ、ボタンでの次のディスク（純正と同じ切替の窓）、`GDEMU.ini`（`open_time`・`detect_time`・`reset_goto`）、リセットで `reset_goto` に戻ることは実機で動く。読み込み速度は b7v5・b7v6 で約 3.7 倍になり、純正の約 7〜9 割。残りはイメージの形式、`CD_READ` の変種、常駐部（ブートローダー）、堅牢性、速度。計画は B7 / Partly (2026-12-03): `0x52` for GDmenu, numbered folders, next-disc on the button (with a stock-like change window), `GDEMU.ini` (`open_time`, `detect_time`, `reset_goto`) and returning to `reset_goto` on reset work on hardware. Reads got ~3.7x faster in b7v5/b7v6 and are now ~70–90 % of stock. Remaining: image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and speed. Plan: B7 |
 
 詳細な計画（フェーズ、モデルの役割分担、未解決の課題）は [`docs/PLAN.md`](docs/PLAN.md) にあります。
 
