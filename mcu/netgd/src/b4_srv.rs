@@ -40,6 +40,7 @@ use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
+use psload::b7 as b7r;
 use psload::b7ini;
 use psload::b7sw as w7;
 use psload::cdda as c;
@@ -1610,6 +1611,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let nw = e::in_words(n);
     let mut w0 = 0u32;
     let mut crc = e::CRC_INIT;
+    dwt::on();
     let c_rd = dwt::now();
     let _ = card::take_sd_us();
     cwr(r6::SL_XFER, r6::XFER_PIO_RD)?;
@@ -1661,7 +1663,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
                 }
                 return Err(t::AB_PIO);
             }
-            crc = e::crc_word(crc, w);
+            crc = crc1(crc, w);
         }
         byte_count((bw * 2) as u16, &mut x.rt)?;
         if w0 == 0 {
@@ -1754,7 +1756,7 @@ fn data_out(tok: u16, off: u8, n: u8, x: &mut X) -> R<bool> {
             return Err(t::AB_OUT);
         }
         let w = cpop()?;
-        crc = e::crc_word(crc, w);
+        crc = crc1(crc, w);
         if (2 * i as usize + 1) < b.len() {
             b[2 * i as usize] = w as u8;
             b[2 * i as usize + 1] = (w >> 8) as u8;
@@ -1831,10 +1833,17 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
     q[h::R_CNT] = cnt;
     q[h::R_T] = ms();
     count(t::C_NREAD, 1);
+    // b7v5: CYCCNT on again (a probe-rs session's end writes DEMCR = 0:
+    // HW b7v3 / b7v4 RTT runs logged every us field as 0, and the us-based
+    // limits (H_START / H_STALL, the DMAC piece limit, the gather guard)
+    // never fired there).
+    dwt::on();
     let c_rd = dwt::now();
-    let res = dma_inner(tok, fad, cnt, x, &mut q);
+    let mut sp = b7r::Split::default();
+    let res = dma_inner(tok, fad, cnt, x, &mut q, &mut sp);
+    let us_rd = us_since(c_rd);
     x.sd = q[h::R_SD_US];
-    sd_last(fad, cnt, false, q[h::R_RES] as u8, q[h::R_SD_US], us_since(c_rd));
+    sd_last(fad, cnt, false, q[h::R_RES] as u8, q[h::R_SD_US], us_rd);
     let sv = s();
     let i = sv.nserved;
     sv.nserved += 1;
@@ -1843,6 +1852,28 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         sv.ndone += 1;
         count(t::C_NREAD_OK, 1);
         count(t::C_NSEC, cnt);
+        sp.bytes = q[h::R_PUSHED] * 2;
+        sp.us = us_rd;
+        sp.sd = q[h::R_SD_US];
+        sp.push = q[h::R_PUSH_US];
+        // b7v5: a big read's split (`PF b4 rt`), the run's sums (`PF b4 tp`).
+        if tp().add(cnt, &sp) {
+            info!(
+                "PF b4 rt i={=u32} fad={=u32} cnt={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} nch={=u32}",
+                sv.nserved - 1,
+                fad,
+                cnt,
+                sp.us,
+                b7r::kibps(sp.bytes, sp.us),
+                sp.sd,
+                sp.push,
+                sp.wait,
+                sp.crc,
+                sp.crc_out,
+                sp.other(),
+                q[h::R_NCHUNK]
+            );
+        }
     }
     match q[h::R_RES] as u8 {
         h::RES_HOST | h::RES_START | h::RES_STALL | h::RES_LONG | h::RES_FIFO => {
@@ -1889,13 +1920,44 @@ fn prev_sync() {
     });
 }
 
-fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R<bool> {
+/// b7v5: `NETGD_B7_RD` at build time. Unset / `v5`: each chunk's CRC by
+/// table ([`b7r::crc_words`]), in slices while the host drains the chunk
+/// (it was ~9 ms of every 13.5 ms chunk, bit-wise, before the arming).
+/// `v4`: b7v4's path (the bit-wise CRC of the whole chunk between its push
+/// and its arming), timed the same way for comparison.
+pub(super) const RD_V4: bool = match option_env!("NETGD_B7_RD") {
+    None => false,
+    Some(v) => match v.as_bytes() {
+        b"" | b"v5" => false,
+        b"v4" => true,
+        _ => panic!("NETGD_B7_RD: v5 or v4"),
+    },
+};
+/// The CRC-32 of one pushed word (PIO data-in / data-out): the table unless
+/// `NETGD_B7_RD=v4` (both give `run6e::crc_word`'s value).
+#[inline(always)]
+fn crc1(c: u32, w: u16) -> u32 {
+    if RD_V4 { e::crc_word(c, w) } else { b7r::crc_words(c, &[w]) }
+}
+/// b7v5: the run's DMA read sums (`PF b4 tp`).
+static mut TP: b7r::Tp = b7r::Tp::new();
+fn tp() -> &'static mut b7r::Tp {
+    unsafe { &mut *core::ptr::addr_of_mut!(TP) }
+}
+fn cyc_us(c: u32) -> u32 {
+    c / (bootcore::part::MCK_HZ / 1_000_000)
+}
+
+fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: &mut b7r::Split) -> R<bool> {
     let seq = r6::cmd_seq(tok);
     let nw = cnt * h::SECTOR_WORDS;
     let mut crc = e::CRC_INIT;
     let mut done = 0u32;
     let mut armed = false;
     let mut ca = 0u32;
+    // b7v5: cycles of all CRC / of the CRC outside the drain waits / of the
+    // drain waits (arming to empty, the CRC slices in them included).
+    let (mut crc_c, mut crc_o, mut wait_c) = (0u32, 0u32, 0u32);
     bsy(tok)?;
     if crd(r6::SL_RLVL)? != 0 {
         return end_h(q, false, h::RES_FIFO);
@@ -1934,11 +1996,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         }
         q[h::R_NSMC] += 1;
         q[h::R_PUSH_US] += us_since(cp);
-        for (j, &w) in wds.iter().enumerate() {
-            crc = e::crc_word(crc, w);
-            if done == 0 && j == 0 {
-                q[h::R_W0] = w as u32;
+        if done == 0 {
+            q[h::R_W0] = wds.first().map_or(0, |&w| w as u32);
+        }
+        // b7v4: the whole chunk's CRC now; b7v5: in slices in the drain wait
+        // (`cpos` = words of this chunk in the CRC so far).
+        let mut cpos = 0u32;
+        if RD_V4 {
+            let c = dwt::now();
+            for &w in wds {
+                crc = e::crc_word(crc, w);
             }
+            let d = dwt::now().wrapping_sub(c);
+            crc_c = crc_c.wrapping_add(d);
+            crc_o = crc_o.wrapping_add(d);
+            cpos = n;
         }
         q[h::R_NCHUNK] += 1;
         if !armed {
@@ -1969,6 +2041,13 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         let mut it = 0u32;
         let res = loop {
             check()?;
+            if cpos < n {
+                let (a, b) = b7r::crc_slice(cpos, n);
+                let c = dwt::now();
+                crc = b7r::crc_words(crc, &wds[a as usize..b as usize]);
+                crc_c = crc_c.wrapping_add(dwt::now().wrapping_sub(c));
+                cpos = b;
+            }
             it = it.wrapping_add(1);
             if it % 64 == 0 && gone(seq)? {
                 break h::RES_HOST;
@@ -2004,10 +2083,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
                 break h::RES_OK;
             }
         };
-        q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(us_since(cm0));
+        let dw = dwt::now().wrapping_sub(cm0);
+        wait_c = wait_c.wrapping_add(dw);
+        q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(cyc_us(dw));
         if res != h::RES_OK {
             q[h::R_PUSHED] = done + n;
             return end_h(q, true, res);
+        }
+        // b7v5: what the drain left of this chunk's CRC (the window is
+        // reloaded next).
+        if cpos < n {
+            let c = dwt::now();
+            crc = b7r::crc_words(crc, &wds[cpos as usize..n as usize]);
+            let d = dwt::now().wrapping_sub(c);
+            crc_c = crc_c.wrapping_add(d);
+            crc_o = crc_o.wrapping_add(d);
         }
         done += n;
         q[h::R_PUSHED] = done;
@@ -2016,6 +2106,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
         }
         xfer(r6::XFER_OFF)?;
     }
+    sp.wait = cyc_us(wait_c);
+    sp.crc = cyc_us(crc_c);
+    sp.crc_out = cyc_us(crc_o);
     q[h::R_EMPTY_US] = us_since(ca);
     q[h::R_CRC] = !crc;
     let _ = c0;
@@ -2097,6 +2190,26 @@ pub fn log_sum() {
             w[4 * i..4 * i + 4].copy_from_slice(&l.0[j]);
         }
         info!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
+        // b7v5: completed DMA reads, the big ones' (>= 16 sectors) sums.
+        let p = *tp();
+        info!(
+            "PF b4 tp rd={=str} sd_hz={=u32} n={=u32} big={=u32} bytes={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} best={=u32} worst={=u32}",
+            if RD_V4 { "v4" } else { "v5" },
+            card::SD_HZ,
+            p.n,
+            p.big,
+            p.sum.bytes,
+            p.sum.us,
+            b7r::kibps(p.sum.bytes, p.sum.us),
+            p.sum.sd,
+            p.sum.push,
+            p.sum.wait,
+            p.sum.crc,
+            p.sum.crc_out,
+            p.sum.other(),
+            p.best,
+            p.worst
+        );
     }
     au::log_sum();
 }

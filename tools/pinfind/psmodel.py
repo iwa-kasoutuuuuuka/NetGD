@@ -7301,8 +7301,12 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6", "sdm", "b7", "btn", "ini", "rst"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6", "sdm", "b7", "btn", "ini", "rst", "sdt", "tp"):
             info(f"PF b4 {tag}", rest)
+    # b7v5: one PF b4 rt line per big DMA read (>= 16 sectors): how many, the last.
+    rts = [r_ for tg, r_ in lg["other"] if tg == "rt"]
+    if rts:
+        info("PF b4 rt (big DMA reads: us, KiB/s, sd / push / wait / crc split)", f"{len(rts)} lines; last: {rts[-1]}")
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))
     # The commands.
