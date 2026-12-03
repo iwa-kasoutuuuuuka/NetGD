@@ -2942,6 +2942,26 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 実機で見るもの：MvC2 で止まらないこと。GDmenu（CDI）の起動が今まで通り（NOP → ABRT → TUR）。`PF b4 nop`（`abrt=true`、`after_host_end`、`last_rd_ms`）、`PF b4 sdl`（打ち切られた読みの `sd_us` と `us`）、`PF b4 sdt`。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。GD の起動で NOP が打ち切り以外の意味で来る例は記録にない（来たら ABRT。flycast と同じ）。
 
+### R207 b7v3：ボタンで次のディスク（純正の切替の窓と UA つき）、長押し 3 s で止める（Opus）
+
+- 担当：Opus。計画は `ag16k-b7-plan.md` §2.2・§2.3。
+- 振る舞い（既定、`NETGD_B7_BTN=switch`）：
+  - **短く押す**（3 s 未満、離したとき）：応答中なら、今のフォルダの次の番号で `.GDI` / `.CDI` のあるフォルダへ（`h::gd_target(Gd::Next)`。無いフォルダは飛ばし、最後の次は 01。ほかに無ければ何もしない）。切替はコマンドの間だけ（ループの `pend` が無いとき。データ相の中では決してしない）。読み込めなかったら元のディスクに戻して窓なし（元も読めなければ空のドライブで窓）。CD-DA の再生は先に止める。
+  - 切替のあとは純正の窓（`psload::b7sw::Sw`）：SECNR `0x06`（すぐ）→ `open_ms` 後 `0x00` → さらに `detect_ms` 後に形式 | 1（一時停止）。その間の TUR・REQ_STAT・GET_TOC・REQ_SES 0・CD_PLAY・CD_READ・GET_SCD は 2/3A/00 → 2/04/01、REQ_SES 1 以上は 5/24/00、ほかは通常。窓の後の最初の通常のコマンドに UA 6/28/00 を 1 回、そのあと READY。REQUEST SENSE / REQ_ERROR は窓を進めず UA も取らない、`0x52` は UA を残す（`discimg::atapi` のモデル・`ide.rs` `drive_not_ready` と同じ規則）。空のフォルダなら UA なしで 2/3A/00 のまま（SECNR 0x07）。窓の中の ATA DEVICE RESET は検出からやり直し（open なし、`detect_ms`）。窓の外の DEVICE RESET は今まで通り。Dreamcast のリセット（`health` で DC_RSTn の立ち下がりを見たとき）は窓を終わらせ、UA を残す。
+  - 窓の長さ：B4 は GDEMU.ini を読まないので、キーが無いときの純正の 500 + 250 ms（R135）。`NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS` でビルド時に変えられる。
+  - **長押し 3 s**（`b7sw::LONG_MS`、押している間に 1 回）：以前の止まり（`AB_QUIESCE`、R14 を放してから）。A-1 の逃げ道はそのまま。
+  - `NETGD_B7_BTN=quiesce` でビルドすると以前のボタン（どの押しでも止まる）。
+  - `52 82` / `52 81`（GDmenu）の道は変えていない。窓や UA が残っていれば `gdemu_switch` で消すだけ（1 行）。
+- 実装：
+  1. `common/psload/src/b7sw.rs`（新規、純粋）：`Sw`（`start` / `tick` / `gate` / `device_reset` / `cancel` / `clear` / `secnr_held`）、`not_ready_answer`・`advances`・`phase_at`・`done_secnr`、ボタンの `Press`（`b4::Btn` と同じ 10 ms・5 回の見張りで押し・離しを取り、`Ev::Short(ms)` / `Ev::Long(ms)`）、flash の `FR_BTN` の新しいビット（`fr_btn_sw`）。
+  2. `mcu/netgd/src/b4_srv.rs`：`serve` の最初に `sw_gate`（窓の CHECK は `e::check` で作るので REQ_ERROR に同じセンスが出る）。ループで `sw_step`（相の変わり目で SECNR を書く。`secnr_check` の「lost」に数えない）、ボタンの切替 `btn_switch`。SECNR の下位バイトは `secnr_lo()`（窓の間は最後の tick の相の値）に統一（`secnr` / `secnr_now` / `xchg` / `devrst`）。
+  3. `mcu/netgd/src/b4.rs`：`NETGD_B7_BTN`・`NETGD_B7_OPEN_MS`・`NETGD_B7_DETECT_MS`、`btn_ev`、`btn_sw_note`、起動時の `PF b4 b7 v3 btn= long_ms= open_ms= detect_ms=`。
+  4. RTT：`PF b4 btn press ms= t= -> switch|long -> quiesce`、`PF b4 btn sw from= to= ok= empty= r= press_ms= rm_ms= t0= open_ms= detect_ms= ... secnr= final=`（`to=none` / `same` / `ok=false back=true` も）、`PF b4 btn win phase= t= dt= secnr=`、`PF b4 btn win done how= t= dt= medium= ua= secnr=`、`PF b4 btn win redetect`、切替のあと 12 個のコマンドの `PF b4 btn cmd dt= cmd= op= phase= gate= ua=`（gate = key << 16 | ASC << 8 | ASCQ、0 = 通常の答え）。
+  5. flash の記録：`FR_BTN` のビット 10〜15 = この起動のボタン切替の回数（63 で止まる）、16〜22 = 最後の行き先のフォルダ、23 = 空で終わった。ビット 0〜9 は今まで通り（9 は止まりがボタン）。`psmodel.py` `decode_b4_flash` がこの欄を出す（古い記録は 0 で何も出ない）。`--b4` は `PF b4 b7` / `PF b4 btn` 行を表示。
+- 根拠：`cargo test`（psload）319 件（新しい `tests/b7sw.rs` 17 件：相・ASC・SECNR を `discimg::atapi::swap_phase` / `not_ready_asc` / `swap_secnr` と 1 ms ごとに照合（500/250・150/150・600/300・0/250）、`not_ready_answer` と `advances_swap_window` を全 opcode で照合、10 ms ごとの TUR の並び 2/3A/00 → 2/04/01 → 750 ms で 6/28/00 → 760 ms で GOOD、空のフォルダは UA なし、センスの読みは窓を閉じない、`0x52` は UA を残す、DEVICE RESET の再検出は `device_reset_window` と同じ、押し 300 ms は離したときに 1 回の Short、5 s の押しは 3 s で 1 回の Long だけ、30 ms のチャタリングは無視、idle が low の基板）。`tools/pinfind` unittest 210 件（skip 25）。ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`）：`b7v3-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 b1f3f17228232753fdd64e7633076f2a11a4e06c2edb7dd361fa34d39faa34cf）、`b7v3-d01.elf`（製品、sha256 5c7c589f481909109cccea12fa8e0c4304de3032a4de2d89d245e2ab041e2f0c）。flash の終わり 0x93368（b7v2 0x926BC、記録のページ 0x9FF00 より下）。
+- 実機で見るもの：BIOS の CD プレーヤー（14 の音声 CD）でボタン → 15 へ、本体がディスクの入れ替えを見ること。GDmenu（01）からボタン → 02（dcload-ip）。`PF b4 btn` の並び、長押しで今まで通り止まること、GDmenu の起動と `52 82` が変わらないこと。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。BIOS が窓の SECNR `0x06` をどう扱うか（純正では R144 で同じ値）、切替中のカードの読み（フォルダの走査とイメージの読み直し、`52 82` と同じ関数）がコマンドの待ちとして長すぎないかは実機で見る。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3006,3 +3026,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-02 | b4 のファームは SysTick ごとに RTT の上りチャネルを非ブロッキングに戻す（probe が付いていても待たない） | probe-rs の detach の後に flags 2 が残り、ファームが永久に止まった。上書きでログが欠ける危険は受け入れる（R201） | Opus |
 | 2026-12-02 | v55r で SCK / SDAT のボールを FPGA の最上位（v55r.v）で入れ替え、b6v7 で slot 33 の既定を 0 に戻す。v55q + b6v6 を戻し先として残す（SD の `NETGD.V5Q`） | qsf と g1gate_p を変えずに、リセット値のまま鳴る組にする（R201 の次にやること）。v55q の 0x0500 は実機で鳴った組なので戻せるようにする（R203） | Opus（依頼はユーザー） |
 | 2026-12-03 | `NETGD_B4_NOP=auto` は GDI でも全ての NOP に ABRT（b7v2）。GOOD は `=good` のときだけ | 実機の NOP はどれも読みの打ち切り（feat 1）で、ABRT の 5 件（別々の起動）は続き、GOOD の 1 件（MvC2）で止まった。完了した読みの後にも NOP が来る。flycast と ATA も ABRT（R206） | Opus（Fable の提案） |
+| 2026-12-03 | 応答中のボタンは短い押しで次のディスク（純正の窓 500 + 250 ms と UA）、3 s の長押しで以前の止まり（b7v3）。`NETGD_B7_BTN=quiesce` で以前のまま | 複数枚組のゲームではボタンだけが頼り（§2.2）。止まりの逃げ道は長押しで残す（R207） | Opus（計画 §2.2） |

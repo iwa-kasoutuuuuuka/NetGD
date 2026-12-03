@@ -40,6 +40,7 @@ use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
+use psload::b7sw as w7;
 use psload::cdda as c;
 use psload::run4 as r4;
 use psload::run6 as r6;
@@ -115,6 +116,16 @@ struct Srv {
     /// clears it. b7v2: only for the `PF b4 nop` line (auto ABRTs every NOP,
     /// `t::nop_abrt_for`).
     host_end: bool,
+    /// b7v3: the button's disc-change window and its UA (`psload::b7sw`).
+    sw: w7::Sw,
+    /// b7v3: a short press waiting for the gap between commands (its ms).
+    btn_pend: Option<u32>,
+    /// b7v3: commands still to log after a button switch, and its start.
+    sw_log: u8,
+    sw_t0: u32,
+    /// b7v3: SECNR to rewrite at the next `sw_step` (a window ended where
+    /// the core could not be written: `health`, in wrapper mode).
+    sw_dirty: bool,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -137,6 +148,11 @@ static mut SRV: Srv = Srv {
     ngd: 0,
     ngd_bad: 0,
     host_end: false,
+    sw: w7::Sw::new(super::SW_OPEN_MS, super::SW_DETECT_MS),
+    btn_pend: None,
+    sw_log: 0,
+    sw_t0: 0,
+    sw_dirty: false,
 };
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
@@ -217,7 +233,15 @@ fn au_event(ev: c::Ev) -> R<()> {
 /// SECNR's low byte to the drive's state now (the byte count byte kept).
 fn secnr_now() -> R<()> {
     let s6 = crd(r6::SL_SECNR)?;
-    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | e::secnr_lo(&s().d) as u16, 0x00FF)
+    wr_check(r6::SL_SECNR, (s6 & 0xFF00) | secnr_lo() as u16, 0x00FF)
+}
+
+/// b7v3: SECNR's low byte: the button window's (open `0x06`, detecting
+/// `0x00`, as of its last tick: `sw_step` / `sw_gate` move it) while one
+/// runs, else the drive's (`e::secnr_lo`).
+fn secnr_lo() -> u8 {
+    let sv = s();
+    sv.sw.secnr_held().unwrap_or_else(|| e::secnr_lo(&sv.d))
 }
 
 /// b6v2: the audio balls' pad readback (wrapper mode, group 6 on):
@@ -268,7 +292,7 @@ fn wait_ms(n: u32) -> R<()> {
 
 /// The drive's SECNR word (status, format, the ATAPI signature's 0x14).
 fn secnr() -> u16 {
-    e::secnr_word(&s().d)
+    (e::secnr_word(&s().d) & 0xFF00) | secnr_lo() as u16
 }
 
 // ---- bring-up -----------------------------------------------------------------------------------
@@ -463,9 +487,26 @@ static LAST_RD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// releases R14 first, as every stop).
 fn quiesce_check() -> R<()> {
     let now = ms();
-    if super::btn_poll(now) {
-        info!("PF b4 quiesce btn t={=u32}", now);
-        return Err(t::AB_QUIESCE);
+    if !super::BTN_SWITCH {
+        if super::btn_poll(now) {
+            info!("PF b4 quiesce btn t={=u32}", now);
+            return Err(t::AB_QUIESCE);
+        }
+    } else {
+        // b7v3: a short press is the switch (done between commands, `run_inner`),
+        // a press held `w7::LONG_MS` the old quiesce.
+        match super::btn_ev(now) {
+            w7::Ev::None => {}
+            w7::Ev::Short(held) => {
+                info!("PF b4 btn press ms={=u32} t={=u32} -> switch", held, now);
+                s().btn_pend = Some(held);
+            }
+            w7::Ev::Long(held) => {
+                info!("PF b4 btn press ms={=u32} t={=u32} long -> quiesce", held, now);
+                info!("PF b4 quiesce btn t={=u32}", now);
+                return Err(t::AB_QUIESCE);
+            }
+        }
     }
     if t::autoq_due(now, LAST_RD.load(core::sync::atomic::Ordering::Relaxed), super::AUTOQ_S) {
         info!("PF b4 quiesce auto s={=u32} t={=u32}", super::AUTOQ_S, now);
@@ -497,9 +538,19 @@ fn run_inner() -> R<()> {
             seq_last = 0xFF;
             continue;
         }
+        sw_step()?;
         secnr_check()?;
         let seq = r6::cmd_seq(hw);
-        if hw & r6::HW_CMD_PEND != 0 && seq != seq_last {
+        let pend = hw & r6::HW_CMD_PEND != 0 && seq != seq_last;
+        if !pend {
+            // b7v3: the button's switch only in the gap between commands
+            // (never in a data phase: every exchange has ended here).
+            if let Some(held) = s().btn_pend.take() {
+                btn_switch(held)?;
+                continue;
+            }
+        }
+        if pend {
             seq_last = seq;
             let k = s().ntot;
             s().ntot += 1;
@@ -603,6 +654,13 @@ fn health() -> R<()> {
         info!("PF b4 rstn n={=u16} t={=u32} st=0x{=u16:04x}", rst, now, st);
         sv.rst_n = rst;
         sv.t_rst = now;
+        // b7v3: no window survives a Dreamcast reset (`ide.rs`
+        // `service_hard_reset`); a medium gets its UA now. SECNR follows in
+        // the loop (`sw_step`).
+        if sv.sw.cancel() {
+            sw_closed(now, 1);
+            sv.sw_dirty = true;
+        }
     }
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
     if !t::grp_ok_pa(lv2, sv.dmarq, au::grp()) {
@@ -738,27 +796,37 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // plan_h's; a read, a switch, DEVICE RESET end a play before they run.
     au::sync()?;
     let mut ev = c::Ev::None;
-    let mut ha = match c::plan_au(au::play_mut(), &mut sv.d, disc, cmd, &pk) {
-        Some((a, v)) => {
-            ev = v;
-            a
+    // b7v3: the button's window first (NOT READY / its UA), as stock's
+    // `drive_not_ready` before any table (`psload::b7sw::Sw::gate`).
+    let gate = sw_gate(cmd, &pk);
+    let mut ha = if let w7::Gate::Check(k, a, q) = gate {
+        if cmd == e::PACKET {
+            sv.host_end = false;
         }
-        None => {
-            // b7v2: the NOP's answer is the variant's (auto: ABRT for every
-            // disc, `t::nop_abrt_for`); the line says what came before it.
-            if cmd == h::ATA_NOP {
-                info!(
-                    "PF b4 nop feat=0x{=u8:02x} abrt={=bool} after_host_end={=bool} last_rd_ms={=u32}",
-                    feat,
-                    sv.var & h::VH_NOP_ABRT != 0,
-                    sv.host_end,
-                    ms().wrapping_sub(LAST_RD.load(core::sync::atomic::Ordering::Relaxed))
-                );
+        h::HAct::E2(e::check(&mut sv.d, k, a, q))
+    } else {
+        match c::plan_au(au::play_mut(), &mut sv.d, disc, cmd, &pk) {
+            Some((a, v)) => {
+                ev = v;
+                a
             }
-            if cmd == e::PACKET {
-                sv.host_end = false;
+            None => {
+                // b7v2: the NOP's answer is the variant's (auto: ABRT for every
+                // disc, `t::nop_abrt_for`); the line says what came before it.
+                if cmd == h::ATA_NOP {
+                    info!(
+                        "PF b4 nop feat=0x{=u8:02x} abrt={=bool} after_host_end={=bool} last_rd_ms={=u32}",
+                        feat,
+                        sv.var & h::VH_NOP_ABRT != 0,
+                        sv.host_end,
+                        ms().wrapping_sub(LAST_RD.load(core::sync::atomic::Ordering::Relaxed))
+                    );
+                }
+                if cmd == e::PACKET {
+                    sv.host_end = false;
+                }
+                h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
             }
-            h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
         }
     };
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
@@ -990,6 +1058,9 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
     sv.d = e::drv_new(ev);
     sv.ndone = 0;
+    // b7v3: a `52 82` switch keeps its own path (no window, no UA): a
+    // button window still running, or its UA, ends here.
+    sv.sw.clear();
     sv.ngd = sv.ngd.saturating_add(1);
     tr().sw_ms = ms().wrapping_sub(t0);
     info!(
@@ -1012,6 +1083,171 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     } else {
         e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0)
     }
+}
+
+// ---- b7v3: the button's switch and its window -----------------------------------------------------
+
+/// The window closed at `now` (`how`: 0 its end, 1 a Dreamcast reset):
+/// the drive paused with a medium (stock's `0xX1`), SECNR rewritten by the
+/// caller (`sw_step`) or the command's completion.
+fn sw_closed(now: u32, how: u8) {
+    let sv = s();
+    if sv.sw.medium {
+        sv.d.drv = e::DRIVE_PAUSE;
+    }
+    info!(
+        "PF b4 btn win done how={=u8} t={=u32} dt={=u32} medium={=bool} ua={=bool} secnr=0x{=u8:02x}",
+        how,
+        now,
+        now.wrapping_sub(sv.sw_t0),
+        sv.sw.medium,
+        sv.sw.ua,
+        e::secnr_lo(&sv.d)
+    );
+}
+
+/// Between commands: the window's phase; SECNR follows each change.
+fn sw_step() -> R<()> {
+    let sv = s();
+    if sv.sw_dirty {
+        sv.sw_dirty = false;
+        secnr_now()?;
+    }
+    if !sv.sw.on {
+        return Ok(());
+    }
+    let now = ms();
+    match sv.sw.tick(now) {
+        None => return Ok(()),
+        Some(w7::Phase::Done) => sw_closed(now, 0),
+        Some(p) => info!(
+            "PF b4 btn win phase={=u8} t={=u32} dt={=u32} secnr=0x{=u8:02x}",
+            p.code(),
+            now,
+            now.wrapping_sub(sv.sw_t0),
+            secnr_lo()
+        ),
+    }
+    secnr_now()
+}
+
+/// The window's answer to a command (and DEVICE RESET's re-detect); the
+/// first commands after a switch are logged with it.
+fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
+    let sv = s();
+    let now = ms();
+    if cmd == h::ATA_DEVICE_RESET && sv.sw.device_reset(now) {
+        info!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
+    }
+    let was_on = sv.sw.on;
+    let g = sv.sw.gate(now, cmd, pk);
+    if was_on && !sv.sw.on {
+        sw_closed(now, 0);
+    }
+    if sv.sw_log > 0 {
+        sv.sw_log -= 1;
+        info!(
+            "PF b4 btn cmd dt={=u32} cmd=0x{=u8:02x} op=0x{=u8:02x} phase={=u8} gate=0x{=u32:06x} ua={=bool}",
+            now.wrapping_sub(sv.sw_t0),
+            cmd,
+            if cmd == e::PACKET { pk[0] } else { 0 },
+            sv.sw.phase(now).code(),
+            g.code(),
+            sv.sw.ua
+        );
+    }
+    g
+}
+
+/// Commands logged after a button switch (`PF b4 btn cmd`).
+const SW_LOG_N: u8 = 12;
+
+/// b7v3: the short press: the next numbered folder with an image after the
+/// one served (`h::gd_target(Next)`, wrapping to 01), then stock's window.
+/// The same folder (no other image): nothing. A target that does not mount:
+/// the disc served before stays (no window), or, if that is gone too, the
+/// drive is empty (window, then no medium). Card reads only; the heartbeat
+/// beats around them. A play is stopped first.
+fn btn_switch(held: u32) -> R<()> {
+    let sv = s();
+    let t_in = ms();
+    let cur = card::cur_dir();
+    let was_empty = card::is_empty();
+    beat();
+    let tgt = h::gd_target(h::Gd::Next, cur, sv.cfg.dir, |n| {
+        beat();
+        card::has_image(n)
+    });
+    beat();
+    let Some(n) = tgt else {
+        info!("PF b4 btn sw from={=u8} to=none press_ms={=u32} ms={=u32}", cur, held, ms().wrapping_sub(t_in));
+        return Ok(());
+    };
+    if n == cur {
+        info!("PF b4 btn sw from={=u8} to={=u8} same press_ms={=u32} empty={=bool}", cur, n, held, was_empty);
+        return Ok(());
+    }
+    if c::stop(au::play_mut(), &mut sv.d) {
+        au_event(c::Ev::Stop)?;
+    }
+    let t0 = ms();
+    let r = card::remount(n);
+    beat();
+    let ok = r.is_ok();
+    let r_code = card::last_r();
+    let mut empty = false;
+    if !ok {
+        tr().rm_fail(n, r_code);
+        let back = if was_empty { false } else { card::remount(cur).is_ok() };
+        beat();
+        if back {
+            info!(
+                "PF b4 btn sw from={=u8} to={=u8} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
+                cur,
+                n,
+                r_code,
+                held,
+                ms().wrapping_sub(t0)
+            );
+            return Ok(());
+        }
+        card::set_empty(n);
+        empty = true;
+    }
+    let rm_ms = ms().wrapping_sub(t0);
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP);
+    let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
+    sv.d = e::drv_new(ev);
+    sv.ndone = 0;
+    sv.host_end = false;
+    let now = ms();
+    sv.sw.start(now, !empty);
+    sv.sw_t0 = now;
+    sv.sw_log = SW_LOG_N;
+    secnr_now()?;
+    LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+    super::btn_sw_note(n, empty);
+    prev::with(|w| w[t::P_GD] = (w[t::P_GD] & !0xFF) | card::cur_dir() as u32);
+    let (o, d) = sv.sw.lens();
+    info!(
+        "PF b4 btn sw from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
+        cur,
+        n,
+        ok,
+        empty,
+        r_code,
+        held,
+        rm_ms,
+        now,
+        o,
+        d,
+        card::disc().cdi,
+        card::disc().nt,
+        sv.var,
+        crd(r6::SL_SECNR)?,
+        w7::done_secnr(!empty, e::secnr_lo(&sv.d))
+    );
+    Ok(())
 }
 
 /// `PF b4 gd cmd=`: 0x82 << 12 | the number, 0x81 << 12 | 0x55 / 0x44.
@@ -1183,7 +1419,7 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
     }
     e::after(&mut sv.d, a, pk, sent);
     // SECNR: the status the table set, read back.
-    let want = e::secnr_lo(&sv.d) as u16;
+    let want = secnr_lo() as u16;
     let s6 = crd(r6::SL_SECNR)?;
     if s6 & 0xFF != want {
         wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
@@ -1228,7 +1464,7 @@ fn devrst(tok: u16, x: &mut X) -> R<()> {
         return Ok(());
     }
     x.st |= t::XS_ACK;
-    let want = e::secnr_lo(&s().d) as u16;
+    let want = secnr_lo() as u16;
     let s6 = crd(r6::SL_SECNR)?;
     if s6 & 0xFF != want {
         wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;

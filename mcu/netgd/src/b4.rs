@@ -41,6 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use defmt::{error, info};
 use embassy_atsam3::pac;
 use psload::b4 as t;
+use psload::b7sw;
 use psload::guarded::{self, GuardedPsPins};
 use psload::sweep8::{LinePins, L_CONF_DONE, L_NSTATUS};
 use psload::PsPins;
@@ -140,6 +141,30 @@ const fn parse_u32(b: &[u8]) -> u32 {
     }
     v
 }
+
+/// b7v3: `NETGD_B7_BTN=switch|quiesce` at build time. Unset / switch: a
+/// short press while serving switches to the next folder with an image
+/// (stock's disc-change window, `psload::b7sw`), a press held
+/// `b7sw::LONG_MS` quiesces (`AB_QUIESCE`). quiesce: b4v4..b7v2's button
+/// (any press quiesces).
+pub(crate) const BTN_SWITCH: bool = match option_env!("NETGD_B7_BTN") {
+    Some(s) => match s.as_bytes() {
+        b"switch" | b"" => true,
+        b"quiesce" => false,
+        _ => panic!("NETGD_B7_BTN: switch or quiesce"),
+    },
+    None => true,
+};
+/// b7v3: the window's lengths (`NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS`;
+/// unset: stock's without GDEMU.INI keys, 500 / 250 ms, R135).
+pub(crate) const SW_OPEN_MS: u32 = match option_env!("NETGD_B7_OPEN_MS") {
+    Some(s) => parse_u32(s.as_bytes()),
+    None => b7sw::OPEN_MS,
+};
+pub(crate) const SW_DETECT_MS: u32 = match option_env!("NETGD_B7_DETECT_MS") {
+    Some(s) => parse_u32(s.as_bytes()),
+    None => b7sw::DETECT_MS,
+};
 
 /// b6v3: the early flash record (`t::FW_UP`), in diagnostic builds only
 /// (`NETGD_B4_AUTOQ_S` set): one more page write a boot.
@@ -351,6 +376,19 @@ static BTN_LOWS: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn btn_poll(now: u32) -> bool {
     let high = pio(0).pdsr.read().bits() & BTN_BIT != 0;
     unsafe { (*core::ptr::addr_of_mut!(BTN)).poll(now, high) }
+}
+/// b7v3: press / release on the same pad (main context only).
+static mut PRESS: b7sw::Press = b7sw::Press::new(true);
+pub(crate) fn btn_ev(now: u32) -> b7sw::Ev {
+    let high = pio(0).pdsr.read().bits() & BTN_BIT != 0;
+    unsafe { (*core::ptr::addr_of_mut!(PRESS)).poll(now, high) }
+}
+/// b7v3: button switches this boot | the last one's folder << 8 | it ended
+/// empty << 16 (the flash record's `FR_BTN` bits 10..23).
+static BTN_SW: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn btn_sw_note(to: u8, empty: bool) {
+    let n = (BTN_SW.load(Relaxed) & 0xFF).saturating_add(1).min(0xFF);
+    BTN_SW.store(n | (to as u32) << 8 | (empty as u32) << 16, Relaxed);
 }
 
 // ---- C-1: the warm boot's FPGA, unconfigured before the card ---------------------------------
@@ -617,7 +655,10 @@ fn flash_rec(fw: u32, why: u8, ab: u8, rec: &[u32; t::P_NW], gpbr4: u32, c1: Opt
         (t::FR_C1_B0, c1[1]),
         (t::FR_C1_A1, c1[2]),
         (t::FR_C1_B1, c1[3]),
-        (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9),
+        (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9 | {
+            let w = BTN_SW.load(Relaxed);
+            b7sw::fr_btn_sw(w & 0xFF, (w >> 8) as u8, w >> 16 & 1 != 0)
+        }),
         (t::FR_GPBR4, gpbr4),
     ]);
     ex[8..].copy_from_slice(&srv::trace_extra());
@@ -730,6 +771,13 @@ pub async fn run() -> ! {
         t::FLASH_REC_ADDR
     );
     info!(
+        "PF b4 b7 v3 btn={=str} long_ms={=u32} open_ms={=u32} detect_ms={=u32}",
+        if BTN_SWITCH { "switch" } else { "quiesce" },
+        b7sw::LONG_MS,
+        SW_OPEN_MS,
+        SW_DETECT_MS
+    );
+    info!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
         if AUDIO_EARLY { "early" } else { "late" },
         EARLY_REC
@@ -789,6 +837,7 @@ pub async fn run() -> ! {
     }
     BTN_LOWS.store(bl, Relaxed);
     unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
+    unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new(t::Btn::new(idle_lows).idle_high) };
     let esc = t::escape_at_boot(state, held);
     info!(
         "PF b4 boot btn_lows={=u32} btn_idle={=str} pa20={=bool} esc={=u8}",
