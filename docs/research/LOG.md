@@ -2941,6 +2941,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 根拠：`cargo test`（psload）302 件（`tests/b7.rs` `nop_after_a_host_ended_read` を `nop_rule_cases` に置き換え：`nop_abrt_for` / `plan_var_disc` の auto・good・abrt・GPBR5、`plan_h` に通して GDI（MvC2 の形、track 3 Mode 1 2352）で DMA の CD_READ の後・読みが完了（ndone 1）・ホストが打ち切り（ndone 0）、CDI で読みなし、feat 0 / 1 のすべてで auto と abrt は ABRT 0x04 / 0x51、good は GOOD。`tests/b4.rs` `b5_variant_and_autoq` を新しい規則に）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v2-d01q.elf`（コミットしない、`cargo clean -p netgd --release` の後、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 e71038955c8663ab5f43c95d33636db760cdae98e1bab88b478390bd4221688d、1,391,080 B、2 回のビルドで同じ、ロード 75,420 B（b7v1 74,744 B））。
 - 実機で見るもの：MvC2 で止まらないこと。GDmenu（CDI）の起動が今まで通り（NOP → ABRT → TUR）。`PF b4 nop`（`abrt=true`、`after_host_end`、`last_rd_ms`）、`PF b4 sdl`（打ち切られた読みの `sd_us` と `us`）、`PF b4 sdt`。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。GD の起動で NOP が打ち切り以外の意味で来る例は記録にない（来たら ABRT。flycast と同じ）。
+- 実機（2026-12-03、b7v2-d01q + v55r）：MvC2 が b7v0 で止まったオープニングのメニューの先まで進んだ（NOP はすべて ABRT）。RTT 25 s：`sdt g=9062 g_us=13.1 s trips=0`、エラーなし。453 セクタの読みで SD 0.32 s / 全体 1.54 s（SD は約 2 割）。製品 b7v2-d01 で GDmenu・ゲームとも問題なし。
 
 ### R207 b7v3：ボタンで次のディスク（純正の切替の窓と UA つき）、長押し 3 s で止める（Opus）
 
@@ -2961,6 +2962,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 根拠：`cargo test`（psload）319 件（新しい `tests/b7sw.rs` 17 件：相・ASC・SECNR を `discimg::atapi::swap_phase` / `not_ready_asc` / `swap_secnr` と 1 ms ごとに照合（500/250・150/150・600/300・0/250）、`not_ready_answer` と `advances_swap_window` を全 opcode で照合、10 ms ごとの TUR の並び 2/3A/00 → 2/04/01 → 750 ms で 6/28/00 → 760 ms で GOOD、空のフォルダは UA なし、センスの読みは窓を閉じない、`0x52` は UA を残す、DEVICE RESET の再検出は `device_reset_window` と同じ、押し 300 ms は離したときに 1 回の Short、5 s の押しは 3 s で 1 回の Long だけ、30 ms のチャタリングは無視、idle が low の基板）。`tools/pinfind` unittest 210 件（skip 25）。ELF（コミットしない、`cargo clean -p netgd --release` の後に `NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`）：`b7v3-d01q.elf`（`NETGD_B4_AUTOQ_S=600`、sha256 b1f3f17228232753fdd64e7633076f2a11a4e06c2edb7dd361fa34d39faa34cf）、`b7v3-d01.elf`（製品、sha256 5c7c589f481909109cccea12fa8e0c4304de3032a4de2d89d245e2ab041e2f0c）。flash の終わり 0x93368（b7v2 0x926BC、記録のページ 0x9FF00 より下）。
 - 実機で見るもの：BIOS の CD プレーヤー（14 の音声 CD）でボタン → 15 へ、本体がディスクの入れ替えを見ること。GDmenu（01）からボタン → 02（dcload-ip）。`PF b4 btn` の並び、長押しで今まで通り止まること、GDmenu の起動と `52 82` が変わらないこと。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。BIOS が窓の SECNR `0x06` をどう扱うか（純正では R144 で同じ値）、切替中のカードの読み（フォルダの走査とイメージの読み直し、`52 82` と同じ関数）がコマンドの待ちとして長すぎないかは実機で見る。
+- 実機（2026-12-03、b7v3-d01q + v55r）：応答中のボタンは PA20 で読める（診断 `diag/btn-pa20`：押したまま電源投入で 4 段階とも Low 1000/1000、応答中に 4 回押して 01→02→03→04→05）。cdtest v2b（15）で押す → 16、音が止まり KOS が ERR_DISC_CHG（r=2）。BIOS の CD プレーヤー（15→16）：TUR/REQUEST SENSE の見張りに 2/3A/00 → 0.5 s で 2/04/01 → 0.75 s で UA 6/28/00、そのあと BIOS が REQ_MODE・0x70・0x71・TOC・IP.BIN を読み直し、**CD の絵柄が Crazy Taxi に替わった**。長押し 3 s で静止（ab 17）。GDmenu の画面では GDmenu がドライブを見ないので何も起きない。製品 b7v3-d01 で GDmenu・ゲームとも問題なし。
 
 ### R208 b7v4：GDEMU.ini を起動時に読む（`open_time`・`detect_time`・`reset_goto`）、Dreamcast のリセットで `reset_goto` に戻す（Opus）
 
