@@ -108,6 +108,26 @@ jobs:
         working-directory: mcu/netgd
         run: cargo build --release --no-default-features --features census
 
+      # GDEMU 6.0 product (LOG R211): b4 on its own at 0x80000 (the image
+      # flashed by SWD today) and b4 at 0x84000 behind the 16 KB resident,
+      # then the resident itself (development build) and its static checks
+      # (whole 16 KB loaded, info block, no branch out of the RAM routine, no
+      # WDT_MR / GPBR2..7 / SGPB / CGPB literal).
+      - name: Build netgd (b4)
+        working-directory: mcu/netgd
+        run: cargo build --release --no-default-features --features b4
+
+      - name: Build netgd (b4 behind the 16 KB resident)
+        working-directory: mcu/netgd
+        run: cargo build --release --no-default-features --features b4,resident
+
+      - name: Build the resident (6.0, development)
+        working-directory: mcu/resident
+        run: cargo build --release
+
+      - name: Check the resident
+        run: python3 mcu/resident/check_resident.py mcu/resident/target/thumbv7m-none-eabi/release/resident
+
   host-tests:
     name: Host tests (lzma, gamecfg, discimg, psload, bootcore, sdfast, fatmap, stackmark, pinfind, pincensus, sdmmc-robustness, fwupdater)
     runs-on: ubuntu-latest
@@ -120,6 +140,9 @@ jobs:
           - crate: common/discimg
           - crate: common/psload
           - crate: mcu/bootcore
+          # The GDEMU 6.0 layout (16 KB resident, app 0x84000..0x9FE00; R211)
+          - crate: mcu/bootcore
+            args: --features layout-16k
           - crate: common/sdfast
           - crate: common/fatmap
           - crate: common/stackmark

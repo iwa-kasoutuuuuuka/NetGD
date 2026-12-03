@@ -262,3 +262,71 @@ P1〜P3 は基板なしで進められる。P4 の前にレビュー（Sonnet）
 | U-R8 | ネットワークからの更新 | **する。ただし SD にファイルを置くところまで**。フラッシュを書くのは常に常駐部 |
 | U-R9 | LED の回数（常駐部は長い点灯を前置き）：2 カードなし／3 ファイルなし／4 読み取り／5 ヘッダ・基板違い／6 ロック／7 書き込み／8 ファイルの CRC／9 書いた後の検査／速い点滅 書き込み中 | **この表で**（`fw-bootloader.md` §2-3 の案。E8） |
 | U-R10 | 移行：開発用（ロックなし）の常駐部を SWD で 1 回 | **はい**。書く前に毎回 OK を取る |
+
+**決定（2026-12-04、オーナー）：U-R1〜U-R10 はすべて推奨どおり。** LOG R211 と決定の表。
+
+---
+
+## 7. P1〜P3 の実装（R211）と、実機の前に決まった手順
+
+状態：**ホストとビルドだけ。実機・書き込み・probe-rs は一度もしていない。** Sonnet のレビューと Fable のデバッグの後、書くたびにユーザーの OK を取る。
+
+### 7-1 できたもの
+
+| 段階 | 中身 | 確認 |
+|------|------|------|
+| P1 | `bootcore` の feature `layout-16k`（`board-v60` が有効にする）：`LAYOUT` 0x4000、`APP_BASE` 0x84000、`APP_END` 0x9FE00、ロック領域 8 KB を `LOCK_REGION` として分離、EWP はページ 64〜509 だけ、SLB は 0 と 32。`ogfw::app_differs`。`fwimage --layout 16k`、`seal-resident --elf-out` | bootcore 既定 144 件・`layout-16k` 143 件（電源断の総当たりで常駐部・予備・記録ページが変わらない）、fwimage 60 件、fwupdater 15 件 |
+| P2 | `mcu/resident`（開発用、ロックしない）。コード 9,262 B / 16 KB、`.ramfunc` 100 B | `check_resident.py`：16 KB 全体、"NGRS"、RAM 関数から外への分岐なし、`WDT_MR`・GPBR2〜7・SGPB/CGPB・IAP の定数なし。`fwimage inspect` |
+| P3 | b4 を 0x84000 に（`link/sam3u2e_resident16.x`）、報告の `BTN` と逃げ道、`NETGD.OGF` の自動要求（マウント直後、`NETGD.BIT` の前）、`b4_flash` は `__eimage`、`NETGD_BUILD_TAG` | `check_sealed_elf`・`check_ogf`（Rust）と `fwimage inspect`（Python）で `NETGD.OGF` が通る。素の b4（0x80000）もビルドできる |
+
+成果物（`H:\OpenGDEmu-b4\tools\pinfind\out\`、コミットしない）：
+
+| ファイル | 大きさ | sha256 | 中身 |
+|----------|-------:|--------|------|
+| `resident-dev.elf` | 160,012 | af289fc2823c869028f80e5ad82d7b03d0283ebfd3d35bfe7abbc8bd78b88730 | 常駐部（開発用）。0x80000〜0x84000 の 16,384 B を全部書く。領域の CRC 0x03811a81 入り |
+| `resident-dev.bin` | 16,384 | b89dfc684799f86be5b256a03e00db870163216491e7cdbb402da6490e383416 | 同じ 16 KB（照合用） |
+| `b7v7-app.elf` | 1,554,540 | fbde0aee4b94834fe410af6e9ca4511b8c3cccaacccde8ca4c8193e8b5f3a49e | b4（封印済み）。0x84000〜0x99A00、88,576 B |
+| `NETGD.OGF` | 89,088 | 42dac715d6d2c6fa7ca5e6a6bd3dd8971791fb021bf1168851eea182628de6e4 | 上の b4 の更新ファイル（トレーラ 0x81ae0880） |
+| `b7v7b-app.elf` | 1,554,636 | 05ef538568142dd9b0771ac68c4295f58e5a2abbcd1c072ef20c94f714db6a1b | 同じ b4、`NETGD_BUILD_TAG=b7v7b`（ログの `tag=b7v7b` だけが違う） |
+| `NETGD-b7v7b.OGF` | 89,088 | bdf480da3cd8f59cb2cf100f916bca01f15c0964b5f0d9ccb87be8db8b4b4b91 | その更新ファイル（トレーラ 0x38f54de9）。カードには `NETGD.OGF` の名前で置く |
+| `NETGD-bad.OGF` | 89,088 | 2f9881df8506ba6220e02362720c4603ff91663a8522070eee90a56accf841bc | b7v7b の中身の 1 バイトを反転（CRC 不一致の試験用） |
+| `b7v7-mono-d01.elf` | 1,515,184 | 415daf9882da5e25aadd6ac59b0456cc9f323fd95204b41de90d6e25da1a86f7 | 今のソースの素の b4（0x80000〜0x94F18、常駐部なし） |
+| `b7v6-d01.elf` | 1,514,760 | 65c652bad691093542dbed5f3fc584abe4d0ee1cdf728c83386235222caabbb5 | 既存。R210 の製品。**戻し先** |
+
+ビルド：`mcu/resident` で `cargo build --release`、`python tools/fwimage/fwimage.py --layout 16k seal-resident <elf> -o resident-dev.bin --elf-out resident-dev.elf`。
+b4：`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4,resident`、
+`fwimage.py --layout 16k seal <elf> -o b7v7-app.elf`、`fwimage.py --layout 16k build --elf b7v7-app.elf --target 2e --format 3 -o NETGD.OGF`。
+
+### 7-2 移行の手順（SWD、1 回。各手順の前にユーザーの OK）
+
+PowerShell。`$O = 'H:\OpenGDEmu-b4\tools\pinfind\out'`、`$P = '--chip','ATSAM3U2E','--protocol','swd','--speed','100'`。
+カードは今のまま（`NETGD.BIT` = v55r、フォルダ 01）。**最初はカードに `NETGD.OGF` を置かない。**
+
+| # | 操作 | コマンド | 期待 |
+|---|------|----------|------|
+| M0 | 今のフラッシュ 128 KB を保存（読むだけ） | `probe-rs read @P b32 0x80000 32768 \| Out-File -Encoding ascii $O\flash-before-b7v7.txt` | 先頭が b7v6 のベクタ（SP 0x20004000）。0x9FF00 の記録も入る |
+| M1 | 常駐部を書く（0x80000〜0x83FFF だけ） | `probe-rs download @P --verify --binary-format elf $O\resident-dev.elf` | verify OK。ここでリセットされても常駐部は 0x84000 に有効なアプリが無いので、SD 復旧で待つだけ（G1・FPGA には触らない） |
+| M2 | b4 を書く（0x84000〜0x999FF だけ） | `probe-rs download @P --verify --binary-format elf $O\b7v7-app.elf` | verify OK。0x9FF00 は書かない |
+| M3 | GPBR を掃除 | `probe-rs write @P b32 0x400E1290 0`（GPBR0、要求なし）、`probe-rs write @P b32 0x400E12A0 0`（GPBR4、b4 の印） | — |
+| M4 | 起動 | `probe-rs reset @P`、または本体の電源を入れ直す | T1 へ |
+| 戻す | b7v6 に戻す（いつでも。ロックしていないので可） | `probe-rs download @P --verify --binary-format elf $O\b7v6-d01.elf`、M3、`probe-rs reset @P` | 今と同じ。0x94F08〜0x999FF に b7v7 の残りがあるが使われない |
+
+全消去（`--chip-erase`）はしない。GPNVM には触らない。M1 と M2 は同じ電源のまま続けて行う。
+
+### 7-3 実機の試験 T0〜T7（すべて開発用の常駐部、ロックなし、Pico をつないだまま）
+
+報告の語は `probe-rs read @P b32 0x400E1294 1`（GPBR1）。形は `0x4EB1_FFRR`（FF：0x01 BTN／0x02 REQ／0x04 WROTE／0x08 LOCKED／0x10 SLB／0x20 UNSEALED／0x40 LOCK_UNKNOWN、RR：結果 0 普通／1 復旧済み／2 カードなし／3 ファイルなし／4 読み取り／5 ヘッダ／6 ロック／7 書き込み／8 CRC／9 検査／10 中断）。ロックしないので LOCKED は 0 のまま。
+
+| # | 内容 | 操作 | 合格 |
+|---|------|------|------|
+| T0 | 戻し先の確保 | M0 のダンプと `b7v6-d01.elf` | ファイルがある |
+| T1 | 常駐部を通って普段どおり | M4 の後、ボタンを押さずに電源。カードに `NETGD.OGF` なし | GDmenu（フォルダ 01）が出る。GPBR1 = `0x4EB10000`。RTT に `PF b4 resident report=0x4eb10000`、`PF b4 ogf found=false`、`resident: gen 1 v0.1.0 flags 0x0d` |
+| T2 | PA20 の誤 Low | ボタンを押さない電源投入 10 回／押したまま（約 2 s）10 回 | 押さない回はすべて結果 0（BTN なし）。押した回は `0x4EB10103`（BTN、ファイルなし）で、b4 は今までどおり逃げ道 (b)（何も駆動しない、BIOS のメニュー）。LED の点滅は出ない |
+| T3 | 起動の時間 | b7v6 と b7v7 で、電源投入から GDmenu までを目で（またはスマホの動画で）比べる | 差が分からない程度（常駐部の分は 30 ms 前後の見込み。PA20 の誤 Low が毎回なら +1 s：T2 で分かる） |
+| T4 | 自動更新 | PC でカードのルートに `NETGD-b7v7b.OGF` を `NETGD.OGF` の名前で置く → 電源 | b4 が `PF b4 ogf ... verdict=Ok(true)` → リセット → LED が数秒速く点滅 → GDmenu。RTT に `tag=b7v7b`、GPBR1 = `0x4EB10601`（REQ・WROTE・復旧済み）。次の電源投入は書かない（`0x4EB10000`） |
+| T4b | 壊れたファイル | `NETGD-bad.OGF` を `NETGD.OGF` として置く（b7v7b が入っている状態で b7v7 に戻す場合は `NETGD.OGF` を置く） | 常駐部が拒否：LED「長い点灯＋8 回」を 2 回、その後に元のアプリが起動。GPBR1 = `0x4EB10208`。フラッシュの 0x84000〜は変わらない（`probe-rs read` で比べる） |
+| T5 | 書き込み中の電源断 | T4 の速い点滅の途中で本体の電源を切る → 入れる。まず 3 回、良ければ 20 回 | 毎回、次の電源投入で常駐部が自分で（アプリが無効なので）書き直して起動。GPBR1 = `0x4EB10401` など（WROTE・復旧済み、REQ は付かないこともある） |
+| T6 | ボタンと戻し | 新しい版が入った状態で、古い版の `NETGD.OGF` を置き、ボタンを押したまま電源 | b4 の自動要求より先に常駐部が書き、古い版が起動（BTN・WROTE）。b4 は逃げない。応答中のボタン（短押しで次のディスク、3 s 長押しで静止）と GPBR5 の上書きは今と同じ |
+| T7 | 記録ページと常駐部が残る | T4〜T6 の後に `probe-rs read @P b32 0x9FF00 64`（`psmodel.py --b4-prev`）と `probe-rs read @P b32 0x80000 4096` | 記録は有効で seq が続いている（消えていない）。0x80000〜0x83FFF は `resident-dev.bin` と同じ |
+
+T8（ロック）はこの表の外。T1〜T7 が通った後、別にオーナーの OK をもらってから。

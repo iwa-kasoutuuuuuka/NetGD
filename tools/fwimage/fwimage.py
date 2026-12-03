@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and inspect NetGD firmware update images ("OGFW").
 
-    fwimage.py build --elf netgd --target 2e|4e -o out.ogfw [--image-version N] [--format 2|3]
+    fwimage.py [--layout 8k|16k] build --elf netgd --target 2e|4e -o out.ogfw [--image-version N] [--format 2|3]
     fwimage.py seal in.elf -o sealed.elf
     fwimage.py seal-resident resident.elf -o resident.bin [--target 2e|4e] [--distribution]
     fwimage.py inspect out.ogfw|resident.bin [--target 2e|4e]
@@ -48,9 +48,16 @@ PAGE = 256
 BLOCK = 512
 LOCK_REGION = 8192
 
-# Format 3: the resident region (lock region 0) and the app behind it.
+# Format 3: the resident region and the app behind it. Two layouts
+# (`--layout`, the same as the cargo feature `layout-16k` of mcu/bootcore):
+#   8k  (v5.5, default): resident 0x80000..0x82000, app 0x82000..0xA0000
+#   16k (GDEMU 6.0, R211): resident 0x80000..0x84000, app 0x84000..0x9FE00
+#        (0x9FE00 a spare page, 0x9FF00 the b4 record page: never the app's)
+# `set_layout` rebinds the globals below; everything reads them at call time.
 LAYOUT = 0x2000
 APP_BASE = PLANE0_BASE + LAYOUT
+APP_END = PLANE0_BASE + PLANE_LEN
+LAYOUTS = {"8k": (0x2000, PLANE0_BASE + PLANE_LEN), "16k": (0x4000, 0x0009FE00)}
 DESC_OFFSET = 0x100
 DESC_LEN = 32
 DESC_MAGIC = b"NGAP"
@@ -212,7 +219,7 @@ def check_header(h, part):
         ok = h.dest == PLANE1_BASE and p.has_plane1
     if not ok:
         raise FwImageError("BadDest", f"{h.dest:#x} for {KIND_NAMES[h.kind]} on {p.name}")
-    limit = PLANE_LEN - LAYOUT if (v3 and h.kind == KIND_CODE) else PLANE_LEN
+    limit = app_max_len() if (v3 and h.kind == KIND_CODE) else PLANE_LEN
     if h.length == 0 or h.length % BLOCK or h.length > limit:
         raise FwImageError("BadLength", str(h.length))
 
@@ -328,7 +335,22 @@ class Info:
         return self.layout_shr8 << 8
 
 
-def pack_info(gen=IFACE_GEN, flags=0, layout=LAYOUT, version=0, crc=0):
+def set_layout(name):
+    """Select the 8 KB (v5.5) or 16 KB (6.0) layout for everything below."""
+    global LAYOUT, APP_BASE, APP_END, RESIDENT_LEN, INFO_OFFSET
+    LAYOUT, APP_END = LAYOUTS[name]
+    APP_BASE = PLANE0_BASE + LAYOUT
+    RESIDENT_LEN = LAYOUT
+    INFO_OFFSET = RESIDENT_LEN - INFO_LEN
+
+
+def app_max_len():
+    return APP_END - APP_BASE
+
+
+def pack_info(gen=IFACE_GEN, flags=0, layout=None, version=0, crc=0):
+    if layout is None:
+        layout = LAYOUT
     w1 = gen | (flags << 8) | ((layout >> 8) << 16)
     return INFO_MAGIC + struct.pack("<3I", w1, version, crc)
 
@@ -602,7 +624,7 @@ def app_bytes_from_elf(segs):
         if addr < APP_BASE and end > PLANE0_BASE:
             raise FwImageError("BadDest", f"load address {addr:#x} is below APP_BASE {APP_BASE:#x}; "
                                           "link the app for the resident layout (format 3)")
-    return flash_plane_bytes(segs, APP_BASE, PLANE0_BASE + PLANE_LEN)
+    return flash_plane_bytes(segs, APP_BASE, APP_END)
 
 
 def images_from_elf(elf, target, image_version=0, fmt=FORMAT_2):
@@ -727,8 +749,9 @@ def seal_elf(elf):
 
 
 def seal_resident(elf, target="2e", distribution=False):
-    """Resident ELF -> the 8192 bytes of lock region 0, unused bytes 0xFF, with
-    the CRC-32 of the first 8188 bytes in the last four (the CRC word of the
+    """Resident ELF -> the LAYOUT bytes of the resident region (8192 or, with
+    --layout 16k, 16384), unused bytes 0xFF, with the CRC-32 of all but the
+    last four bytes in the last four (the CRC word of the
     information block). Checks, in order: nothing loaded outside region 0 (a
     resident is not allowed to touch the app or plane 1), vector table (the
     app's rule with dest 0x80000 and length 0x2000; `target` defaults to the
@@ -814,6 +837,33 @@ def cmd_seal(args):
           f"descriptor crc {struct.unpack_from('<I', d, 28)[0]:#010x}")
 
 
+def seal_resident_elf(elf, region):
+    """The resident ELF with the region's CRC word (its last four bytes)
+    written into the section that loads there, for flashing the ELF itself
+    with probe-rs. The ELF must load the whole region (mcu/resident's linker
+    script pads it with 0xFF up to the information block), or the CRC would
+    cover bytes the ELF does not write."""
+    segs = elf_load_segments(elf)
+    body = flash_plane_bytes(segs, RESIDENT_BASE, RESIDENT_BASE + RESIDENT_LEN)
+    if body is None or len(body) != RESIDENT_LEN:
+        raise FwImageError("BadElf", f"the ELF must load all {RESIDENT_LEN} bytes of the resident region")
+    covered = bytearray(RESIDENT_LEN)
+    for addr, data in segs:
+        if RESIDENT_BASE <= addr < RESIDENT_BASE + RESIDENT_LEN:
+            o = addr - RESIDENT_BASE
+            covered[o:o + len(data)] = b"\x01" * len(data)
+    if not all(covered):
+        raise FwImageError("BadElf", "the ELF leaves gaps in the resident region (pad it in the linker script)")
+    want = RESIDENT_BASE + RESIDENT_LEN - TRAILER_LEN
+    for addr, off, size, typ in elf_sections(elf).values():
+        if typ != SHT_NOBITS and addr <= want and want + TRAILER_LEN <= addr + size:
+            out = bytearray(elf)
+            o = off + (want - addr)
+            out[o:o + TRAILER_LEN] = region[-TRAILER_LEN:]
+            return bytes(out)
+    raise FwImageError("BadElf", f"no section holds {want:#x}")
+
+
 def cmd_seal_resident(args):
     with open(args.elf, "rb") as f:
         elf = f.read()
@@ -821,6 +871,11 @@ def cmd_seal_resident(args):
     with open(args.output, "wb") as f:
         f.write(region)
     print(f"{args.output}: {len(region)} bytes")
+    if args.elf_out:
+        sealed = seal_resident_elf(elf, region)
+        with open(args.elf_out, "wb") as f:
+            f.write(sealed)
+        print(f"{args.elf_out}: the ELF with the region CRC filled in")
     describe_resident(region)
 
 
@@ -886,6 +941,8 @@ def cmd_inspect(args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--layout", choices=sorted(LAYOUTS), default="8k",
+                    help="format 3 / resident layout: 8k (v5.5, app at 0x82000) or 16k (GDEMU 6.0, app at 0x84000)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="make an .ogfw from a netgd ELF")
     b.add_argument("--elf", required=True)
@@ -893,7 +950,7 @@ def main(argv=None):
     b.add_argument("-o", "--output", required=True)
     b.add_argument("--image-version", type=lambda s: int(s, 0), default=0)
     b.add_argument("--format", type=int, choices=FORMATS, default=FORMAT_VERSION,
-                   help="2: boards without a resident region (default); 3: with one (app linked at 0x82000)")
+                   help="2: boards without a resident region (default); 3: with one (app linked at 0x82000, or 0x84000 with --layout 16k)")
     b.add_argument("--code-only", action="store_true",
                    help="4e: accept an ELF without plane-1 content (the board keeps its stored bitstream)")
     b.add_argument("--any-sp", action="store_true",
@@ -909,12 +966,14 @@ def main(argv=None):
     r.add_argument("--target", choices=sorted(PARTS), default="2e",
                    help="SRAM size the stack pointer is checked against (default 2e: the smaller, so it fits both)")
     r.add_argument("--distribution", action="store_true", help="refuse a development resident")
+    r.add_argument("--elf-out", help="also write the ELF with the region CRC filled in (for probe-rs)")
     r.set_defaults(fn=cmd_seal_resident)
     i = sub.add_parser("inspect", help="parse and check an .ogfw (format 2 or 3) or a resident binary")
     i.add_argument("file")
     i.add_argument("--target", choices=sorted(PARTS), help="check against this part (default: the one the image names)")
     i.set_defaults(fn=cmd_inspect)
     args = ap.parse_args(argv)
+    set_layout(args.layout)
     try:
         args.fn(args)
     except FwImageError as e:

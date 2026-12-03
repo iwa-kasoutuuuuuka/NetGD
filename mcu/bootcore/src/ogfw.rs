@@ -175,3 +175,27 @@ impl ImageStream {
         Ok(())
     }
 }
+
+/// The application's side of "update automatically when the card holds a
+/// different `NETGD.OGF`" (owner decision R211, b4 behind the 6.0 resident):
+/// is the file's first image an application this part's resident would
+/// accept, and is it a different one from the application now running?
+///
+/// `head` is the file's first 512-byte block, `file_trailer` the last four
+/// bytes of that image's payload (little endian; file offset
+/// `512 + len - 4`), `installed_len` / `installed_trailer` the running
+/// application's descriptor length and trailer word (0 / anything for an
+/// unsealed image, which always differs). Only the header is checked here
+/// (`parse_header`, `check_header`, kind 0): the payload CRC is the
+/// resident's to check, which refuses a damaged file without erasing
+/// anything. `Err` = the application should not ask (a file for another
+/// board or layout, a bitstream-only file, a damaged header): asking would
+/// only make the resident refuse it on every boot.
+pub fn app_differs(head: &[u8; 512], file_trailer: u32, installed_len: u32, installed_trailer: u32, part: Part) -> Result<bool, Reject> {
+    let h = parse_header(head)?;
+    check_header(&h, part)?;
+    if h.kind != 0 {
+        return Err(Reject::BadDest);
+    }
+    Ok(installed_len == 0 || h.len != installed_len || file_trailer != installed_trailer)
+}

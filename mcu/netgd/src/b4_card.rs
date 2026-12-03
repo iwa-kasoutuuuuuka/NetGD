@@ -170,7 +170,83 @@ pub async fn mount_card() -> Result<(), u8> {
     };
     info!("PF b4 fat r=0 spc={=u32} root={=u32}", g.blocks_per_cluster, g.root_cluster);
     card().geom = Some(g);
+    // R211: a different application in NETGD.OGF -> ask the resident to
+    // install it (does not return then). Before NETGD.BIT is checked, so an
+    // update that comes with a new bitstream is installed even while the
+    // card's NETGD.BIT does not suit this (old) application.
+    #[cfg(feature = "resident")]
+    ogf_check(&g);
     bit(&g)
+}
+
+/// R211: `NETGD.OGF` in the root holding an application other than this one
+/// (`bootcore::ogfw::app_differs`: header for this board and layout, then
+/// length and trailer CRC against this image's) -> GPBR0 request and reset
+/// (`resident::request_recovery`), before anything of the FPGA or G1 is
+/// touched. Not when the resident's report says this boot already is the
+/// answer to a request (rule X6): a file the resident refused is not asked
+/// for again until the next power-on. A missing, foreign or unreadable file
+/// changes nothing (logged).
+#[cfg(feature = "resident")]
+fn ogf_check(g: &fat::Geometry) {
+    use bootcore::app::{APP_BASE, DESC_OFF};
+    let mut buf = [0u8; 512];
+    let name = ShortFileName::create_from_str("NETGD.OGF").unwrap();
+    let Some(e) = fat::find_in_dir(g, g.root_cluster, &name, &mut buf).filter(|e| !e.is_dir) else {
+        info!("PF b4 ogf found=false");
+        return;
+    };
+    let mut ext: Vec<Extent, 16> = Vec::new();
+    if fat::map_extents(g, &e, &mut ext).is_err() || e.size < 1024 {
+        info!("PF b4 ogf found=true size={=u32} unusable (too short or too fragmented)", e.size);
+        return;
+    }
+    let mut head = [0u8; 512];
+    let Some((lba0, _, _)) = fat::locate(&ext, 0) else { return };
+    if !read_block(lba0, &mut head) {
+        info!("PF b4 ogf read failed");
+        return;
+    }
+    let len = u32::from_le_bytes([head[20], head[21], head[22], head[23]]);
+    // the last word of the first image: file offset 512 + len - 4
+    let off = 512u32.wrapping_add(len).wrapping_sub(4);
+    let tail = match fat::locate(&ext, off & !511) {
+        Some((lba, _, _)) if len >= 512 && off + 4 <= e.size && read_block(lba, &mut buf) => {
+            let o = (off & 511) as usize;
+            u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
+        }
+        _ => {
+            info!("PF b4 ogf size={=u32} len={=u32} unusable (shorter than its header says)", e.size, len);
+            return;
+        }
+    };
+    let own_len = unsafe { core::ptr::read_volatile((APP_BASE + DESC_OFF + 8) as *const u32) };
+    let own_tr = if own_len >= 4 {
+        unsafe { core::ptr::read_volatile((APP_BASE + own_len - 4) as *const u32) }
+    } else {
+        0
+    };
+    let v = bootcore::ogfw::app_differs(&head, tail, own_len, own_tr, bootcore::part::Part::Sam3u2e);
+    let report = crate::resident::boot_report();
+    info!(
+        "PF b4 ogf found=true size={=u32} len={=u32} tail=0x{=u32:08x} own_len={=u32} own_tail=0x{=u32:08x} verdict={=?} report={=bool} allowed={=bool}",
+        e.size,
+        len,
+        tail,
+        own_len,
+        own_tr,
+        v.map_err(|r| r as u8),
+        report.is_some(),
+        crate::resident::request_allowed(report)
+    );
+    if v == Ok(true) {
+        error!("PF b4 ogf: a different application in NETGD.OGF; asking the resident to install it (reset)");
+        // (RSTC_CR's PERRST resets the HSMCI; the resident starts the card
+        // from CMD0.)
+        if crate::resident::request_recovery().is_err() {
+            info!("PF b4 ogf: request not allowed (no resident report, or this boot already answers a request)");
+        }
+    }
 }
 
 /// The boot's disc: the GDI / CDI of folder `dir` (a clean disc first, so a

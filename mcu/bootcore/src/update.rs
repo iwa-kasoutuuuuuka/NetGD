@@ -28,7 +28,7 @@
 //! written. (Deviation from the design's "two reads"; for a file that starts
 //! with the application image the extra read is 3 sectors plus the FAT.)
 
-use crate::app::{parse_descriptor, verify_flash_app, APP_BASE, DESC_LEN, DESC_OFF, LAYOUT};
+use crate::app::{parse_descriptor, verify_flash_app, APP_BASE, DESC_LEN, DESC_OFF, LOCK_REGION};
 use crate::crc;
 use crate::fat::{BlockRead, DirEnt, FatError, FileReader, Volume};
 use crate::fcr::{FcrCmd, Plane};
@@ -232,8 +232,8 @@ pub fn lock_mask_at(dest: u32, len: u32) -> u32 {
         Some(e) if e <= PLANE_LEN => e,
         _ => return u32::MAX,
     };
-    let first = off / LAYOUT;
-    let last = (end - 1) / LAYOUT;
+    let first = off / LOCK_REGION;
+    let last = (end - 1) / LOCK_REGION;
     let hi = if last >= 31 { u32::MAX } else { (1u32 << (last + 1)) - 1 };
     hi & !((1u32 << first) - 1)
 }

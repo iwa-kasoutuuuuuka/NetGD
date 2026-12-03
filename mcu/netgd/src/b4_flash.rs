@@ -6,7 +6,11 @@
 //! `probe-rs read @P b32 0x9FF00 64`, decoded by `psmodel.py --b4-prev`.
 //!
 //! Rules: only EEFC0's EWP (erase page + write page) on that one page --
-//! never EA, never the GPNVM or lock bits. Written only at the end of a boot
+//! never EA, never the GPNVM or lock bits. Behind the resident (feature
+//! `resident`, R211) this is the one `EEFC_FCR` write outside the resident
+//! that the hand-off contract allows (resident-app-contract.md §5, "b4's
+//! record page"): page 511 only, a constant, outside the application's
+//! image and outside every page the resident or an update may write. Written only at the end of a boot
 //! attempt (an escape after the card checks, a stop, a quiesce), after R14,
 //! the bus and the FPGA are released. b6v3 (HW b6v2 left no record at all):
 //! also from a panic / HardFault and from the tick when a trip never
@@ -41,10 +45,23 @@ extern "C" {
 /// The end of what the image puts in flash: .data's load image is the last
 /// FLASH output of cortex-m-rt's script (`.flash1` is empty in `b4`: the
 /// bitstream is on the card; checked with nm for each ELF).
+#[cfg(not(feature = "resident"))]
 fn image_end() -> u32 {
     let li = core::ptr::addr_of!(__sidata) as u32;
     let n = core::ptr::addr_of!(__edata) as u32 - core::ptr::addr_of!(__sdata) as u32;
     li + n
+}
+
+/// Behind the resident (R211): the image ends with its trailer CRC
+/// (`.image_crc`, link/sam3u2e_resident16.x `__eimage`), after `.data`'s
+/// load image and the padding to 512 bytes. The linker script already
+/// asserts it ends below the spare page 0x9FE00.
+#[cfg(feature = "resident")]
+fn image_end() -> u32 {
+    extern "C" {
+        static __eimage: u32;
+    }
+    core::ptr::addr_of!(__eimage) as u32
 }
 
 /// From SRAM (`.data`, copied by Reset): the command, then wait for FRDY.

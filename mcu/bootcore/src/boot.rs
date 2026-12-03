@@ -371,8 +371,9 @@ pub enum LockStep {
     Slb,
 }
 
-/// Plane-0 lock bit 0 is the resident's own 8 KB.
-pub const LOCK_RESIDENT_BIT: u32 = 1;
+/// Plane-0 lock bits of the resident: bit 0 (8 KB layout), bits 0 and 1
+/// (`layout-16k`).
+pub const LOCK_RESIDENT_BIT: u32 = (1u32 << crate::fcr::RESIDENT_REGIONS) - 1;
 
 /// Step 2 of design 4-1. SLB is issued **only** when region 0 reads
 /// unlocked: the word of SLB 0 is one bit from CLB 0, which would unlock it,
@@ -384,7 +385,7 @@ pub const LOCK_RESIDENT_BIT: u32 = 1;
 #[inline]
 pub fn lock_step(glb_before: Option<u32>, dev: bool) -> LockStep {
     match glb_before {
-        Some(bits) if !dev && bits & LOCK_RESIDENT_BIT == 0 => LockStep::Slb,
+        Some(bits) if !dev && bits & LOCK_RESIDENT_BIT != LOCK_RESIDENT_BIT => LockStep::Slb,
         _ => LockStep::Skip,
     }
 }
@@ -393,7 +394,7 @@ pub fn lock_step(glb_before: Option<u32>, dev: bool) -> LockStep {
 /// failed (`None`) is **not** locked; [`lock_unknown`] says so.
 #[inline]
 pub fn lock_report(glb_after: Option<u32>) -> bool {
-    matches!(glb_after, Some(bits) if bits & LOCK_RESIDENT_BIT != 0)
+    matches!(glb_after, Some(bits) if bits & LOCK_RESIDENT_BIT == LOCK_RESIDENT_BIT)
 }
 
 /// The `LOCK_UNKNOWN` flag: the last GLB failed.
@@ -432,12 +433,20 @@ pub fn lock_resident<F: crate::flash::Flash>(f: &mut F, part: crate::part::Part,
     if lock_step(before, dev) == LockStep::Skip {
         return LockOutcome::of(before, false);
     }
-    if let Some(cmd) = FcrCmd::slb(part, true) {
-        f.set_fws(FWS_WRITE);
-        // Whatever happens, the next GLB tells; there is nothing to do with
-        // an error here.
-        let _ = f.slb(cmd);
-        f.set_fws(FWS_RUN);
+    // Only the regions that read unlocked (each SLB word is one bit from
+    // the CLB of the same region; see `lock_step`).
+    let bits = before.unwrap_or(0);
+    for region in 0..crate::fcr::RESIDENT_REGIONS {
+        if bits & (1 << region) != 0 {
+            continue;
+        }
+        if let Some(cmd) = FcrCmd::slb(part, region, true) {
+            f.set_fws(FWS_WRITE);
+            // Whatever happens, the next GLB tells; there is nothing to do
+            // with an error here.
+            let _ = f.slb(cmd);
+            f.set_fws(FWS_RUN);
+        }
     }
     LockOutcome::of(f.lock_bits(Plane::P0), true)
 }
