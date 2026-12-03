@@ -40,9 +40,9 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-02. Product firmwar
 | ファーム更新 / Firmware update | SWD のみ / SWD only | SD や BBA からの更新（常駐部）は未対応 / No update from SD or BBA (no resident loader) |
 | BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
 
-未対応の項目の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
+未対応の項目の計画と優先順位は `docs/research/ag16k-b7-plan.md`（B7、作業中のブランチにあり、まだ main には入っていません）にあります。
 
-The plan and priorities for the open items are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
+The plan and priorities for the open items are in `docs/research/ag16k-b7-plan.md` (B7, Japanese; on the work-in-progress branch, not on main yet).
 
 ## クイックスタート / Quick start
 
@@ -266,7 +266,6 @@ Flashing (SWD probe setup, erasing the stock firmware, writing NetGD) is in [`IN
 | [`docs/research/LOG.md`](docs/research/LOG.md) | **すべての調査・レビュー・判断の記録** | **Log of every investigation, review and decision** |
 | [`docs/research/`](docs/research/) | GDEMU 6.0 と本家機能の調査、web 調査（openMenu の `0x52`、AG16K、KOS g1ata など）、純正 GDEMU の調査フロー | Research on GDEMU 6.0 and the original's features, web findings, the stock-GDEMU probing workflow |
 | [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) | **B1〜B6 の実機の記録（§41〜§47）：電源投入の起動、GDmenu、CD 音声、v55r** | **Hardware runs B1–B6 (§41–§47): power-on boot, GDmenu, CD audio, v55r** |
-| [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) | 純正 5.20 との差と B7（読み込み速度ほか）の計画 | Gaps against stock 5.20 and the B7 plan (read speed and more) |
 | [`fpga/v55r-ep2c5/README.md`](fpga/v55r-ep2c5/README.md) | ビットストリーム v55r のソースとビルド | Source and build of bitstream v55r |
 | [`docs/research/gdemu60-status-20261123.md`](docs/research/gdemu60-status-20261123.md) | GDEMU 6.0 立ち上げ期（2026-11-23）の実機の状況 | GDEMU 6.0 hardware status during bring-up (2026-11-23) |
 | [`docs/research/hw-runbook.md`](docs/research/hw-runbook.md) | 純正 GDEMU での実機試験の手順と結果 | Test procedure and results on the stock GDEMU |
