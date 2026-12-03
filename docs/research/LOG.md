@@ -3014,6 +3014,14 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
   4. GDmenu の 1ST_READ（CDI 2336 B、FAD 181 × 292）は 2,559 ms のうち wait が 2,291 ms：本体側の引き取り（MIL-CD の小さい DMA のくり返し）が律速で、ファームの側ではない。
   5. 残り：SD が約 1/3、CRC の残り（crc_out）が約 1/10。次は SD 24 MHz（未検証、`NETGD_B7_SD_HZ=24`）か CRC の残りを減らす。
 
+### R210 b7v6：SD を 24 MHz に（実機確認して標準に）
+
+- 担当：Opus（メイン）。b7v5 のビルドスイッチ `NETGD_B7_SD_HZ=24` を実機で試し、問題がなかったので既定を 24 MHz にした（`b4_card.rs` `SD_HZ`、`12` で b7v5 の 12 MHz に戻せる）。SDCLK = MCK 96 MHz / 4 = 24.000 MHz、標準速度モード（CMD6 なし、上限 25 MHz）。Sonnet の書き込み前レビュー：OK（起動時の SD・FAT・NETGD.BIT の失敗は逃げ道、応答中の誤りは回数の限られた読み直しで、壊れたデータは渡さない。SD には書き込まない）。
+- 実機（2026-12-03、b7v5s24-d01q + v55r、GDmenu → Crazy Taxi、RTT 5 分）：`PF b4 tp sd_hz=24000000 n=349 big=263 bytes=18.7 MB kibps=1630`（12 MHz の b7v5 は 1,451）、`sdm nrd=4692 nsec=9831 fallback=0`、`sdt trips=0`、エラーなし。Crazy Taxi の 1ST_READ（FAD 548433 × 717）**696 ms・2,061 KiB/s**（12 MHz は 855 ms・1,678、b7v4 は 2,606 ms）。32 セクタの読み 31 ms・2,060 KiB/s。ユーザー：問題なし。
+- ELF（コミットしない）：`tools/pinfind/out/b7v6-d01q.elf`（試験、自動静止 600 s）sha256 9b78937a60003be44071a7e5937f025e341a8c0a7dd8ddacd0ba17be726fba23（実機で試した b7v5s24-d01q とは、ソースの行番号の 3 バイトだけ違う）、`b7v6-d01.elf`（製品）65c652bad691093542dbed5f3fc584abe4d0ee1cdf728c83386235222caabbb5。
+- 残り：CRC の残り（crc_out、全体の約 1/8）と SD（約 1/3）。大きな 1 回の読みは純正（約 2,279 KiB/s）の約 9 割、全体の平均は約 7 割。
+- 関連：R209、`mcu/netgd/src/b4_card.rs`、`mcu/embassy-atsam3/src/hsmci.rs` `set_clock_hz`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
