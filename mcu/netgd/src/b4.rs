@@ -8,8 +8,9 @@
 //!    held: drive nothing, R14 never low, the FPGA never loaded.
 //! 2. The SD card (`b4_card.rs`, B3's mount): HSMCI, FAT32, `NETGD.BIT` =
 //!    v55p (length, POSIX cksum, CRC-32, a CRC per sector), the GDI of the
-//!    folder (GPBR5 override, else the build's `NETGD_B4_DIR`, else 01).
-//!    Any failure: an escape (nothing driven; GPBR4 = `B4SP`).
+//!    folder (GPBR5 override, else GDEMU.INI's `reset_goto` (b7v4; if it
+//!    does not mount, the next), else the build's `NETGD_B4_DIR`, else 01;
+//!    `psload::b7ini`). Any failure: an escape (nothing driven; GPBR4 = `B4SP`).
 //! 3. GPBR4 = `B4RN`, then v55p by PS from the card (B1 / B3's load at
 //!    stage 4, `psload::b4::load_keep`: CONF_DONE at the predicted clock, the
 //!    whole file, nCONFIG left released). Not ok: nCONFIG low, an escape.
@@ -41,6 +42,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use defmt::{error, info};
 use embassy_atsam3::pac;
 use psload::b4 as t;
+use psload::b7ini;
 use psload::b7sw;
 use psload::guarded::{self, GuardedPsPins};
 use psload::sweep8::{LinePins, L_CONF_DONE, L_NSTATUS};
@@ -155,16 +157,40 @@ pub(crate) const BTN_SWITCH: bool = match option_env!("NETGD_B7_BTN") {
     },
     None => true,
 };
-/// b7v3: the window's lengths (`NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS`;
-/// unset: stock's without GDEMU.INI keys, 500 / 250 ms, R135).
-pub(crate) const SW_OPEN_MS: u32 = match option_env!("NETGD_B7_OPEN_MS") {
-    Some(s) => parse_u32(s.as_bytes()),
-    None => b7sw::OPEN_MS,
+/// b7v3: the window's lengths (`NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS`).
+/// b7v4: a build override wins over GDEMU.INI's `open_time` /
+/// `detect_time`; unset: the file's keys, else stock's without them, 500 /
+/// 250 ms (R135) (`psload::b7ini::window`).
+pub(crate) const SW_OPEN_ENV: Option<u32> = match option_env!("NETGD_B7_OPEN_MS") {
+    Some(s) => Some(parse_u32(s.as_bytes())),
+    None => None,
 };
-pub(crate) const SW_DETECT_MS: u32 = match option_env!("NETGD_B7_DETECT_MS") {
-    Some(s) => parse_u32(s.as_bytes()),
-    None => b7sw::DETECT_MS,
+pub(crate) const SW_DETECT_ENV: Option<u32> = match option_env!("NETGD_B7_DETECT_MS") {
+    Some(s) => Some(parse_u32(s.as_bytes())),
+    None => None,
 };
+/// b7v4: `NETGD_B7_RESET_GOTO=1|0` at build time. Unset / 1: a Dreamcast
+/// reset (a DC_RSTn fall while serving) switches back to GDEMU.INI's
+/// `reset_goto` folder with the window -- only when the file sets a usable
+/// `reset_goto` and GPBR5 did not choose the boot folder (`b7ini::
+/// reset_target`). 0: a reset changes no disc (b7v3), the file's
+/// `reset_goto` still picks the power-on folder.
+pub(crate) const RESET_GOTO: bool = match option_env!("NETGD_B7_RESET_GOTO") {
+    Some(s) => match s.as_bytes() {
+        b"1" | b"" => true,
+        b"0" => false,
+        _ => panic!("NETGD_B7_RESET_GOTO: 1 or 0"),
+    },
+    None => true,
+};
+/// b7v4: GDEMU.INI found | the reset switch armed << 1 | the boot folder is
+/// `reset_goto`'s << 2 | its folder failed (fallback) << 3, and the reset
+/// switches done (`b7ini::fr_ini`, the flash record's `FR_BTN` bits 24..31).
+static INI_FLAGS: AtomicU32 = AtomicU32::new(0);
+static RST_GOTO_N: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn rst_goto_note() {
+    RST_GOTO_N.fetch_add(1, Relaxed);
+}
 
 /// b6v3: the early flash record (`t::FW_UP`), in diagnostic builds only
 /// (`NETGD_B4_AUTOQ_S` set): one more page write a boot.
@@ -657,7 +683,9 @@ fn flash_rec(fw: u32, why: u8, ab: u8, rec: &[u32; t::P_NW], gpbr4: u32, c1: Opt
         (t::FR_C1_B1, c1[3]),
         (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9 | {
             let w = BTN_SW.load(Relaxed);
+            let f = INI_FLAGS.load(Relaxed);
             b7sw::fr_btn_sw(w & 0xFF, (w >> 8) as u8, w >> 16 & 1 != 0)
+                | b7ini::fr_ini(f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0, RST_GOTO_N.load(Relaxed))
         }),
         (t::FR_GPBR4, gpbr4),
     ]);
@@ -771,11 +799,12 @@ pub async fn run() -> ! {
         t::FLASH_REC_ADDR
     );
     info!(
-        "PF b4 b7 v3 btn={=str} long_ms={=u32} open_ms={=u32} detect_ms={=u32}",
+        "PF b4 b7 v4 btn={=str} long_ms={=u32} open_env={=?} detect_env={=?} rst_goto={=bool} (window: build > GDEMU.INI > 500/250)",
         if BTN_SWITCH { "switch" } else { "quiesce" },
         b7sw::LONG_MS,
-        SW_OPEN_MS,
-        SW_DETECT_MS
+        SW_OPEN_ENV,
+        SW_DETECT_ENV,
+        RESET_GOTO
     );
     info!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
@@ -886,9 +915,46 @@ pub async fn run() -> ! {
         );
     }
 
-    // (a) the card, the image, the GDI.
-    if let Err(why) = card::mount(cfg.dir).await {
+    // (a) the card, the image; b7v4: GDEMU.INI; the GDI.
+    if let Err(why) = card::mount_card().await {
         end(why, 0, Some(t::MARK_STOP));
+    }
+    let bplan = ini_boot(host, cfg.dir);
+    let mut tried = [0u8; 2];
+    let mut ntry = 0usize;
+    let mut why_first = 0u8;
+    let mut why_last = t::ESC_GDI;
+    let got = b7ini::boot_mount(&bplan, |n| {
+        tried[ntry.min(1)] = n;
+        ntry += 1;
+        match card::mount_dir(n) {
+            Ok(()) => true,
+            Err(w) => {
+                if ntry == 1 {
+                    why_first = w;
+                }
+                why_last = w;
+                false
+            }
+        }
+    });
+    match got {
+        Some((d, fell)) => {
+            if fell {
+                info!(
+                    "PF b4 ini boot dir={=u8} failed (gdi r={=u8} esc={=u8}) -> fallback dir={=u8}",
+                    tried[0],
+                    card::last_r(),
+                    why_first,
+                    d
+                );
+                INI_FLAGS.fetch_or(8, Relaxed);
+            }
+        }
+        None => {
+            // As before b7v4: the folder's escape (the last try's reason).
+            end(why_last, 0, Some(t::MARK_STOP));
+        }
     }
     prev::phase(t::PH_CARD, 0);
     prog(t::PG_CARD);
@@ -960,6 +1026,97 @@ pub async fn run() -> ! {
     prev::phase(t::PH_UP, 0);
     let ab = srv::run();
     stop(ab)
+}
+
+/// b7v4: GDEMU.INI (read once, after NETGD.BIT): logged key by key, the
+/// window's lengths and the reset's folder handed to the service, the
+/// power-on folder plan returned (`psload::b7ini`). No file: b7v3's
+/// behaviour exactly (the build's folder, 500 / 250 or the build's
+/// lengths, no reset switch).
+fn ini_boot(host_word: u32, build_dir: u8) -> b7ini::Boot {
+    let t0 = ms();
+    let r = card::read_ini();
+    let inn = match &r {
+        Some(f) => {
+            let (i, d) = (&f.ini, &f.diag);
+            info!(
+                "PF b4 ini found=true size={=u32} read={=u32} cut={=bool} rd_err={=bool} keys={=u8} bad={=u8} clamped={=u8} unknown={=u8} nonascii={=u8} noeq={=u8} long={=u8} cut_tail={=bool} ms={=u32}",
+                f.size,
+                d.bytes,
+                f.cut,
+                f.rd_err,
+                d.keys,
+                d.bad,
+                d.clamped,
+                i.unknown,
+                d.non_ascii,
+                d.no_eq,
+                d.long,
+                d.cut_tail,
+                ms().wrapping_sub(t0)
+            );
+            info!(
+                "PF b4 ini keys open_time={=u16} set={=bool} detect_time={=u16} set={=bool} reset_goto={=u16} image_tests={=bool} high_speed={=bool} read_limit={=i16} (image_tests / high_speed / read_limit: not used by B4)",
+                i.open_time,
+                i.open_time_set,
+                i.detect_time,
+                i.detect_time_set,
+                i.reset_goto,
+                i.image_tests,
+                i.high_speed,
+                i.read_limit
+            );
+            if d.bad != 0 || d.clamped != 0 || f.cut || f.rd_err {
+                info!(
+                    "PF b4 ini note: {=u8} value(s) not a number ignored, {=u8} moved into range (times 150..5000 ms, reset_goto 0..9999), cut={=bool} rd_err={=bool}",
+                    d.bad,
+                    d.clamped,
+                    f.cut,
+                    f.rd_err
+                );
+            }
+            b7ini::ini_in(true, i.open_time_set, i.open_time, i.detect_time_set, i.detect_time, i.reset_goto)
+        }
+        None => {
+            info!("PF b4 ini found=false (GDEMU.INI absent: b7v3 behaviour) ms={=u32}", ms().wrapping_sub(t0));
+            b7ini::NO_INI
+        }
+    };
+    let ((o, os), (d, ds)) = b7ini::window(SW_OPEN_ENV, SW_DETECT_ENV, &inn);
+    let hd = b7ini::host_dir(host_word);
+    let plan = b7ini::boot(hd, inn.reset_goto, build_dir);
+    let goto = b7ini::reset_target(RESET_GOTO, inn.reset_goto, plan.src);
+    if inn.reset_goto != 0 && b7ini::goto_dir(inn.reset_goto).is_none() {
+        info!("PF b4 ini note: reset_goto={=u16} is not a folder B4 serves (01..99): ignored", inn.reset_goto);
+    }
+    let src_name = |s: b7ini::Src| match s {
+        b7ini::Src::Stock => "stock",
+        b7ini::Src::Ini => "ini",
+        b7ini::Src::Build => "build",
+    };
+    info!(
+        "PF b4 ini eff open_ms={=u32} ({=str}) detect_ms={=u32} ({=str}) boot={=u8} src={=str} fallback={=?} rst_goto={=?} build_dir={=u8} gpbr5_dir={=?}",
+        o,
+        src_name(os),
+        d,
+        src_name(ds),
+        plan.first,
+        match plan.src {
+            b7ini::BootSrc::Build => "build",
+            b7ini::BootSrc::Ini => "ini",
+            b7ini::BootSrc::Host => "gpbr5",
+        },
+        plan.fallback,
+        goto,
+        build_dir,
+        hd
+    );
+    srv::ini_set(o, d, goto);
+    INI_FLAGS.store(
+        inn.found as u32 | (goto.is_some() as u32) << 1 | ((plan.src == b7ini::BootSrc::Ini) as u32) << 2,
+        Relaxed,
+    );
+    plan
 }
 
 /// A driving run stops: R14 first (`fpga_off`), the fault marker, the

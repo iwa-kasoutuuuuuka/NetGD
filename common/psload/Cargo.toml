@@ -19,3 +19,5 @@ defmt = { version = "0.3", optional = true }
 # main firmware's builders (never linked into the firmware).
 discimg = { path = "../discimg" }
 heapless = "0.8"
+# b7v4: GDEMU.INI text through the parser the firmware uses, into b7ini.
+gamecfg = { path = "../gamecfg" }

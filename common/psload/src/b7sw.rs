@@ -14,9 +14,10 @@
 //! is served inside it and leaves the UA alone. An ATA DEVICE RESET inside
 //! the window restarts it as a re-detect (no open phase, `detect_time`).
 //!
-//! B4 reads no GDEMU.INI: the lengths are stock's without the keys, 500 +
-//! 250 ms (R135; `discimg::atapi::SWAP_OPEN_MS` / `SWAP_DETECT_MS`), unless
-//! the build sets `NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS`.
+//! The lengths: the build's `NETGD_B7_OPEN_MS` / `NETGD_B7_DETECT_MS`, else
+//! (b7v4) GDEMU.INI's `open_time` / `detect_time`, else stock's without the
+//! keys, 500 + 250 ms (R135; `discimg::atapi::SWAP_OPEN_MS` /
+//! `SWAP_DETECT_MS`); `psload::b7ini::window`.
 //!
 //! The button ([`Press`]): a press shorter than [`LONG_MS`] is the switch
 //! (on release), one held [`LONG_MS`] is the old quiesce (A-1's escape),

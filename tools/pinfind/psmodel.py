@@ -7057,6 +7057,14 @@ def decode_b4_flash(w):
     if bt >> 10 & 0x3FFF:
         r.append(("button switches (b7v3)", f"{bt >> 10 & 0x3F}{'+' if bt >> 10 & 0x3F == 63 else ''}, "
                                            f"last to folder {bt >> 16 & 0x7F:02d}{' (no image: empty drive)' if bt >> 23 & 1 else ''}"))
+    # b7v4 (psload::b7ini::fr_ini): 24 GDEMU.INI found, 25 reset switch armed, 26 boot folder = reset_goto,
+    # 27 reset_goto's folder did not mount (fallback served), 28..31 Dreamcast-reset switches (15 = 15 or more).
+    if bt >> 24 & 0xFF:
+        r.append(("GDEMU.INI (b7v4)", f"{'found' if bt >> 24 & 1 else 'absent'}, "
+                                      f"reset switch {'armed' if bt >> 25 & 1 else 'off'}, "
+                                      f"boot folder {'= reset_goto' if bt >> 26 & 1 else 'the build / GPBR5 one'}"
+                                      f"{' (reset_goto did not mount: fallback)' if bt >> 27 & 1 else ''}, "
+                                      f"reset switches {bt >> 28 & 0xF}{'+' if bt >> 28 & 0xF == 15 else ''}"))
     r.append(("GPBR4 at the write", f"0x{w[42]:08x}"))
     return r
 
@@ -7293,7 +7301,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
             "none" if up is None else f"{up.get('ms')} ms, st 0x{up.get('st', 0):04x}, lv2 0x{up.get('lv2', 0):04x}, "
             f"act 0x{up.get('act', 0):04x}, secnr 0x{up.get('secnr', 0):04x}")
     for tag, rest in lg["other"]:
-        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6", "sdm", "b7", "btn"):
+        if tag in ("up", "push", "secnr", "srst", "mis", "dmack", "note", "ps", "v4", "v5", "gd", "c1", "flash", "quiesce", "au", "early", "b6", "sdm", "b7", "btn", "ini", "rst"):
             info(f"PF b4 {tag}", rest)
     for h in lg["hl"]:
         info("health line", " ".join(f"{k}={v}" for k, v in h.items()))

@@ -40,6 +40,7 @@ use super::prev;
 use super::{beat, cyc, dwt, ms, tripped};
 use defmt::{error, info};
 use psload::b4 as t;
+use psload::b7ini;
 use psload::b7sw as w7;
 use psload::cdda as c;
 use psload::run4 as r4;
@@ -126,6 +127,10 @@ struct Srv {
     /// b7v3: SECNR to rewrite at the next `sw_step` (a window ended where
     /// the core could not be written: `health`, in wrapper mode).
     sw_dirty: bool,
+    /// b7v4: the folder a Dreamcast reset switches to (GDEMU.INI
+    /// `reset_goto`, `b7ini::reset_target`), and a fall waiting for the gap.
+    goto: Option<u8>,
+    rst_pend: Option<u32>,
 }
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
@@ -148,12 +153,22 @@ static mut SRV: Srv = Srv {
     ngd: 0,
     ngd_bad: 0,
     host_end: false,
-    sw: w7::Sw::new(super::SW_OPEN_MS, super::SW_DETECT_MS),
+    sw: w7::Sw::new(w7::OPEN_MS, w7::DETECT_MS),
     btn_pend: None,
     sw_log: 0,
     sw_t0: 0,
     sw_dirty: false,
+    goto: None,
+    rst_pend: None,
 };
+/// b7v4: the window's lengths and the reset's folder (`b4.rs` `ini_boot`,
+/// before `up`).
+pub fn ini_set(open_ms: u32, detect_ms: u32, goto: Option<u8>) {
+    let sv = s();
+    sv.sw.open_ms = open_ms;
+    sv.sw.detect_ms = detect_ms;
+    sv.goto = goto;
+}
 fn s() -> &'static mut Srv {
     unsafe { &mut *core::ptr::addr_of_mut!(SRV) }
 }
@@ -540,6 +555,13 @@ fn run_inner() -> R<()> {
         }
         sw_step()?;
         secnr_check()?;
+        // b7v4: a Dreamcast reset back to `reset_goto`, between commands
+        // (a command that came meanwhile waits on BSY, as through a `52 82`
+        // remount).
+        if let Some(t_fall) = s().rst_pend.take() {
+            rst_goto(t_fall)?;
+            continue;
+        }
         let seq = r6::cmd_seq(hw);
         let pend = hw & r6::HW_CMD_PEND != 0 && seq != seq_last;
         if !pend {
@@ -606,6 +628,12 @@ fn srst() -> R<()> {
     if crd(r6::SL_HW)? & r6::HW_RESET_SEEN != 0 {
         return Err(t::AB_SRST);
     }
+    // b7v4: with a `reset_goto` armed, look at the DC_RSTn counter now (a
+    // Dreamcast reset shows here first as RESET_SEEN), so the switch comes
+    // before the BIOS's first command rather than up to HEALTH_MS later.
+    if s().goto.is_some() {
+        health()?;
+    }
     Ok(())
 }
 
@@ -660,6 +688,10 @@ fn health() -> R<()> {
         if sv.sw.cancel() {
             sw_closed(now, 1);
             sv.sw_dirty = true;
+        }
+        // b7v4: back to `reset_goto` in the loop's next pass (`rst_goto`).
+        if sv.goto.is_some() {
+            sv.rst_pend = Some(now);
         }
     }
     let lv2 = wlive(r4::W_LV2, t::LV2_GRP)?;
@@ -1187,6 +1219,61 @@ fn btn_switch(held: u32) -> R<()> {
         info!("PF b4 btn sw from={=u8} to={=u8} same press_ms={=u32} empty={=bool}", cur, n, held, was_empty);
         return Ok(());
     }
+    let w = match win_switch(cur, n, was_empty)? {
+        Ok(w) => w,
+        Err((r_code, ms_)) => {
+            info!(
+                "PF b4 btn sw from={=u8} to={=u8} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
+                cur,
+                n,
+                r_code,
+                held,
+                ms_
+            );
+            return Ok(());
+        }
+    };
+    super::btn_sw_note(n, w.empty);
+    let (o, d) = sv.sw.lens();
+    info!(
+        "PF b4 btn sw from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
+        cur,
+        n,
+        w.ok,
+        w.empty,
+        w.r,
+        held,
+        w.rm_ms,
+        w.now,
+        o,
+        d,
+        card::disc().cdi,
+        card::disc().nt,
+        sv.var,
+        crd(r6::SL_SECNR)?,
+        w7::done_secnr(!w.empty, e::secnr_lo(&sv.d))
+    );
+    Ok(())
+}
+
+/// A window switch done (`win_switch`).
+struct SwDone {
+    ok: bool,
+    empty: bool,
+    /// `card::last_r` of the remount.
+    r: u8,
+    rm_ms: u32,
+    now: u32,
+}
+
+/// b7v3 / b7v4: serve folder `n` instead of `cur`, then stock's window
+/// (the button's switch, a Dreamcast reset's). A play is stopped first.
+/// `n` does not mount: the disc served before comes back with no window
+/// (Ok(Err((r, ms)))), or, if that is gone too (or there was none), the
+/// drive is empty (window, then no medium). Card reads only; the heartbeat
+/// beats around them.
+fn win_switch(cur: u8, n: u8, was_empty: bool) -> R<Result<SwDone, (u8, u32)>> {
+    let sv = s();
     if c::stop(au::play_mut(), &mut sv.d) {
         au_event(c::Ev::Stop)?;
     }
@@ -1201,15 +1288,7 @@ fn btn_switch(held: u32) -> R<()> {
         let back = if was_empty { false } else { card::remount(cur).is_ok() };
         beat();
         if back {
-            info!(
-                "PF b4 btn sw from={=u8} to={=u8} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
-                cur,
-                n,
-                r_code,
-                held,
-                ms().wrapping_sub(t0)
-            );
-            return Ok(());
+            return Ok(Err((r_code, ms().wrapping_sub(t0))));
         }
         card::set_empty(n);
         empty = true;
@@ -1226,26 +1305,57 @@ fn btn_switch(held: u32) -> R<()> {
     sv.sw_log = SW_LOG_N;
     secnr_now()?;
     LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
-    super::btn_sw_note(n, empty);
     prev::with(|w| w[t::P_GD] = (w[t::P_GD] & !0xFF) | card::cur_dir() as u32);
+    Ok(Ok(SwDone { ok, empty, r: r_code, rm_ms, now }))
+}
+
+/// b7v4: a Dreamcast reset (DC_RSTn fell at `t_fall`, seen by `health`)
+/// with GDEMU.INI's `reset_goto` armed: back to that folder with stock's
+/// window (`b7ini::reset_act`): already served, nothing; it does not mount,
+/// the disc served stays (no window).
+fn rst_goto(t_fall: u32) -> R<()> {
+    let sv = s();
+    let cur = card::cur_dir();
+    let was_empty = card::is_empty();
+    let n = match b7ini::reset_act(sv.goto, cur, was_empty) {
+        b7ini::RstAct::Off => return Ok(()),
+        b7ini::RstAct::Same => {
+            info!("PF b4 rst goto to={=u8} same t={=u32} fall_t={=u32}", cur, ms(), t_fall);
+            return Ok(());
+        }
+        b7ini::RstAct::Go(n) => n,
+    };
+    super::rst_goto_note();
+    let w = match win_switch(cur, n, was_empty)? {
+        Ok(w) => w,
+        Err((r_code, ms_)) => {
+            info!(
+                "PF b4 rst goto from={=u8} to={=u8} ok=false r={=u8} back=true ms={=u32} fall_t={=u32}",
+                cur,
+                n,
+                r_code,
+                ms_,
+                t_fall
+            );
+            return Ok(());
+        }
+    };
     let (o, d) = sv.sw.lens();
     info!(
-        "PF b4 btn sw from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
+        "PF b4 rst goto from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} rm_ms={=u32} t0={=u32} fall_t={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} secnr=0x{=u16:04x}",
         cur,
         n,
-        ok,
-        empty,
-        r_code,
-        held,
-        rm_ms,
-        now,
+        w.ok,
+        w.empty,
+        w.r,
+        w.rm_ms,
+        w.now,
+        t_fall,
         o,
         d,
         card::disc().cdi,
         card::disc().nt,
-        sv.var,
-        crd(r6::SL_SECNR)?,
-        w7::done_secnr(!empty, e::secnr_lo(&sv.d))
+        crd(r6::SL_SECNR)?
     );
     Ok(())
 }

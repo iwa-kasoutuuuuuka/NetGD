@@ -37,6 +37,7 @@ pub mod b4;
 pub mod cdda;
 pub mod b7;
 pub mod b7sw;
+pub mod b7ini;
 
 /// The five lines the loader drives or watches. Levels are logical: `true` is
 /// electrically high. Reads take `&mut self` so a simulator can advance with

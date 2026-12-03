@@ -57,6 +57,36 @@ pub struct Ini {
     pub unknown: u8,
 }
 
+/// What a parse saw, for the firmware's log (the settings themselves are in
+/// [`Ini`]; this never changes them). Counters saturate at 255.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Diag {
+    /// Bytes handed to the parser ([`Ini::parse_reader_diag`] only).
+    pub bytes: u32,
+    /// Known keys with a number taken (clamped or not).
+    pub keys: u8,
+    /// Known keys whose value is not a number: ignored.
+    pub bad: u8,
+    /// Numbers moved into range (`open_time` / `detect_time` /
+    /// `read_limit`), or a `reset_goto` out of 0..=9999 (read as 0).
+    pub clamped: u8,
+    /// Settings lines (before `#` / `;`) with a non-ASCII byte: ignored.
+    pub non_ascii: u8,
+    /// Non-empty, non-section lines without `=`: ignored.
+    pub no_eq: u8,
+    /// Lines longer than the line buffer: dropped whole.
+    pub long: u8,
+    /// The caller cut the file and its last partial line was dropped.
+    pub cut_tail: bool,
+}
+
+impl Diag {
+    pub const fn new() -> Self {
+        Self { bytes: 0, keys: 0, bad: 0, clamped: 0, non_ascii: 0, no_eq: 0, long: 0, cut_tail: false }
+    }
+}
+
 impl Default for Ini {
     fn default() -> Self {
         Self::new()
@@ -89,8 +119,9 @@ impl Ini {
     pub fn parse_bytes(data: &[u8]) -> Self {
         let mut out = Ini::new();
         let mut first = true;
+        let mut d = Diag::new();
         for line in data.split(|&b| b == b'\r' || b == b'\n') {
-            out.line(line, first);
+            out.line(line, first, &mut d);
             first = false;
         }
         out
@@ -106,16 +137,26 @@ impl Ini {
     /// is skipped; a line whose settings part (before `#` / `;`) holds a
     /// non-ASCII byte is ignored on its own -- a Shift-JIS comment never
     /// disables the keys after it.
-    pub fn parse_reader(buf: &mut [u8], mut read: impl FnMut(&mut [u8]) -> usize) -> Self {
+    pub fn parse_reader(buf: &mut [u8], read: impl FnMut(&mut [u8]) -> usize) -> Self {
+        Self::parse_reader_diag(buf, read, true).0
+    }
+
+    /// [`Ini::parse_reader`] that also says what it saw ([`Diag`]). `tail`:
+    /// parse a last line that has no line end (false when the caller cut the
+    /// file short: a cut `reset_goto=12` must not read as `reset_goto=1`;
+    /// counted in [`Diag::cut_tail`]).
+    pub fn parse_reader_diag(buf: &mut [u8], mut read: impl FnMut(&mut [u8]) -> usize, tail: bool) -> (Self, Diag) {
         let mut out = Ini::new();
+        let mut d = Diag::new();
         let mut keep = 0usize; // bytes of an unfinished line at buf[..keep]
         let mut first = true;
         let mut discarding = false; // inside a line too long for `buf`
         loop {
             if keep >= buf.len() {
-                return out;
+                return (out, d);
             }
             let n = read(&mut buf[keep..]);
+            d.bytes = d.bytes.saturating_add(n as u32);
             let end = keep + n;
             let mut start = 0usize;
             let mut i = 0usize;
@@ -124,7 +165,7 @@ impl Ini {
                     if discarding {
                         discarding = false;
                     } else {
-                        out.line(&buf[start..i], first);
+                        out.line(&buf[start..i], first, &mut d);
                     }
                     first = false;
                     start = i + 1;
@@ -133,12 +174,19 @@ impl Ini {
             }
             if n == 0 {
                 if !discarding && start < end {
-                    out.line(&buf[start..end], first);
+                    if tail {
+                        out.line(&buf[start..end], first, &mut d);
+                    } else {
+                        d.cut_tail = true;
+                    }
                 }
-                return out;
+                return (out, d);
             }
             if start == 0 && end == buf.len() {
                 // No line end in a full buffer: drop this line.
+                if !discarding {
+                    d.long = d.long.saturating_add(1);
+                }
                 discarding = true;
                 first = false;
                 keep = 0;
@@ -150,7 +198,7 @@ impl Ini {
     }
 
     /// One line, without its terminator.
-    fn line(&mut self, mut line: &[u8], first: bool) {
+    fn line(&mut self, mut line: &[u8], first: bool, d: &mut Diag) {
         if first {
             if let Some(rest) = line.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
                 line = rest;
@@ -161,6 +209,7 @@ impl Ini {
             None => line,
         };
         if !code.is_ascii() {
+            d.non_ascii = d.non_ascii.saturating_add(1);
             return;
         }
         // ASCII from here on, so bytes and chars are the same thing.
@@ -169,46 +218,64 @@ impl Ini {
             return;
         }
         let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            d.no_eq = d.no_eq.saturating_add(1);
             return;
         };
         let (key, value) = (crate::trim_bytes(&line[..eq]), crate::trim_bytes(&line[eq + 1..]));
         let out = self;
-        if key.eq_ignore_ascii_case(b"open_time") {
-            if let Some(v) = num(value) {
-                out.open_time = clamp(v, TIME_MIN as i32, TIME_MAX as i32) as u16;
-                out.open_time_set = true;
-            }
-        } else if key.eq_ignore_ascii_case(b"detect_time") {
-            if let Some(v) = num(value) {
-                out.detect_time = clamp(v, TIME_MIN as i32, TIME_MAX as i32) as u16;
-                out.detect_time_set = true;
-            }
-        } else if key.eq_ignore_ascii_case(b"image_tests") {
-            if let Some(v) = num(value) {
-                out.image_tests = v != 0;
-            }
-        } else if key.eq_ignore_ascii_case(b"high_speed") {
-            if let Some(v) = num(value) {
-                out.high_speed = v != 0;
-            }
-        } else if key.eq_ignore_ascii_case(b"reset_goto") {
-            if let Some(v) = num(value) {
-                out.reset_goto = if (0..=RESET_GOTO_MAX as i32).contains(&v) {
-                    v as u16
-                } else {
-                    0
-                };
-            }
-        } else if key.eq_ignore_ascii_case(b"read_limit") {
-            if let Some(v) = num(value) {
-                out.read_limit = match v {
-                    0 => 0,
-                    v if v < 0 => -1,
-                    v => clamp(v, READ_LIMIT_MIN as i32, READ_LIMIT_MAX as i32) as i16,
-                };
-            }
-        } else {
+        let known = key.eq_ignore_ascii_case(b"open_time")
+            || key.eq_ignore_ascii_case(b"detect_time")
+            || key.eq_ignore_ascii_case(b"image_tests")
+            || key.eq_ignore_ascii_case(b"high_speed")
+            || key.eq_ignore_ascii_case(b"reset_goto")
+            || key.eq_ignore_ascii_case(b"read_limit");
+        if !known {
             out.unknown = out.unknown.saturating_add(1);
+            return;
+        }
+        let Some(v) = num(value) else {
+            // A known key whose value is not a number: the key keeps what
+            // it had (the default, or an earlier line's value).
+            d.bad = d.bad.saturating_add(1);
+            return;
+        };
+        d.keys = d.keys.saturating_add(1);
+        let time = |v: i32, d: &mut Diag| {
+            let c = clamp(v, TIME_MIN as i32, TIME_MAX as i32);
+            if c != v {
+                d.clamped = d.clamped.saturating_add(1);
+            }
+            c as u16
+        };
+        if key.eq_ignore_ascii_case(b"open_time") {
+            out.open_time = time(v, d);
+            out.open_time_set = true;
+        } else if key.eq_ignore_ascii_case(b"detect_time") {
+            out.detect_time = time(v, d);
+            out.detect_time_set = true;
+        } else if key.eq_ignore_ascii_case(b"image_tests") {
+            out.image_tests = v != 0;
+        } else if key.eq_ignore_ascii_case(b"high_speed") {
+            out.high_speed = v != 0;
+        } else if key.eq_ignore_ascii_case(b"reset_goto") {
+            out.reset_goto = if (0..=RESET_GOTO_MAX as i32).contains(&v) {
+                v as u16
+            } else {
+                d.clamped = d.clamped.saturating_add(1);
+                0
+            };
+        } else {
+            out.read_limit = match v {
+                0 => 0,
+                v if v < 0 => -1,
+                v => {
+                    let c = clamp(v, READ_LIMIT_MIN as i32, READ_LIMIT_MAX as i32);
+                    if c != v {
+                        d.clamped = d.clamped.saturating_add(1);
+                    }
+                    c as i16
+                }
+            };
         }
     }
 
@@ -460,6 +527,88 @@ mod tests {
         let data = b"[x]\r\nopen_time = 650 ;c\nimage_tests=0\r\nfoo=1\nreset_goto=7";
         for chunk in [1usize, 3, 512] {
             assert_eq!(chunked(data, 32, chunk), Ini::parse_bytes(data));
+        }
+    }
+
+    /// `parse_reader_diag` with chunks of at most `chunk`, `tail` as given.
+    fn chunked_diag(data: &[u8], bufsize: usize, chunk: usize, tail: bool) -> (Ini, Diag) {
+        let mut buf = vec![0u8; bufsize];
+        let mut pos = 0;
+        Ini::parse_reader_diag(
+            &mut buf,
+            |b| {
+                let n = b.len().min(chunk).min(data.len() - pos);
+                b[..n].copy_from_slice(&data[pos..pos + n]);
+                pos += n;
+                n
+            },
+            tail,
+        )
+    }
+
+    #[test]
+    fn diag_counts_what_was_ignored() {
+        let data = b"open_time=abc\ndetect_time=99999\nreset_goto=12345\nfoo=1\njunk line\n\
+# \x82\xa0 comment\nopen_time=\x82\xa0\n[GDEMU]\nread_limit=5\nimage_tests=0\n";
+        let (i, d) = chunked_diag(data, 160, 512, true);
+        assert_eq!(i, Ini::parse_bytes(data));
+        assert_eq!(d.bytes, data.len() as u32);
+        // keys: detect_time, reset_goto, read_limit, image_tests; bad: the
+        // first open_time; clamped: detect_time, reset_goto, read_limit.
+        assert_eq!((d.keys, d.bad, d.clamped, d.non_ascii, d.no_eq, d.long, d.cut_tail), (4, 1, 3, 1, 1, 0, false));
+        assert_eq!(i.unknown, 1);
+        assert_eq!((i.open_time_set, i.detect_time, i.reset_goto, i.read_limit), (false, 5000, 0, 600));
+    }
+
+    #[test]
+    fn cut_tail_drops_the_partial_last_line() {
+        // A caller that read only the first bytes of a longer file: the cut
+        // `reset_goto=12` must not become reset_goto=1.
+        let (i, d) = chunked_diag(b"open_time=700\nreset_goto=1", 160, 512, false);
+        assert_eq!((i.open_time, i.reset_goto, d.cut_tail), (700, 0, true));
+        // A whole file without a final line end keeps its last line.
+        let (i, d) = chunked_diag(b"open_time=700\nreset_goto=1", 160, 512, true);
+        assert_eq!((i.reset_goto, d.cut_tail), (1, false));
+        // A cut that falls right after a line end loses nothing.
+        let (i, d) = chunked_diag(b"reset_goto=3\n", 160, 512, false);
+        assert_eq!((i.reset_goto, d.cut_tail), (3, false));
+    }
+
+    #[test]
+    fn overlong_lines_are_counted() {
+        let mut data = vec![b'z'; 1000];
+        data.extend_from_slice(b"\nreset_goto=6\n");
+        let (i, d) = chunked_diag(&data, 160, 512, true);
+        assert_eq!((i.reset_goto, d.long), (6, 1));
+    }
+
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        // Any content (binary, NULs, huge numbers, lone CRs) through several
+        // buffer / chunk sizes: no panic, values in range, and the reader
+        // agrees with the whole-file parse whenever no line was too long.
+        const ALPHA: &[u8] = b"=0123456789 \r\n#;[]\"-+reset_goto open_time detect_time\xff\x00";
+        let mut x: u32 = 0x1234_5678;
+        for len in [0usize, 1, 2, 7, 63, 160, 513, 2000] {
+            for _ in 0..40 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        ALPHA[x as usize % ALPHA.len()]
+                    })
+                    .collect();
+                for (bs, ch) in [(16usize, 1usize), (160, 7), (512, 512)] {
+                    let (i, d) = chunked_diag(&data, bs, ch, true);
+                    if d.long == 0 {
+                        assert_eq!(i, Ini::parse_bytes(&data));
+                    }
+                    assert!(i.open_time >= TIME_MIN && i.open_time <= TIME_MAX);
+                    assert!(i.detect_time >= TIME_MIN && i.detect_time <= TIME_MAX);
+                    assert!(i.reset_goto <= RESET_GOTO_MAX);
+                }
+            }
         }
     }
 }
