@@ -151,6 +151,7 @@
   - `PF b4 sum` のあとに `PF b4 sdm nrd= nsec= fallback=`（gather の読みの回数・セクタ数・CMD17 での読み直し）。`psmodel --b4` はこの行を表示する。
   - `NETGD_B7_SD=17` でビルドすると以前の CMD17 だけの道（比べるため）。既定は CMD18。
   - b7v1（R205）：既定は auto（2352 / 2336 B は窓の空きに数セクタずつ CMD18、遅い・失敗した gather が 1 回あれば電源を切るまで CMD17）。`=18` はガードなし、`=17` は CMD17 だけ。b7-1（MvC2）で 1 セクタ 1 本の CMD18 が約 120 ms/セクタになったため。
+  - b7v2（R206）：上の「約 120 ms/セクタ」は読み違い（trace の時間はホストの待ちを含む、Fable）。MvC2 の止まりは打ち切りの NOP への GOOD。`NETGD_B4_NOP=auto` は全ディスクで NOP に ABRT。`hsmci` の DMAC ch1 の待ちに上限。`PF b4 x` に `sd_us`、`PF b4 sdl` に最後の 6 本の CD_READ の SD 時間。
   - SD のクロックは 12 MHz のまま、CD-DA の読み（`audio_block`）は CMD17 のまま。
 - 期待：2048 B のトラックは 1 チャンク（4 セクタ）で 16 回の CMD17 → 1〜2 回の CMD18、2352 B は 20 回 → 4 回。SD の時間が大きく減り、残りは押し込みとホストの引き取り（§2.1 の 2.〜4.）。
 

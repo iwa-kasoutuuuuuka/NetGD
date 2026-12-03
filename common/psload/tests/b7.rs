@@ -3,7 +3,7 @@
 //! counts B7 is for; and B7's head rule for refused CD_READs.
 
 use psload::b7::*;
-use psload::run6h::{self as h, HAct, HTrk, HDISC0, HTRK0};
+use psload::run6h::{self as h, hdisc_cdi, HAct, HTrk, HDISC0, HTRK0};
 
 /// A card of `nblk` blocks whose bytes are a function of the block and the
 /// offset, and one file laid over it as `ext` (lba, blocks) runs.
@@ -329,19 +329,63 @@ fn guard_budget() {
     assert!(gather_slow(20_001, 4));
 }
 
+/// b7v2: the NOP rule cases. Every NOP the BIOS sent on HW was its abort of
+/// a CD_READ (feat 0x01): after a host-ended read (b7-1's MvC2), after a
+/// read that completed (GDmenu's 1ST_READ, b5-2..b7-1), on a GDI or a CDI.
+/// Auto answers ABRT in every one, through the variant word `plan_h` reads.
 #[test]
-fn nop_after_a_host_ended_read() {
+fn nop_rule_cases() {
     use psload::b4::*;
+    use psload::run6h::VH_NOP_ABRT;
     let c = Cfg { host: false, dir: 1, t2: false, nop_abrt: false };
-    // Auto: CDI ABRT, GDI GOOD, unless the last DMA read was ended by the host.
-    assert!(nop_abrt_now(&c, NOP_AUTO, true, false));
-    assert!(!nop_abrt_now(&c, NOP_AUTO, false, false));
-    assert!(nop_abrt_now(&c, NOP_AUTO, false, true));
+    // Auto: ABRT whatever the disc and whatever ended the read before it
+    // (the variant word is per build and GPBR5, not per disc or command).
+    assert!(nop_abrt_for(&c, NOP_AUTO));
+    assert_ne!(plan_var_disc(&c, NOP_AUTO) & VH_NOP_ABRT, 0);
     // Explicit builds keep their answer.
-    assert!(!nop_abrt_now(&c, NOP_GOOD, false, true));
-    assert!(!nop_abrt_now(&c, NOP_GOOD, true, true));
-    assert!(nop_abrt_now(&c, NOP_ABRT, false, false));
+    assert!(!nop_abrt_for(&c, NOP_GOOD));
+    assert_eq!(plan_var_disc(&c, NOP_GOOD) & VH_NOP_ABRT, 0);
+    assert!(nop_abrt_for(&c, NOP_ABRT));
+    // An unknown build value is not GOOD (only `good` opts out).
+    assert!(nop_abrt_for(&c, 7));
     // GPBR5's request always wins.
-    let c = Cfg { nop_abrt: true, ..c };
-    assert!(nop_abrt_now(&c, NOP_GOOD, false, false));
+    let cg = Cfg { nop_abrt: true, ..c };
+    assert!(nop_abrt_for(&cg, NOP_GOOD));
+
+    // Through `plan_h` on a GDI (MvC2's shape: track 3 Mode 1 2352 at LBA
+    // 45000): the NOP (feat 0x01) after a completed DMA read (ndone 1) and
+    // after one the host ended (ndone 0), and a NOP with no read before it.
+    let mut hd = HDISC0;
+    hd.push(HTrk { no: 1, ctrl: 4, ss: 2048, lba: 0, count: 300, ..HTRK0 }).unwrap();
+    hd.push(HTrk { no: 2, ctrl: 0, ss: 2352, lba: 450, count: 300, ..HTRK0 }).unwrap();
+    hd.push(HTrk { no: 3, ctrl: 4, ss: 2352, lba: 45_000, count: 500, ..HTRK0 }).unwrap();
+    let mut cdi = hdisc_cdi(2, 2);
+    cdi.push(HTrk { no: 1, ctrl: 0, ss: 2352, lba: 0, count: 300, ..HTRK0 }).unwrap();
+    cdi.push(HTrk { no: 2, ctrl: 4, ss: 2336, lba: 11_700, count: 600, ..HTRK0 }).unwrap();
+    let rd = |fad: u32, cnt: u32| {
+        let mut p = [0u8; 12];
+        p[0] = 0x30;
+        p[1] = 0x24;
+        p[2..5].copy_from_slice(&fad.to_be_bytes()[1..]);
+        p[8..11].copy_from_slice(&cnt.to_be_bytes()[1..]);
+        p
+    };
+    let abrt = HAct::E2(h::Act::Done { err: h::ERR_ABRT, st: h::ST_ABRT, ata: true });
+    let good = HAct::E2(h::Act::Done { err: 0, st: h::ST_ATA_IDLE, ata: true });
+    for (disc, read) in [(&hd, Some(45_150 + 150)), (&cdi, None)] {
+        for (nop_def, want) in [(NOP_AUTO, abrt), (NOP_ABRT, abrt), (NOP_GOOD, good)] {
+            let v = plan_var_disc(&c, nop_def);
+            for ndone in [0u32, 1] {
+                let mut d = h::drv_new(h::eff_variant_hd(v, disc));
+                if let Some(fad) = read {
+                    let a = h::plan_h(&mut d, disc, v, 0, h::PACKET, 1, 0, &rd(fad, 25), 0);
+                    assert!(matches!(a, HAct::Dma { .. }), "{a:?}");
+                }
+                for feat in [0u8, 1] {
+                    let a = h::plan_h(&mut d, disc, v, ndone, h::ATA_NOP, feat, 0, &[0; 12], 0);
+                    assert_eq!(a, want, "cdi={} nop_def={nop_def} ndone={ndone} feat={feat}", disc.cdi);
+                }
+            }
+        }
+    }
 }

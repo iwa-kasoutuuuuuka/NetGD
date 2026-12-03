@@ -2924,6 +2924,24 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 実機で見るもの：MvC2 で止まらないこと。RTT の `PF b4 sdm slow …`（出たらその `us` と `ph` の 4 つ：どの段で待ったか）、`PF b4 sdt`（`g_us / g` と `s17_us / s17`、`g_max`、`ph_max`、`trips`）、`PF b4 nop abrt`。読みがまた打ち切られても、NOP の後にコマンドが続くか（flash の last commands で NOP → ABRT、その後の TUR / CD_READ）。
 - 信頼度：ホストテストとビルドは確認済み。**実機未確認**。120 ms の原因（どの待ちか）は未確定。
 
+### R206 b7v2：NOP は auto で全ディスク ABRT、PIO の打ち切りも host_end、DMAC ch1 の待ちに上限、読みごとの SD 時間（Opus）
+
+- 担当：Opus（Fable の b7v0 の止まりの独立デバッグを受けて）。
+- R205 の訂正（Fable）：「CMD18 1 本で約 120 ms/セクタ」は読み違い。flash の trace の時間（`b4_srv.rs` `tr_dt`）は take から次の take までで、ホストが黙っている時間を含む。最後に打ち切られた読みは実際には約 86 ms で約 24 セクタを積んでいた。止まりの原因は、打ち切りの後の ATA NOP に GDI の auto が GOOD を返したこと（BIOS が待ちのループで止まる、f0-bios-trace §10.2）。b7v1 の「ホストが打ち切った DMA 読みの後の NOP は ABRT」が直し。
+- NOP の規則の証拠（flash の記録を `psmodel --b4-prev` で全部読み直した）：
+  - 実機で BIOS が送った NOP はどれも **feat 0x01 で CD_READ の直後**（読みの打ち切り）。ABRT を返した別々の起動 5 件（flash seq 5 / 6 / 7 / 21 / 28 = b5-2〜4、b5-5 / 8 / 9、b6-3、b6-14、b7-1 の after[0]、すべて GDmenu の CDI）は、どれもその後に TUR が続いた（NOP のくり返しはない。after[1] = TUR）。GOOD を返した 1 件（b7-1 の last[10]、MvC2 の GDI）だけが以後コマンドなし。
+  - この 5 件の NOP はどれも**完了した**読み（GDmenu の 1ST_READ、FAD 181 × 292、res 0、292 セクタ）の直後のコマンドで、時間のある 4 件（seq 6 以降）では 3.3〜3.7 s 後（flycast §10.2 では同じ読みが途中で打ち切られていた）。つまり「読みがホスト側で終わったか」は NOP が打ち切りかどうかの目印にならない（b7v1 の規則では GDI のこの形に GOOD を返して止まりうる）。
+  - GD の起動では実機で NOP が来ていない（b6-x の RTT の `PF b4 sum` c[5] は GDmenu の 1 回だけ、b7-1 は GDmenu の 1 + MvC2 の 1）。「GDI は GOOD で起動する」（B3 / B4）は GOOD が使われていない起動だった。
+  - flycast の GD-ROM はどの NOP にも ABRT（それで GD も MIL-CD も起動する）。ATA でも NOP は ABRT で終わるコマンド。`ide.rs` の「ABRT だと BIOS が永久にくり返す」（v5.5、記録なし）は、上の 5 件の実機の記録と逆。
+- 選んだ規則（いちばん小さく安全）：**`NETGD_B4_NOP=auto` は全ディスクで NOP に ABRT**（`psload::b4::nop_abrt_for(c, nop_def) = c.nop_abrt || nop_def != NOP_GOOD`、`plan_var_disc` から円盤の種類の引数を外した、`nop_abrt_now` は削除）。`NETGD_B4_NOP=good` で GOOD に戻せる。GPBR5 の `HOST_NOP_ABRT` は今まで通り。
+- 実装：
+  1. `b4_srv.rs`：NOP の答えは変数語のまま（打ち切りの判定はもう使わない）。NOP ごとに `PF b4 nop feat abrt after_host_end last_rd_ms` を出す。`host_end` は PIO の CD_READ がホスト側で終わったとき（`ND_DGONE` / `ND_DPOST` / `ND_NOREAD` / `ND_NODRAIN` / `ND_FIFO`）も立てる（今は診断だけ）。
+  2. `embassy-atsam3/src/hsmci.rs`：`read_blocks_dma_raw`（旧 1106 行）と `read_block_dma_arm`（旧 924 行、同じ形）の `while dmac.chsr.ena1() {}` を `ch1_idle()`（10M 回で `abort_dma` してエラー）に。残る無制限の待ちは初期化の 74 クロック（`cmdrdy`、190 行）だけ。
+  3. 読みごとの SD 時間：`PF b4 r` は以前から `w[13]` = `R_SD_US`（DMA の読みの SD の us）を持つ。`PF b4 x` の末尾に `sd_us=`（DMA と PIO の CD_READ）。`PF b4 sum` の後に `PF b4 sdl n= w=[…]`：最後の 6 本の CD_READ（DMA / PIO）を古い順に 4 語ずつ（FAD、セクタ数 | PIO << 15 | 終わり方（DMA は `RES_*`、PIO は `ND_*`、0 = 完了）<< 16、SD の us、読みの開始から終わりまでの us）。b7-1 の RTT は 4 KB のバッファで最後の 3 行しか残らなかったので、`sum` の近くに置いた。**flash の trace には入れない**：64 語がすべて割り当て済み（`FR_TR`〜`FR_CRC`、項目も 32 ビット全部使用）で、形を変えずに入る場所がない。
+- 根拠：`cargo test`（psload）302 件（`tests/b7.rs` `nop_after_a_host_ended_read` を `nop_rule_cases` に置き換え：`nop_abrt_for` / `plan_var_disc` の auto・good・abrt・GPBR5、`plan_h` に通して GDI（MvC2 の形、track 3 Mode 1 2352）で DMA の CD_READ の後・読みが完了（ndone 1）・ホストが打ち切り（ndone 0）、CDI で読みなし、feat 0 / 1 のすべてで auto と abrt は ABRT 0x04 / 0x51、good は GOOD。`tests/b4.rs` `b5_variant_and_autoq` を新しい規則に）、`tools/pinfind` unittest 210 件（skip 25）。ELF `tools/pinfind/out/b7v2-d01q.elf`（コミットしない、`cargo clean -p netgd --release` の後、`NETGD_B4_DIR=01 NETGD_B4_AUTOQ_S=600 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096`、sha256 e71038955c8663ab5f43c95d33636db760cdae98e1bab88b478390bd4221688d、1,391,080 B、2 回のビルドで同じ、ロード 75,420 B（b7v1 74,744 B））。
+- 実機で見るもの：MvC2 で止まらないこと。GDmenu（CDI）の起動が今まで通り（NOP → ABRT → TUR）。`PF b4 nop`（`abrt=true`、`after_host_end`、`last_rd_ms`）、`PF b4 sdl`（打ち切られた読みの `sd_us` と `us`）、`PF b4 sdt`。
+- 信頼度：ホストテストとビルドは確認済み。**実機未確認**。GD の起動で NOP が打ち切り以外の意味で来る例は記録にない（来たら ABRT。flycast と同じ）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -2987,3 +3005,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-02 | グループ 6（CDCLK）は立ち上げから有効（U-B6-2） | CDCLK は AICA のマスタークロック。CD_PLAY で有効にした b6v0 / b6v1 は無音（R201） | ユーザー |
 | 2026-12-02 | b4 のファームは SysTick ごとに RTT の上りチャネルを非ブロッキングに戻す（probe が付いていても待たない） | probe-rs の detach の後に flags 2 が残り、ファームが永久に止まった。上書きでログが欠ける危険は受け入れる（R201） | Opus |
 | 2026-12-02 | v55r で SCK / SDAT のボールを FPGA の最上位（v55r.v）で入れ替え、b6v7 で slot 33 の既定を 0 に戻す。v55q + b6v6 を戻し先として残す（SD の `NETGD.V5Q`） | qsf と g1gate_p を変えずに、リセット値のまま鳴る組にする（R201 の次にやること）。v55q の 0x0500 は実機で鳴った組なので戻せるようにする（R203） | Opus（依頼はユーザー） |
+| 2026-12-03 | `NETGD_B4_NOP=auto` は GDI でも全ての NOP に ABRT（b7v2）。GOOD は `=good` のときだけ | 実機の NOP はどれも読みの打ち切り（feat 1）で、ABRT の 5 件（別々の起動）は続き、GOOD の 1 件（MvC2）で止まった。完了した読みの後にも NOP が来る。flycast と ATA も ABRT（R206） | Opus（Fable の提案） |

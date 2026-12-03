@@ -99,8 +99,8 @@ const DEFAULT_T2: bool = match option_env!("NETGD_B4_SMC") {
     None => false,
 };
 /// `NETGD_B4_NOP=auto|good|abrt` at build time: the answer to the BIOS's
-/// ATA NOP (GPBR5's `HOST_NOP_ABRT` asks for ABRT too). Unset / auto (B5):
-/// per disc, ABRT for a CDI (MIL-CD), GOOD for a GDI (`t::nop_abrt_for`).
+/// ATA NOP (GPBR5's `HOST_NOP_ABRT` asks for ABRT too). Unset / auto: b7v2
+/// ABRT for every disc (B5..b7v1: GOOD for a GDI; `t::nop_abrt_for`).
 pub(crate) const DEFAULT_NOP: u8 = match option_env!("NETGD_B4_NOP") {
     Some(s) => match s.as_bytes() {
         b"abrt" => t::NOP_ABRT,

@@ -921,7 +921,7 @@ pub unsafe fn read_block_dma_arm(
     }
 
     // Make sure DMAC channel 1 isn't still serving a previous read.
-    while dmac.chsr.read().ena1().bit_is_set() {}
+    unsafe { ch1_idle()? };
 
     // Enable DMA mode on HSMCI. CHKSIZE=4 data per DMAC request trades
     // request overhead for FIFO underrun tolerance — matches the SAM ASF
@@ -1042,6 +1042,23 @@ pub unsafe fn read_block_dma_finish() -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Wait for DMAC channel 1 to be free (a previous read's transfer still
+/// running), bounded like the other waits: on expiry the channel is stopped
+/// and the controller reset ([`abort_dma`]), and the read fails.
+#[inline(never)]
+unsafe fn ch1_idle() -> Result<(), CmdError> {
+    let dmac = unsafe { &*pac::DMAC::ptr() };
+    let mut wait = 0u32;
+    while dmac.chsr.read().ena1().bit_is_set() {
+        wait = wait.wrapping_add(1);
+        if wait == 10_000_000 {
+            unsafe { abort_dma() };
+            return Err(CmdError::ResponseTimeout);
+        }
+    }
+    Ok(())
+}
+
 /// Error exit for the DMA reads: stop DMAC channel 1 (or the next read waits
 /// on it forever), switch HSMCI's DMA mode off and reset the controller.
 #[inline(never)]
@@ -1103,7 +1120,7 @@ pub unsafe fn read_blocks_dma_raw(block_address: u32, dst: &mut [u8]) -> Result<
             return Err(CmdError::ResponseTimeout);
         }
     }
-    while dmac.chsr.read().ena1().bit_is_set() {}
+    unsafe { ch1_idle()? };
     let t1 = cyc();
     RB_PHASE[0].store(t1.wrapping_sub(t0), Ordering::Relaxed);
 

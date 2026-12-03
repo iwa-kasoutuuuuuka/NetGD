@@ -74,8 +74,10 @@ struct X {
     sec: u16,
     /// B5v2: where an exchange without completion ended (`t::ND_*`).
     nd: u8,
+    /// b7v2: a CD_READ's SD read time (us; DMA: the `PF b4 r` record's).
+    sd: u32,
 }
-const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN };
+const X0: X = X { a: 0, st: 0, rt: 0, n: 0, ck: 0, crc: 0, irq: 0, sec: 0, nd: t::ND_UNKNOWN, sd: 0 };
 /// `PF b4 x a=` for a DMA read / DEVICE RESET (E2's codes are below 8).
 const ACT_DMA: u8 = g::ACT_DMA;
 const ACT_DEVRST: u8 = 9;
@@ -108,8 +110,10 @@ struct Srv {
     /// B5: `0x52` switches done / refused.
     ngd: u16,
     ngd_bad: u16,
-    /// b7v1: the last DMA read ended without its completion on the host's
-    /// side (its abort is an ATA NOP: `t::nop_abrt_now`); a packet clears it.
+    /// b7v1: the last read (DMA, b7v2 PIO too) ended without its completion
+    /// on the host's side (the BIOS aborts a read with an ATA NOP); a packet
+    /// clears it. b7v2: only for the `PF b4 nop` line (auto ABRTs every NOP,
+    /// `t::nop_abrt_for`).
     host_end: bool,
 }
 static mut SRV: Srv = Srv {
@@ -276,7 +280,7 @@ fn secnr() -> u16 {
 pub fn up(cfg: &t::Cfg) -> Result<(), (bool, u8)> {
     let sv = s();
     sv.cfg = *cfg;
-    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.var = t::plan_var_disc(cfg, super::DEFAULT_NOP);
     sv.d = e::drv_new(h::eff_variant_hd(sv.var, card::disc()));
     let pre = |ab: u8| (false, ab);
     let t0 = ms();
@@ -740,20 +744,21 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             a
         }
         None => {
-            // b7v1: the NOP after a read the host ended gets ABRT under auto
-            // (HW b7-1: GOOD there, and the host never sent another command).
-            let mut var = sv.var;
-            if cmd == h::ATA_NOP
-                && var & h::VH_NOP_ABRT == 0
-                && t::nop_abrt_now(&sv.cfg, super::DEFAULT_NOP, disc.cdi, sv.host_end)
-            {
-                var |= h::VH_NOP_ABRT;
-                info!("PF b4 nop abrt: after a host-ended read");
+            // b7v2: the NOP's answer is the variant's (auto: ABRT for every
+            // disc, `t::nop_abrt_for`); the line says what came before it.
+            if cmd == h::ATA_NOP {
+                info!(
+                    "PF b4 nop feat=0x{=u8:02x} abrt={=bool} after_host_end={=bool} last_rd_ms={=u32}",
+                    feat,
+                    sv.var & h::VH_NOP_ABRT != 0,
+                    sv.host_end,
+                    ms().wrapping_sub(LAST_RD.load(core::sync::atomic::Ordering::Relaxed))
+                );
             }
             if cmd == e::PACKET {
                 sv.host_end = false;
             }
-            h::plan_h(&mut sv.d, disc, var, sv.ndone, cmd, feat, bc, &pk, ms())
+            h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
         }
     };
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
@@ -844,7 +849,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     trace_cmd(cmd, feat, &pk, &ha, &x, res.is_ok(), p);
     prev_sync();
     info!(
-        "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x}",
+        "PF b4 x k={=u32} t={=u32} w0=0x{=u16:04x} pk={=[?]} a={=u8} st=0x{=u8:02x} rt=0x{=u8:02x} n={=u32} ck=0x{=u32:08x} crc=0x{=u32:08x} irq={=u16} sec=0x{=u16:04x} sd_us={=u32}",
         k,
         p.t,
         p.w[0],
@@ -856,7 +861,8 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         x.ck,
         x.crc,
         x.irq,
-        x.sec
+        x.sec,
+        x.sd
     );
     res
 }
@@ -980,7 +986,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
             }
         }
     }
-    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP, card::disc().cdi);
+    sv.var = t::plan_var_disc(&sv.cfg, super::DEFAULT_NOP);
     let ev = if empty { h::eff_variant_empty(sv.var) } else { h::eff_variant_hd(sv.var, card::disc()) };
     sv.d = e::drv_new(ev);
     sv.ndone = 0;
@@ -1258,6 +1264,8 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let nw = e::in_words(n);
     let mut w0 = 0u32;
     let mut crc = e::CRC_INIT;
+    let c_rd = dwt::now();
+    let _ = card::take_sd_us();
     cwr(r6::SL_XFER, r6::XFER_PIO_RD)?;
     let ok = 'blk: loop {
         if w0 >= nw {
@@ -1270,7 +1278,9 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         let bw = (nw - w0).min(1024);
         if let Src::Sec(fad) = src {
             card::win_reset();
-            if !card::win_load(fad + w0 / 1024, 1, &mut || check())? {
+            let ok = card::win_load(fad + w0 / 1024, 1, &mut || check())?;
+            x.sd += card::take_sd_us();
+            if !ok {
                 count(t::C_NSDERR, 1);
                 x.nd = t::ND_SD;
                 break false;
@@ -1338,6 +1348,15 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         w0 += bw;
         x.n = w0 * 2;
     };
+    // b7v2: a PIO CD_READ cut short on the host's side (a newer command,
+    // the host never drained, a FIFO not empty) is a host-ended read, as the
+    // DMA path's RES_HOST / START / STALL / LONG / FIFO (`PF b4 nop`).
+    if let Src::Sec(fad) = src {
+        if !ok && matches!(x.nd, t::ND_DGONE | t::ND_DPOST | t::ND_NOREAD | t::ND_NODRAIN | t::ND_FIFO) {
+            s().host_end = true;
+        }
+        sd_last(fad, n / e::SECTOR_BYTES, true, if ok { 0 } else { x.nd }, x.sd, us_since(c_rd));
+    }
     // BSY before the flow control goes (its BSY lasts only while armed).
     // Not after a newer command / a reset: STATUS is theirs then.
     if ok {
@@ -1466,7 +1485,10 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
     q[h::R_CNT] = cnt;
     q[h::R_T] = ms();
     count(t::C_NREAD, 1);
+    let c_rd = dwt::now();
     let res = dma_inner(tok, fad, cnt, x, &mut q);
+    x.sd = q[h::R_SD_US];
+    sd_last(fad, cnt, false, q[h::R_RES] as u8, q[h::R_SD_US], us_since(c_rd));
     let sv = s();
     let i = sv.nserved;
     sv.nserved += 1;
@@ -1661,6 +1683,19 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR]) -> R
     Ok(true)
 }
 
+/// b7v2: the last [`SDL_N`] CD_READs (DMA or PIO, oldest first in `PF b4
+/// sdl`): FAD, sectors | PIO << 15 | the end (DMA `RES_*`, PIO `ND_*`; 0
+/// = completed) << 16, the SD read us, the read's us from its start to its
+/// end (SD, pushes and the host's drain). Not in the flash page: its 64
+/// words are all assigned (`FR_TR` .. `FR_CRC`, entries full).
+const SDL_N: usize = 6;
+static mut SDL: ([[u32; 4]; SDL_N], u32) = ([[0; 4]; SDL_N], 0);
+fn sd_last(fad: u32, cnt: u32, pio: bool, end: u8, sd_us: u32, us: u32) {
+    let l = unsafe { &mut *core::ptr::addr_of_mut!(SDL) };
+    l.0[l.1 as usize % SDL_N] = [fad, cnt.min(0x7FFF) | (pio as u32) << 15 | (end as u32) << 16, sd_us, us];
+    l.1 = l.1.wrapping_add(1);
+}
+
 // ---- the log ------------------------------------------------------------------------------------
 
 /// `PF b4 sum`: the counters (`psload::b4::C_*`).
@@ -1707,6 +1742,15 @@ pub fn log_sum() {
             card::SD17_US.load(Relaxed),
             card::SD17_MAX.load(Relaxed)
         );
+        // b7v2: the last CD_READs, oldest first, 4 words each (`SDL`).
+        let l = unsafe { &*core::ptr::addr_of!(SDL) };
+        let n = (l.1 as usize).min(SDL_N);
+        let mut w = [0u32; 4 * SDL_N];
+        for i in 0..n {
+            let j = (l.1 as usize - n + i) % SDL_N;
+            w[4 * i..4 * i + 4].copy_from_slice(&l.0[j]);
+        }
+        info!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
     }
     au::log_sum();
 }
