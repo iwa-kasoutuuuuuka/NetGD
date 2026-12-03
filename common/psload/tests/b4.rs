@@ -748,15 +748,17 @@ fn r211_button_after_the_resident() {
 #[test]
 fn r211_ogf_memo_and_action() {
     assert_eq!((OGF_MEMO_ADDR, OGF_MEMO_PAGE), (0x9FE00, 510));
-    let w = ogf_memo_build(88576, 0x38f5_4de9);
-    assert!(ogf_memo_holds(&w, 88576, 0x38f5_4de9));
-    assert!(!ogf_memo_holds(&w, 88576, 0x38f5_4de8));
-    assert!(!ogf_memo_holds(&w, 88064, 0x38f5_4de9));
+    let w = ogf_memo_build(88576, 0x38f5_4de9, 0x1234_5678);
+    assert!(ogf_memo_holds(&w, 88576, 0x38f5_4de9, 0x1234_5678));
+    assert!(ogf_memo_may_hold(&w, 88576, 0x38f5_4de9));
+    assert!(!ogf_memo_holds(&w, 88576, 0x38f5_4de8, 0x1234_5678));
+    assert!(!ogf_memo_holds(&w, 88064, 0x38f5_4de9, 0x1234_5678));
+    assert!(!ogf_memo_holds(&w, 88576, 0x38f5_4de9, 0x1234_5679));
     assert!(ogf_memo_page_ours(&w));
     assert!(ogf_memo_page_ours(&[u32::MAX; FR_NW]));
     let mut bad = w;
     bad[1] ^= 1;
-    assert!(!ogf_memo_holds(&bad, bad[1], bad[2]), "CRC");
+    assert!(!ogf_memo_may_hold(&bad, bad[1], bad[2]), "CRC");
     assert!(!ogf_memo_page_ours(&bad));
     assert!(!ogf_memo_page_ours(&[0; FR_NW]));
     for r in 0..=10u8 {
@@ -783,6 +785,28 @@ fn r211_ogf_memo_and_action() {
         assert_eq!(ogf_action(true, false, 0, false, true), Request);
     }
     // another file after a refused one: the memo does not name it -> ask
-    let w = ogf_memo_build(88576, 1);
-    assert!(!ogf_memo_holds(&w, 88576, 2));
+    let w = ogf_memo_build(88576, 1, 7);
+    assert!(!ogf_memo_holds(&w, 88576, 2, 7));
+}
+
+/// Sonnet S2: a copy that went wrong is remembered; the right file copied
+/// again has the same length, header and trailer but another payload CRC,
+/// so it is asked for.
+#[test]
+fn r211_memoized_bad_copy_then_the_good_file_is_requested() {
+    let (len, tr) = (90112u32, 0x139f_835fu32);
+    let (crc_bad, crc_good) = (0xDEAD_BEEFu32, 0x0BAD_F00Du32);
+    // boot after the refusal: remember the bad copy
+    let memo = ogf_memo_holds(&[u32::MAX; FR_NW], len, tr, crc_bad);
+    assert_eq!(ogf_action(true, true, 8, memo, false), OgfAction::Remember);
+    let page = ogf_memo_build(len, tr, crc_bad);
+    // later cold boot, same bad copy: nothing
+    let memo = ogf_memo_holds(&page, len, tr, crc_bad);
+    assert_eq!(ogf_action(true, false, 0, memo, true), OgfAction::None);
+    // the right file copied again: same len and trailer, the cheap look
+    // matches, the CRC does not -> request
+    assert!(ogf_memo_may_hold(&page, len, tr));
+    let memo = ogf_memo_holds(&page, len, tr, crc_good);
+    assert!(!memo);
+    assert_eq!(ogf_action(true, false, 0, memo, true), OgfAction::Request);
 }

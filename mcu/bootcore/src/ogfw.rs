@@ -8,12 +8,13 @@
 //!   w1 format 3                    w6 payload_crc  CRC-32 of the payload
 //!   w2 kind 0 app, 1 bitstream     w7 image_version
 //!   w3 target_cidr                 w8 header_crc   CRC-32 of bytes 0..32
-//!   w4 dest                        w9 layout 0x2000 (size of the resident)
+//!   w4 dest                        w9 layout (size of the resident: 0x2000, or 0x4000 with layout-16k)
 //! ```
 //!
 //! `header_crc` (w8) is the CRC-32 of bytes 0..32 **followed by** bytes
 //! 36..40 (w9), i.e. of every field but the CRC word: a flipped layout bit is
-//! `BadHeader`. A layout other than `0x2000` is `BadDest`. Checks run in the
+//! `BadHeader`. A layout other than this build's `app::LAYOUT` (0x2000, or
+//! 0x4000 with `layout-16k`) is `BadDest`. Checks run in the
 //! order of `tools/fwimage/FORMAT.md`: header (magic, format, CRC, kind),
 //! target, layout, dest, length, payload CRC, vectors, descriptor, trailer
 //! (shared vectors `header3.txt`, `image3.txt`).

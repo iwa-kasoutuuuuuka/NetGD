@@ -179,6 +179,25 @@ pub async fn mount_card() -> Result<(), u8> {
     bit(&g)
 }
 
+/// CRC-32 of the first image's payload (file bytes 512 .. 512 + len) as
+/// the card holds them now. None on a read error.
+#[cfg(feature = "resident")]
+fn ogf_payload_crc(ext: &[Extent], len: u32, buf: &mut [u8; 512]) -> Option<u32> {
+    let mut c = b1t::CRC_INIT;
+    let mut off = 512u32;
+    let end = 512u32.checked_add(len)?;
+    while off < end {
+        let (lba, _, _) = fat::locate(ext, off)?;
+        if !read_block(lba, buf) {
+            return None;
+        }
+        let n = (end - off).min(512) as usize;
+        c = b1t::crc32_update(c, &buf[..n]);
+        off += 512;
+    }
+    Some(b1t::crc32_finish(c))
+}
+
 /// R211: `NETGD.OGF` in the root holding an application other than this one
 /// (`bootcore::ogfw::app_differs`: header for this board and layout, then
 /// length and trailer CRC against this image's) -> GPBR0 request and reset
@@ -232,11 +251,17 @@ fn ogf_check(g: &fat::Geometry) {
     let report = crate::resident::boot_report();
     let allowed = crate::resident::request_allowed(report);
     let (req, result) = report.map_or((false, 0), |r| (r.trigger.request, r.result));
-    // F3: the memo of a file the resident refused for its content
-    let memo = t::ogf_memo_holds(&super::flash::memo_page(), len, tail);
+    // F3: the memo of a file the resident refused for its content. Its key
+    // includes the CRC of the file's payload (Sonnet S2), read from the card
+    // only when it matters: the memo's length and trailer match, or this
+    // boot is the refusal to remember (about 90 KB, tens of ms).
+    let page = super::flash::memo_page();
+    let need = v == Ok(true) && (t::ogf_memo_may_hold(&page, len, tail) || (req && t::ogf_refused_for_content(result)));
+    let fcrc = if need { ogf_payload_crc(&ext, len, &mut buf) } else { None };
+    let memo = fcrc.is_some_and(|c| t::ogf_memo_holds(&page, len, tail, c));
     let act = t::ogf_action(v == Ok(true), req, result, memo, allowed);
     info!(
-        "PF b4 ogf found=true size={=u32} len={=u32} tail=0x{=u32:08x} own_len={=u32} own_tail=0x{=u32:08x} verdict={=?} report={=bool} req={=bool} result={=u8} memo={=bool} allowed={=bool} act={=u8}",
+        "PF b4 ogf found=true size={=u32} len={=u32} tail=0x{=u32:08x} own_len={=u32} own_tail=0x{=u32:08x} verdict={=?} report={=bool} req={=bool} result={=u8} fcrc={=?} memo={=bool} allowed={=bool} act={=u8}",
         e.size,
         len,
         tail,
@@ -246,6 +271,7 @@ fn ogf_check(g: &fat::Geometry) {
         report.is_some(),
         req,
         result,
+        fcrc,
         memo,
         allowed,
         act as u8
@@ -261,7 +287,10 @@ fn ogf_check(g: &fat::Geometry) {
         }
         t::OgfAction::Remember => {
             defmt::warn!("PF b4 ogf: the resident refused this NETGD.OGF (code {=u8}); not asking again for it", result);
-            super::flash::save_memo(len, tail);
+            match fcrc {
+                Some(c) => super::flash::save_memo(len, tail, c),
+                None => defmt::warn!("PF b4 ogf: payload unreadable, memo not written"),
+            }
         }
         t::OgfAction::None => {}
     }

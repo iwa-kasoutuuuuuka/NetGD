@@ -80,8 +80,20 @@ pub fn set_fws(fws: u8) {
 /// 12 MHz crystal -> PLLA x8 /1 = 96 MHz -> MCK, prescaler 1. The same
 /// sequence and values as `embassy-atsam3::clocks` (HW-proven there). FWS = 4
 /// first: the reset value 0 is too few at 96 MHz.
+///
+/// Entry state (contract H11, R211 Sonnet S1): after a power-on the PMC is
+/// at its reset values (MCK = 4 MHz RC). After a reset that does not reset
+/// the PMC -- `probe-rs reset` (SYSRESETREQ), the watchdog, b4's request
+/// (`RSTC_CR` PROCRST | PERRST) -- MCK may still run from PLLA at 96 MHz.
+/// PLLA must not be rewritten while it clocks MCK, so MCK goes to the main
+/// clock first (as `embassy-atsam3/src/clocks.rs` does for the `resident`
+/// case), then everything is set up as after a power-on.
 pub fn clocks() {
     set_fws(FWS_RUN);
+    if rd(PMC_MCKR) & 0x3 == 2 {
+        wr(PMC_MCKR, (rd(PMC_MCKR) & !0x3) | 1);
+        while rd(PMC_SR) & SR_MCKRDY == 0 {}
+    }
     // crystal on, RC still on (MCK runs from it)
     let mor = rd(CKGR_MOR) & !(0xFF << 16) & !(0xFF << 8);
     wr(CKGR_MOR, mor | MOR_KEY | (MOSC_XTST as u32) << 8 | MOR_MOSCXTEN);

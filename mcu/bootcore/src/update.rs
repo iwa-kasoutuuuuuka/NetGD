@@ -215,7 +215,8 @@ fn validate<D: BlockRead>(vol: &Volume, dev: &mut D, ent: &DirEnt, part: Part, b
 /// GLB bit mask (bit n = lock region n of the plane `dest` is in) of the
 /// regions under `[dest, dest + len)`. Same values as `lock_mask_at` in
 /// `mcu/fwupdater/src/logic.rs` for every range inside a plane; the app at
-/// `APP_BASE` covers bits 1.., never bit 0 (the resident region). A range
+/// `APP_BASE` covers bits `RESIDENT_REGIONS`.. (1.. for the 8 KB layout, 2..
+/// with `layout-16k`), never a bit of the resident's own regions. A range
 /// that is not inside one plane gives all ones ("everything locked"), so a
 /// caller that checks `lock_bits & mask` refuses it; no arithmetic here can
 /// underflow.

@@ -1358,7 +1358,8 @@ pub const fn after_resident(held: bool, idle_lows: u32, btn: bool, wrote: bool) 
 }
 
 /// The spare page 0x9FE00 (page 510): b4's memo of the last `NETGD.OGF` the
-/// resident refused for its content (Fable F3). Written by b4 only (its
+/// resident refused for its content (Fable F3; key with the file's CRC,
+/// Sonnet S2). Written by b4 only (its
 /// record-page routine), never by the resident or an update (their EWP
 /// allowlist ends at page 509), never part of the image (it ends below
 /// 0x9FE00).
@@ -1367,33 +1368,49 @@ pub const OGF_MEMO_PAGE: u32 = (OGF_MEMO_ADDR - FLASH_BASE) / FLASH_PAGE;
 const _: () = assert!(OGF_MEMO_PAGE == 510 && OGF_MEMO_ADDR + FLASH_PAGE == FLASH_REC_ADDR);
 pub const OGF_MEMO_MAGIC: u32 = u32::from_le_bytes(*b"B4OR");
 
-/// The memo page: magic, the refused file's application length and trailer
-/// word, the CRC-32 of those three words, the rest erased.
-pub fn ogf_memo_build(len: u32, trailer: u32) -> [u32; FR_NW] {
+/// The memo page: magic, the refused file's application length, trailer
+/// word and the CRC-32 of the file's payload bytes as read from the card
+/// (`file_crc`), then the CRC-32 of those four words, the rest erased.
+/// `file_crc` is in the key (R211, Sonnet S2): a copy that went wrong keeps
+/// the length, the header and usually the trailer of the right file, so
+/// without it the right file, copied again, would never be asked for.
+pub fn ogf_memo_build(len: u32, trailer: u32, file_crc: u32) -> [u32; FR_NW] {
     let mut w = [0xFFFF_FFFFu32; FR_NW];
     w[0] = OGF_MEMO_MAGIC;
     w[1] = len;
     w[2] = trailer;
-    w[3] = ogf_memo_crc(&w);
+    w[3] = file_crc;
+    w[4] = ogf_memo_crc(&w);
     w
 }
 
 fn ogf_memo_crc(w: &[u32; FR_NW]) -> u32 {
     let mut c = b1::CRC_INIT;
-    for x in &w[..3] {
+    for x in &w[..4] {
         c = b1::crc32_update(c, &x.to_le_bytes());
     }
     b1::crc32_finish(c)
 }
 
-/// The memo names exactly this file (length and trailer word).
-pub fn ogf_memo_holds(w: &[u32; FR_NW], len: u32, trailer: u32) -> bool {
-    w[0] == OGF_MEMO_MAGIC && w[3] == ogf_memo_crc(w) && w[1] == len && w[2] == trailer
+fn ogf_memo_valid(w: &[u32; FR_NW]) -> bool {
+    w[0] == OGF_MEMO_MAGIC && w[4] == ogf_memo_crc(w)
+}
+
+/// The cheap first look (no file read): a valid memo with this length and
+/// trailer. Only then is the file's CRC worth computing for
+/// [`ogf_memo_holds`].
+pub fn ogf_memo_may_hold(w: &[u32; FR_NW], len: u32, trailer: u32) -> bool {
+    ogf_memo_valid(w) && w[1] == len && w[2] == trailer
+}
+
+/// The memo names exactly this file (length, trailer word, payload CRC).
+pub fn ogf_memo_holds(w: &[u32; FR_NW], len: u32, trailer: u32, file_crc: u32) -> bool {
+    ogf_memo_may_hold(w, len, trailer) && w[3] == file_crc
 }
 
 /// The page may be written: erased, or a memo (anything else is not ours).
 pub fn ogf_memo_page_ours(w: &[u32; FR_NW]) -> bool {
-    w.iter().all(|&x| x == u32::MAX) || (w[0] == OGF_MEMO_MAGIC && w[3] == ogf_memo_crc(w))
+    w.iter().all(|&x| x == u32::MAX) || ogf_memo_valid(w)
 }
 
 /// Resident result codes (`bootcore::boot::RESULT_*`) that blame the file

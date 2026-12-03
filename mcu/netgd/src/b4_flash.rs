@@ -166,8 +166,15 @@ pub fn save(rec: &[u32; t::P_NW], extra: &[(usize, u32)]) {
 /// EWP of one of b4's two pages (511, the record; 510, the `NETGD.OGF` memo
 /// behind the resident) with `w`, interrupts off, FWS at its maximum around
 /// the command. The address and page number are the callers' constants.
+/// Any other page is refused at run time (returns 0, nothing written; R211
+/// Sonnet N2): only the two (address, page) pairs below exist.
 fn ewp(addr: u32, page_no: u32, w: &[u32; t::FR_NW]) -> u32 {
-    debug_assert!(page_no == t::FLASH_PAGE_NO || page_no == t::OGF_MEMO_PAGE);
+    let ok = (addr == t::FLASH_REC_ADDR && page_no == t::FLASH_PAGE_NO)
+        || (addr == t::OGF_MEMO_ADDR && page_no == t::OGF_MEMO_PAGE);
+    if !ok {
+        warn!("PF b4 flash ewp refused: addr=0x{=u32:08x} page={=u32}", addr, page_no);
+        return 0;
+    }
     cortex_m::interrupt::free(|_| unsafe {
         while read_volatile(EEFC_FSR) & FSR_FRDY == 0 {}
         let fmr = read_volatile(EEFC_FMR);
@@ -202,14 +209,21 @@ pub fn memo_page() -> [u32; t::FR_NW] {
 /// erased or already a memo, the image ends below it, and not yet more than
 /// `FR_MAX_PER_BOOT` writes this boot (shared with the record).
 #[cfg(feature = "resident")]
-pub fn save_memo(len: u32, trailer: u32) {
+pub fn save_memo(len: u32, trailer: u32, file_crc: u32) {
     let n = WRITES.load(Relaxed);
     if n >= t::FR_MAX_PER_BOOT || image_end() > t::OGF_MEMO_ADDR || !t::ogf_memo_page_ours(&memo_page()) {
         warn!("PF b4 ogf memo w refused (n={=u32} image_end=0x{=u32:08x})", n, image_end());
         return;
     }
     WRITES.store(n + 1, Relaxed);
-    let w = t::ogf_memo_build(len, trailer);
+    let w = t::ogf_memo_build(len, trailer, file_crc);
     let fsr = ewp(t::OGF_MEMO_ADDR, t::OGF_MEMO_PAGE, &w);
-    info!("PF b4 ogf memo w len={=u32} tail=0x{=u32:08x} fsr=0x{=u32:x} verify={=bool}", len, trailer, fsr, memo_page() == w);
+    info!(
+        "PF b4 ogf memo w len={=u32} tail=0x{=u32:08x} fcrc=0x{=u32:08x} fsr=0x{=u32:x} verify={=bool}",
+        len,
+        trailer,
+        file_crc,
+        fsr,
+        memo_page() == w
+    );
 }

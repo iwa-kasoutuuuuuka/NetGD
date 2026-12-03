@@ -336,7 +336,7 @@ T8（ロック）はこの表の外。T1〜T7 が通った後、別にオーナ�
 
 ## 8. Fable のデバッグ（F1〜F6）を直した版（R211 の追記）
 
-**§7-1 の成果物の表、§7-2 の手順、§7-3 の表は、この節が置き換える。** 0735522b の成果物は `tools/pinfind/out/old-0735522b/` に移した（書かないこと）。
+**§7-1 の成果物の表、§7-2 の手順、§7-3 の表は、この節が置き換える。§8-2 の成果物と §8-3 の手順は、さらに §9 が置き換える。** 0735522b の成果物は `tools/pinfind/out/old-0735522b/` に移した（書かないこと）。
 
 ### 8-1 直したこと
 
@@ -398,3 +398,53 @@ M1 と M2 は同じ電源のまま続けて行う。
 | T7 | T4〜T6 の後、`probe-rs read @P b32 0x9FF00 64`（`psmodel.py --b4-prev`）、`probe-rs read @P b32 0x80000 4096`、`probe-rs read @P b32 0x9FE00 4` | 記録は有効で seq が続いている。0x80000〜0x83FFF は `resident-dev2.bin` と同じ。0x9FE00 は T4b の覚え書き（`B4OR`、90112、0x139f835f、CRC）か消去済み |
 
 T8（ロック）は T1〜T7 の後、別にオーナーの OK をもらってから。
+
+---
+
+## 9. Sonnet の書き込み前レビュー（S1・S2・N1・N2）を直した版（R211 の追記）
+
+**§8-2 の成果物、§8-3 の手順は、この節が置き換える**（§8-1 の直しと §8-4 の試験は有効。名前だけ b7v8 → b7v9、`resident-dev2` → `resident-dev3`）。e36324d2 の成果物は `tools/pinfind/out/old-e36324d2/` に移した（書かないこと）。
+
+### 9-1 直したこと
+
+| # | 指摘 | 直し方 | 確認 |
+|---|------|--------|------|
+| S1 | 常駐部の `clocks()` が、PMC を残すリセット（probe-rs の SYSRESETREQ、ウォッチドッグ、b4 の要求の `RSTC_CR`）の後、MCK が PLLA から出ているまま PLLA を書き直す | `MCKR.CSS` が PLLA なら、先に MCK を主クロックへ移し MCKRDY を待ってから、電源投入と同じ手順（`embassy-atsam3/src/clocks.rs` の `resident` の場合と同じ）。入口の状態（H11）を関数の説明に書いた | 常駐部のビルド、`check_resident.py` |
+| S2 | 覚え書きの鍵が（長さ、トレーラ）だけ：コピーに失敗した壊れたファイルを覚えると、同じ長さ・トレーラの正しいファイルを入れ直しても頼まない | 鍵にファイルの中身の CRC-32（カードから読んだ 512〜512＋長さ）を足した。覚え書きの長さ・トレーラが合うとき（と、覚えるとき）だけ b4 が中身を読んで計算（約 90 KB） | `tests/b4.rs` `r211_memoized_bad_copy_then_the_good_file_is_requested` |
+| N2 | `b4_flash::ewp` のページの確認が `debug_assert!`（リリースで消える） | 実行時に（0x9FF00、511）と（0x9FE00、510）以外を拒否（何も書かずに 0） | b4 のビルド |
+| N1 | 古い説明 | 常駐部 `any_wrote`、`ogfw.rs` の「layout 0x2000」、`update.rs` の `lock_mask_at`「bits 1..」 | — |
+
+テスト：bootcore 既定 145 件・`layout-16k` 144 件、psload 333 件、fwimage 62 件（3 skip）、fwupdater 15 件、すべて通過。netgd の CI の 5 構成と `b4`・`b4,resident` のビルド、2E release-z の門（余り 5,872 B）。
+
+### 9-2 成果物（`H:\OpenGDEmu-b4\tools\pinfind\out\`、コミットしない）
+
+| ファイル | 大きさ | sha256 | 書く範囲・中身 |
+|----------|-------:|--------|----------------|
+| `resident-dev3.elf` | 160,148 | 7ccbb2b188068362735c510f8567dcfd67ffb857049c236c2c22122f664909a4 | 0x80000〜0x83FFF（16,384 B、隙間なし）。領域の CRC 0xc5680b4b |
+| `resident-dev3.bin` | 16,384 | da1ec328ca01f6495e20e2d61f20502d685d36f34f2e91469a45e6768607dee5 | 同じ 16 KB（T7 の照合用） |
+| `b7v9-app.elf` | 1,574,804 | cfcd7d2d5050840bf427d5055bc2c894fb88dc4b9330ac1ca8a794955d59f84a | 0x84000〜0x9A1FF（90,624 B、封印済み、隙間なし） |
+| `NETGD.OGF` | 91,136 | 1e91c9b6662889c56f3f30e25577f5f2e8d0e1c7e5808fda1655217900529786 | b7v9 の更新ファイル（トレーラ 0x9841d4c5） |
+| `b7v9b-app.elf` | 1,574,948 | e371c23564da6a3476f109d229d19df9f859d049abde48a15350871746208791 | 0x84000〜0x9A1FF、`NETGD_BUILD_TAG=b7v9b` |
+| `NETGD-b7v9b.OGF` | 91,136 | f2d53e3241a41e3f4358b29eb157946e543e0a17f6ae7cff03fbf56ec3b4a72f | その更新ファイル（トレーラ 0x41ac1c6c）。カードには `NETGD.OGF` の名前で |
+| `NETGD-bad.OGF` | 91,136 | f68b9f78532ed452926ed7c123aa1d228f7ffd021c32cb5fa610269685d453ea | b7v9b の中身の 1 バイトを反転（ヘッダ・トレーラは b7v9b と同じ、CRC 不一致） |
+| `b7v9-mono-d01.elf` | 1,517,648 | dcec89ae222bbf30549ed833886ee4f1e83e809acc52b05284d5f295b05d807a | 0x80000〜0x94FC7、今のソースの素の b4（常駐部なし） |
+| `b7v6-d01.elf` | 1,514,760 | 65c652bad691093542dbed5f3fc584abe4d0ee1cdf728c83386235222caabbb5 | 0x80000〜0x94F07、R210 の製品。**戻し先** |
+
+### 9-3 移行の手順（SWD、1 回。各手順の前にユーザーの OK）
+
+PowerShell。`$O = 'H:\OpenGDEmu-b4\tools\pinfind\out'`、`$P = '--chip','ATSAM3U2E','--protocol','swd','--speed','100'`。
+準備：**予備の SD**（今のカードの写し：`NETGD.BIT` = v55r、フォルダ 01、ルートに `NETGD.OGF` = b7v9 の `NETGD.OGF`）を PC で作っておく。M1 の後に何かあれば、これを挿して電源を入れれば常駐部が b7v9 を書く。**M0〜M2 の間は、どのカードも挿さない。**
+`--chip-erase` と `--restore-unwritten` は使わない。GPNVM には触らない。M1 と M2 は同じ電源のまま続けて行う。
+
+| # | 操作 | コマンド | 期待 |
+|---|------|----------|------|
+| M0 | カードを抜く。保存（読むだけ） | `probe-rs read @P b32 0x80000 32768 \| Out-File -Encoding ascii $O\flash-before-b7v9.txt`<br>`probe-rs read @P b32 0x400E1290 8 \| Out-File -Encoding ascii $O\gpbr-before-b7v9.txt`<br>`probe-rs read @P b32 0x9FF00 64 \| Out-File -Encoding ascii $O\rec-before-b7v9.txt`<br>`probe-rs read @P b32 0x9FE00 64 \| Out-File -Encoding ascii $O\spare-before-b7v9.txt`<br>`python tools\pinfind\psmodel.py --b4-prev $O\rec-before-b7v9.txt` | 先頭が b7v6 のベクタ。記録が有効なら seq を控える。**0x9FE00 の 64 語がすべて `0xFFFFFFFF`**（でなければ止めて相談：b7v6 のイメージは 0x94F08 で終わるので、何かあれば別のもの） |
+| M1 | 常駐部 | `probe-rs download @P --verify --binary-format elf $O\resident-dev3.elf` | verify OK（0x80000〜0x83FFF だけ） |
+| M2 | b4 | `probe-rs download @P --verify --binary-format elf $O\b7v9-app.elf` | verify OK（0x84000〜0x9A1FF だけ） |
+| M2b | 記録ページ | `probe-rs read @P b32 0x9FF00 64 \| Out-File -Encoding ascii $O\rec-after-m2.txt`、`python tools\pinfind\psmodel.py --b4-prev $O\rec-after-m2.txt` | 記録が有効で、seq が M0 以上（M0 で無効・空なら、空のまま）。バイトの一致は求めない |
+| M3 | GPBR を掃除 | `probe-rs write @P b32 0x400E1290 0`（GPBR0）、`probe-rs write @P b32 0x400E12A0 0`（GPBR4） | — |
+| M4 | 今のカード（`NETGD.OGF` なし）を挿し、起動 | `probe-rs reset @P`、または本体の電源を入れ直す | §8-4 の T1（b7v9 / `resident-dev3` に読み替え） |
+| 予備 | M1 の後に起動しない | 予備の SD（`NETGD.OGF` = b7v9）を挿して電源 | 常駐部が b7v9 を書いて起動。だめなら「戻す」 |
+| 戻す | b7v6 に戻す（ロックしていないのでいつでも） | `probe-rs download @P --verify --binary-format elf $O\b7v6-d01.elf`、M3、`probe-rs reset @P` | 今と同じ |
+
+試験（§8-4 を b7v9 で）：T4 は `NETGD-b7v9b.OGF`（期待 `0x4EB10601`、`tag=b7v9b`）、T4b は b7v9 が入った状態で `NETGD-bad.OGF`（LED「長い点灯＋8」を 1 回、`0x4EB10208`、`PF b4 ogf memo w … fcrc=…`、次の電源投入は `memo=true act=0`）。**T4c（S2）**：続けて正しい `NETGD-b7v9b.OGF` を同じ名前で置き直して電源 → `memo=false act=1` で要求され、b7v9b が入る（`0x4EB10601`）。T7 の 0x9FE00 は T4b の覚え書き（`B4OR`、90624、0x41ac1c6c、中身の CRC、CRC）。

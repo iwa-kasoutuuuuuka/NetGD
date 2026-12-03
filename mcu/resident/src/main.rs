@@ -142,6 +142,8 @@ fn recover(f: &mut eefc::Hw, part: Part, request: Request, trig: Trigger, lock: 
     hw::led_init();
     let mut buf = [0u8; 512];
     let mut writing = 0u8;
+    // Did any attempt of this boot write flash (also a failed one before the
+    // attempt that succeeded): the report's `WROTE`.
     let mut any_wrote = false;
     loop {
         hw::wdt_rewind();
