@@ -62,7 +62,14 @@ const DIV_6M: u32 = 7;
 /// b4's `RECOVER_MS` (sdcard.rs): the pauses before the 2nd..7th try.
 const RECOVER_MS: [u32; 6] = [20, 100, 300, 800, 1500, 3000];
 
-const SPIN: u32 = 10_000_000;
+/// Status-register polls per wait (command response, NOTBUSY, XFRDONE):
+/// about 0.1-0.2 s. The data phase of one block has its own budget,
+/// [`DATA_SPIN`], for all 128 words together. One try of a block read is
+/// then bounded well below a second, and each try rewinds the watchdog
+/// (R211, Fable F6: with 10 M per word, one bad block could outlast the
+/// 16 s watchdog).
+const SPIN: u32 = 2_000_000;
+const DATA_SPIN: u32 = 8_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rsp {
@@ -269,8 +276,8 @@ impl Card {
                 return Err(false);
             }
         }
+        let mut n = 0;
         for chunk in buf.chunks_exact_mut(4) {
-            let mut n = 0;
             loop {
                 let sr = rd(SR);
                 acc |= sr;
@@ -282,7 +289,7 @@ impl Card {
                     return Err(true);
                 }
                 n += 1;
-                if n == SPIN {
+                if n == DATA_SPIN {
                     soft_reset();
                     return Err(false);
                 }
@@ -311,11 +318,11 @@ impl Card {
 }
 
 impl bootcore::fat::BlockRead for Card {
-    /// Rewinds the watchdog first (`bootcore::flash` docs). Three tries; a
+    /// Rewinds the watchdog before every try (`bootcore::flash` docs). Three tries; a
     /// data CRC error drops the clock to 6 MHz for the rest of the run.
     fn read_block(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), ()> {
-        hw::wdt_rewind();
         for _ in 0..3 {
+            hw::wdt_rewind();
             match self.read_once(lba, buf) {
                 Ok(()) => return Ok(()),
                 Err(crc) => {

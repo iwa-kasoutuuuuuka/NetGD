@@ -728,7 +728,7 @@ fn boot_decision_explicit_rows() {
     assert_eq!(New.gpbr0_at_handoff(), Some(0));
     assert_eq!(Interrupted.gpbr0_at_handoff(), Some(0));
     assert!(!none.reported() && New.reported() && Interrupted.reported());
-    assert!(WDT_RESTART_TO_JUMP_US >= 100);
+    assert!(WDT_RESTART_TO_JUMP_US >= 1_000, "F1: >= 3 periods of a 20 kHz slow RC, with margin");
     assert_ne!(GPBR_RECOVER_MAGIC, 0);
     assert_ne!(GPBR_RECOVER_MAGIC, u32::MAX);
     assert!(button_held([true, true, true]));

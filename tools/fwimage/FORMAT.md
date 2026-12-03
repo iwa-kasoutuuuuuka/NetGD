@@ -78,7 +78,7 @@ by a resident of the other.
 | information block | 0x81FF0 | 0x83FF0 |
 | `APP_BASE` | 0x82000 | 0x84000 |
 | app ends below | 0xA0000 (max 0x1E000) | 0x9FE00 (max 0x1BE00) |
-| never the app's | -- | 0x9FE00 (spare), 0x9FF00 (b4 boot / fault record) |
+| never the app's | -- | 0x9FE00 (b4's memo of a refused `NETGD.OGF`), 0x9FF00 (b4 boot / fault record) |
 | EWP allowed (plane 0 pages) | 32..511 | 64..509 |
 | SLB arguments | 0 | 0, 32 |
 
@@ -87,7 +87,9 @@ rules are tested in `mcu/bootcore/tests/layout16k.rs` and the `Layout16k`
 class of `test_fwimage.py`. `fwimage.py --layout 16k seal-resident ...
 --elf-out sealed.elf` also writes the resident ELF with the region CRC
 filled in (the 6.0 resident's linker script loads all 16 KB, so the ELF can
-be flashed as it is).
+be flashed as it is). `seal` fills every alignment gap inside the image with
+0xFF as an extra PT_LOAD (R211, Fable F5), so a sealed ELF loads exactly the
+bytes its trailer CRC covers.
 
 ### Differences from format 2
 

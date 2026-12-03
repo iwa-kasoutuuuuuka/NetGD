@@ -184,9 +184,11 @@ pub async fn mount_card() -> Result<(), u8> {
 /// length and trailer CRC against this image's) -> GPBR0 request and reset
 /// (`resident::request_recovery`), before anything of the FPGA or G1 is
 /// touched. Not when the resident's report says this boot already is the
-/// answer to a request (rule X6): a file the resident refused is not asked
-/// for again until the next power-on. A missing, foreign or unreadable file
-/// changes nothing (logged).
+/// answer to a request (rule X6). A file the resident refused for its
+/// content (result 5 or 8) is remembered in the spare page 0x9FE00 and not
+/// asked for again until the card holds another one (F3,
+/// `psload::b4::ogf_action`). A missing, foreign or unreadable file changes
+/// nothing (logged).
 #[cfg(feature = "resident")]
 fn ogf_check(g: &fat::Geometry) {
     use bootcore::app::{APP_BASE, DESC_OFF};
@@ -228,8 +230,13 @@ fn ogf_check(g: &fat::Geometry) {
     };
     let v = bootcore::ogfw::app_differs(&head, tail, own_len, own_tr, bootcore::part::Part::Sam3u2e);
     let report = crate::resident::boot_report();
+    let allowed = crate::resident::request_allowed(report);
+    let (req, result) = report.map_or((false, 0), |r| (r.trigger.request, r.result));
+    // F3: the memo of a file the resident refused for its content
+    let memo = t::ogf_memo_holds(&super::flash::memo_page(), len, tail);
+    let act = t::ogf_action(v == Ok(true), req, result, memo, allowed);
     info!(
-        "PF b4 ogf found=true size={=u32} len={=u32} tail=0x{=u32:08x} own_len={=u32} own_tail=0x{=u32:08x} verdict={=?} report={=bool} allowed={=bool}",
+        "PF b4 ogf found=true size={=u32} len={=u32} tail=0x{=u32:08x} own_len={=u32} own_tail=0x{=u32:08x} verdict={=?} report={=bool} req={=bool} result={=u8} memo={=bool} allowed={=bool} act={=u8}",
         e.size,
         len,
         tail,
@@ -237,15 +244,26 @@ fn ogf_check(g: &fat::Geometry) {
         own_tr,
         v.map_err(|r| r as u8),
         report.is_some(),
-        crate::resident::request_allowed(report)
+        req,
+        result,
+        memo,
+        allowed,
+        act as u8
     );
-    if v == Ok(true) {
-        error!("PF b4 ogf: a different application in NETGD.OGF; asking the resident to install it (reset)");
-        // (RSTC_CR's PERRST resets the HSMCI; the resident starts the card
-        // from CMD0.)
-        if crate::resident::request_recovery().is_err() {
-            info!("PF b4 ogf: request not allowed (no resident report, or this boot already answers a request)");
+    match act {
+        t::OgfAction::Request => {
+            error!("PF b4 ogf: a different application in NETGD.OGF; asking the resident to install it (reset)");
+            // (RSTC_CR's PERRST resets the HSMCI; the resident starts the
+            // card from CMD0.)
+            if crate::resident::request_recovery().is_err() {
+                info!("PF b4 ogf: request not allowed");
+            }
         }
+        t::OgfAction::Remember => {
+            defmt::warn!("PF b4 ogf: the resident refused this NETGD.OGF (code {=u8}); not asking again for it", result);
+            super::flash::save_memo(len, tail);
+        }
+        t::OgfAction::None => {}
     }
 }
 

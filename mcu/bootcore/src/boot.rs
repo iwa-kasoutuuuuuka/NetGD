@@ -122,7 +122,7 @@ pub enum Action {
 ///
 /// 1. **rewind the watchdog first** (`WDT_CR = 0xA5000001`). Later SAM
 ///    datasheets forbid a `WDT_MR` write within three slow-clock periods
-///    (about 92 us) of a `WDT_CR` restart; the SAM3U datasheet does not say
+///    (about 92 us at 32.768 kHz, 150 us with a 20 kHz RC) of a `WDT_CR` restart; the SAM3U datasheet does not say
 ///    it, but the application's first act may be its one `WDT_MR` write, so
 ///    the rewind is put as far before the jump as it can be (W2, hardware
 ///    check H9);
@@ -140,9 +140,14 @@ pub fn decide(app_valid: bool, button_held: bool, gpbr0: u32) -> Action {
 }
 
 /// Least time between the watchdog rewind that opens the hand-off and the
-/// jump to the application, in microseconds (three slow-clock periods are
-/// 92 us; see [`decide`]).
-pub const WDT_RESTART_TO_JUMP_US: u32 = 100;
+/// jump to the application, in microseconds (see [`decide`]). Three
+/// slow-clock periods are 92 us at 32.768 kHz, but the slow clock may be the
+/// internal RC, which the datasheet allows down to about 20 kHz (150 us),
+/// and the application's one `WDT_MR` write (b4: WDDIS) is lost if it comes
+/// too soon (R211, Fable F1). 2 ms is ten times that, and costs nothing that
+/// matters at boot. b4 also reads `WDT_MR` back and, should WDDIS not have
+/// taken, keeps the watchdog rewound itself.
+pub const WDT_RESTART_TO_JUMP_US: u32 = 2_000;
 
 /// The button is "held" only if three samples (20 ms apart on the board) all
 /// read pressed. The caller reads the second and third sample only when the

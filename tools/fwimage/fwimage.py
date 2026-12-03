@@ -742,6 +742,49 @@ def seal_elf(elf):
     sealed = seal_payload(app)
     out[d_off:d_off + DESC_LEN] = sealed[DESC_OFFSET:DESC_OFFSET + DESC_LEN]
     out[c_off:c_off + TRAILER_LEN] = sealed[n - TRAILER_LEN:]
+    # R211 / Fable F5: the trailer CRC covers every byte of the image, also
+    # the alignment gaps between the ELF's segments, as 0xFF. Load those too,
+    # so flashing the sealed ELF writes exactly the image (whatever an earlier
+    # firmware left in those bytes).
+    return fill_gaps(bytes(out), APP_BASE, APP_BASE + n)
+
+
+def fill_gaps(elf, lo, hi, fill=0xFF):
+    """The ELF with an extra PT_LOAD (file bytes `fill`) for every gap in
+    [lo, hi) that no PT_LOAD with file content covers. The program header
+    table is moved to the end of the file (e_phoff), the section headers and
+    all file offsets stay where they are. Unchanged if there is no gap."""
+    segs = sorted((a, a + len(d)) for a, d in elf_load_segments(elf))
+    gaps, at = [], lo
+    for a, e in segs:
+        if e <= at or a >= hi:
+            continue
+        if a > at:
+            gaps.append((at, min(a, hi)))
+        at = max(at, e)
+    if at < hi:
+        gaps.append((at, hi))
+    if not gaps:
+        return elf
+    e_phoff = struct.unpack_from("<I", elf, 28)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", elf, 42)
+    out = bytearray(elf)
+    while len(out) % 4:
+        out.append(0)
+    new = []
+    for a, e in gaps:
+        off = len(out)
+        out += bytes([fill]) * (e - a)
+        # PT_LOAD, R (flash), vaddr = paddr
+        new.append(struct.pack("<8I", PT_LOAD, off, a, a, e - a, e - a, 4, 1))
+    while len(out) % 4:
+        out.append(0)
+    phoff = len(out)
+    out += elf[e_phoff:e_phoff + e_phentsize * e_phnum]
+    for ph in new:
+        out += ph + bytes(e_phentsize - len(ph))
+    struct.pack_into("<I", out, 28, phoff)
+    struct.pack_into("<H", out, 44, e_phnum + len(new))
     return bytes(out)
 
 

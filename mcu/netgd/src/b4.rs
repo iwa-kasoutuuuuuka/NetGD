@@ -428,6 +428,9 @@ const SD_PADS_A: u32 = 1 << 1 | 0x3F << 3;
 /// RTT up channel kept non-blocking (b6v5).
 fn on_tick() {
     let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    if WDT_ON.load(Relaxed) {
+        unsafe { core::ptr::write_volatile(WDT_CR as *mut u32, 0xA500_0001) };
+    }
     // b6v5: a probe's detach must not leave the log blocking (`rtt.rs`).
     crate::rtt::nonblock();
     led_tick(t);
@@ -792,6 +795,17 @@ const BUILD_TAG: &str = match option_env!("NETGD_BUILD_TAG") {
     None => "",
 };
 
+/// `WDT_MR` / `WDT_CR` (R211, Fable F1). `embassy_atsam3::init` writes
+/// WDDIS once (`wdt::disable`); `WDT_MR` is write-once and that write can be
+/// lost if it comes within three slow-clock periods of a `WDT_CR` restart
+/// (the resident's hand-off waits `bootcore::boot::WDT_RESTART_TO_JUMP_US`
+/// for that). Read back at boot; if the watchdog still runs, the SysTick
+/// hook keeps it rewound, so b4 behaves exactly as with it off.
+const WDT_CR: u32 = 0x400E_1250;
+const WDT_MR: u32 = 0x400E_1254;
+const WDT_MR_WDDIS: u32 = 1 << 15;
+static WDT_ON: AtomicBool = AtomicBool::new(false);
+
 pub async fn run() -> ! {
     lines_to_input();
     dwt::on();
@@ -847,6 +861,14 @@ pub async fn run() -> ! {
         // since the reset (released), so g1gate drives nothing either way.
         info!("PF b4 note: CONF_DONE high at boot (a warm reset); C-1 unconfigures it before the card");
     }
+    let wdt_mr = unsafe { core::ptr::read_volatile(WDT_MR as *const u32) };
+    WDT_ON.store(wdt_mr & WDT_MR_WDDIS == 0, Relaxed);
+    info!(
+        "PF b4 wdt mr=0x{=u32:08x} wddis={=bool}{=str}",
+        wdt_mr,
+        wdt_mr & WDT_MR_WDDIS != 0,
+        if wdt_mr & WDT_MR_WDDIS != 0 { "" } else { " (WDDIS lost: the tick keeps the watchdog rewound)" }
+    );
     embassy_atsam3::systick::set_tick_hook(on_tick);
     led(t::LED_BOOT, 0);
     // (b) the button: low on every sample.
@@ -884,8 +906,9 @@ pub async fn run() -> ! {
     // same 1 s recheck). A power-on it took as "button held" and that wrote
     // no new image (none on the card, or the same one) is the old escape (b)
     // even if the button is let go by now; one that wrote a new image is not
-    // an escape, even if the button is still held. With no `BTN` in its
-    // report b4's own samples decide, as before.
+    // an escape, even if the button is still held, and its idle level is
+    // taken as high. With no `BTN` in its report b4's own samples decide,
+    // as before.
     #[cfg(feature = "resident")]
     if let Some(r) = crate::resident::boot_report() {
         info!(
@@ -897,9 +920,9 @@ pub async fn run() -> ! {
             r.result,
             held
         );
-        if r.trigger.button {
-            held = !r.wrote;
-        }
+        // F2: with BTN and WROTE the idle level is high, not what the
+        // (maybe still held) button reads now (`psload::b4::after_resident`).
+        (held, idle_lows) = t::after_resident(held, idle_lows, r.trigger.button, r.wrote);
     }
     BTN_LOWS.store(bl, Relaxed);
     unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };

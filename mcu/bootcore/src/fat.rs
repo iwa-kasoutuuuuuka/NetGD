@@ -149,19 +149,22 @@ impl Volume {
         if buf[0x1BE + 4] == 0xEE {
             return Err(FatError::Gpt);
         }
-        // The first of the four entries that is FAT32 (0x0B/0x0C) and whose
-        // first sector is a valid FAT32 BPB. The error of the first
-        // candidate is what a card without any usable one reports.
+        // The first of the four entries whose first sector is a valid FAT32
+        // BPB, whatever its type byte (R211, Fable F4): b4 (`netgd` fat.rs
+        // `probe`) mounts entry 0 without looking at the type, so a card b4
+        // reads must never be one the resident refuses. Only an empty entry
+        // (type 0 and start 0) is skipped. The error of the first candidate
+        // is what a card without any usable one reports.
         let mut first_err = FatError::NotFat32;
         let mut seen = false;
         for i in 0..4usize {
             read(dev, 0, buf)?;
             let e = 0x1BE + 16 * i;
             let ty = buf[e + 4];
-            if ty != 0x0B && ty != 0x0C {
+            let start = rd32(buf, e + 8);
+            if ty == 0 && start == 0 {
                 continue;
             }
-            let start = rd32(buf, e + 8);
             let r = if start == 0 {
                 Err(FatError::BadBpb)
             } else {

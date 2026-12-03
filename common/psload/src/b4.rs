@@ -1333,3 +1333,104 @@ pub const fn fr_has_trace(w: &[u32; FR_NW]) -> bool {
 pub const fn late_irq(st_took: bool, intrq: bool, hostrd: u16, st0: u16, seq_same: bool) -> bool {
     st_took && !intrq && hostrd == st0 && seq_same
 }
+
+// ---- R211: behind the GDEMU 6.0 resident (16 KB at 0x80000, b4 at 0x84000) ------------------------
+
+/// The boot button after the resident's report (Fable F2). The resident
+/// reads the button first; `btn` = its report says the button was held,
+/// `wrote` = it wrote a new image in this boot. Returns (held, idle lows for
+/// [`Btn::new`]):
+/// * no `btn`: b4's own samples, as before;
+/// * `btn` and nothing written: the old escape (b), even if the button has
+///   been let go by now;
+/// * `btn` and written: no escape, and the idle level is **high** (the pad's
+///   pull-up; `Btn::new(0)`), not the level read now: the user may still be
+///   holding the button from the update, and calibrating on that would take
+///   its release for a press (a long-press quiesce).
+pub const fn after_resident(held: bool, idle_lows: u32, btn: bool, wrote: bool) -> (bool, u32) {
+    if !btn {
+        (held, idle_lows)
+    } else if wrote {
+        (false, 0)
+    } else {
+        (true, idle_lows)
+    }
+}
+
+/// The spare page 0x9FE00 (page 510): b4's memo of the last `NETGD.OGF` the
+/// resident refused for its content (Fable F3). Written by b4 only (its
+/// record-page routine), never by the resident or an update (their EWP
+/// allowlist ends at page 509), never part of the image (it ends below
+/// 0x9FE00).
+pub const OGF_MEMO_ADDR: u32 = 0x0009_FE00;
+pub const OGF_MEMO_PAGE: u32 = (OGF_MEMO_ADDR - FLASH_BASE) / FLASH_PAGE;
+const _: () = assert!(OGF_MEMO_PAGE == 510 && OGF_MEMO_ADDR + FLASH_PAGE == FLASH_REC_ADDR);
+pub const OGF_MEMO_MAGIC: u32 = u32::from_le_bytes(*b"B4OR");
+
+/// The memo page: magic, the refused file's application length and trailer
+/// word, the CRC-32 of those three words, the rest erased.
+pub fn ogf_memo_build(len: u32, trailer: u32) -> [u32; FR_NW] {
+    let mut w = [0xFFFF_FFFFu32; FR_NW];
+    w[0] = OGF_MEMO_MAGIC;
+    w[1] = len;
+    w[2] = trailer;
+    w[3] = ogf_memo_crc(&w);
+    w
+}
+
+fn ogf_memo_crc(w: &[u32; FR_NW]) -> u32 {
+    let mut c = b1::CRC_INIT;
+    for x in &w[..3] {
+        c = b1::crc32_update(c, &x.to_le_bytes());
+    }
+    b1::crc32_finish(c)
+}
+
+/// The memo names exactly this file (length and trailer word).
+pub fn ogf_memo_holds(w: &[u32; FR_NW], len: u32, trailer: u32) -> bool {
+    w[0] == OGF_MEMO_MAGIC && w[3] == ogf_memo_crc(w) && w[1] == len && w[2] == trailer
+}
+
+/// The page may be written: erased, or a memo (anything else is not ours).
+pub fn ogf_memo_page_ours(w: &[u32; FR_NW]) -> bool {
+    w.iter().all(|&x| x == u32::MAX) || (w[0] == OGF_MEMO_MAGIC && w[3] == ogf_memo_crc(w))
+}
+
+/// Resident result codes (`bootcore::boot::RESULT_*`) that blame the file
+/// itself: 5 (header / descriptor / vectors refused) and 8 (CRC, truncated).
+/// The others (no card, no file, read error, lock, write, verify) may pass,
+/// so the request is made again on a later boot.
+pub const fn ogf_refused_for_content(result: u8) -> bool {
+    matches!(result, 5 | 8)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OgfAction {
+    /// Nothing to do (same image, a file refused before, not allowed).
+    None,
+    /// Ask the resident (GPBR0 + reset).
+    Request,
+    /// The resident has just refused this file for its content: write the
+    /// memo, do not ask again.
+    Remember,
+}
+
+/// What b4 does with a `NETGD.OGF` whose header suits this board:
+/// `differs` = `app_differs` said so, `req` / `result` = the resident's
+/// report of this boot (`REQ` set: this boot answers b4's own request),
+/// `memo` = the memo page names this file, `allowed` = rule X6.
+pub const fn ogf_action(differs: bool, req: bool, result: u8, memo: bool, allowed: bool) -> OgfAction {
+    if !differs {
+        OgfAction::None
+    } else if req && ogf_refused_for_content(result) {
+        if memo {
+            OgfAction::None
+        } else {
+            OgfAction::Remember
+        }
+    } else if memo || !allowed {
+        OgfAction::None
+    } else {
+        OgfAction::Request
+    }
+}

@@ -872,6 +872,41 @@ class Layout16k(unittest.TestCase):
             F.seal_resident(make_elf([(0x80000, bytes(b))]))
 
 
+class SealFillsGaps(unittest.TestCase):
+    """R211 / Fable F5: `seal` leaves no unloaded byte inside the image."""
+
+    def covered(self, elf, lo, hi):
+        c = bytearray(hi - lo)
+        for a, d in F.elf_load_segments(elf):
+            for i in range(max(a, lo), min(a + len(d), hi)):
+                c[i - lo] = 1
+        return all(c)
+
+    def test_fill_gaps(self):
+        elf = make_elf([(0x1000, b"\x11" * 16), (0x1020, b"\x22" * 8)])
+        self.assertFalse(self.covered(elf, 0x1000, 0x1030))
+        out = F.fill_gaps(elf, 0x1000, 0x1030)
+        self.assertTrue(self.covered(out, 0x1000, 0x1030))
+        img = F.flash_plane_bytes(F.elf_load_segments(out), 0x1000, 0x1030)
+        self.assertEqual(img, b"\x11" * 16 + b"\xff" * 16 + b"\x22" * 8 + b"\xff" * 8)
+        self.assertEqual(F.fill_gaps(out, 0x1000, 0x1030), out, "no gap left: unchanged")
+
+    def test_seal_output_has_no_gap(self):
+        # an app with a hole between "text" and "data", sealed: every byte of
+        # the image is loaded and the image passes the checks
+        blob = bytearray(app_blob(0x800))
+        tail = AB + 0x800 + 0x10
+        crc_at = (tail + 4 + 511) // 512 * 512 - 4
+        elf = make_elf([(AB, bytes(blob)), (tail, b"\x77" * 12), (crc_at, bytes(4))],
+                       sections=[(F.SEC_DESC, AB + 0x100, 32), (F.SEC_CRC, crc_at, 4)])
+        sealed = F.seal_elf(elf)
+        n = crc_at + 4 - AB
+        self.assertTrue(self.covered(sealed, AB, AB + n))
+        app = F.flash_plane_bytes(F.elf_load_segments(sealed), AB, AB + n)
+        self.assertEqual(len(app), n)
+        F.check_trailer(app)
+
+
 def real(env):
     p = os.environ.get(env)
     return p if p and os.path.exists(p) else None

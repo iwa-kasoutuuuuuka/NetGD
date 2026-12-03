@@ -270,6 +270,7 @@ P1〜P3 は基板なしで進められる。P4 の前にレビュー（Sonnet）
 ## 7. P1〜P3 の実装（R211）と、実機の前に決まった手順
 
 状態：**ホストとビルドだけ。実機・書き込み・probe-rs は一度もしていない。** Sonnet のレビューと Fable のデバッグの後、書くたびにユーザーの OK を取る。
+**Fable のデバッグ（F1〜F6）の後の成果物・手順・試験は §8。この節の表（7-1 の成果物、7-2、7-3）は古い。**
 
 ### 7-1 できたもの
 
@@ -330,3 +331,70 @@ PowerShell。`$O = 'H:\OpenGDEmu-b4\tools\pinfind\out'`、`$P = '--chip','ATSAM3
 | T7 | 記録ページと常駐部が残る | T4〜T6 の後に `probe-rs read @P b32 0x9FF00 64`（`psmodel.py --b4-prev`）と `probe-rs read @P b32 0x80000 4096` | 記録は有効で seq が続いている（消えていない）。0x80000〜0x83FFF は `resident-dev.bin` と同じ |
 
 T8（ロック）はこの表の外。T1〜T7 が通った後、別にオーナーの OK をもらってから。
+
+---
+
+## 8. Fable のデバッグ（F1〜F6）を直した版（R211 の追記）
+
+**§7-1 の成果物の表、§7-2 の手順、§7-3 の表は、この節が置き換える。** 0735522b の成果物は `tools/pinfind/out/old-0735522b/` に移した（書かないこと）。
+
+### 8-1 直したこと
+
+| # | 指摘 | 直し方 | 確認 |
+|---|------|--------|------|
+| F1 | 引き渡しの待ち 100 µs は 32 kHz の前提。内蔵 RC（約 20 kHz）なら 3 周期で 150 µs、b4 の 1 回だけの WDDIS が無視されうる（16 s 後に B4RN のままリセット） | `WDT_RESTART_TO_JUMP_US` = **2,000 µs**。b4 は起動時に `WDT_MR` を読み、`PF b4 wdt mr=… wddis=…` を出す。WDDIS が効いていなければ SysTick ごとに `WDT_CR` で巻き戻す（結果として今と同じ「ウォッチドッグなし」）。`embassy-atsam3/src/wdt.rs` の古い説明（「開発用の常駐部は WDT_MR を書く」）を直した | bootcore のテスト（≥ 1,000 µs）、b4 のビルド |
+| F2 | ボタンで更新した起動（BTN＋WROTE）で、まだ押されているボタンから待機の水準を決める → 離したときに長押しの静止 | `psload::b4::after_resident`：BTN＋WROTE なら「逃げない」かつ待機は High（`Btn::new(0)`）。BTN だけなら逃げ道、BTN なしは今まで | `tests/b4.rs` `r211_button_after_the_resident`（押したままの状態で較正すると離したときに押下と取られることも確認） |
+| F3 | 違うが壊れた `NETGD.OGF` で、電源を入れるたびに 10〜15 s | 常駐部：b4 の要求による失敗は LED の回数を **1 回**（ボタンのときは 2 回のまま）。b4：常駐部が中身を理由に拒否した（結果 5 か 8）ファイルの（長さ、トレーラ）を**予備ページ 0x9FE00 に覚え**、同じファイルにはもう頼まない（ファイルが替われば頼む）。結果 2・3・4・6・7・9（直りうる）は覚えない。0x9FE00 は b4 だけが書く（常駐部・更新の許可リストは 509 まで）。書き込みは b4 の記録ページと同じ RAM 関数・同じ規則（ページが消去済みか覚え書きのときだけ、1 起動 3 回まで） | `tests/b4.rs` `r211_ogf_memo_and_action` |
+| F4 | 常駐部の FAT は MBR の種類 0x0B/0x0C だけ。b4 は項目 0 を種類によらず読む | 種類を見ない：空の項目（種類 0 かつ開始 0）以外の 4 項目を順に、先頭が FAT32 の BPB なら採る。スーパーフロッピーは今まで通り。b4 が読めるカードは必ず常駐部も読める | `tests/fat.rs` `fat32_behind_any_partition_type_is_mounted`（0x00〜0xFF の 9 種、項目 2、スーパーフロッピー） |
+| F5 | 封印した ELF に、CRC が 0xFF として数える未ロードの隙間がある | `fwimage seal` が隙間を 0xFF の PT_LOAD で埋める（プログラムヘッダ表をファイルの末尾へ移す。セクションとシンボルはそのまま） | `test_fwimage.py` `SealFillsGaps`。成果物の ELF はすべて隙間なし |
+| F6 | SD の最悪の読みが WDT を超えうる（1 語ごとに 1,000 万回、巻き戻しは 1 ブロックに 1 回） | 待ちごとの上限を 200 万回、データ相は 128 語まとめて 800 万回、試行ごとに `WDT_CR` | ビルド。1 試行は 1 s 未満［推測］ |
+
+テスト：bootcore 既定 145 件・`layout-16k` 144 件、psload 332 件、fwimage 62 件（3 skip）、fwupdater 15 件、すべて通過。netgd の CI の構成と `b4`・`b4,resident` のビルド、2E release-z の大きさの門（余り 5,872 B、変わらず）。常駐部はコード 9,288 B / 16 KB、`check_resident.py` OK。
+
+### 8-2 成果物（`H:\OpenGDEmu-b4\tools\pinfind\out\`、コミットしない）
+
+| ファイル | 大きさ | sha256 | 中身 |
+|----------|-------:|--------|------|
+| `resident-dev2.elf` | 159,900 | 17355c08b25348f3a18a831482267eac654d9d9d8cc10f4ba68a6f476cffa04c | 常駐部（開発用）。0x80000〜0x84000 の 16 KB を隙間なく書く。領域の CRC 0x0176ea4d |
+| `resident-dev2.bin` | 16,384 | 4e85fbb82d985f0bf8d131e19dd93a6a64dc77b0caac4142582cda65b4ed0f15 | 同じ 16 KB（T7 の照合用） |
+| `b7v8-app.elf` | 1,567,192 | abf73ec6fee2ade4b4ec07a852bf6d39a0c7eb8ad4c9aa53651a54458b50622f | b4（封印済み、隙間なし）。0x84000〜0x9A000、90,112 B |
+| `NETGD.OGF` | 90,624 | 58873ccd1759965b2c489b3d71c987a8e766680e7b111f0b7e8e3aa07ed5ad86 | 上の更新ファイル（トレーラ 0x3b31f696） |
+| `b7v8b-app.elf` | 1,567,256 | fbf717923b137b85efa050669c1cddde88e306eb44246a3364429f87132f2aa1 | 同じ b4、`NETGD_BUILD_TAG=b7v8b` |
+| `NETGD-b7v8b.OGF` | 90,624 | e48a1c56c7c883c17b3da2e7f5e4bc2df087786dd6be1a6a8e0004a07b4cafa4 | その更新ファイル（トレーラ 0x139f835f）。カードには `NETGD.OGF` の名前で |
+| `NETGD-bad.OGF` | 90,624 | 804ce5f81a0f9c7c23209777e56f2e61eec5d992b0155356d3e45ad7862730e8 | b7v8b の中身の 1 バイトを反転（CRC 不一致。ヘッダとトレーラは b7v8b のまま） |
+| `b7v8-mono-d01.elf` | 1,517,388 | f22c57fb4c5f7d5d105745fc7593ad90cbb14daf84c4e368e36638818c5c24cd | 今のソースの素の b4（0x80000〜0x94FC8、常駐部なし） |
+| `b7v6-d01.elf` | 1,514,760 | 65c652bad691093542dbed5f3fc584abe4d0ee1cdf728c83386235222caabbb5 | 既存（R210 の製品）。**戻し先** |
+
+### 8-3 移行の手順（SWD、1 回。各手順の前にユーザーの OK）
+
+PowerShell。`$O = 'H:\OpenGDEmu-b4\tools\pinfind\out'`、`$P = '--chip','ATSAM3U2E','--protocol','swd','--speed','100'`。
+**M0〜M2 の間は SD カードを抜いておく**（または `NETGD.OGF` が無いことを確かめる）。`--chip-erase` と `--restore-unwritten` は**使わない**。GPNVM には触らない。
+
+| # | 操作 | コマンド | 期待 |
+|---|------|----------|------|
+| M0 | 保存（読むだけ）：フラッシュ 128 KB、GPBR0〜7、記録ページ | `probe-rs read @P b32 0x80000 32768 \| Out-File -Encoding ascii $O\flash-before-b7v8.txt`<br>`probe-rs read @P b32 0x400E1290 8 \| Out-File -Encoding ascii $O\gpbr-before-b7v8.txt`<br>`probe-rs read @P b32 0x9FF00 64 \| Out-File -Encoding ascii $O\rec-before-b7v8.txt` | 先頭が b7v6 のベクタ。記録は `psmodel.py --b4-prev` で読める |
+| M1 | 常駐部（0x80000〜0x83FFF だけ） | `probe-rs download @P --verify --binary-format elf $O\resident-dev2.elf` | verify OK。ここでリセットされても常駐部は SD 復旧で待つだけ（G1・FPGA に触らない） |
+| M2 | b4（0x84000〜0x99FFF だけ） | `probe-rs download @P --verify --binary-format elf $O\b7v8-app.elf` | verify OK |
+| M2b | 記録ページが残ったか | `probe-rs read @P b32 0x9FF00 64 \| Out-File -Encoding ascii $O\rec-after-m2.txt`、`Compare-Object (gc $O\rec-before-b7v8.txt) (gc $O\rec-after-m2.txt)` | 差なし |
+| M3 | GPBR を掃除 | `probe-rs write @P b32 0x400E1290 0`（GPBR0）、`probe-rs write @P b32 0x400E12A0 0`（GPBR4） | — |
+| M4 | カードを戻す（`NETGD.OGF` なし）、起動 | `probe-rs reset @P`、または本体の電源を入れ直す | T1 へ |
+| 戻す | b7v6 に戻す（ロックしていないのでいつでも） | `probe-rs download @P --verify --binary-format elf $O\b7v6-d01.elf`、M3、`probe-rs reset @P` | 今と同じ |
+
+M1 と M2 は同じ電源のまま続けて行う。
+
+### 8-4 実機の試験 T1〜T7（開発用の常駐部、ロックなし、Pico をつないだまま）
+
+報告は `probe-rs read @P b32 0x400E1294 1`（GPBR1）＝ `0x4EB1_FFRR`。FF：0x01 BTN／0x02 REQ／0x04 WROTE／0x08 LOCKED／0x10 SLB／0x20 UNSEALED／0x40 LOCK_UNKNOWN。RR：0 普通／1 復旧済み／2 カードなし／3 ファイルなし／4 読み取り／5 ヘッダ／6 ロック／7 書き込み／8 CRC／9 検査／10 中断。
+
+| # | 操作 | 合格 |
+|---|------|------|
+| T1 | ボタンなしで電源、カードに `NETGD.OGF` なし | GDmenu。GPBR1 = `0x4EB10000`。RTT：`PF b4 resident report=0x4eb10000`、`PF b4 ogf found=false`、**`PF b4 wdt mr=… wddis=true`**、`resident: gen 1 v0.1.0 flags 0x0d`。ゲームを 1 分以上動かしてリセットが起きない（F1） |
+| T2 | ボタンなしの電源投入 10 回／押したまま（約 2 s）10 回 | なしはすべて結果 0。押した回は `0x4EB10103` で b4 は逃げ道 (b)。LED の点滅なし |
+| T3 | b7v6 と電源投入から GDmenu までを比べる | 差が分からない（常駐部の分は 30 ms 前後。PA20 の誤 Low が毎回なら +1 s） |
+| T4 | `NETGD-b7v8b.OGF` を `NETGD.OGF` として置き電源 | `PF b4 ogf … act=1` → リセット → LED 速い点滅 → GDmenu、`tag=b7v8b`、GPBR1 = `0x4EB10601`。次の電源投入は書かない（`0x4EB10000`、`act=0`） |
+| T4b | b7v8 が入った状態で `NETGD-bad.OGF` を `NETGD.OGF` として置き電源 | 常駐部が拒否：LED「長い点灯＋8 回」を **1 回**、元の b7v8 が起動、GPBR1 = `0x4EB10208`。b4 が `PF b4 ogf: the resident refused … not asking again` と `PF b4 ogf memo w … verify=true`。**次の電源投入では要求しない**（`memo=true act=0`、LED なし）。0x84000〜は変わらない |
+| T5 | T4 の速い点滅の途中で本体の電源を切る → 入れる（3 回、良ければ 20 回） | 毎回、次の電源投入で常駐部が自分で書き直して起動（WROTE＋復旧済み） |
+| T6 | 新しい版が入った状態で古い版の `NETGD.OGF` を置き、ボタンを押したまま電源。起動したらボタンを離す | 古い版が入って起動（BTN・WROTE）。b4 は逃げない。**離しても静止しない**（F2、RTT に quiesce が出ない）。応答中の短押し（次のディスク）と 3 s の長押し（静止）、GPBR5 の上書きは今と同じ |
+| T7 | T4〜T6 の後、`probe-rs read @P b32 0x9FF00 64`（`psmodel.py --b4-prev`）、`probe-rs read @P b32 0x80000 4096`、`probe-rs read @P b32 0x9FE00 4` | 記録は有効で seq が続いている。0x80000〜0x83FFF は `resident-dev2.bin` と同じ。0x9FE00 は T4b の覚え書き（`B4OR`、90112、0x139f835f、CRC）か消去済み |
+
+T8（ロック）は T1〜T7 の後、別にオーナーの OK をもらってから。

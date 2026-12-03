@@ -174,9 +174,16 @@ fn recover(f: &mut eefc::Hw, part: Part, request: Request, trig: Trigger, lock: 
                 // The button alone with no card / no file is b4's escape
                 // (R211): no LED code, no delay.
                 let quiet = !trig.request && (code == boot::RESULT_NO_CARD || code == boot::RESULT_NO_FILE);
+                // R211 / Fable F3: a recovery the application asked for (b4
+                // found a different NETGD.OGF) shows its code once; b4 then
+                // remembers a file refused for its content and does not ask
+                // again for it. The button shows it twice (the user is
+                // looking at the LED).
                 if !quiet {
                     hw::show_code(code);
-                    hw::show_code(code);
+                    if trig.button {
+                        hw::show_code(code);
+                    }
                 }
                 handoff(request, boot::report(trig, any_wrote, lock, now == Ok(0), code))
             }
