@@ -148,7 +148,7 @@ pub async fn mount_card() -> Result<(), u8> {
     };
     let hc = c.capacity == crate::sdcard::CardCapacity::HighCapacity;
     let bus4 = unsafe { (*pac::HSMCI::ptr()).sdcr.read().bits() } >> 6 & 3 == 2;
-    let hz = if bus4 { unsafe { hsmci::set_clock_hz(b1t::SD_HZ) } } else { 0 };
+    let hz = if bus4 { unsafe { hsmci::set_clock_hz(SD_HZ) } } else { 0 };
     info!(
         "PF b4 sd r={=u8} cd={=bool} tries={=u8} hc={=bool} blocks={=u32} bus4={=bool} hz={=u32} ms={=u32}",
         if hc { 0u8 } else { 2 },
@@ -790,6 +790,20 @@ fn map_track(ti: usize) -> Option<(&'static [Extent], u32)> {
     }
     Some((&ext[..], base))
 }
+
+/// b7v5: `NETGD_B7_SD_HZ` at build time: the 4-bit bus clock after init.
+/// Unset / `12`: B1's 12 MHz (the only clock the 6.0 board's SD lines have
+/// run on HW). `24`: 24 MHz (default-speed mode's limit is 25 MHz, no CMD6;
+/// v5.5's main firmware reads at 24 MHz, unproven on the 6.0 board, so off
+/// by default; the gather guard and the CMD17 fallback stay as they are).
+pub const SD_HZ: u32 = match option_env!("NETGD_B7_SD_HZ") {
+    None => b1t::SD_HZ,
+    Some(v) => match v.as_bytes() {
+        b"" | b"12" => b1t::SD_HZ,
+        b"24" => 24_000_000,
+        _ => panic!("NETGD_B7_SD_HZ: 12 or 24"),
+    },
+};
 
 /// B7 / b7v1: `NETGD_B7_SD` at build time. Unset / `auto`: multi-block
 /// reads ([`read_sectors`], raw sectors batched in the window), timed, and

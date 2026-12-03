@@ -389,3 +389,87 @@ fn nop_rule_cases() {
         }
     }
 }
+
+// ---- b7v5: the table CRC and the throughput split ---------------------------------------------
+
+fn crc_bitwise(ws: &[u16]) -> u32 {
+    ws.iter().fold(psload::run6e::CRC_INIT, |c, &w| psload::run6e::crc_word(c, w))
+}
+
+#[test]
+fn table_crc_is_the_bitwise_crc() {
+    // zlib's check value: "123456789" (+ a 0 byte to make words) and the
+    // bit-wise CRC over the same words.
+    let b = b"123456789\0";
+    let ws: Vec<u16> = b.chunks(2).map(|p| p[0] as u16 | (p[1] as u16) << 8).collect();
+    assert_eq!(!crc_words(psload::run6e::CRC_INIT, &ws[..]), !crc_bitwise(&ws[..]));
+    let ws9: Vec<u16> = b[..8].chunks(2).map(|p| p[0] as u16 | (p[1] as u16) << 8).collect();
+    let c = crc_words(psload::run6e::CRC_INIT, &ws9[..]);
+    assert_eq!(!psload::run6e::crc_byte(c, b'9'), 0xCBF4_3926);
+    // Pseudo-random chunks of every size a read pushes, whole and in slices.
+    let mut x = 0x1234_5678u32;
+    let mut ws = Vec::new();
+    for _ in 0..(4080 * 3 + 7) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        ws.push(x as u16);
+    }
+    for n in [0usize, 1, 2, 15, 16, 255, 256, 257, 1024, 2064, 4080, ws.len()] {
+        let want = crc_bitwise(&ws[..n]);
+        assert_eq!(crc_words(psload::run6e::CRC_INIT, &ws[..n]), want, "n={n}");
+        // As dma_inner does it: slices while draining, the rest after.
+        let mut c = psload::run6e::CRC_INIT;
+        let mut pos = 0u32;
+        let mut slices = 0;
+        loop {
+            let (a, b) = crc_slice(pos, n as u32);
+            if a == b {
+                break;
+            }
+            assert!(b - a <= CRC_SLICE && b <= n as u32 && a == pos);
+            c = crc_words(c, &ws[a as usize..b as usize]);
+            pos = b;
+            slices += 1;
+            if slices == 3 {
+                // the drain ended early: the rest at once
+                c = crc_words(c, &ws[pos as usize..n]);
+                pos = n as u32;
+            }
+        }
+        assert_eq!(pos, n as u32);
+        assert_eq!(c, want, "sliced n={n}");
+    }
+    // The table's spot values (zlib).
+    assert_eq!(CRC_TAB[0], 0);
+    assert_eq!(CRC_TAB[1], 0x7707_3096);
+    assert_eq!(CRC_TAB[255], 0x2D02_EF8D);
+}
+
+#[test]
+fn throughput_split_and_sums() {
+    assert_eq!(kibps(0, 0), 0);
+    assert_eq!(kibps(1024, 1_000_000), 1);
+    // HW b7v2 (MvC2, 732 sectors): 1,499,136 bytes in 2,499,000 us.
+    assert_eq!(kibps(1_499_136, 2_499_000), 585);
+    // The stock PIO figure: 16 sectors in ~14 ms.
+    assert_eq!(kibps(32_768, 14_040), 2279);
+    let s = Split { bytes: 16384, us: 27_000, sd: 5_064, push: 1_391, wait: 2_000, crc: 18_000, crc_out: 18_000 };
+    assert_eq!(s.other(), 545);
+    let big = Split { crc_out: 40_000, ..s };
+    assert_eq!(big.other(), 0, "saturates");
+    let mut tp = Tp::new();
+    assert!(!tp.add(8, &s), "small reads only counted");
+    assert_eq!((tp.n, tp.big, tp.sum), (1, 0, Split::default()));
+    let a = Split { bytes: 1_499_136, us: 2_499_000, sd: 527_666, push: 126_962, wait: 120_000, crc: 1_660_000, crc_out: 1_660_000 };
+    let b = Split { bytes: 65_536, us: 50_000, sd: 1, push: 2, wait: 3, crc: 4, crc_out: 5 };
+    assert!(tp.add(732, &a));
+    assert_eq!((tp.best, tp.worst), (585, 585));
+    assert!(tp.add(TP_BIG, &b));
+    assert_eq!((tp.n, tp.big), (3, 2));
+    assert_eq!((tp.best, tp.worst), (1280, 585));
+    assert_eq!(tp.sum.bytes, 1_499_136 + 65_536);
+    assert_eq!(tp.sum.us, 2_549_000);
+    assert_eq!(tp.sum.crc_out, 1_660_005);
+    assert_eq!(Tp::new(), Tp::default());
+}

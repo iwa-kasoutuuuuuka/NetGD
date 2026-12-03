@@ -46,6 +46,18 @@
   3. SD を 24 MHz に（主ファームの v5.5 は 24 MHz で CMD18。6.0 の SD の線は B1 の 12 MHz しか実機で通していない）。
   4. 重ね合わせ：ホストが FIFO を引き取っている間に次のチャンクを SD から読む（窓を 2 面に。SRAM1 は b7v0 で 15,108 / 16,128 B 使用なので、窓の面を減らすか NFC SRAM を使う）。主ファームの見積もりで約 +50 %（R72）。
   5. 目標：1ST_READ 99 セクタ 150 ms 以下（純正の速さなら約 90 ms）、16 セクタの読み 1 回 20 ms 以下。
+- **実機の内訳（b7v5 の調べ、R209）**：記録は `PF b4 r`（23 語：K, RES, FAD, CNT, PUSHED, NCHUNK, NSMC, NBB, T, TARM, TEND（ms）, FIRST_US, EMPTY_US, SD_US, PUSH_US, DRAIN_MAX_US（us）, CRC, W0, D15, H24, H25, NSKIP, LVBAD）。
+  - b7v2 の MvC2（GDI、2352 B、`b7v2-rtt.log`、us の欄が生きている唯一の記録）：大きな読み 22 本（≥ 16 セクタ）で 7.6 MB / 12.7 s = **587 KiB/s**。満杯のチャンク（4,080 語 = 8,160 B）1 つが **13.5 ms**：SD 2.86 ms（21 %）、SMC + DMAC の押し込み 0.69 ms（5 %）、ホストの引き取り（arm → 空）0.65 ms（5 %、`DRAIN_MAX_US` 649、ホスト側は約 12.5 MB/s で律速ではない）、**残り約 9.3 ms（69 %）は測っていない時間**。
+  - その 9.3 ms は**チャンクの CRC-32**（`run6e::crc_word`、1 語 16 回のビット演算、呼び出し 1 回ずつ、flash の待ち。逆アセンブルで約 210 サイクル/語 ≒ 2.2 us/語、4,080 語で約 9 ms）。押し込みの後・arm の前に直列に計算していた。1 セクタの DMA 読み（1,024 語）も 3.57 ms = SD 0.78 + CRC 約 2.3 + 押し込みなど約 0.5 で同じ係数。小さな読み（8 セクタ 27 ms）も同じ形。
+  - 1 本の読みの前（take → arm）は 12〜14 ms ＝ 最初のチャンクの SD + 押し込み + CRC。
+  - b7v3 / b7v4 の記録（`r1.log`・`r2.log`、Crazy Taxi の GD = 2048 B）は us の欄がすべて 0：probe-rs のセッションが DEMCR を 0 にし CYCCNT が止まっていた（sweep 9 で見たのと同じ現象、`pinfind.rs` の `tb`）。ms の欄だけで見ると 1 チャンク **13.0 ms**（257 本中 244 本が 13 ms）、1ST_READ FAD 548433 × 717 が 2.61 s = 550 KiB/s。2048 B のトラックでも同じ約 9 ms の CRC が入っている。GDmenu の 1ST_READ（CDI 2336 B、FAD 181 × 292）は 45 ms/チャンク（3.3 s）で、CRC 以外にも遅いところがある（us が無く未分解、b7v5 の `PF b4 rt` で測る）。
+  - ホストの間（前の読みの DMA off → 次の CD_READ の take）：ロード中のまとまり（間が 200 ms 未満の連続）で、MvC2 は壁時間の 8〜15 %（大半が 2〜16 ms、GET_SCD を挟むと約 66 ms = 4 フレーム）、Crazy Taxi は 18 %（20.7 s のうち 4.0 s）。ゲーム中の 8 セクタの読みは約 350 ms ごと（ゲームの都合、変えられない）。
+  - **結論**：今の速さを決めているのはファームの CRC（読みの時間の約 2/3）。SD は約 1/5、押し込みとホストの引き取りは各 5 %。ホストの待ちは読みが速くなるほど割合が増えるが、今は主因ではない。
+- **b7v5（R209）**：CRC を表引き（`psload::b7::crc_words`、256 語の表、約 24 サイクル/語 ≒ 1 ms/チャンク）にし、arm の後、ホストが FIFO を引き取っている間に 256 語ずつ計算（`CRC_SLICE`、レベルの読みの合間）。残りは次の SD 読みの前に。値は同じ（ホストテストで照合）。見込み：1 チャンク 13.5 → 約 4.9 ms（2352 B）、全体で **約 1.6 MiB/s**（MvC2 の記録から 587 → 約 1,610 KiB/s、Crazy Taxi 550 → 約 1,370 KiB/s。ロードのまとまり：MvC2 5.6 s → 約 2.3 s、Crazy Taxi 20.7 s → 約 10.6 s、ホストの間はそのまま）。`NETGD_B7_RD=v4` で b7v4 の道（直列のビット演算の CRC、時間だけ測る）。
+  - 読みごとに `dwt::on()`（CYCCNT を戻す。probe のある実機の記録でも us が出る。H_START / H_STALL・DMAC の 1 片の上限・gather のガードも probe のある時に効くようになる＝製品と同じ）。
+  - SD 24 MHz は `NETGD_B7_SD_HZ=24` のスイッチだけ（既定 12 MHz、6.0 の SD の線は 24 MHz で未確認）。2352 B で SD 2.86 ms/チャンクのうち約 0.8 ms が縮む見込み。
+  - 実機の試し方（b7v5-d01q、SD はそのまま）：(1) 電源投入 → GDmenu（01）：`PF b4 b7 v5 rd=v5 sd_hz=12000000`、GDmenu の 1ST_READ（FAD 181 × 292）の `PF b4 rt`（b7v4 は 3.3 s、`sd` と `other` でどこが遅いか）。(2) 12（gd_b0hello）：1ST_READ FAD 549201 × 99 の `rt`（`us`、b6v7 は約 470 ms）と CRC の一致。(3) 16（Crazy Taxi）：1ST_READ FAD 548433 × 717 の `rt`（b7v4 の `r2.log` は 2,606 ms・550 KiB/s）と FAD 497749〜 の 32 セクタの読み（b7v4 は 1 本 115〜118 ms）。(4) 17（MvC2）：ロードの `rt` の `kibps`（b7v2 は 581〜594）、ゲーム中の 8 セクタの読み（`PF b4 r` の TEND - T、b7v2 は 27 ms）、止まらないこと。各回の `PF b4 tp`（`kibps`・`crc_out`・`worst`）と `PF b4 sdt`（`trips=0`）、`PF b4 sdm fallback=0`。比べるなら `NETGD_B7_RD=v4` のビルドで同じ手順（`crc_out` が約 9 ms × チャンク数になるはず）。
+  - 次（SD と引き取りの重ね合わせ）：b7v5 の後の 1 チャンクは SD 約 2.9 + 押し込み 0.7 + 引き取り 0.65（CRC はこの中）+ 残り約 0.5 ms。重ねて隠せるのは引き取りの 0.65 ms（約 13 %）だけで、窓の 2 面目（10 KB、SRAM1 の空きは約 1 KB）が要る。先に 24 MHz の方が効く。
 - 実機の試し方（市販データなし）：GDmenu から gd_b0hello（フォルダ 12）を選び、`PF b4 r` の 1ST_READ（FAD 549201×99）の `tend - tarm` と CRC。dcload-ip から gdprobe を送り、`52 82` で mksdcard の 03（GDI）に切り替えてスループット試験（`TP_*` 行を `stock_20261122_08_identify.txt` の 2,279 KiB/s と比べる）。
 
 ### 2.2 ボタンで次のイメージ（複数枚組）

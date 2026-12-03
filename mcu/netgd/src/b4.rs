@@ -807,6 +807,11 @@ pub async fn run() -> ! {
         RESET_GOTO
     );
     info!(
+        "PF b4 b7 v5 rd={=str} sd_hz={=u32} (rd: v5 = table CRC in the drain wait, v4 = b7v4's serial bit-wise CRC; PF b4 rt / tp)",
+        if srv::RD_V4 { "v4" } else { "v5" },
+        card::SD_HZ
+    );
+    info!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
         if AUDIO_EARLY { "early" } else { "late" },
         EARLY_REC
