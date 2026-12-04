@@ -104,8 +104,13 @@ def find_mgr_elf():
     env = os.environ.get("NETGD_MGR_ELF")
     if env:
         return env if os.path.exists(env) else None
-    p = os.path.join(REPO_TOOLS, "netgd-mgr", "netgd-mgr.elf")
-    return p if os.path.exists(p) else None
+    cands = [os.path.join(REPO_TOOLS, "netgd-mgr", "netgd-mgr.elf")]
+    if getattr(sys, "frozen", False):       # netgd.exe (PyInstaller): netgd-mgr.elf next to the program
+        cands.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "netgd-mgr.elf"))
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return None
 
 
 def ping(host, timeout=1.0):

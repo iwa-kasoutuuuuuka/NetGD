@@ -186,13 +186,26 @@ class TestStatusAndSd(Base):
 
     def test_gdi_swapped_after_the_check_is_caught_by_the_backend(self):
         """the backend checks the files of the plan it really sends (pc_check), not only the first reading"""
-        secret = os.path.join(self.tmp, "secret.bin")
-        with open(secret, "wb") as f:
-            f.write(b"S" * (SECTOR * 2))
-        img = self.pc("game/disc.gdi", b"1\r\n1 0 4 2352 ..\\..\\secret.bin 0\r\n")
-        self.t._image_sources = lambda src: None               # as if the .gdi changed after the first check
-        e = self.assertCode("outside_roots", self.t.sd_send_image, img, slot=7, wait_s=30)
+        from netgd.mcp.paths import PcRoots as Roots
+        img = self.pc("game/disc.gdi", b"1\r\n1 0 4 2352 tracks/track01.bin 0\r\n")
+        self.pc("game/tracks/track01.bin", os.urandom(SECTOR * 2))
+        self.pc("game/name.txt", b"Title\n")
+        # the server may only use game/ itself here, not game/tracks: the first reading is skipped (as if the
+        # .gdi had changed after it), so only the backend's check of the plan it sends is left
+        t = NetgdTools(self.backend, Roots([os.path.join(self.root, "game", "name.txt"), img]), tick_s=0.05)
+        t._image_sources = lambda src: None
+        n = len(self.dc.requests)
+        e = self.assertCode("outside_roots", t.sd_send_image, img, slot=7, wait_s=30)
         self.assertIn("NETGD_MCP_ROOTS", e.message)
+        self.assertIn("track01.bin", e.message)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/07"))
+        # and netgd-send itself refuses a .gdi whose track climbs out of the image's folder
+        img = self.pc("game/disc.gdi", b"1\r\n1 0 4 2352 ..\\..\\secret.bin 0\r\n")
+        with open(os.path.join(self.tmp, "secret.bin"), "wb") as f:
+            f.write(b"S" * (SECTOR * 2))
+        self.t._image_sources = lambda src: None
+        self.assertCode("bad_image", self.t.sd_send_image, img, slot=7, wait_s=30)
         self.assertFalse(self.dc.exists("/07"))
 
 

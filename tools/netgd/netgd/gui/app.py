@@ -28,6 +28,17 @@ def _parse(argv):
     return ap.parse_args(argv)
 
 
+def use_demo_folders(settings):
+    """--demo writes made-up VMU dumps and downloads: keep them (and the settings it saves on exit) out of the
+    real backup history, where the restore dialog would offer them for a real VMU."""
+    import tempfile
+    base = os.path.join(tempfile.gettempdir(), "netgd-demo")
+    settings["history_dir"] = os.path.join(base, "vmu-history")
+    settings["download_dir"] = os.path.join(base, "download")
+    settings.path = os.path.join(base, "gui.json")
+    return base
+
+
 def make_backend(settings, demo=False):
     if demo:
         from .fake_backend import FakeBackend
@@ -43,6 +54,8 @@ def main(argv=None):
     i18n.set_language(lang)
     if args.host:
         settings["host"] = args.host
+    if args.demo:
+        use_demo_folders(settings)
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError:

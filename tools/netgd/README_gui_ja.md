@@ -98,7 +98,7 @@ netgd/gui/
   i18n.py          日本語 / 英語の文字列
 packaging/
   netgd.spec       PyInstaller（1 フォルダ、netgd.exe、コンソールなし）
-  build_exe.ps1    ビルド（未実行）
+  build_exe.ps1    ビルド
 ```
 
 テスト（PySide6 不要。Qt の画面のテストだけ PySide6 があるときに動く）：
@@ -115,4 +115,7 @@ powershell -ExecutionPolicy Bypass -File tools\netgd\packaging\build_exe.ps1
 tools\netgd\packaging\dist\netgd\netgd.exe --demo
 ```
 
-`dist\netgd\` フォルダごと配る（1 フォルダ形式）。`netgd-send`（イメージ検査・予想時間）も同梱される。
+`dist\netgd\` フォルダごと配る（1 フォルダ形式、約 160 MB）。`netgd-send`（イメージ検査・予想時間）も同梱される。
+「起動 (dc-tool-ip)」を使うなら、`netgd-mgr.elf` を `netgd.exe` と同じフォルダに置く（または環境変数 `NETGD_MGR_ELF`）。
+2026-12-04 に PySide6 6.12 + PyInstaller でビルドし、`netgd.exe --demo` が起動することを確かめた（offscreen）。
+`--demo` の保存先と設定は `%TEMP%\netgd-demo`（本物のバックアップ履歴や設定には書かない）。

@@ -196,6 +196,20 @@ class TestImages(Tmp):
         case("x\n", {}, "bad count")
         case("1\ngarbage\n", {}, "bad line")
 
+    def test_gdi_tracks_stay_in_the_image_folder(self):
+        """a track name that climbs out of the folder or is absolute is refused (the file exists and would fit)"""
+        outside = self.write("secret.bin", b"\0" * 2352)
+        self.write("g/sub/in.bin", b"\0" * 2352)
+        for ref in ("..\\secret.bin", "../secret.bin", "sub/../../secret.bin", outside, '"%s"' % outside,
+                    "\\secret.bin", "/secret.bin"):
+            p = self.write("g/disc.gdi", ("1\n1 0 4 2352 %s 0\n" % ref).encode())
+            with self.assertRaises(imgmod.ImageError, msg=ref) as cm:
+                imgmod.check_gdi(p)
+            self.assertIn("outside", str(cm.exception), ref)
+        for ref in ("sub/in.bin", "sub\\in.bin"):
+            p = self.write("g/disc.gdi", ("1\n1 0 4 2352 %s 0\n" % ref).encode())
+            self.assertEqual(len(imgmod.check_gdi(p).tracks), 1)
+
     def test_gdi_rewrite(self):
         p = self.make_gdi(names=("Game (Track 1).bin", "Game (Track 2).raw", "Game (Track 3).bin"))
         g = imgmod.check_gdi(p)

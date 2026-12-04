@@ -145,6 +145,39 @@ class Launcher(unittest.TestCase):
                     os.environ[k] = v
 
 
+class DemoAndPackagedApp(unittest.TestCase):
+    def test_demo_keeps_out_of_the_real_folders(self):
+        """--demo writes made-up VMU dumps: not into the real backup history, and its settings are not saved
+        over the user's"""
+        from netgd.gui import app as guiapp
+        from netgd.gui.models import Settings
+        real = os.path.join(tempfile.mkdtemp(prefix="netgd-set-"), "gui.json")
+        s = Settings(real)
+        before = (s["history_dir"], s["download_dir"])
+        base = guiapp.use_demo_folders(s)
+        self.assertTrue(s["history_dir"].startswith(base) and s["download_dir"].startswith(base))
+        self.assertNotIn(s["history_dir"], before)
+        self.assertNotEqual(os.path.normcase(s.path), os.path.normcase(real))
+        self.assertTrue(os.path.normcase(base).startswith(os.path.normcase(tempfile.gettempdir())))
+
+    def test_packaged_app_finds_the_elf_next_to_the_exe(self):
+        d = tempfile.mkdtemp(prefix="netgd-frozen-")
+        elf = os.path.join(d, "netgd-mgr.elf")
+        with open(elf, "wb") as f:
+            f.write(b"\x7fELF")
+        old_env = os.environ.pop("NETGD_MGR_ELF", None)
+        old_exe = sys.executable
+        try:
+            sys.frozen = True
+            sys.executable = os.path.join(d, "netgd.exe")
+            self.assertEqual(launch.find_mgr_elf(), elf)
+        finally:
+            del sys.frozen
+            sys.executable = old_exe
+            if old_env is not None:
+                os.environ["NETGD_MGR_ELF"] = old_env
+
+
 @unittest.skipIf(QApplication is None, "PySide6 is not installed")
 class GuiPlainText(unittest.TestCase):
     """strings from the Dreamcast are shown as text: Qt must not read them as HTML (an <img src=\\\\host\\x> in a
