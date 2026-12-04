@@ -75,6 +75,10 @@ fn plan_lba28_lba48_and_range() {
     assert_eq!(plan(&r, u32::MAX), Op::Read { lba: 0x0203_0405, n: 65536 });
     let r = regs(ATA_READ_SECTORS_EXT, 8, 5000, 0x40);
     assert_eq!(plan(&r, cap), Op::Read { lba: 5000, n: 8 });
+    let r = regs(ATA_WRITE_SECTORS_EXT, 0, 7, 0x40);
+    assert_eq!(plan(&r, cap), Op::Fail(ERR_ABRT, Why::BadCmd), "a 65536-sector write is more than one CMD25");
+    let r = regs(ATA_WRITE_SECTORS_EXT, 0xFFFF, 7, 0x40);
+    assert_eq!(plan(&r, cap), Op::Write { lba: 7, n: 0xFFFF });
     let r = regs(ATA_WRITE_SECTORS_EXT, 0x0102, 7, 0x40);
     assert_eq!(plan(&r, cap), Op::Write { lba: 7, n: 0x0102 });
     // past the end: IDNF; the last sector is fine

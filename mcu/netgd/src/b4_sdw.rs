@@ -552,6 +552,13 @@ fn write1(tok: u16, lba: u32, n: u32) -> R<()> {
         for w in b[..256].iter_mut() {
             *w = cpop1()?;
         }
+        // Review R215 #1: an SRST, a DC reset or a new command clears the
+        // FIFO; one that came after the level check made some of these pops
+        // read an empty FIFO. Such a block never goes to the card.
+        if gone1(seq)? {
+            how = 1;
+            break;
+        }
         let cf = dwt::now();
         let bytes = unsafe { core::slice::from_raw_parts(b.as_ptr() as *const u8, 512) };
         let ok = card::sdw_feed(&mut mw, bytes);

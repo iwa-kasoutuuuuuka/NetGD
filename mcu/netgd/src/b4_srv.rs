@@ -205,7 +205,9 @@ fn check() -> R<()> {
     if tripped() {
         return Err(t::AB_TRIP);
     }
-    if au::active() {
+    // R215 review #2: no CD-DA card reads while the SD write session is
+    // armed (a CMD25 may be open)
+    if au::active() && !sdw_armed() {
         au_pump()?;
     }
     Ok(())
@@ -690,7 +692,8 @@ fn srst() -> R<()> {
     // b7v4: with a `reset_goto` armed, look at the DC_RSTn counter now (a
     // Dreamcast reset shows here first as RESET_SEEN), so the switch comes
     // before the BIOS's first command rather than up to HEALTH_MS later.
-    if s().goto.is_some() {
+    // R215: and an armed SD write session ends at once on a Dreamcast reset
+    if s().goto.is_some() || sdw_armed() {
         health()?;
     }
     Ok(())
@@ -938,6 +941,14 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             }
         }
     };
+    // R215 review #2: no play while the SD write session is armed (its pump
+    // would read the card while a CMD25 is open): refused, as a 0x52 switch
+    if matches!(ev, c::Ev::Start | c::Ev::Resume) && sdw_armed() {
+        info!("PF b4 cd play refused: sdw armed");
+        c::stop(au::play_mut(), &mut sv.d);
+        ev = c::Ev::None;
+        ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+    }
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
         ev = c::Ev::Stop;
     }

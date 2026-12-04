@@ -262,6 +262,12 @@ pub fn plan(r: &Regs, cap: u32) -> Op {
         return Op::Fail(ERR_IDNF, Why::Range);
     }
     let lba = lba as u32;
+    // one CMD25 a command: CMD25's block count is 16 bits (LBA48's 0 =
+    // 65536 sectors is refused; KOS g1ata never sends it, netgd-recv writes
+    // at most 128)
+    if w && n > 0xFFFF {
+        return Op::Fail(ERR_ABRT, Why::BadCmd);
+    }
     if w {
         Op::Write { lba, n }
     } else {
