@@ -209,7 +209,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
 {"pending": "job", "job": "j3", "kind": "verify", "state": "running"}
 ```
 
-### `GET /api/jobs/{id}`
+### `GET /api/jobs/{id}`（イメージのジョブは `GET /api/sd/image/{id}` でも同じ）
 
 ```json
 {"job": "j3", "kind": "verify", "state": "running",
@@ -434,7 +434,7 @@ ARM していなければ最初の要求で ARM する（§5.2）。どの要求
 - 途中の応答：`200 {"path","size","have","complete": false}`。
 - 最後の範囲（`have == size`）：`X-File-CRC32` があれば全体の CRC と比べる（違えば `422 file_crc_mismatch`、アップロードを捨てる）。`f_sync` → 目的があれば消す → `~NGTMP.$$$` を目的の名前に変える。`201 {"path","size","crc32","complete": true}`（上書きは `200`）。
 - 大きさ 0 のファイル：`offset=0&size=0`、本体なし、`X-CRC32: 00000000`。
-- G7（`GDEMU.ini`）：`offset=0` の要求が許可待ち（`202`）になり、A のあとの結果は `{"have": 0, "complete": false}`（大きさ 0 ならそのまま完了）。続きの範囲は普通に送る。
+- G7（`GDEMU.ini`）：`offset=0` の要求が許可待ち（`202`）になる。DC はその範囲を RAM に持ち、A のあとで書く。許可の `result` はその範囲を書いた後の応答（途中なら `{"have": n, "complete": false}`、1 範囲で終わりなら完了の形）。続きの範囲は普通に送る。
 - DC の再起動・`lost`・`end` で、RAM のアップロードは消える（`~NGTMP.$$$` は次の `offset=0` かセッション終了で消す）。
 
 **`POST /api/sd/mkdir?path=...[&parents=1]`**：`201 {"path"}`。既にある → `409 exists`（`parents=1` なら `200`）。親が無い → `404`（`parents=1` なら全部作る）。
@@ -568,6 +568,8 @@ vmu.backup(client, slots=None, root=None); vmu.restore(client, slot, image_path,
 vmu.push_file(client, slot, path, overwrite=False, root=None, on_approval=None); vmu.remove(client, slot, name, root=None, on_approval=None)
 launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.start(host, elf=None, dc_tool=None, wait_s=20)
 ```
+
+進み具合のコールバック：`read_file`／`write_file`／`get_file`／`put_file`／`ops.get`／`ops.put` は `progress(done, total)`、`ops.send_image` は `progress(done, total, file_name_or_None)`、`wait_job`／`verify` は `progress(job_json)`。
 
 `on_approval(info)` は許可待ちになったときに 1 回呼ばれる（`info` は §7.1 の `202` の本体。GUI は「Dreamcast で A を押してください」を出す）。
 
