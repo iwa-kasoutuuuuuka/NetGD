@@ -3207,6 +3207,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 実機で見ること：終わりの赤い画面とかなの行、6 MB の CDI が GDmenu から起動するか、単体起動での `guard.self_folders` と `403 self`、`ls?titles=1` の実際のゲームの名前と大きな CDI の初回の時間、KOS 製のセーブ（BLEEMMC・KOSVN00）の日時、ARM のログの `NETGD-MGR.TAG: n folder(s); x opened at their cluster, y by path`。
 - 関連：`docs/design/netgd-manager.md` §4・§9.2・§11.1・§13・§15、`tools/netgd-mgr/README_ja.md`、`tools/netgd/tests/fake_dc.py`。
 
+- **実機（2026-12-05）**：dcload から新しい netgd-mgr。`netgd ls --titles /` で IP.BIN の題名（01 GDMENU、02 DCLOAD-IP BBA 192.168.10.2、16 CRAZY TAXI、17 MARVEL VS. CAPCOM 2、テスト GDI 各種）。VMU の日付は「19fe」だったもの（BLEEMMC・KOSVN00・EVENG_*）が 1998-11-27 に。`netgd send netgd-mgr.cdi --slot 170` で小さな CDI（5.9 MiB）を 12.8 s で SD へ（照合 OK）。`NETGD-MGR.TAG` の PUT は設計どおり 403 tag。`netgd end` で画面全体が赤の「RESET THE DREAMCAST NOW」。リセット後 GDmenu からフォルダ 170 を起動 → `netgd-mgr 0.1.0 (standalone)`、net_init 4,149 ms、ARP 52 ms、PC から info・df（ARM）・end が動いた。TAG が無いので `guard.self` は既定の /01 のまま（170 は保護されない：TAG は PC で SD に置く必要がある）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
