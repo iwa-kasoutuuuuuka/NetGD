@@ -202,6 +202,10 @@ pub(super) fn serve(k: u32, p: &Pkt, pk: &[u8; 12]) -> R<()> {
             let n = if c == b8::Cmd::Version {
                 let gf = crate::resident::ogdm_gen_flags();
                 buf[..b8::VERSION_LEN].copy_from_slice(&b8::version_reply(gf, b"netgd-b4 ogfw"));
+                // R215: the SD write session (`E0 10..13`)
+                if super::super::SDW {
+                    buf[5] |= psload::sdw::FEATURE_SDW;
+                }
                 b8::VERSION_LEN
             } else {
                 let (ol, ot) = own();

@@ -57,6 +57,19 @@ type R<T> = Result<T, u8>;
 #[cfg(feature = "resident")]
 #[path = "b4_ogf.rs"]
 mod ogf;
+/// R215: the SD write session (`psload::sdw`), `NETGD_B4_SDW=1` builds.
+#[cfg(feature = "resident")]
+#[path = "b4_sdw.rs"]
+mod sdw;
+/// Device 1 is answered (an armed SD write session).
+#[inline(always)]
+fn sdw_armed() -> bool {
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        return sdw::armed();
+    }
+    false
+}
 
 /// One command taken: (time, token, CMD/IRR/SECNR/LBAH/DEVICE, packet).
 #[derive(Clone, Copy)]
@@ -226,6 +239,15 @@ fn au_pump() -> R<()> {
 /// B6: what a command did to the stream (before its exchange: the host
 /// waits on BSY; a play's first samples go out while the completion is
 /// posted).
+/// R215: ARM ends a play (its pump would read the card between the
+/// session's commands).
+#[cfg(feature = "resident")]
+fn au_stop_for_sdw() -> R<()> {
+    if c::stop(au::play_mut(), &mut s().d) {
+        au_event(c::Ev::Stop)?;
+    }
+    Ok(())
+}
 fn au_event(ev: c::Ev) -> R<()> {
     match ev {
         c::Ev::None => return Ok(()),
@@ -495,10 +517,17 @@ fn wr_check(a: u8, v: u16, mask: u16) -> R<()> {
 
 /// Serve until power-off. Returns only a stop code.
 pub fn run() -> u8 {
-    match run_inner() {
+    let r = match run_inner() {
         Ok(()) => t::AB_NONE,
         Err(ab) => ab,
+    };
+    // R215: a stop ends the session (R14 and the bus go off next; a CMD25
+    // was closed when its command returned: MultiWrite's drop)
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        sdw::end(psload::sdw::End::Stop);
     }
+    r
 }
 
 /// ms of the last CD_READ taken (or of the service start): auto-quiesce.
@@ -546,7 +575,19 @@ fn run_inner() -> R<()> {
         check()?;
         let hw = crd(r6::SL_HW)?;
         let hw1 = crd(r6::DEV1)?;
-        if hw1 & r6::HW_CMD_PEND != 0 && r6::cmd_seq(hw1) != s().dev1_seq {
+        #[cfg(feature = "resident")]
+        if super::SDW {
+            // R215: armed, device 1 is an ATA disk over the card (between
+            // the GD-ROM's commands, never inside one); not armed, as below.
+            sdw::tick();
+            if sdw::armed() && hw1 & r6::HW_RESET_SEEN != 0 {
+                sdw::dev1_reset()?;
+            }
+            if hw1 & r6::HW_CMD_PEND != 0 && hw1 & r6::HW_IN_RESET == 0 {
+                sdw::dev1(hw1)?;
+            }
+        }
+        if !super::SDW && hw1 & r6::HW_CMD_PEND != 0 && r6::cmd_seq(hw1) != s().dev1_seq {
             // A command to device 1 (the BIOS never sends one): counted,
             // not answered (the host sees dev1 BSY and gives up on it).
             s().dev1_seq = r6::cmd_seq(hw1);
@@ -575,6 +616,11 @@ fn run_inner() -> R<()> {
             // b7v3: the button's switch only in the gap between commands
             // (never in a data phase: every exchange has ended here).
             if let Some(held) = s().btn_pend.take() {
+                // R215: no disc switch while the SD write session is armed
+                if sdw_armed() {
+                    info!("PF b4 btn switch blocked: sdw armed");
+                    continue;
+                }
                 btn_switch(held)?;
                 continue;
             }
@@ -693,6 +739,12 @@ fn health() -> R<()> {
     if rst != sv.rst_n {
         count(t::C_NRSTN, rst.wrapping_sub(sv.rst_n) as u32);
         info!("PF b4 rstn n={=u16} t={=u32} st=0x{=u16:04x}", rst, now, st);
+        // R215: a Dreamcast reset ends the SD write session (and forgets
+        // every cached map)
+        #[cfg(feature = "resident")]
+        if super::SDW {
+            sdw::on_dc_reset();
+        }
         sv.rst_n = rst;
         sv.t_rst = now;
         // b7v3: no window survives a Dreamcast reset (`ide.rs`
@@ -837,6 +889,11 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // R212: NetGD's vendor packet (the BBA update in place), before every
     // table: no other path of the service answers it.
     #[cfg(feature = "resident")]
+    if super::SDW && cmd == e::PACKET && psload::sdw::is_ours(&pk) {
+        count(t::C_NCMD, 1);
+        return sdw::serve(k, p, &pk);
+    }
+    #[cfg(feature = "resident")]
     if super::OGFW && cmd == e::PACKET && pk[0] == psload::b8ogf::OP_IMAGE_CTL {
         count(t::C_NCMD, 1);
         return ogf::serve(k, p, &pk);
@@ -904,6 +961,11 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // B5: a disc switch is done before the completion (the host waits on
     // BSY meanwhile, as the main firmware's `0x52`), then completed as E2's
     // GOOD / CHECK with the new disc's SECNR.
+    if matches!(ha, h::HAct::Gdemu(_)) && sdw_armed() {
+        // R215: no disc switch while the SD write session is armed
+        info!("PF b4 0x52 switch refused: sdw armed");
+        ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+    }
     if let h::HAct::Gdemu(g) = ha {
         ha = h::HAct::E2(gdemu_switch(g));
         LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
@@ -2177,6 +2239,10 @@ fn sd_last(fad: u32, cnt: u32, pio: bool, end: u8, sd_us: u32, us: u32) {
 
 /// `PF b4 sum`: the counters (`psload::b4::C_*`).
 pub fn log_sum() {
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        sdw::log_sum();
+    }
     prev_sync();
     let sv = s();
     sv.c[t::C_T_MS] = ms();
