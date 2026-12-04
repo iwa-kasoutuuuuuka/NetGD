@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v13**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。**製品候補 b7v14** は b7v13 に BBA 経由の SD 書き込み（§8）を既定で足したもの（実機の確認済み、R218）。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v13）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R214 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-05、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v14**（feature `b4,resident`、SD と BBA から更新でき、BBA 経由で SD に書き込める形、R218）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v14）・BBA の SD 書き込み・管理ツール一式が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R220 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v13** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; the **product candidate b7v14** adds SD writes over the BBA (§8) by default (verified on hardware, R218); **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v13) in LOG entries R205–R214, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-05. Product firmware **resident + b7v14** (features `b4,resident`, updatable from the SD card and over the BBA, with SD writes over the BBA, R218) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v14), SD writes over the BBA and the manager tool suite in LOG entries R205–R220, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -299,7 +299,9 @@ py -3 -m netgd.gui            # GUI
 ```
 
 - **保護：** `NETGD.BIT`・`NETGD.OGF`・フォルダ `01`・使用中のイメージは変更・削除できません。大量削除・`GDEMU.ini`・VMU への書き込みには Dreamcast で A の確認が要ります。管理プログラムを操作できるのは最初につないだ PC だけで、Dreamcast で X を 2 秒押すと解除できます。 / **Protection:** `NETGD.BIT`, `NETGD.OGF`, folder `01` and the image in use cannot be changed; bulk deletes, `GDEMU.ini` and VMU writes need A on the Dreamcast. Only the first PC that connects can operate it; hold X for 2 s on the Dreamcast to release it.
-- 今は dcload-ip から起動します（SD から単体で起動する形は準備中）。 / Started from dcload-ip for now (a standalone start from the SD card is in progress).
+- **起動のしかた：** dcload-ip から `netgd start` で送るか、SD のフォルダに置いた小さな CDI（`make cdi`、約 6 MB）を GDmenu から起動します（どちらも実機で確認、R219・R220）。単体で起動したときは、そのフォルダに `NETGD-MGR.TAG` を置くと自分のフォルダも保護されます（今は PC で SD に置きます。API からは置けません）。 / **Starting it:** send it from dcload-ip with `netgd start`, or start the small CDI (`make cdi`, about 6 MB) from a folder on the SD card through GDmenu (both verified on hardware, R219/R220). When started from the card, put `NETGD-MGR.TAG` in its folder so that folder is protected too (place it with a PC for now; the API cannot create it).
+- **ゲーム名：** 各フォルダのゲームの題名を IP.BIN から読んで表示します（`netgd ls --titles`、GUI）。VMU のセーブの日時も表示します。 / **Game titles:** titles are read from each image's IP.BIN (`netgd ls --titles`, the GUI); VMU save dates are shown too.
+- **終わったら：** `netgd end`（GUI の「セッション終了」）のあと、Dreamcast の画面が赤くなったらリセットしてください。GDEMU がカードを読み直します。 / **When done:** after `netgd end` (End session in the GUI), reset the Dreamcast when its screen turns red; GDEMU then reads the card again.
 
 ## 今のファームウェアにできること / What the firmware does
 
