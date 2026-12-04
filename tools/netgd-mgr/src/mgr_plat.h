@@ -31,6 +31,12 @@ void mgr_pc_close(int fd);
 void mgr_plat_draw(int row, const char *text);
 int mgr_plat_rows(void);
 void mgr_plat_font_init(void);                  /* KOS: the BIOS font to RAM, once, before any other thread */
+/* The end-of-session notice (spec 13; HW R219: the one text row went unnoticed): a whole screen nobody can miss.
+   big0 / big1: 2 lines in letters 3 times the size (at most 17 characters), small: up to 5 lines of 50 columns (NULL
+   = none), jp: also "Dreamcast をリセットしてください" (the BIOS font's kana, twice the size; KOS only).  Drawn again on
+   every call (the UI thread, every 250 ms); on = 0 leaves it and clears the screen for the text rows.  While it is
+   up the UI draws no text rows; the heartbeat row (MGR_HB_ROW) stays. */
+void mgr_plat_banner(int on, const char *big0, const char *big1, const char *const small[5], int jp);
 
 /* the first controller: 0 = no pad, else an id stable for one port/unit; *odd = implausible status */
 #define MGR_BTN_A     0x01

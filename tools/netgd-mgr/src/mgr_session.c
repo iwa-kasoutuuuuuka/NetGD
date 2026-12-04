@@ -310,9 +310,10 @@ int mgr_session_arm(mgr_resp_t *rs)
     ng_sdwinfo_t in;
     uint8_t sense = 0;
     char why[96] = "", mounted[NG_PATH_BUF];
+    static char self[MGR_SELF_MAX][MGR_SELF_PATH];        /* g_sd held: one ARM at a time */
     const char *how = NULL;
     ng_err_t e;
-    int armed;
+    int armed, nself;
     jw_t *j;
     if (s_state == SES_ARMED) return 0;
     if (fw_version_diag() != 0) {
@@ -349,8 +350,13 @@ int mgr_session_arm(mgr_resp_t *rs)
     if (e) return arm_fail(rs, 1, e == NG_E_FS ? "not_fat32" : "mount_io", why[0] ? why : "cannot mount the card");
     mgr_sd_set_mounted(1);
     mgr_guard_detect_mounted(mounted, sizeof mounted, &how);
+    /* G5 (standalone only): the folders marked NETGD-MGR.TAG; without one, the default image's folder as before (b4
+       cannot say which folder GDmenu started, spec 15) */
+    nself = g_mgr.mode == MODE_STANDALONE ? mgr_guard_find_tagged(self, MGR_SELF_MAX) : 0;
     lock_st();
-    mgr_guard_set(mounted[0] ? mounted : NULL, how, g_mgr.mode == MODE_STANDALONE && mounted[0] ? mounted : NULL);
+    mgr_guard_set(mounted[0] ? mounted : NULL, how,
+                  nself ? self[0] : g_mgr.mode == MODE_STANDALONE && mounted[0] ? mounted : NULL);
+    for (int i = 1; i < nself; i++) mgr_guard_add_self(self[i]);
     s_refused_base = in.refused;
     s_armed_at = s_info_at = mgr_ms();
     s_info_left = MGR_ARM_TIMEOUT_S;

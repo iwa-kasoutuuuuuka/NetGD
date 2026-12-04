@@ -10,7 +10,7 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 
 | 形態 | 起動 | できること |
 |------|------|------------|
-| 単体 | `make cdi` で作った `netgd-mgr.cdi` を SD のフォルダに置き、GDmenu から起動 | HTTP だけ（イメージは `PUT .../data` で送る） |
+| 単体 | `make cdi`（`.\build.ps1 -Cdi`）で作った `build/sd/netgd-mgr/` の中身を SD の新しいフォルダに置き、GDmenu から起動（下の「単体起動の入れ方」） | HTTP だけ（イメージは `PUT .../data` で送る） |
 | dcload | `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` | HTTP だけ（2026-12-04 から）。`/api/info` は `pc_sources: false`、`pc:` の取り込みは `409 no_dcload`（`netgd` の `via="auto"` は HTTP に切り替える）。`POST /api/session/end` の `exit: true` で dc-tool-ip に戻る |
 
 - 網の立ち上げは netgd-menu の `nm_net` 層（`../netgd-menu/src/net_kos.c` と `nm_netup.c` をその場でコンパイル、読むだけ）。IP は固定（`NET_IP`、DHCP を待たない）、dcload のときは dcload の IP。`eth_init()` を 1 回 → 全 netif に IP → `net_init(0)` を別スレッドで時間制限つき（30 秒）→ PC の ARP を 8 秒まで → `fs_dclsocket` は終了の引き渡し（DC00）のためだけ。`net_init` が失敗したら二度目はしない（KOS 2.3 は assert で落ちる）。
@@ -19,6 +19,19 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
   - KOS が BBA を持っている間は dcload の `/pc/`（同じ BBA で dcload のシステムコール）を使わない。`fs_dclsocket` の `/pc/`（KOS の網の上）は未試験なので使わない（`g_mgr.pc_sources = 0`）。
   - 受付のソケットは `bind`/`listen` の前に `SO_RCVBUF` = 20 KiB（受けたソケットが引き継ぐ。16 KiB の `recv` が窓に入る、R178）。受付は 1 回だけ作って閉じない（KOS 2.3 は受付の受信バッファを解放しない）。
 - 画面：版と IP、SD セッションの状態（ARM の残り秒）、最後の要求、許可の確認（**A：許可／B：拒否**）、「Dreamcast をリセットしてください」。**START** で「この起動中は全部許可」（`GDEMU.ini` の書き込みは対象外）。
+- 終わりの画面：`POST /api/session/end` の後（と、書いた後にセッションを失ったとき）は画面全体が赤くなり、大きな「RESET THE / DREAMCAST NOW」と「Dreamcast をリセットしてください」を出し続ける（R219 の実機で 1 行の案内に気づかなかったため）。PC がまた ARM すると普通の画面に戻る。VMU の許可待ちの間だけは普通の画面（A／B）。
+
+### 単体起動の入れ方（GDmenu）
+
+1. `.\build.ps1 -Cdi`（または DreamSDK で `make cdi`）。`netgd-mgr.cdi`（`mkdcdisc -N`：データトラックを詰め物で埋めない、約 6 MB）と、SD に写すフォルダ `build/sd/netgd-mgr/`（`netgd-mgr.cdi`・`name.txt`・`NETGD-MGR.TAG`）ができる。
+2. SD のルートに空いている番号のフォルダ（例 `/90`）を作り、`build/sd/netgd-mgr/` の 3 つのファイルを入れる。GDmenu の一覧を作り直す道具（GDMenu Card Manager など）を使うなら、それで足してもよい（`NETGD-MGR.TAG` を消さないこと）。
+3. GDmenu から「NETGD MANAGER」を起動する。画面に `(standalone)` と IP が出る。
+
+**`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 8 個）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
+
+## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）
+
+フォルダのイメージの IP.BIN（GDI は LBA 45000 のデータトラック、CDI は最後のセッションの最初のデータトラックの最初のセクタ）から題名・品番・版・日付・地域を読み、無ければ `name.txt` の 1 行目（`src/mgr_title.c`）。フォルダの中身の CRC で変化を見て RAM にキャッシュする（256 フォルダ、マウントのたびに捨てる）。壊れた `.gdi`・CDI は名前なしで、エラーにしない。仕様 §11.1。
 
 ## SD 書き込みセッション
 
@@ -43,12 +56,13 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 | `src/mgr_core.c` | 鍵、イベント（`/api/events`）、ジョブ、許可（A／B）、作業スレッド、`/api/info` |
 | `src/mgr_session.c` | ARM・keepalive・lost・再 ARM・終了 |
 | `src/mgr_guard.c` | パスの規則とガード（netgd-recv の `ngfs_norm_path` の上） |
+| `src/mgr_title.c` | ゲームの名前（IP.BIN・`name.txt`、キャッシュ。netgd-menu の `nm_text.c` をその場でコンパイル） |
 | `src/mgr_sd.c` | ls／stat／statfs／probe／範囲の GET・PUT（`~NGTMP.$$$` → 名前変更）／mkdir／rename／delete／verify |
 | `src/mgr_image.c` | イメージのジョブ（netgd-recv と同じ置き方：`NETGD.MF`・`NETGD.CKP`・連続確保・8 MiB ごとの確認点・`.NGP` → `.GDI`） |
 | `src/mgr_ui.c` | 画面と A／B／START（netgd-recv の `ng_btnguard` で「離したのを見てから」数える） |
 | `src/mgr_vmu.c` | VMU：取り込んだセーブマネージャ（`third_party/savemgr`）の答えを仕様の形に直す（エラーの形、許可、イベント、引数） |
 | `src/vmu_kos.c` | KOS の VMU（セーブマネージャの `store.c`：変わったブロックだけをデータ → FAT → ディレクトリ → ルートの順に書き、読み直して確かめる） |
-| `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、320275f、MIT） |
+| `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、f0ae20d、MIT） |
 | `host/` | ホスト版：イメージファイルの上の FatFs、`/api/test/*`（ボタン・ARM 喪失・画面・シミュレータの数） |
 | `test/test_unit.c` | C の単体テスト（パス・ガード・JSON・要求の解析・ルートを直接呼ぶ） |
 | `test/test_http.py` | ホスト版を起動して `http.client` で API を通しで試す（`tools/mksdcard --small` のカードから FAT32 イメージを作る） |
@@ -57,12 +71,13 @@ netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fw
 
 ## VMU
 
-`/api/vmu/...` はセーブマネージャ（vmu-workbench `dc/savemgr` の `vmuapi.c`／`vmucore.c`／`store.c`、320275f）をそのまま使い、`src/mgr_vmu.c` が仕様の形に直す：
+`/api/vmu/...` はセーブマネージャ（vmu-workbench `dc/savemgr` の `vmuapi.c`／`vmucore.c`／`store.c`、f0ae20d）をそのまま使い、`src/mgr_vmu.c` が仕様の形に直す：
 
 - エラー：`{"error": メッセージ, "code": c}` → `{"error": 仕様のコード, "message": ...}`（`no_space` → `507 vmu_full` など）。
 - 書き込み：セーブマネージャが RAM で組み立てて止めた操作（202）を netgd-mgr の許可（`/api/approvals/{id}`、`approval` イベント）にする。DC の A で `store_commit_if`（版が同じときだけ書く）、B で拒否。START の「全部許可」中は待たずに書いて `200`。
 - 引数：`type`・`protected`・`overwrite`（既定 0）・`keep_date` をセーブマネージャのヘッダ・引数に直す。
 - VMU の抜き差しは画面のスレッドが 0.5 秒ごとに見て `vmu` イベントにする。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
+- 日時（`date`）：BCD でない書き方（KOS の vmufs は 1998 年を `19 fe`、2000 年以降の世紀を `0x1a` で書く。R219 の実機で `BLEEMMC`・`KOSVN00` などが「19fe」と出た）はセーブマネージャの `vc_decode_timestamp`（f0ae20d）が直して読み、読めなければ `null`。
 - 仕様と違うところ：`copy` の結果の `copied` は名前の並びでなく数（セーブマネージャが名前を残さない）。
 
 ## ビルド
@@ -97,7 +112,10 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 - KOS のスレッド 5 本（受付・HTTP 3・作業）と g1ata の鍵の組み合わせ。デバイス 1 が答えないときは dev_kos.c の 60 秒の見張りが `arch_abort` する。
 - 画面の表示とパッド（A／B／START）。
 - VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
-- `make cdi` の CDI は mkdcdisc の既定でデータトラックを詰め物で埋めるので約 740 MB（セーブマネージャと同じ）。`make cdi CDI_FLAGS=-N` で小さくなるが GDEMU では未確認。
+- `make cdi` の CDI は `mkdcdisc -N`（詰め物なし、約 6 MB）。NetGD b7v14 の GDmenu から起動できるかは未確認（`make cdi CDI_FLAGS=` で以前の約 740 MB の詰め物つき）。
+- 終わりの画面（赤い全画面・大きな文字・かなの行）の見え方。かなの字形は KOS の `bfont_find_char_jp` で起動時に写す（JIS 0x2472 など）。
+- 単体起動での `NETGD-MGR.TAG` の保護（`guard.self_folders` に出るか、そのフォルダの削除が `403 self` か）。
+- 実際のゲームの IP.BIN の名前（`ls?titles=1`）と、大きな CDI（数百 MB）で記述子まで FatFs がクラスタの鎖をたどる時間。
 
 ## 誰の要求を受けるか（仕様 §3.1）
 

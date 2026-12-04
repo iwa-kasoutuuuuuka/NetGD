@@ -129,11 +129,29 @@ extern int unlock_bfont(void);
 static uint8_t s_glyph[95][GLYPH_BYTES];
 static int s_font_ok;
 
+/* "Dreamcast をリセットしてください" for the end-of-session notice: the JIS codes of the full-width glyphs (24 x 24,
+   3 bytes a row), copied with the ASCII ones */
+#define WIDE_BYTES (BFONT_WIDE_WIDTH * BFONT_HEIGHT / 8)        /* 72 */
+static const uint16_t s_jp_jis[] = { 0x2472,                                            /* を */
+                                     0x256A, 0x253B, 0x2543, 0x2548,                    /* リセット */
+                                     0x2437, 0x2446, 0x242F, 0x2440, 0x2435, 0x2424 };  /* してください */
+#define JP_N (sizeof s_jp_jis / sizeof s_jp_jis[0])
+static uint8_t s_jp[JP_N][WIDE_BYTES];
+static int s_jp_ok;
+
 void mgr_plat_font_init(void)
 {
     if (s_font_ok) return;
     lock_bfont();
     for (int c = 32; c < 127; c++) memcpy(s_glyph[c - 32], bfont_find_char((uint32_t)c), GLYPH_BYTES);
+    bfont_set_encoding(BFONT_CODE_EUC);         /* EUC -> JIS is "& ~0x8080": a JIS code goes through as it is */
+    s_jp_ok = 1;
+    for (unsigned i = 0; i < JP_N; i++) {
+        const uint8_t *g = bfont_find_char_jp(s_jp_jis[i]);
+        if (g) memcpy(s_jp[i], g, WIDE_BYTES);
+        else s_jp_ok = 0;
+    }
+    bfont_set_encoding(BFONT_CODE_ISO8859_1);
     unlock_bfont();
     s_font_ok = 1;
 }
@@ -165,6 +183,88 @@ void mgr_plat_draw(int row, const char *text)
 }
 
 int mgr_plat_rows(void) { return 18; }
+
+/* ------------------------------------------------------------------ the end-of-session notice */
+
+#define BANNER_BG 0xA000                /* dark red */
+#define BANNER_FG 0xFFFF
+#define BANNER_HI 0xFFE0                /* yellow */
+
+static int s_banner;
+
+static void fill(uint16_t c)
+{
+    for (int i = 0; i < 640 * 480; i++) vram_s[i] = c;
+}
+
+/* one glyph, w x 24 bits (w = 12 thin, 24 wide), each pixel scale x scale, opaque */
+static void big_glyph(int x0, int y0, const uint8_t *g, int w, int scale, uint16_t fg, uint16_t bg)
+{
+    for (int y = 0; y < BFONT_HEIGHT; y++) {
+        uint32_t bits;
+        if (w == 24) bits = (uint32_t)g[y * 3] << 16 | (uint32_t)g[y * 3 + 1] << 8 | g[y * 3 + 2];
+        else {
+            const uint8_t *r = g + (y >> 1) * 3;
+            bits = (y & 1) ? (((uint32_t)r[1] & 0x0F) << 8 | r[2]) : ((uint32_t)r[0] << 4 | r[1] >> 4);
+        }
+        for (int sy = 0; sy < scale; sy++) {
+            int py = y0 + y * scale + sy;
+            uint16_t *d;
+            if (py < 0 || py >= 480) continue;
+            d = vram_s + py * 640;
+            for (int x = 0; x < w; x++) {
+                uint16_t c = (bits & (1u << (w - 1 - x))) ? fg : bg;
+                for (int sx = 0; sx < scale; sx++) {
+                    int px = x0 + x * scale + sx;
+                    if (px >= 0 && px < 640) d[px] = c;
+                }
+            }
+        }
+    }
+}
+
+/* an ASCII line, centred; returns the x after it */
+static int big_text(int y, const char *t, int scale, uint16_t fg, int extra_w)
+{
+    int n = (int)strlen(t), w = n * BFONT_THIN_WIDTH * scale + extra_w, x = (640 - w) / 2;
+    if (x < 0) x = 0;
+    for (int i = 0; i < n; i++, x += BFONT_THIN_WIDTH * scale) {
+        int c = (unsigned char)t[i];
+        if (c < 32 || c > 126) c = '?';
+        big_glyph(x, y, s_glyph[c - 32], BFONT_THIN_WIDTH, scale, fg, BANNER_BG);
+    }
+    return x;
+}
+
+void mgr_plat_banner(int on, const char *big0, const char *big1, const char *const small[5], int jp)
+{
+    /* y: big 24..96, 104..176; Japanese 196..244, 252..300; small 312, 336, 360 and, below the heartbeat row
+       (MGR_HB_ROW = 15: 384..408), 420, 444 */
+    static const int small_y[5] = { 312, 336, 360, 420, 444 };
+    if (!s_font_ok) return;
+    if (!on) {
+        if (s_banner) fill(0);
+        s_banner = 0;
+        return;
+    }
+    if (!s_banner) fill(BANNER_BG);
+    s_banner = 1;
+    if (big0) big_text(24, big0, 3, BANNER_HI, 0);
+    if (big1) big_text(104, big1, 3, BANNER_HI, 0);
+    if (jp && s_jp_ok) {
+        /* "Dreamcast を" / "リセットしてください", twice the size */
+        int x = big_text(196, "Dreamcast ", 2, BANNER_FG, BFONT_WIDE_WIDTH * 2);
+        big_glyph(x, 196, s_jp[0], BFONT_WIDE_WIDTH, 2, BANNER_FG, BANNER_BG);
+        x = (640 - (int)(JP_N - 1) * BFONT_WIDE_WIDTH * 2) / 2;
+        for (unsigned i = 1; i < JP_N; i++, x += BFONT_WIDE_WIDTH * 2)
+            big_glyph(x, 252, s_jp[i], BFONT_WIDE_WIDTH, 2, BANNER_FG, BANNER_BG);
+    }
+    for (int i = 0; i < 5; i++) {
+        char l[COLS + 1];
+        snprintf(l, sizeof l, "%-50.50s", small && small[i] ? small[i] : "");
+        big_text(small_y[i], l, 1, BANNER_FG, 0);
+    }
+}
 
 uint32_t mgr_plat_pad(uint32_t *buttons, int *odd)
 {

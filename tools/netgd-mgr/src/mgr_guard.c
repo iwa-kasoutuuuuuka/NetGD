@@ -8,7 +8,8 @@
 
 static char g_mounted[NG_PATH_BUF];     /* "/02" or "" */
 static char g_mounted_how[16];
-static char g_self[NG_PATH_BUF];
+static char g_self[MGR_SELF_MAX][NG_PATH_BUF];   /* G5: netgd-mgr's own folders (standalone), g_nself of them */
+static int g_nself;
 static char g_busy_folder[NG_PATH_BUF];
 
 /* ------------------------------------------------------------------ paths */
@@ -155,7 +156,29 @@ void mgr_guard_set(const char *mounted, const char *how, const char *self)
 {
     snprintf(g_mounted, sizeof g_mounted, "%s", mounted ? mounted : "");
     snprintf(g_mounted_how, sizeof g_mounted_how, "%s", how ? how : "");
-    snprintf(g_self, sizeof g_self, "%s", self ? self : "");
+    g_nself = 0;
+    if (self && self[0]) mgr_guard_add_self(self);
+}
+
+void mgr_guard_add_self(const char *norm)
+{
+    for (int i = 0; i < g_nself; i++)
+        if (ieq(g_self[i], norm)) return;
+    if (g_nself < MGR_SELF_MAX) snprintf(g_self[g_nself++], sizeof g_self[0], "%s", norm);
+}
+
+static int under_self(const char *p)
+{
+    for (int i = 0; i < g_nself; i++)
+        if (mgr_path_under(p, g_self[i])) return 1;
+    return 0;
+}
+
+static int self_under(const char *p)          /* one of them is p or inside it */
+{
+    for (int i = 0; i < g_nself; i++)
+        if (mgr_path_under(g_self[i], p)) return 1;
+    return 0;
 }
 
 void mgr_guard_set_busy_folder(const char *norm) { snprintf(g_busy_folder, sizeof g_busy_folder, "%s", norm ? norm : ""); }
@@ -168,7 +191,7 @@ static const char *kept(const char *p)
         if (ieq(p, system_files[i])) return "system_file";
     if (mgr_path_under(p, "/01")) return "menu";
     if (g_mounted[0] && mgr_path_under(p, g_mounted)) return "mounted";
-    if (g_self[0] && mgr_path_under(p, g_self)) return "self";
+    if (under_self(p)) return "self";
     return NULL;
 }
 
@@ -184,7 +207,7 @@ int mgr_guard_check(const char *norm, int op, const char **reason)
         static const char *const fixed[] = { "/NETGD.BIT", "/NETGD.OGF", "/01" };
         for (unsigned i = 0; i < 3; i++)
             if (mgr_path_under(fixed[i], norm)) { *reason = "ancestor"; return GUARD_PROTECTED; }
-        if ((g_mounted[0] && mgr_path_under(g_mounted, norm)) || (g_self[0] && mgr_path_under(g_self, norm))) {
+        if ((g_mounted[0] && mgr_path_under(g_mounted, norm)) || self_under(norm)) {
             *reason = "ancestor";
             return GUARD_PROTECTED;
         }
@@ -212,15 +235,19 @@ void mgr_guard_json(jw_t *j)
     jw_str(j, NULL, "/NETGD.OGF");
     jw_str(j, NULL, "/01");
     if (g_mounted[0] && !mgr_path_under(g_mounted, "/01")) jw_str(j, NULL, g_mounted);
-    if (g_self[0] && !mgr_path_under(g_self, "/01") && (!g_mounted[0] || !mgr_path_under(g_self, g_mounted)))
-        jw_str(j, NULL, g_self);
+    for (int i = 0; i < g_nself; i++)
+        if (!mgr_path_under(g_self[i], "/01") && (!g_mounted[0] || !mgr_path_under(g_self[i], g_mounted)))
+            jw_str(j, NULL, g_self[i]);
     jw_end(j);
     jw_arr(j, "readonly");
     jw_str(j, NULL, "/GDEMU.INI");
     jw_str(j, NULL, "/GDEMU.CFG");
     jw_end(j);
     jw_str(j, "mounted", g_mounted[0] ? g_mounted : NULL);
-    jw_str(j, "self", g_self[0] ? g_self : NULL);
+    jw_str(j, "self", g_nself ? g_self[0] : NULL);
+    jw_arr(j, "self_folders");                  /* all of them (spec 9.2); "self" is the first, for older clients */
+    for (int i = 0; i < g_nself; i++) jw_str(j, NULL, g_self[i]);
+    jw_end(j);
     jw_end(j);
 }
 
@@ -285,4 +312,28 @@ void mgr_guard_detect_mounted(char *out, size_t n, const char **how)
             *how = "default_cfg";
         }
     }
+}
+
+/* Standalone (spec 9.2, 15): NetGD b4 has no command that names the folder GDmenu started, so netgd-mgr's own folder
+   is the one that holds the marker file MGR_SELF_TAG (put there when it is installed; `make cdi` stages such a
+   folder).  The top-level folders are looked at once per ARM: one f_stat each (a directory read).  Fills out[] with
+   "/NAME" paths; returns how many (at most max). */
+int mgr_guard_find_tagged(char out[][MGR_SELF_PATH], int max)
+{
+    DIR d;
+    FILINFO fno, t;
+    int n = 0, seen = 0;
+    if (f_opendir(&d, "0:/") != FR_OK) return 0;
+    for (;;) {
+        char p[NG_PATH_BUF + 16];
+        fno.fname[0] = 0;
+        if (f_readdir(&d, &fno) != FR_OK || !fno.fname[0]) break;
+        if (!(fno.fattrib & AM_DIR) || strlen(fno.fname) > MGR_MAX_NAME) continue;
+        if (++seen > 4096) break;
+        snprintf(p, sizeof p, "0:/%s/%s", fno.fname, MGR_SELF_TAG);
+        if (f_stat(p, &t) == FR_OK && !(t.fattrib & AM_DIR) && n < max)
+            snprintf(out[n++], MGR_SELF_PATH, "/%s", fno.fname);
+    }
+    f_closedir(&d);
+    return n;
 }

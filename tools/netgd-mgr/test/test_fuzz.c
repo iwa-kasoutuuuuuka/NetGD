@@ -1,5 +1,6 @@
 /* A small fuzzer for what netgd-mgr parses from the network (host build): the request head, percent-decoding,
-   query parameters, the SD path normaliser + guard, the JSON reader, the image manifest and the access check.
+   query parameters, the SD path normaliser + guard, the JSON reader, the image manifest, the access check, and what
+   the game titles read from the card (a .gdi's text, an IP.BIN sector).
    Every input (and every small output buffer) ends exactly at an unreadable page, so that an over-read or an
    overflow of one byte faults at once; the results are also checked against the rules they promise.
 
@@ -16,6 +17,7 @@
 #include "mgr.h"
 #include "mgr_plat.h"
 #include "manifest.h"
+#include "mgr_title.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; if (fails < 20) printf("FAIL %s:%d: %s (iteration %u)\n", __FILE__, __LINE__, #c, g_iter); } } while (0)
@@ -347,6 +349,40 @@ static void f_access(void)
     free(rq);
 }
 
+/* the card is not trusted either: a .gdi's text and the IP.BIN sector (mgr_title.c) */
+static void f_gdi(void)
+{
+    static const char *const seeds[] = {
+        "3\r\n1 0 4 2352 track01.bin 0\r\n2 600 0 2352 track02.raw 0\r\n3 45000 4 2352 track03.bin 0\r\n",
+        "5\n1 0 4 2352 a 0\n2 756 0 2352 b 0\n3 1056 0 2352 c 0\n4 1356 0 2352 d 0\n5 45000 4 2048 \"e f.iso\" 0\n",
+        "\xEF\xBB\xBF" "2\n1 0 4 2048 \"x\n",
+    };
+    size_t n = seeded(work, 3000, seeds, 3), fn = rn(64) + 1;
+    char *in = (char *)edge(&A_IN, n ? n : 1), *out = (char *)edge(&A_OUT, fn);
+    unsigned ss = 0;
+    memcpy(in, work, n);
+    if (mgr_gdi_boot_track(in, n, out, fn, &ss)) {
+        CHECK(ss == 2048 || ss == 2352);
+        CHECK(strlen(out) < fn && out[0]);
+    }
+}
+
+static void f_ipbin(void)
+{
+    static mgr_title_t t;
+    size_t n = rn(2400) + 1, at = rn(4) * 8;
+    uint8_t *in = (uint8_t *)edge(&A_IN, n);
+    for (size_t i = 0; i < n; i++) in[i] = (uint8_t)rn(256);
+    if (at + 16 <= n && rn(2)) memcpy(in + at, "SEGA SEGAKATANA ", 16);
+    memset(&t, 0, sizeof t);
+    if (mgr_ipbin_parse(in, n, &t)) {
+        const char *f[] = { t.ip_title, t.product, t.version, t.date, t.region };
+        for (unsigned k = 0; k < 5; k++)
+            for (const char *c = f[k]; *c; c++) CHECK(*c >= 0x20 && *c <= 0x7E);
+        CHECK(strlen(t.ip_title) <= 128 && strlen(t.product) <= 10 && strlen(t.region) <= 8);
+    }
+}
+
 int main(int argc, char **argv)
 {
     unsigned iters = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 200000u;
@@ -363,7 +399,9 @@ int main(int argc, char **argv)
         f_json();
         f_manifest();
         f_access();
+        f_gdi();
+        f_ipbin();
     }
-    printf("%s: fuzz %u iterations x 6 targets, %d broken promise(s)\n", fails ? "FAILED" : "OK", iters, fails);
+    printf("%s: fuzz %u iterations x 8 targets, %d broken promise(s)\n", fails ? "FAILED" : "OK", iters, fails);
     return fails ? 1 : 0;
 }

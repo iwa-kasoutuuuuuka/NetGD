@@ -173,6 +173,25 @@ class HttpTest(unittest.TestCase):
         st, sim = self.s.req("GET", "/api/test/sim")
         self.assertEqual(sim["session"], 1)
 
+    def test_01c_titles(self):
+        # mksdcard's IP.BIN titles: GDI track 3 (03), a GDI whose high-density area starts at track 6 (06), CDIs with
+        # an audio session then the data session (04, 05; Mode 2 stored as 2336 bytes)
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/&titles=1")
+        self.assertEqual(st, 200, ls)
+        names = {e["name"]: e for e in ls["entries"]}
+        for n in ("03", "04", "05", "06"):
+            self.assertEqual(names[n]["title"], "NETGD PROBE " + n, names[n])
+        self.assertTrue(all("title" not in e for e in ls["entries"] if e["type"] == "file"))
+        st, t = self.s.req("GET", "/api/sd/title?path=/04")
+        self.assertEqual(st, 200, t)
+        self.assertEqual((t["title"], t["source"], t["kind"]), ("NETGD PROBE 04", "ip.bin", "cdi"))
+        self.assertEqual((t["ipbin"]["product"], t["ipbin"]["version"], t["ipbin"]["region"], t["ipbin"]["date"]),
+                         ("T-NETGD", "V1.000", "JUE", "20260101"))
+        st, t = self.s.req("GET", "/api/sd/title?path=/03")
+        self.assertEqual((t["title"], t["kind"], t["image"]), ("NETGD PROBE 03", "gdi", "disc.gdi"))
+        st, b = self.s.req("GET", "/api/sd/title?path=/nope")
+        self.assertEqual((st, b["error"]), (404, "not_found"))
+
     def test_01b_debug_after_arm(self):
         st, d = self.s.req("GET", "/api/debug")
         self.assertEqual(st, 200, d)

@@ -164,6 +164,19 @@ void mgr_plat_draw(int row, const char *text)
 
 int mgr_plat_rows(void) { return 20; }
 
+/* the end-of-session notice: "BIG:" rows 0 and 1, the small lines in rows 2..6, the rest cleared; host_banner = on */
+int host_banner;
+void mgr_plat_banner(int on, const char *big0, const char *big1, const char *const small[5], int jp)
+{
+    (void)jp;
+    host_banner = on;
+    if (!on) return;
+    for (int i = 0; i < 20; i++) host_screen[i][0] = 0;
+    snprintf(host_screen[0], sizeof host_screen[0], "BIG: %s", big0 ? big0 : "");
+    snprintf(host_screen[1], sizeof host_screen[1], "BIG: %s", big1 ? big1 : "");
+    for (int i = 0; i < 5; i++) snprintf(host_screen[2 + i], sizeof host_screen[2 + i], "%s", small && small[i] ? small[i] : "");
+}
+
 uint32_t host_buttons;
 uint32_t mgr_plat_pad(uint32_t *buttons, int *odd)
 {
