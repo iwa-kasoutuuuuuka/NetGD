@@ -52,7 +52,8 @@ class SendTest(DcTest):
         pr = self.c.probe("/02")
         self.assertEqual(pr["class"], "partial")
         self.assertEqual(pr["ckp"]["state"], 2)
-        self.c.request("DELETE", "/api/jobs/%s" % next(iter(self.dc.jobs)))    # as a restarted DC would forget it
+        # the interrupted send told the DC to stop its job: the same command again resumes (no `busy`)
+        self.assertEqual([j.state for j in self.dc.jobs.values() if j.kind == "image"], ["stopped"])
         self.dc.requests.clear()
         r = ops.send_image(self.c, img)                                     # slot auto finds the partial folder
         self.assertEqual(r["folder"], "/02")
@@ -61,6 +62,34 @@ class SendTest(DcTest):
         self.assertLess(len(first), (40 * 2352 + 30 * 2352 + 20 * 2048) // 4096)
         self.assertTrue(self.c.verify("/02")["ok"])
         self.assertFalse(self.dc.exists("/02/NETGD.CKP"))
+
+    def test_job_left_open_by_a_killed_sender(self):
+        """the sender died without a word (no DELETE): its open job would answer every later send with `busy`"""
+        img = self.make_gdi(sizes=(40, 30, 20))
+        plan = ops.plan_image(img, slot=2)
+        j = self.c.image_begin(plan.manifest().render(), None, "resume")
+        self.assertEqual(j["state"], "transfer")
+        # another image into another folder: that job is not ours to stop
+        with self.assertRaises(cl.Busy):
+            ops.send_image(self.c, self.make_cdi(), slot=3)
+        self.assertEqual(self.dc.jobs[j["job"]].state, "transfer")
+        # the same image into the same folder: the stale job is stopped and the send goes on
+        logs = []
+        r = ops.send_image(self.c, img, slot=2, log=lambda k, kw: logs.append(k))
+        self.assertIn("stale_job", logs)
+        self.assertTrue(r["resumed"])
+        self.assertTrue(self.c.verify("/02")["ok"])
+
+    def test_keyboard_interrupt_stops_the_dc_job(self):
+        img = self.make_gdi(sizes=(40, 30, 20))
+
+        def ctrl_c(done, total, name):
+            if done > 60000:
+                raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            ops.send_image(self.c, img, progress=ctrl_c)
+        self.assertEqual([j.state for j in self.dc.jobs.values() if j.kind == "image"], ["stopped"])
+        self.assertTrue(ops.send_image(self.c, img)["resumed"])
 
     def test_rearm_once(self):
         img = self.make_gdi()

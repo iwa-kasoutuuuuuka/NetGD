@@ -350,6 +350,57 @@ class FakeDcEndToEnd(unittest.TestCase):
         self.assertIn("リセット", self.view.infos[-1])
         self.assertEqual(self.dc.state, "ended")
 
+    def test_cancel_then_resume_of_an_image_and_of_files(self):
+        """Cancel leaves no open job on the DC (Resume is not answered with `busy`); a resumed file send does
+        not mistake an old file of the same size for the new one"""
+        img = self.image()
+        orig = self.view.transfer_progress
+        state = {"armed": True}
+
+        def cancel_once(tracker):
+            orig(tracker)
+            if state["armed"] and tracker.done > 0:
+                state["armed"] = False
+                self.ctl.cancel()
+        self.view.transfer_progress = cancel_once
+        self.ctl.drop([img], None)
+        ok, _text, resumable = self.view.finished[-1]
+        self.assertEqual((ok, resumable), (False, True))
+        self.assertFalse([j for j in self.dc.jobs.values() if j.kind == "image" and j.state == "transfer"])
+        self.assertTrue(self.ctl.resume())
+        self.assertTrue(self.view.finished[-1][0], self.view.finished[-1])
+        self.assertTrue(self.be.client.verify("/02")["ok"])
+        # plain files: a.bin is done, b.bin is cancelled midway; an old b.bin of the same size is on the card
+        a, b_ = os.path.join(self.tmp, "a.bin"), os.path.join(self.tmp, "b.bin")
+        for path, fill in ((a, b"A"), (b_, b"B")):
+            with open(path, "wb") as f:
+                f.write(fill * 600000)
+        self.dc.add_file("/07/b.bin", b"x" * 600000)
+        self.ctl.refresh_sd()
+        state["armed"] = False
+        self.view.transfer_progress = orig
+        client = self.be.client
+        client.range_bytes = 65536
+        put_range = client._put_range
+
+        def cancel_in_b(path, offset, *a_, **kw):
+            if path.endswith("/b.bin") and offset >= 131072 and not state.get("done"):
+                state["done"] = True
+                self.ctl.cancel()               # seen at the next progress report
+            return put_range(path, offset, *a_, **kw)
+        client._put_range = cancel_in_b
+        self.ctl.drop([a, b_], self.ctl.tree.find("07"))
+        self.assertEqual(self.view.finished[-1][0], False)
+        self.assertEqual(self.dc.read("/07/a.bin"), b"A" * 600000)
+        self.assertEqual(self.dc.read("/07/b.bin"), b"x" * 600000)
+        n = len([1 for m_, p in self.dc.requests if m_ == "PUT"])
+        self.assertTrue(self.ctl.resume())
+        self.assertTrue(self.view.finished[-1][0], self.view.finished[-1])
+        self.assertEqual(self.dc.read("/07/b.bin"), b"B" * 600000)
+        self.assertEqual(self.dc.read("/07/a.bin"), b"A" * 600000)
+        # b.bin alone is at most 10 ranges of 64 KiB; a.bin (10 more) was not sent again
+        self.assertLessEqual(len([1 for m_, p in self.dc.requests if m_ == "PUT"]) - n, 10)
+
     def test_connect_after_end_rearms_and_fills_the_lists(self):
         """connecting while the session is ended: the re-ARM question, then the tree is filled without a Refresh"""
         self.ctl.end_session()

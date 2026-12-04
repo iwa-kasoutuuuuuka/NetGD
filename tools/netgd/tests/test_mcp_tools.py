@@ -406,6 +406,18 @@ class TestSd(Base):
         self.assertEqual(st["pc_roots"], PcRoots([self.root]).roots)
         self.assertTrue(self.t.session_end()["reset_required"])
 
+    def test_session_end_abort_reaches_the_dc_while_a_job_runs(self):
+        """the running image job holds the link; abort=true must still get through to stop it"""
+        img = self.pc("game.cdi", b"cdi")
+        self.b.hold.clear()
+        r = self.t.sd_send_image(img, wait_s=0.05)
+        self.assertEqual(r["status"], "running")
+        self.assertCode("busy", self.t.session_end)                 # without abort: wait for the job
+        out = self.t.session_end(abort=True)
+        self.assertTrue(out["reset_required"])
+        self.assertEqual(out["stopped_jobs"], [r["job_id"]])
+        self.b.hold.set()
+
 
 class TestVmu(Base):
     def test_slots_and_list(self):

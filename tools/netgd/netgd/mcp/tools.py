@@ -326,6 +326,15 @@ class NetgdTools(object):
         return dict(self._call(self.b.start, host, timeout_s) or {}, data_note=DATA_NOTE)
 
     def session_end(self, abort: bool = False) -> Dict[str, Any]:
+        if abort and self.jobs.running():
+            # the job that is to be stopped holds the DC link: this one request goes past it (the Dreamcast
+            # stops the image job at its next checkpoint; the job here then ends as failed / stopped)
+            try:
+                out = clean(self.b.session_end(True)) or {}
+            except Exception as e:
+                raise _wrap(e)
+            out["stopped_jobs"] = [j.id for j in self.jobs.running()]
+            return out
         return self._call(self.b.session_end, abort) or {}
 
     def session_arm(self) -> Dict[str, Any]:

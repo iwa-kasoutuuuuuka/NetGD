@@ -154,9 +154,21 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     text = m.render()
     total = plan.total_bytes()
     rearms = 0
+    stale = 0
     while True:
         try:
-            j = client.image_begin(text, sources, mode, allow_fragmented)
+            try:
+                j = client.image_begin(text, sources, mode, allow_fragmented)
+            except cl.Busy as e:
+                # The Dreamcast keeps one image job.  One left open by an interrupted send into this same folder
+                # (the program was closed or killed, the connection dropped) is stopped here, and the send goes on
+                # from its checkpoint; any other unfinished job stays a `busy` error.
+                stale += 1
+                if stale > 1 or not _stop_own_stale_job(client, (e.body or {}).get("job"), folder_path):
+                    raise
+                _emit(log, "stale_job", job=(e.body or {}).get("job"))
+                resuming = True
+                continue
             resumed = bool(j.get("resumed")) or resuming
             j = _drive_job(client, j, plan, total, progress, verify, log)
             return {"folder": folder_path, "files": len(plan.files), "bytes": total, "resumed": resumed, "via": via,
@@ -170,7 +182,46 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             mode = "resume"
 
 
+def _stop_own_stale_job(client, jid, folder_path):
+    """True when job `jid` was an image job for folder_path that nobody feeds (state `transfer`) and is now stopped"""
+    if not jid:
+        return False
+    try:
+        st = client.job(jid)
+    except cl.NetgdError:
+        return False
+    if st.get("kind", "image") != "image" or st.get("state") != "transfer" \
+            or not paths.same(str(st.get("folder") or ""), folder_path):
+        return False
+    try:
+        client.cancel_job(jid)
+    except cl.NetgdError:
+        return False
+    return True
+
+
+def _quiet_cancel(client, jid):
+    """best effort: tell the Dreamcast that this send has stopped (DELETE /api/jobs/{id}; the card keeps its
+    checkpoint, the next send resumes).  Without it the open job answers the next send with `busy`."""
+    try:
+        client.raw("DELETE", "/api/jobs/%s" % cl.quote(str(jid)), timeout=5)
+    except Exception:       # noqa: BLE001 - the send is already failing with its own error
+        pass
+
+
 def _drive_job(client, j, plan, total, progress, verify, log):
+    try:
+        return _drive_job_inner(client, j, plan, total, progress, verify, log)
+    except cl.ConnectError:
+        raise                       # no answer from the Dreamcast: nothing to tell it
+    except BaseException:
+        # stopped from this side (Cancel in the GUI, Ctrl+C, a local file error, a progress callback that raised)
+        # or a job error from the DC (then this is a no-op)
+        _quiet_cancel(client, j.get("job"))
+        raise
+
+
+def _drive_job_inner(client, j, plan, total, progress, verify, log):
     jid = j["job"]
     crc_fails = 0
     readers = {}

@@ -314,21 +314,25 @@ class CoreBackend(b.Backend):
         c.mkdir(_abs(folder), parents=True)
         total = sum(os.path.getsize(p) for p in paths) or 1
         start = 0
+        if not resume:
+            self._sent = set()
+        sent = getattr(self, "_sent", set())
         for p in paths:
             size = os.path.getsize(p)
             target = _abs(folder + "/" + os.path.basename(p))
-            if resume:
-                try:
-                    if int(c.stat(target).get("size", -1)) == size:
-                        start += size
-                        continue
-                except cl.NotFound:
-                    pass
+            key = (os.path.abspath(p), target.lower(), size, os.stat(p).st_mtime_ns)
+            # Resume skips only what this send has already written.  "A file of that size is there" is not
+            # enough: the file being replaced can have the same size (a save, a patched track).
+            if resume and key in sent:
+                start += size
+                continue
 
             def cb(d, _t, start=start, p=p):
                 if progress:
                     progress.report(start + d, total, os.path.basename(p))
             c.put_file(p, target, overwrite=True, progress=cb, on_approval=_approval_cb(progress))
+            sent.add(key)
+            self._sent = sent
             start += size
 
     # ------------------------------------------------------------------------------------------------ VMU
