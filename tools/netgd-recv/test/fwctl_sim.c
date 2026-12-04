@@ -6,6 +6,7 @@
 #include "fwctl.h"
 #include "fwxfer.h"
 #include "simdisk.h"
+#include "crc32.h"
 
 int sim_session;
 uint8_t sim_caps = 7;
@@ -37,6 +38,83 @@ int sim_stack_calls;
 static int notready_left;
 
 static char staged[128];
+
+int sim_sdw_refuse;
+int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
+uint32_t sim_verify_bytes;
+static uint32_t v_crc, v_next = 0xFFFFFFFFu;
+static uint8_t sdw_why, sdw_end;
+
+uint32_t fw_bus_enable(void) { return 3; }
+static int copy_out(const uint8_t *src, uint32_t n, void *data, uint32_t alloc, uint32_t *got);
+
+static void le32(uint8_t *b, uint32_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24); }
+static uint32_t rd32(const uint8_t *b) { return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; }
+
+/* NetGD b4's E0 10..13 (mcu/netgd/src/b4_sdw.rs): ARM sets sim_session (device 1 answers), the allow list is
+   sim_protect_lba (writes below it refused, counted in sim_violations = INFO's refused), VERIFY reads the image */
+static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, uint8_t *err)
+{
+    int key = !memcmp(pkt + 2, "NGSW", 4);
+    if (!(sim_caps & FW_CAP_SDW)) { *err = 0x50; return -1; }
+    switch (pkt[1]) {
+    case 0x10:
+        if (!key) { *err = 0x50; return -1; }
+        sim_arm_calls++;
+        if (sim_sdw_refuse) { sim_session = 0; sdw_why = 5; *err = 0x50; return -1; }
+        sim_session = 1;
+        sdw_why = 0; sdw_end = 0;
+        v_next = 0xFFFFFFFFu;
+        return 0;
+    case 0x11:
+        if (!key) { *err = 0x50; return -1; }
+        sim_disarm_calls++;
+        if (sim_session) sdw_end = 1;
+        sim_session = 0;
+        return 0;
+    case 0x12: {
+        uint32_t lba = rd32(pkt + 2), bytes = rd32(pkt + 6), done = 0, l = lba;
+        int cont = pkt[10] & 1;
+        uint8_t b[16], sec[512];
+        sim_verify_calls++;
+        if (!sim_session || !bytes || bytes > FW_SDW_VERIFY_MAX || (cont && v_next != lba)) { v_next = 0xFFFFFFFFu; *err = 0x50; return -1; }
+        if (!cont) v_crc = 0;
+        while (done < bytes) {
+            uint32_t n = bytes - done < 512 ? bytes - done : 512;
+            if (sim_raw_read(l++, 1, sec)) { *err = 0x50; return -1; }
+            v_crc = ng_crc32(v_crc, sec, n);
+            done += n;
+        }
+        sim_verify_bytes += bytes;
+        v_next = bytes % 512 ? 0xFFFFFFFFu : lba + bytes / 512;
+        memset(b, 0, sizeof b);
+        memcpy(b, "NGSV", 4);
+        le32(b + 4, v_crc);
+        le32(b + 8, ~v_crc);
+        le32(b + 12, bytes);
+        return copy_out(b, sizeof b, data, alloc, got);
+    }
+    case 0x13: {
+        uint8_t b[48];
+        memset(b, 0, sizeof b);
+        memcpy(b, "NGSW", 4);
+        b[4] = 1;
+        b[5] = (uint8_t)((sim_session ? FW_SDW_INFO_ARMED : 0) | FW_SDW_INFO_CARD);
+        b[6] = sdw_why;
+        b[7] = sdw_end;
+        le32(b + 12, sim_protect_lba);
+        le32(b + 20, (uint32_t)sim_cmd_writes);
+        le32(b + 24, (uint32_t)sim_sector_writes);
+        le32(b + 28, (uint32_t)sim_sector_reads);
+        le32(b + 32, (uint32_t)sim_violations);
+        b[44] = (uint8_t)sim_arm_calls;
+        return copy_out(b, sizeof b, data, alloc, got);
+    }
+    default:
+        *err = 0x50;
+        return -1;
+    }
+}
 
 static int slot_ok(int n) { for (int i = 0; i < 63 && sim_slots[i]; i++) if (sim_slots[i] == n) return 1; return 0; }
 
@@ -134,6 +212,7 @@ int fw_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t *got, ui
         return 0;
     }
     if (pkt[0] != 0xE0) { *err = 0x50; return -1; }
+    if (pkt[1] >= 0x10 && pkt[1] <= 0x13) return sdw(pkt, data, alloc, got, err);
     switch (pkt[1]) {
     case 3: {                                   /* VERSION */
         uint8_t b[32];

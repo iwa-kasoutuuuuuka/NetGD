@@ -43,6 +43,8 @@ ng_err_t ng_session_open(const ng_sink_t *sk);
 /* mode: 0 none, 1 default, 2 mount `folder` (only if it is a complete image). */
 ng_err_t ng_session_close(const ng_sink_t *sk, int mode, const char *folder, int quiet);
 const ng_fwinfo_t *ng_session_fw(void);
+/* R215: 1 once a NetGD b4 SD write session was armed in this run: the Dreamcast has to be reset afterwards */
+int ng_session_sdw(void);
 
 ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, const char *mtext, size_t mlen,
                 const ng_src_t *src, int mode);

@@ -595,7 +595,10 @@ def sweep(test, base_img, job, folder, exp, old=None, stride=1, ckp="4096", extr
         copy(base_img, img)
         r = test.run_app(img, job, "--ckp", ckp, "--cut", str(n), *extra)
         test.assertEqual(r.n("violations"), 0)
-        test.assertEqual((r.n("begin"), r.n("end")), (1, 1), "session must always be closed: cut %d" % n)
+        if SDW_CAPS in extra:           # NetGD b4 (R215): ARM / DISARM instead of BEGIN / END
+            test.assertEqual((r.n("arm"), r.n("disarm"), r.n("armed")), (1, 1, 0), "session must always be closed: cut %d" % n)
+        else:
+            test.assertEqual((r.n("begin"), r.n("end")), (1, 1), "session must always be closed: cut %d" % n)
         fc = test.fs(img)
         test.assertEqual(fc.errors, [], "cut %d: structure" % n)
         # (b) never mounted-but-corrupt: a visible image is the complete old one or the complete new one
@@ -685,6 +688,97 @@ class TestPowerLoss(Base):
         exp = self.expected(gdi, prep_info(self, r, "j"))
         st = sweep(self, img, "j", "PL4", exp, stride=13, ckp="32768")
         print("\nsweep medium:", st)
+
+
+SDW_CAPS = str(0x30)     # VERSION caps of NetGD b4 with the SD write session: OGFW | SDW, no SESSION / CHECKSUM
+
+
+class TestSdw(Base):
+    """NetGD b4's SD write session (R215, common/psload/src/sdw.rs): ARM before device 1 is touched, no per-write
+    check value, the firmware's VERIFY of every file at the end, DISARM on every way out, the reset prompt."""
+
+    def test_put_arm_verify_disarm(self):
+        for slow in (False, True):
+            img = self.mkimage()
+            gdi = self.make_gdi("src%d" % slow, sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+            r = self.prepare(gdi, "job%d" % slow, "GAME1", mode="new")
+            exp = self.expected(gdi, prep_info(self, r, "job%d" % slow))
+            run = self.run_app(img, "job%d" % slow, "--caps", SDW_CAPS, *(["--slow"] if slow else []))
+            self.assertEqual(run.rc, 0, run.text)
+            for line in ("NGD:SDW arm ", "NGD:HELLO", "NGD:DONE 0001 ok", "NGD:SDW end ", "NGD:FINISH ok", "NGD:RESET ",
+                         "NGD:END ok=1"):
+                self.assertTrue(run.has(line), line + "\n" + run.text)
+            self.assertLess(run.text.index("NGD:SDW end"), run.text.index("NGD:FINISH ok"))
+            self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed"), run.n("begin"), run.n("end")), (1, 1, 0, 0, 0))
+            self.assertEqual((run.n("violations"), run.n("unsess"), run.n("dev1off"), run.n("fnvbad")), (0, 0, 0, 0))
+            # every file verified by the firmware (one run each), nothing read back over G1 for it
+            self.assertEqual(run.n("vbytes"), sum(len(v) for v in exp.values()))
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assertEqual(fc.lost_clusters(), 0)
+            self.assert_image(fc, "GAME1", exp)
+            code, out = self.collect("job%d" % slow)        # netgd-send collect ignores the SDW / RESET lines
+            self.assertEqual(code, 0, out)
+
+    def test_refused_arm_writes_nothing(self):
+        img = self.mkimage()
+        before = self.file_hash(img)
+        gdi = self.make_gdi("src")
+        self.prepare(gdi, "job", "GAME1")
+        run = self.run_app(img, "job", "--caps", SDW_CAPS, "--sdw-refuse")
+        self.assertEqual(run.rc, 1, run.text)
+        self.assertTrue(run.has("NGD:ERROR session code=EFW"), run.text)
+        self.assertFalse(run.has("NGD:RESET"), run.text)
+        # device 1 was never touched (KOS g1ata would wait for ever on it)
+        self.assertEqual((run.n("arm"), run.n("dev1off"), run.n("cmds"), run.n("rcmds")), (1, 0, 0, 0))
+        self.assertEqual(self.file_hash(img), before)
+
+    def test_a_write_the_bus_corrupted_fails_the_firmware_verify(self):
+        img0 = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        self.prepare(gdi, "j", "FLIP")
+        for k in (60, 100):                      # data commands (no FNV check: the bit lands on the card)
+            img = self.mkimage("c%d.img" % k)
+            self.set_mode("j", "new")
+            run = self.run_app(img, "j", "--caps", SDW_CAPS, "--flip", str(k))
+            self.assertEqual(run.rc, 1, run.text)
+            self.assertTrue(run.has("NGD:ERROR 0001 code=ECRC"), run.text)
+            self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed")), (1, 1, 0))
+            self.assertTrue(run.has("NGD:RESET "), run.text)
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assertEqual(list(fc.visible_images()), [], "a corrupt image must not become visible")
+        self.assertTrue(os.path.exists(img0))
+
+    def test_cancel_and_resume_under_arm(self):
+        img = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(200 * 2352, 50 * 2352, 60 * 2048))
+        r = self.prepare(gdi, "j", "BIGGAME", mode="resume", chunk_mib=1)
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--ckp", "65536", "--stopafter", "3", "--pollms", "0")
+        self.assertEqual(run.rc, 2, run.text)
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed")), (1, 1, 0))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--ckp", "65536")
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertTrue(run.has("NGD:RESUME"), run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "BIGGAME", exp)
+
+
+class TestSdwPowerLoss(Base):
+    sectors = 80 * 2048
+    cluster = 1024
+
+    def test_sweep_fresh_small_sdw(self):
+        img = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(10 * 2352, 5 * 2352, 9 * 2048))
+        r = self.prepare(gdi, "j", "PL1", mode="resume")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        st = sweep(self, img, "j", "PL1", exp, ckp="4096", extra=("--caps", SDW_CAPS))
+        print("\nsweep fresh/small sdw:", st)
+        self.assertGreater(st["resumed"], 5)
+        self.assertGreater(st["visible_new"], 0)
 
 
 class TestHardening(Base):

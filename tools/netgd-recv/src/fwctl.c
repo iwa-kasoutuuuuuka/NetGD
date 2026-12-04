@@ -10,6 +10,7 @@
      7 WSESSION_END   [2] = 0 leave empty / 1 load_media / 2 mount the staged name
      8 STATUS    [3..=4] = allocation length                   -> 48 bytes (see fwctl.h)
      9 STACK     [3..=4] = allocation length                   -> 20 bytes "NGSK" (common/stackmark)
+    10..13 b4's SD write session (R215, fwctl.h)
    Nothing here has run on hardware. */
 #include <string.h>
 #include <stdint.h>
@@ -192,4 +193,69 @@ int fw_test_unit_ready(uint8_t *sense)
 {
     uint8_t p[12] = { 0x00 };
     return atapi_s(p, NULL, 0, NULL, sense, 0);
+}
+
+/* ---- NetGD b4's SD write session (R215) ---- */
+
+int fw_sdw_arm(uint16_t timeout_s, uint8_t *sense)
+{
+    uint8_t p[12] = { 0xE0, 0x10, 'N', 'G', 'S', 'W', (uint8_t)timeout_s, (uint8_t)(timeout_s >> 8) };
+    return atapi_s(p, NULL, 0, NULL, sense, 1);
+}
+
+int fw_sdw_disarm(void)
+{
+    uint8_t p[12] = { 0xE0, 0x11, 'N', 'G', 'S', 'W' };
+    return atapi(p, NULL, 0, NULL);
+}
+
+int fw_sdw_info(ng_sdwinfo_t *out)
+{
+    uint8_t b[48];
+    uint32_t got = 0;
+    uint8_t p[12] = { 0xE0, 0x13 };
+    memset(b, 0, sizeof b);
+    if (atapi(p, b, sizeof b, &got) != 0 || got < 48 || memcmp(b, "NGSW", 4)) return -1;
+    out->flags = b[5];
+    out->why = b[6];
+    out->end = b[7];
+    out->cap = LE32(8);
+    out->part_lba = LE32(12);
+    out->vol_end = LE32(16);
+    out->wr_cmds = LE32(20);
+    out->wr_sectors = LE32(24);
+    out->rd_sectors = LE32(28);
+    out->refused = LE32(32);
+    out->first_refused = LE32(36);
+    out->io_err = LE32(40);
+    out->n_arm = b[44];
+    out->runs = b[45];
+    out->left_s = (uint16_t)(b[46] | b[47] << 8);
+    return 0;
+}
+
+int fw_sdw_verify(uint32_t lba, uint32_t bytes, int cont, uint32_t *crc)
+{
+    uint8_t b[16];
+    uint32_t got = 0;
+    uint8_t p[12] = { 0xE0, 0x12, (uint8_t)lba, (uint8_t)(lba >> 8), (uint8_t)(lba >> 16), (uint8_t)(lba >> 24),
+                      (uint8_t)bytes, (uint8_t)(bytes >> 8), (uint8_t)(bytes >> 16), (uint8_t)(bytes >> 24),
+                      (uint8_t)(cont ? 1 : 0) };
+    memset(b, 0, sizeof b);
+    if (bytes == 0 || bytes > FW_SDW_VERIFY_MAX) return -1;
+    if (atapi(p, b, sizeof b, &got) != 0 || got < 16 || memcmp(b, "NGSV", 4) || LE32(12) != bytes) return -1;
+    *crc = LE32(4);
+    return 0;
+}
+
+int fw_sdw_verify_range(uint32_t lba, uint32_t size, uint32_t *crc)
+{
+    uint32_t done = 0;
+    *crc = 0;                               /* CRC-32 of nothing */
+    while (done < size) {
+        uint32_t n = size - done > FW_SDW_VERIFY_CHUNK ? FW_SDW_VERIFY_CHUNK : size - done;
+        if (fw_sdw_verify(lba + done / 512, n, done != 0, crc) != 0) return -1;
+        done += n;
+    }
+    return 0;
 }

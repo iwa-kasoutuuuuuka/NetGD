@@ -25,6 +25,27 @@
 #define IN16(a)     (*(volatile uint16_t *)(a))
 
 uint32_t fw_xfer_limit_ms;
+
+/* tools/netgd-ogfput/src/ata_kos.c ata_kos_bus_enable (HW-proven 2026-12-04) */
+uint32_t fw_bus_enable(void)
+{
+    volatile uint32_t *react = (volatile uint32_t *)(G1_ATA_BUS_PROTECTION | 0xA0000000);
+    volatile uint32_t *state = (volatile uint32_t *)(G1_ATA_BUS_PROTECTION_STATUS | 0xA0000000);
+    volatile uint32_t *bios = (volatile uint32_t *)0xA0000000;
+    uint32_t before = *state, p;
+    if (before != G1_ATA_BUS_PROTECTION_STATUS_PASSED) {
+        g1_ata_mutex_lock();
+        if (*(volatile uint16_t *)0xA0000000 == 0xe6ff) {
+            *react = 0x3ff;
+            for (p = 0; p < 0x400 / 4; p++) (void)bios[p];
+        } else {
+            *react = 0x1fffff;
+            for (p = 0; p < 0x200000 / 4; p++) (void)bios[p];
+        }
+        g1_ata_mutex_unlock();
+    }
+    return before;
+}
 static uint64_t deadline;           /* fw_xfer_limit_ms: the whole command ends by then (0 = no limit) */
 
 /* wait until (status & mask) == want; 0 ok, -1 timeout */

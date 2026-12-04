@@ -26,6 +26,8 @@ extern uint32_t sim_last_lba, sim_last_n, sim_last_fnv;
 extern int sim_last_ok;
 extern int sim_session;             /* write session active (fwctl_sim) */
 extern int sim_unsessioned_writes;  /* writes while no session was active */
+int sim_raw_read(uint32_t lba, uint32_t n, void *buf);  /* the card as it is (no flips, no counting); 0 ok */
+extern int sim_dev1_refused;        /* R215: device-1 I/O while NetGD b4 was not armed (refused) */
 
 /* firmware (fwctl_sim.c) */
 extern uint8_t sim_caps;            /* VERSION feature byte; default 7 */
@@ -52,6 +54,10 @@ extern int sim_stock;               /* a stock GDEMU 6.0 (record 08): 52 00 answ
 extern int sim_e0_packets;          /* 0xE0 packets seen */
 extern int sim_ua_on_e0;            /* the next 0xE0 packet gets a UNIT ATTENTION */
 extern uint32_t sim_probe_limit_max;
+/* NetGD b4's SD write session (R215; VERSION caps FW_CAP_SDW): sim_session is "armed" */
+extern int sim_sdw_refuse;          /* ARM is refused */
+extern int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
+extern uint32_t sim_verify_bytes;
 
 /* platform (plat_host.c) */
 extern char sim_pc_root[260];       /* what "/pc" maps to */

@@ -101,6 +101,9 @@ ng_err_t ngfs_wfile_write(ng_wfile_t *w, uint32_t off, const void *buf, uint32_t
 ng_err_t ngfs_wfile_close(ng_wfile_t *w);
 
 int ngfs_stat_size(const char *path, uint32_t *size);          /* 0 if it is a file */
+/* R215: where a file lies when it is ONE run of clusters (checked in the FAT, as the direct-write path does):
+   0 = *lba / *size set (an empty file: *lba = 0), 1 = not one run, -1 = a read error / no such file. */
+int ngfs_file_extent(const char *path, uint32_t *lba, uint32_t *size);
 
 /* read a file back through FatFs: CRC32 + size check.  tick (may be NULL) is called after every
    bufn-byte read with the bytes done so far; non-zero stops the read (returns NG_E_STOP). */

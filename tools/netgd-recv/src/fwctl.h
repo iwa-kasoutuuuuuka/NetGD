@@ -14,6 +14,9 @@
 #define FW_CAP_CHECKSUM 0x02    /* STATUS carries the FNV-1a of the last write command */
 #define FW_CAP_DMA      0x04    /* IDENTIFY advertises MWDMA2 */
 #define FW_CAP_STACK    0x08    /* STACK (sub-command 9): stack high-water mark (firmware feature stack-hw) */
+#define FW_CAP_OGFW     0x10    /* NetGD b4: the BBA update of NETGD.OGF (E0 0A..0E, tools/netgd-ogfput) */
+#define FW_CAP_SDW      0x20    /* NetGD b4 (R215): the SD write session, E0 10 ARM / 11 DISARM / 12 VERIFY / 13 INFO;
+                                   device 1 answers only while armed, no per-write check value (the end VERIFY instead) */
 
 typedef struct {
     uint8_t proto;              /* OGDM protocol version */
@@ -59,6 +62,36 @@ int fw_status(ng_fwstatus_t *out);
 /* E0 09: the firmware's stack high-water mark.  Read-only.  Ask only when VERSION has FW_CAP_STACK
    (any other firmware answers ILLEGAL REQUEST).  0 on success, -1: no answer / not "NGSK". */
 int fw_stack(ng_fwstack_t *out);
+
+/* ---- NetGD b4's SD write session (R215, common/psload/src/sdw.rs, mcu/netgd/src/b4_sdw.rs) ----
+   ARM:    E0 10 "NGSW" t_lo t_hi     device 1 = the whole SD card as an ATA disk until DISARM, a Dreamcast reset or
+                                      t seconds without traffic (0 = the firmware's 120 s)
+   DISARM: E0 11 "NGSW"
+   VERIFY: E0 12 lba(4 LE) bytes(4 LE) flags   -> 16 bytes "NGSV" crc state bytes: the CRC-32 of `bytes` bytes from
+           card sector `lba`, read from the card by the MCU (flags bit 0: go on from the previous VERIFY's CRC, the
+           range must start where that one ended); at most FW_SDW_VERIFY_MAX bytes a command
+   INFO:   E0 13                              -> 48 bytes "NGSW" (ng_sdwinfo_t) */
+#define FW_SDW_VERIFY_MAX   (16u << 20)
+#define FW_SDW_VERIFY_CHUNK (8u << 20)      /* what the app asks for in one VERIFY (well inside fw_xfer's 30 s) */
+#define FW_SDW_INFO_ARMED   0x01
+#define FW_SDW_INFO_CARD    0x02
+typedef struct {
+    uint8_t flags;              /* FW_SDW_INFO_* */
+    uint8_t why;                /* the last refusal (psload::sdw::Why) */
+    uint8_t end;                /* how the last session ended (1 DISARM, 2 timeout, 3 reset, 4 stop) */
+    uint32_t cap, part_lba, vol_end;
+    uint32_t wr_cmds, wr_sectors, rd_sectors;
+    uint32_t refused, first_refused, io_err;
+    uint8_t n_arm, runs;
+    uint16_t left_s;
+} ng_sdwinfo_t;
+int fw_sdw_arm(uint16_t timeout_s, uint8_t *sense);
+int fw_sdw_disarm(void);
+int fw_sdw_info(ng_sdwinfo_t *out);
+/* *crc: the finished CRC-32 of the range (chained with cont) */
+int fw_sdw_verify(uint32_t lba, uint32_t bytes, int cont, uint32_t *crc);
+/* the CRC-32 of a file of `size` bytes from card sector `lba`, in FW_SDW_VERIFY_CHUNK pieces */
+int fw_sdw_verify_range(uint32_t lba, uint32_t size, uint32_t *crc);
 
 /* ---- commands for the menu (netgd-menu), design docs/design/menu-app.md 5.2 ----
    All return 0 = success, -1 = failure.  `sense` (may be NULL) gets the sense key of the failure:

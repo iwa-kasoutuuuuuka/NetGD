@@ -6,6 +6,7 @@
 #include "ngfs.h"
 #include "ngdev.h"
 #include "crc32.h"
+#include "fwxfer.h"
 
 ng_cfg_t ng_cfg;
 
@@ -34,6 +35,15 @@ static uint8_t iobuf[65536] __attribute__((aligned(32)));
 static ng_manifest_t vm;                 /* manifest of verify / list work */
 static ng_fwinfo_t g_fw;
 static int g_session;
+/* R215: NetGD b4's SD write session instead of the F6 one (FW_CAP_SDW without SESSION / CHECKSUM): ARM / DISARM,
+   no per-write check value, the firmware's VERIFY of every file at the end; g_sdw_ran: the Dreamcast must be
+   reset afterwards (b4 reads the card again then). */
+static int g_sdw, g_sdw_ran;
+/* ARM's idle timeout: the longest the firmware waits for the next device-1 command (a slow /pc/ read, a long
+   VERIFY count as traffic) before it ends the session by itself */
+#define NG_SDW_TIMEOUT_S 300
+static uint32_t g_sdw_refused;          /* INFO's refused writes when the current put started */
+int ng_session_sdw(void) { return g_sdw_ran; }
 
 const ng_fwinfo_t *ng_session_fw(void) { return &g_fw; }
 
@@ -118,28 +128,66 @@ ng_err_t ng_session_open(const ng_sink_t *sk)
     mount_prog_t mp;
     ng_err_t e;
 
+    {
+        /* started from dcload-ip after a MIL-CD boot, the G1 bus protection still blocks the drive's registers */
+        uint32_t bp = fw_bus_enable();
+        if (bp != 3) ng_emitf(sk, 0, "NGD:NOTE G1 bus protection was %u: lifted", (unsigned)bp);
+    }
     if (fw_version(&g_fw) != 0) {
         ng_emit_error(sk, "session", NG_E_FW, 0, 0, "no NetGD firmware answered (this is not a NetGD)");
         return NG_E_FW;
     }
     /* Writing needs the protected area and the write-check value of the firmware: the KOS g1ata PIO
-       write does not report errors, so the FNV-1a in STATUS is the only proof that a sector arrived. */
+       write does not report errors, so the FNV-1a in STATUS is the only proof that a sector arrived.
+       R215: or NetGD b4's SD write session (FW_CAP_SDW), whose proof is the firmware's VERIFY of every
+       file read straight from the card at the end. */
+    g_sdw = 0;
     if ((g_fw.caps & (FW_CAP_SESSION | FW_CAP_CHECKSUM)) != (FW_CAP_SESSION | FW_CAP_CHECKSUM)) {
-        ng_emit_error(sk, "session", NG_E_FW, 0, 0,
-                      "firmware lacks FW_CAP_SESSION and FW_CAP_CHECKSUM (VERSION caps bit0, bit1): will not write");
-        return NG_E_FW;
+        if (!(g_fw.caps & FW_CAP_SDW)) {
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0,
+                          "firmware lacks FW_CAP_SESSION and FW_CAP_CHECKSUM (VERSION caps bit0, bit1): will not write");
+            return NG_E_FW;
+        }
+        g_sdw = 1;
     }
-    if (ngdev_init() != 0) {
-        ng_emit_error(sk, "session", NG_E_IO, 0, 0, "no secondary IDE disk");
-        return NG_E_IO;
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        uint8_t sense = 0;
+        char why[96];
+        int armed = fw_sdw_arm(NG_SDW_TIMEOUT_S, &sense) == 0;
+        if (fw_sdw_info(&in) != 0 || !(in.flags & FW_SDW_INFO_ARMED)) {
+            snprintf(why, sizeof why, "NetGD refused ARM (sense %u, why %u): device 1 stays off, nothing written",
+                     (unsigned)sense, (unsigned)(armed ? 0 : 1));
+            if (fw_sdw_info(&in) == 0) snprintf(why, sizeof why, "NetGD refused ARM (why=%u): nothing written", (unsigned)in.why);
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0, why);
+            return NG_E_FW;
+        }
+        g_session = 1;
+        g_sdw_ran = 1;
+        ng_emitf(sk, 0, "NGD:SDW arm cap=%u part=%u vol_end=%u runs=%u", (unsigned)in.cap, (unsigned)in.part_lba,
+                 (unsigned)in.vol_end, (unsigned)in.runs);
+        /* KOS g1ata waits for ever on a device that does not answer: look first */
+        if (ngdev_probe_slave(3000) != 0 || ngdev_init() != 0) {
+            ng_emit_error(sk, "session", NG_E_IO, 0, 0, "device 1 (the SD card) does not answer although armed");
+            ng_session_close(sk, 1, NULL, 1);
+            return NG_E_IO;
+        }
+        ngblk_check_fnv = 0;
+        ngdev_use_dma = 0;                      /* device 1 is PIO only */
+        if (ng_cfg.read_bytes == 64u * 1024) ng_cfg.read_bytes = 16u * 1024;     /* dcload /pc/: 16 KiB reads */
+    } else {
+        if (ngdev_init() != 0) {
+            ng_emit_error(sk, "session", NG_E_IO, 0, 0, "no secondary IDE disk");
+            return NG_E_IO;
+        }
+        ngblk_check_fnv = 1;
+        ngdev_use_dma = (g_fw.caps & FW_CAP_DMA) != 0;
+        if (fw_session_begin(&g_fw) != 0) {
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0, "write session refused");
+            return NG_E_FW;
+        }
+        g_session = 1;
     }
-    ngblk_check_fnv = 1;
-    ngdev_use_dma = (g_fw.caps & FW_CAP_DMA) != 0;
-    if (fw_session_begin(&g_fw) != 0) {
-        ng_emit_error(sk, "session", NG_E_FW, 0, 0, "write session refused");
-        return NG_E_FW;
-    }
-    g_session = 1;
     mp.sk = sk; mp.total = 0; mp.t0 = mp.tlast = now(sk);
     e = ngfs_mount(why, sizeof why, mount_tick, &mp);
     if (e) {
@@ -178,6 +226,24 @@ ng_err_t ng_session_close(const ng_sink_t *sk, int mode, const char *folder, int
         }
     }
     ngfs_unmount();
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        if (fw_sdw_info(&in) == 0)
+            ng_emitf(sk, 0, "NGD:SDW end wr_cmds=%u wr_sectors=%u rd_sectors=%u refused=%u first_refused=%u io_err=%u",
+                     (unsigned)in.wr_cmds, (unsigned)in.wr_sectors, (unsigned)in.rd_sectors, (unsigned)in.refused,
+                     (unsigned)in.first_refused, (unsigned)in.io_err);
+        rc = fw_sdw_disarm();
+        g_session = 0;
+        if (!quiet) {
+            if (rc != 0) ng_emitf(sk, 0, "NGD:FINISH fail code=EFW");
+            else {
+                if (mode == 2) ng_emitf(sk, 0, "NGD:NOTE finish mount: NetGD b4 cannot mount by name; reset the Dreamcast");
+                ng_emitf(sk, 0, "NGD:FINISH ok");
+            }
+        }
+        ng_emitf(sk, 0, "NGD:RESET msg=\"reset the Dreamcast now: NetGD reads the card again\"");
+        return rc == 0 ? NG_OK : NG_E_FW;
+    }
     rc = fw_session_end(&g_fw, fwmode, mounted);
     g_session = 0;
     if (!quiet) {
@@ -246,6 +312,24 @@ static int rb_tick(void *ctx, uint32_t done)
     return 0;
 }
 
+/* R215: the CRC-32 of a file that is one run of clusters, read from the card by NetGD b4 (VERIFY, chained in
+   FW_SDW_VERIFY_CHUNK pieces): 0 ok, 1 not one run (read it back over G1 instead), NG_E_* on an error. */
+static int sdw_file_crc(const char *path, uint32_t *size, uint32_t *crc, rb_t *rb)
+{
+    uint32_t lba = 0, done = 0;
+    int c = ngfs_file_extent(path, &lba, size);
+    if (c < 0) return NG_E_IO;
+    if (c > 0) return 1;
+    *crc = 0;
+    while (done < *size) {
+        uint32_t n = *size - done > FW_SDW_VERIFY_CHUNK ? FW_SDW_VERIFY_CHUNK : *size - done;
+        if (fw_sdw_verify(lba + done / 512, n, done != 0, crc) != 0) return NG_E_IO;
+        done += n;
+        if (rb_tick(rb, done)) return NG_E_STOP;
+    }
+    return 0;
+}
+
 /* read every file back and compare CRC32; returns 0 or an error with *bad = file index.
    NG_E_STOP: reload.req / cancel.req / B was seen (nothing is changed on the card by a read-back). */
 static ng_err_t readback_all(const ng_sink_t *sk, const char *dir, const ng_manifest_t *m, const char *ngp,
@@ -266,7 +350,12 @@ static ng_err_t readback_all(const ng_sink_t *sk, const char *dir, const ng_mani
             snprintf(path, sizeof path, "%s/%s", dir, m->files[i].name);
         }
         rb.fi = i + 1; rb.name = m->files[i].name;
-        e = ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb);
+        if (g_sdw) {
+            int r = sdw_file_crc(path, &size, &crc, &rb);
+            e = r == 1 ? ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb) : (ng_err_t)r;
+        } else {
+            e = ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb);
+        }
         *bad = i;
         if (e) return e;
         if (size != m->files[i].size || crc != m->files[i].crc) return NG_E_CRC;
@@ -420,6 +509,10 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
                      (unsigned long long)ck.offset, (unsigned)ck.crc);
     }
     contig = !(ck.flags & CKP_FL_FRAG) && !ng_cfg.force_slow;
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        g_sdw_refused = fw_sdw_info(&in) == 0 ? in.refused : 0;
+    }
 
     /* 2. transfer */
     {
@@ -520,6 +613,18 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
             return e;
         }
         if (ng_phase_hook) ng_phase_hook("verified");
+    }
+    if (g_sdw) {
+        /* KOS g1ata reports no PIO write error: a write NetGD refused (allow list) shows in INFO only */
+        ng_sdwinfo_t in;
+        if (fw_sdw_info(&in) != 0) { ng_emit_error(sk, tag, NG_E_FW, 0, 0, "NetGD INFO does not answer"); return NG_E_FW; }
+        if (in.refused != g_sdw_refused) {
+            char why[96];
+            snprintf(why, sizeof why, "NetGD refused %u write(s) to protected sectors (first lba %u)",
+                     (unsigned)(in.refused - g_sdw_refused), (unsigned)in.first_refused);
+            ng_emit_error(sk, tag, NG_E_PROTECTED, 0, 0, why);
+            return NG_E_PROTECTED;
+        }
     }
 
     /* 4. commit: CKP "complete", one 3-byte directory-entry change, then drop the CKP */

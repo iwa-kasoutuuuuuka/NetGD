@@ -39,6 +39,20 @@ BBA（ブロードバンドアダプタ）経由で、PC から送られたゲ�
 | `force.req` | `GDEMU.CFG` が指す既定のフォルダ・`01` を **上書き・削除してよい**（設計 5.5 の「明示の強制指定」。netgd-send に対応する指定が無いので、ファイルにした）。**1 回の実行だけ有効**：実行が終わるとアプリが消す（停止した実行は再開のために残す）。`netgd-send prepare` も古い `force.req` / `fragok.req` / `reload.req` を消す（作るのは `prepare` の後） |
 | `fragok.req` | 連続領域が取れないとき、断片化した確保で続行してよい（既定は `EFRAG`。読み出しが遅い経路になりうる） |
 
+## NetGD b4（GDEMU 6.0）での書き込み（R215、SD 書き込みセッション）
+
+b4 のファームは F6 の書き込みセッション（BEGIN/END/STATUS の FNV）を持たない。代わりに **VERSION の機能 bit 5（`FW_CAP_SDW`、0x20）** を持つビルド（`NETGD_B4_SDW=1`、試験用）では次の流れで書く（設計：`docs/research/ag16k-b8-bba-sdwrite-plan.md`）。
+
+1. G1 バス保護の解除（`fw_bus_enable`、netgd-ogfput と同じ。dcload-ip から起動したとき必要）→ `E0 03` VERSION。
+2. **ARM**（`E0 10 "NGSW" 300 s`）→ INFO（`E0 13`）で armed を確かめる。armed でなければ **デバイス 1 に一切触らず** `EFW` で終わる（KOS の g1ata には待ちの上限が無く、答えないデバイス 1 の IDENTIFY で永久に止まるため）。さらにスレーブの BSY を 3 秒だけ見てから `g1_ata_init`。
+3. 書き込みは今までどおり（FatFs、`f_expand` 相当の連続確保、直接書き、チェックポイント）。書き込みごとの照合は無い（`unverified` が増える）。`/pc/` の読みは 16 KiB ずつ。
+4. 検証は **ファームの VERIFY**（`E0 12`）：1 本の連続領域のファイルは、MCU が SD から直接読んだ CRC-32（8 MiB ずつ連鎖）を manifest の CRC と比べる。連続でないファイルだけ G1 で読み戻す。最後に INFO の「拒否した書き込み」の数が増えていないことを確かめる（KOS の g1ata は PIO 書き込みの誤りを返さないので、許可リストで断られた書き込みは INFO にしか出ない）。
+5. 終わり（成功・失敗・中断のどれでも）：アンマウント → `NGD:SDW end …`（ファームの数）→ **DISARM**（`E0 11`）→ `NGD:FINISH ok` → `NGD:RESET …`。画面に「Dreamcast をリセット」と出る。b4 はリセットのあとカードを読み直す（`finish mount` は使えない：`NGD:NOTE` を出す）。
+
+制限：FAT・ディレクトリのセクタの書き込みは照合されない（G1 のビット化けは VERIFY では見えない）。実機の試験では毎回 chkdsk で確かめる。
+
+電源断の試験用ビルド：`.\build.ps1 -BbaTools <…> -TestPauseAt N`（`make TEST_PAUSE_AT=N`）で `netgd-recv-pause<N>.elf`。書いたセクタが N を超えたところで `NGD:PAUSE` を出して止まる（ここで電源を切る）。
+
 ## 安全（設計 5.5、8）
 
 - 書くのは**第 1 パーティションの FAT32 だけ**。フォーマット機能なし。パーティション表（MBR）には書かない（ファーム側でも書き込みを拒否する）。

@@ -829,6 +829,24 @@ static int check_contiguous(DWORD sclust, uint32_t size, const char **why)
     return 0;
 }
 
+int ngfs_file_extent(const char *path, uint32_t *lba, uint32_t *size)
+{
+    FIL fp;
+    DWORD sc;
+    const char *why = "";
+    int c;
+    if (f_open(&fp, path, FA_READ) != FR_OK) return -1;
+    sc = fp.obj.sclust;
+    *size = (uint32_t)f_size(&fp);
+    f_close(&fp);
+    *lba = 0;
+    if (!*size) return 0;
+    c = check_contiguous(sc, *size, &why);
+    if (c) return c;
+    *lba = clst2lba(sc);
+    return 0;
+}
+
 ng_err_t ngfs_wfile_open(ng_wfile_t *w, const char *path, uint32_t size, int contig)
 {
     FRESULT r;

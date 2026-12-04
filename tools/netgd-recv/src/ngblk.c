@@ -73,9 +73,25 @@ static int write_cmd(uint32_t lba, uint32_t n, const void *buf)
     return bus_error ? -2 : -1;
 }
 
+#ifdef NG_TEST_PAUSE_AT
+#include <stdio.h>
+#include "ng_plat.h"
+/* Power-cut test builds (make TEST_PAUSE_AT=N, R215): after N sectors written, say so and stop for ever (the
+   user cuts the power now; nothing after it is written).  Never in a normal build. */
+static void test_pause(void)
+{
+    if (ngblk_stats.sectors_written < (uint32_t)(NG_TEST_PAUSE_AT)) return;
+    ng_plat_console("NGD:PAUSE test build: cut the power now");
+    for (;;) ng_plat_pause();
+}
+#endif
+
 int ngblk_write(uint32_t lba, uint32_t n, const void *buf)
 {
     if (ngblk_readonly) return -1;      /* light mount: no write command is ever issued */
+#ifdef NG_TEST_PAUSE_AT
+    test_pause();
+#endif
     while (n) {
         uint32_t c = n > NGBLK_WRITE_MAX ? NGBLK_WRITE_MAX : n;
         int r = write_cmd(lba, c, buf);

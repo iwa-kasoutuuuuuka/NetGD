@@ -8,7 +8,7 @@
      test_host light <img> <sectors>      (light mount + ngfs_list + a refused write, then the full mount for comparison)
      test_host gdemu <n> [slots...] [--ua] [--notready N]  (fwctl menu commands against the firmware model, prints the packets)
      test_host hang                       (never returns: for the time-limit test of run_tests.py)
-   options: --cut N --ckp N --read N --readback 0|1 --slow --flip K --caps C --frag --force
+   options: --cut N --ckp N --read N --readback 0|1 --slow --flip K --caps C --frag --force --sdw-refuse
             --stopafter N --pollms N --quiet --rflip K --rflip-all --rflipn K --rflipn-all --mountms N
             --ua --failend2 --rflipn-from K --headroom BYTES */
 #include <stdio.h>
@@ -384,6 +384,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--mountms")) opt.mountms = atol(argv[++i]);
         else if (!strcmp(argv[i], "--ua")) { sim_ua_mode = 1; sim_ua_pending = 1; }
         else if (!strcmp(argv[i], "--failend2")) sim_fail_end2 = 1;
+        else if (!strcmp(argv[i], "--sdw-refuse")) sim_sdw_refuse = 1;
     }
     if (sim_open(argv[2], sectors)) { printf("cannot open image\n"); return 2; }
     sim_protect_lba = 2048;
@@ -392,13 +393,15 @@ int main(int argc, char **argv)
     ng_pc_pad_healthy = !sim_b_stuck;   /* --stopafter is a press on a healthy pad */
     rc = ng_pc_run(argv[5], NULL);
     printf("SIM rc=%d writes=%llu cmds=%llu violations=%llu unsess=%d fnvbad=%u retries=%u unverified=%u begin=%d end=%d "
-           "endmode=%d endname=%s dead=%d rdmis=%u ua=%d defmounts=%d namedmounts=%d polls=%d rcmds=%llu rsecs=%llu\n",
+           "endmode=%d endname=%s dead=%d rdmis=%u ua=%d defmounts=%d namedmounts=%d polls=%d rcmds=%llu rsecs=%llu "
+           "arm=%d disarm=%d verify=%d vbytes=%u dev1off=%d armed=%d\n",
            rc, (unsigned long long)sim_sector_writes, (unsigned long long)sim_cmd_writes,
            (unsigned long long)sim_violations, sim_unsessioned_writes, (unsigned)ngblk_stats.fnv_mismatches,
            (unsigned)ngblk_stats.io_retries, (unsigned)ngblk_stats.unverified, sim_begin_calls, sim_end_calls,
            sim_end_mode, sim_end_name, sim_dead, (unsigned)ngblk_stats.read_mismatches, sim_ua_served,
            sim_default_mounts, sim_named_mounts, sim_polls, (unsigned long long)sim_cmd_reads,
-           (unsigned long long)sim_sector_reads);
+           (unsigned long long)sim_sector_reads, sim_arm_calls, sim_disarm_calls, sim_verify_calls,
+           (unsigned)sim_verify_bytes, sim_dev1_refused, sim_session);
     sim_close();
     return rc;
 }
