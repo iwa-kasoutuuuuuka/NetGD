@@ -1,0 +1,360 @@
+"""HTTP test of netgd-mgr's host build (build/netgd-mgr-host): a FAT32 image made from tools/mksdcard's --small
+card, the server started on 127.0.0.1 in dcload mode (/pc/ = a temp folder), and the API exercised with plain
+http.client (one request per connection, as the DC answers).  Python 3 standard library only.
+
+    python test/test_http.py            (after: make -f Makefile.host)
+"""
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+from urllib.parse import quote
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOL = os.path.dirname(HERE)
+REPO = os.path.dirname(os.path.dirname(TOOL))
+EXE = os.path.join(TOOL, "build", "netgd-mgr-host" + (".exe" if os.name == "nt" else ""))
+MKSD = os.path.join(REPO, "tools", "mksdcard", "mksdcard.py")
+
+
+def crc(b, v=0):
+    return zlib.crc32(b, v) & 0xFFFFFFFF
+
+
+def hx(v):
+    return "%08X" % v
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def pattern(n, seed):
+    base = bytes((i * 7 + seed) & 0xFF for i in range(251))
+    return (base * (n // 251 + 1))[:n]
+
+
+class Srv(object):
+    def __init__(self, port):
+        self.port = port
+
+    def req(self, method, path, body=None, headers=None, raw=False):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        h = dict(headers or {})
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+            h["Content-Type"] = "application/json"
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        hdrs = dict((k.lower(), v) for k, v in r.getheaders())
+        c.close()
+        if raw:
+            return r.status, data, hdrs
+        try:
+            return r.status, json.loads(data.decode("ascii")) if data else None
+        except ValueError:
+            return r.status, data
+
+    def put_range(self, path, data, **hdr):
+        h = {"X-CRC32": hx(crc(data))}
+        h.update(hdr)
+        return self.req("PUT", path, data, h)
+
+    def wait_job(self, jid, timeout=60):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            st, j = self.req("GET", "/api/jobs/" + jid)
+            if j["state"] not in ("running", "pulling", "verifying"):
+                return j
+            time.sleep(0.05)
+        raise AssertionError("job %s did not finish" % jid)
+
+    def wait_approval(self, aid, timeout=20):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            st, a = self.req("GET", "/api/approvals/" + aid)
+            if a["state"] not in ("waiting", "approved"):
+                return a
+            time.sleep(0.05)
+        raise AssertionError("approval %s did not finish" % aid)
+
+
+def manifest(image, files, desc, typ="gdi"):
+    lines = ["NETGD-MANIFEST 1", "image " + image, "type " + typ, "descriptor " + desc]
+    for name, data in files:
+        lines.append("file %d %s %s" % (len(data), hx(crc(data)), name))
+    lines.append("end")
+    return "\n".join(lines) + "\n"
+
+
+class HttpTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.exists(EXE):
+            raise unittest.SkipTest("build the host server first: make -f Makefile.host")
+        cls.tmp = tempfile.mkdtemp(prefix="netgd_mgr_")
+        cls.pc = os.path.join(cls.tmp, "pc")
+        os.makedirs(cls.pc)
+        card = os.path.join(cls.tmp, "card")
+        subprocess.check_call([sys.executable, MKSD, card, "--small"], stdout=subprocess.DEVNULL)
+        cls.img = os.path.join(cls.tmp, "sd.img")
+        subprocess.check_call([EXE, "mkimage", cls.img, "96", "1024"])
+        subprocess.check_call([EXE, "import", cls.img, card])
+        cls.port = free_port()
+        cls.log = open(os.path.join(cls.tmp, "server.log"), "w")
+        cls.proc = subprocess.Popen([EXE, "serve", cls.img, "--port", str(cls.port), "--mode", "dcload", "--pc-root",
+                                     cls.pc, "--keepalive-ms", "200"], stdout=cls.log, stderr=subprocess.STDOUT)
+        cls.s = Srv(cls.port)
+        for _ in range(100):
+            try:
+                cls.s.req("GET", "/api/info")
+                break
+            except OSError:
+                time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "proc", None):
+            cls.proc.kill()
+            cls.proc.wait()
+            cls.log.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    # the tests run in name order on one server and one card
+
+    def test_00_info_idle(self):
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(st, 200)
+        self.assertEqual(i["app"], "netgd-mgr")
+        self.assertEqual(i["mode"], "dcload")
+        self.assertEqual(i["session"]["state"], "idle")
+        self.assertIsNone(i["sd"])
+        self.assertEqual(i["limits"]["max_range_bytes"], 1 << 20)
+        self.assertEqual(i["vmu"], [])
+        st, _ = self.s.req("OPTIONS", "/api/sd/file")
+        self.assertEqual(st, 204)
+
+    def test_01_ls_arms(self):
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/&classify=1")
+        self.assertEqual(st, 200, ls)
+        names = {e["name"]: e for e in ls["entries"]}
+        for n in ("01", "02", "03", "04", "05", "06", "07"):
+            self.assertIn(n, names)
+        self.assertTrue(names["01"]["protected"])
+        self.assertEqual(names["03"]["class"], "complete")
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(i["session"]["state"], "armed")
+        self.assertEqual(i["sd"]["fs"], "FAT32")
+        self.assertIn("/01", i["guard"]["protected"])
+        st, sim = self.s.req("GET", "/api/test/sim")
+        self.assertEqual(sim["session"], 1)
+
+    def test_02_guard(self):
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/01&recursive=1")
+        self.assertEqual((st, b["error"], b["reason"]), (403, "protected", "menu"))
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/")
+        self.assertEqual((st, b["reason"]), (403, "root"))
+        st, b = self.s.put_range("/api/sd/file?path=/NETGD.OGF&offset=0&size=1", b"x")
+        self.assertEqual((st, b["reason"]), (403, "system_file"))
+        st, b = self.s.req("GET", "/api/sd/ls?path=" + quote("/a/../b"))
+        self.assertEqual((st, b["error"]), (400, "bad_path"))
+        st, b = self.s.req("POST", "/api/sd/rename", {"from": "/03", "to": "/01/x"})
+        self.assertEqual((st, b["error"]), (403, "protected"))
+
+    def test_03_upload_ranges(self):
+        data = pattern(700 * 1024 + 123, 3)
+        path = "/03/big.bin"
+        rng = 256 * 1024
+        off = 0
+        while off < len(data):
+            chunk = data[off:off + rng]
+            hdr = {"X-File-CRC32": hx(crc(data))} if off + len(chunk) == len(data) else {}
+            st, b = self.s.put_range("/api/sd/file?path=%s&offset=%d&size=%d" % (quote(path), off, len(data)), chunk, **hdr)
+            self.assertIn(st, (200, 201), b)
+            off += len(chunk)
+            if off == rng:      # a resume at the wrong place is refused with where the DC is
+                st, b2 = self.s.put_range("/api/sd/file?path=%s&offset=%d&size=%d" % (quote(path), 0 + 512, len(data)), b"z")
+                self.assertEqual((st, b2["error"], b2["have"]), (409, "offset_mismatch", rng))
+        self.assertEqual(st, 201)
+        self.assertTrue(b["complete"])
+        self.assertEqual(b["crc32"], hx(crc(data)))
+        got = b""
+        while len(got) < len(data):
+            st, body, h = self.s.req("GET", "/api/sd/file?path=%s&offset=%d&length=%d" % (quote(path), len(got), 300000), raw=True)
+            self.assertEqual(st, 200)
+            self.assertEqual(h["x-crc32"], hx(crc(body)))
+            self.assertEqual(int(h["x-file-size"]), len(data))
+            got += body
+        self.assertEqual(got, data)
+        st, b = self.s.put_range("/api/sd/file?path=/03/c.bin&offset=0&size=4", b"abcd", **{"X-CRC32": "00000000"})
+        self.assertEqual((st, b["error"]), (422, "crc_mismatch"))
+
+    def test_04_mkdir_rename_delete(self):
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/w/x/y&parents=1")[0], 201)
+        self.assertEqual(self.s.put_range("/api/sd/file?path=/w/x/f.txt&offset=0&size=3", b"abc")[0], 201)
+        st, b = self.s.req("POST", "/api/sd/rename", {"from": "/w/x/f.txt", "to": "/w/g.txt"})
+        self.assertEqual(st, 200, b)
+        st, b = self.s.req("GET", "/api/sd/stat?path=/w/g.txt")
+        self.assertEqual((st, b["size"]), (200, 3))
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/w")
+        self.assertEqual((st, b["error"]), (409, "not_empty"))
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/w&recursive=1")
+        self.assertEqual(st, 200, b)
+        self.assertEqual(b["deleted"], {"files": 1, "dirs": 3})
+        self.assertEqual(self.s.req("GET", "/api/sd/stat?path=/w")[0], 404)
+
+    def _send_image(self, folder, files, desc, sources=None, mode="resume", stop_after=None):
+        m = manifest(folder, files, desc)
+        body = {"manifest": m, "mode": mode}
+        if sources:
+            body["sources"] = sources
+        st, j = self.s.req("POST", "/api/sd/image", body)
+        self.assertIn(st, (200, 201), j)
+        jid = j["job"]
+        sent = 0
+        while j["state"] in ("transfer", "pulling"):
+            if j["state"] == "pulling":
+                j = self.s.wait_job(jid)
+                continue
+            i = j["next"]
+            f = j["files"][i]
+            if f["src"] == "pc":
+                st, r = self.s.req("POST", "/api/sd/image/%s/pull" % jid)
+                self.assertEqual(st, 202, r)
+                j = self.s.wait_job(jid)
+                continue
+            data = files[i][1]
+            off = f["have"]
+            n = min(64 * 1024, len(data) - off)
+            st, j = self.s.put_range("/api/sd/image/%s/data?index=%d&offset=%d" % (jid, i, off), data[off:off + n])
+            self.assertEqual(st, 200, j)
+            sent += 1
+            if stop_after is not None and sent >= stop_after:
+                return jid, j
+        self.assertEqual(j["state"], "written", j)
+        st, r = self.s.req("POST", "/api/sd/image/%s/commit" % jid, {"verify": True})
+        self.assertEqual(st, 202, r)
+        j = self.s.wait_job(jid)
+        return jid, j
+
+    def test_05_image_http(self):
+        files = [("disc.gdi", b"3\n1 0 4 2352 track01.bin 0\n"), ("track01.bin", pattern(300000, 1)),
+                 ("track02.raw", pattern(2352 * 40, 2)), ("empty.txt", b"")]
+        jid, j = self._send_image("20", files, "disc.gdi")
+        self.assertEqual(j["state"], "complete", j)
+        self.assertTrue(j["result"]["verified"])
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/20")
+        names = sorted(e["name"] for e in ls["entries"])
+        self.assertIn("DISC.GDI", names)
+        self.assertNotIn("NETGD.CKP", names)
+        st, p = self.s.req("GET", "/api/sd/probe?path=/20")
+        self.assertEqual((p["class"], p["has_mf"], p["ckp"]), ("complete", True, None))
+        st, r = self.s.req("POST", "/api/sd/verify", {"path": "/20"})
+        self.assertEqual(st, 202)
+        v = self.s.wait_job(r["job"])
+        self.assertEqual(v["state"], "done", v)
+        self.assertTrue(v["result"]["ok"], v)
+        st, sim = self.s.req("GET", "/api/test/sim")
+        self.assertGreater(sim["verify_calls"], 0)      # contiguous files were checked by the firmware's VERIFY
+        self.assertEqual(sim["violations"], 0)
+        # the same image again: already complete
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("20", files, "disc.gdi")})
+        self.assertEqual((st, j["state"]), (200, "complete"))
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("20", files, "disc.gdi"), "mode": "new"})
+        self.assertEqual((st, j["error"]), (409, "exists"))
+
+    def test_06_image_pc_and_resume(self):
+        a, b = pattern(500000, 5), pattern(200000, 6)
+        os.makedirs(os.path.join(self.pc, "g"), exist_ok=True)
+        with open(os.path.join(self.pc, "g", "t1.bin"), "wb") as f:
+            f.write(a)
+        files = [("game.gdi", b"2\n"), ("t1.bin", a), ("t2.bin", b)]
+        src = ["http", "pc:/pc/g/t1.bin", "http"]
+        jid, j = self._send_image("21", files, "game.gdi", sources=src, stop_after=1)
+        self.assertEqual((j["state"], j["next"]), ("transfer", 1))
+        st, j2 = self.s.req("DELETE", "/api/jobs/" + jid)
+        self.assertEqual(j2["state"], "stopped")
+        st, p = self.s.req("GET", "/api/sd/probe?path=/21")
+        self.assertEqual((p["class"], p["ckp"]["state"], p["ckp"]["files_done"]), ("partial", 2, 1))
+        jid, j = self._send_image("21", files, "game.gdi", sources=src)
+        self.assertEqual(j["state"], "complete", j)
+        st, body, h = self.s.req("GET", "/api/sd/file?path=/21/t1.bin", raw=True)
+        self.assertEqual(body, a[:1 << 20])
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("01", files, "game.gdi")})
+        self.assertEqual((st, j["error"]), (403, "protected"))
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": "NETGD-MANIFEST 1\nimage x\nend\n"})
+        self.assertEqual((st, j["error"]), (422, "bad_manifest"))
+
+    def test_07_gdemu_ini_approval(self):
+        data = b"reset_goto = 0\n"
+        st, b = self.s.put_range("/api/sd/file?path=/GDEMU.INI&offset=0&size=%d" % len(data), data)
+        self.assertEqual((st, b["error"]), (403, "readonly"))
+        st, ev = self.s.req("GET", "/api/events")
+        seq = ev["seq"]
+        st, b = self.s.put_range("/api/sd/file?path=/GDEMU.INI&offset=0&size=%d&force=1" % len(data), data)
+        self.assertEqual((st, b["pending"]), (202, "approval"))
+        aid = b["approval"]
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertTrue(any("APPROVAL" in l for l in scr["lines"]), scr)
+        self.s.req("POST", "/api/test/button?b=A")
+        a = self.s.wait_approval(aid)
+        self.assertEqual((a["state"], a["status"]), ("done", 201), a)
+        self.assertTrue(a["result"]["complete"])
+        st, ev = self.s.req("GET", "/api/events?since=%d&timeout=2" % seq)
+        self.assertTrue(any(e["type"] == "approval" and e["approval"] == aid and e["state"] == "done" for e in ev["events"]), ev)
+        st, body, h = self.s.req("GET", "/api/sd/file?path=/GDEMU.INI", raw=True)
+        self.assertEqual(body, data)
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/GDEMU.INI&force=1")
+        self.assertEqual(st, 202)
+        self.s.req("POST", "/api/test/button?b=B")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["state"], a["status"], a["error"]["error"]), ("denied", 403, "denied"))
+
+    def test_08_big_delete_needs_a(self):
+        self.s.req("POST", "/api/sd/mkdir?path=/many")
+        for i in range(66):
+            self.assertEqual(self.s.put_range("/api/sd/file?path=/many/f%02d&offset=0&size=1" % i, b"x")[0], 201)
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/many&recursive=1")
+        self.assertEqual((st, b["pending"]), (202, "approval"), b)
+        self.s.req("POST", "/api/test/button?b=A")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["status"], a["result"]["deleted"]["files"]), (200, 66), a)
+
+    def test_09_lost_and_rearm(self):
+        st, b = self.s.req("POST", "/api/test/lose_arm")
+        self.assertEqual(b["state"], "lost")
+        st, b = self.s.req("GET", "/api/sd/ls?path=/")
+        self.assertEqual((st, b["error"]), (409, "rearm_needed"))
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(i["session"]["lost_reason"], "not_armed")
+        st, b = self.s.req("POST", "/api/session/arm")
+        self.assertEqual((st, b["session"]["state"]), (200, "armed"))
+        self.assertEqual(self.s.req("GET", "/api/sd/stat?path=/20")[0], 200)
+
+    def test_10_end(self):
+        st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
+        self.assertEqual(st, 200, b)
+        self.assertEqual(b["session"]["state"], "ended")
+        self.assertTrue(b["reset_required"])
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertTrue(any("RESET" in l for l in scr["lines"]), scr)
+        st, b = self.s.req("GET", "/api/sd/ls?path=/")
+        self.assertEqual((st, b["error"]), (409, "session_ended"))
+        st, sim = self.s.req("GET", "/api/test/sim")
+        self.assertEqual(sim["session"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

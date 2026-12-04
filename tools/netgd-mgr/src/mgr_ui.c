@@ -1,0 +1,111 @@
+/* The DC screen (spec 13): IP and mode, the session (ARM seconds left), the last request, the approval prompt
+   (A approve / B deny), a status note ("Reset the Dreamcast"), START toggles "allow all this boot".
+   The pad goes through netgd-recv's ng_btnguard: a button counts only after it was seen released (a pad can
+   report a button all the time), and an implausible status never approves anything. */
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include "mgr.h"
+#include "mgr_plat.h"
+#include "ng_btnguard.h"
+
+static char u_last[64], u_note[64];
+static ng_btnguard_t g_a, g_b, g_start;
+static int start_was, a_was, b_was;
+
+void mgr_ui_last(const char *fmt, ...)
+{
+    va_list ap;
+    char t[64];
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    lock_st();
+    snprintf(u_last, sizeof u_last, "%s", t);
+    unlock_st();
+}
+
+void mgr_ui_note(const char *fmt, ...)
+{
+    va_list ap;
+    char t[64];
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    lock_st();
+    snprintf(u_note, sizeof u_note, "%s", t);
+    unlock_st();
+    mgr_log("UI: %s", t);
+}
+
+void mgr_ui_render(void)
+{
+    char l[80], last[64], note[64], prompt[110];
+    int st = mgr_session_state(), have_prompt;
+    mgr_buf_t b;
+    jw_t j;
+    lock_st();
+    snprintf(last, sizeof last, "%s", u_last);
+    snprintf(note, sizeof note, "%s", u_note);
+    unlock_st();
+    snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
+    mgr_plat_draw(0, l);
+    snprintf(l, sizeof l, "http://%s/   %s", g_mgr.ip, g_mgr.mac);
+    mgr_plat_draw(1, l);
+    /* session line: the left_s from the JSON the API shows */
+    buf_init(&b);
+    jw_init(&j, &b);
+    jw_obj(&j, NULL);
+    mgr_session_json(&j, "s");
+    jw_end(&j);
+    {
+        const char *p = b.p ? strstr(b.p, "\"left_s\":") : NULL;
+        long left = p && p[9] != 'n' ? strtol(p + 9, NULL, 10) : -1;
+        if (st == SES_ARMED) snprintf(l, sizeof l, "SD session: ARMED (%lds left)", left);
+        else snprintf(l, sizeof l, "SD session: %s", mgr_session_state_name());
+    }
+    buf_free(&b);
+    mgr_plat_draw(3, l);
+    snprintf(l, sizeof l, "last: %.50s", last);
+    mgr_plat_draw(4, l);
+    mgr_plat_draw(5, note);
+    have_prompt = mgr_approval_prompt(prompt, sizeof prompt);
+    if (have_prompt) {
+        snprintf(l, sizeof l, "%.50s", prompt);
+        mgr_plat_draw(7, "APPROVAL NEEDED:");
+        mgr_plat_draw(8, l);
+        mgr_plat_draw(9, strlen(prompt) > 50 ? prompt + 50 : "");
+        mgr_plat_draw(10, "A: approve    B: deny");
+    } else {
+        mgr_plat_draw(7, "");
+        mgr_plat_draw(8, "");
+        mgr_plat_draw(9, "");
+        mgr_plat_draw(10, "");
+    }
+    snprintf(l, sizeof l, "START: allow all this boot [%s]", g_mgr.allow_all ? "ON" : "off");
+    mgr_plat_draw(12, l);
+    if (mgr_reset_required() && st == SES_ENDED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
+    else mgr_plat_draw(14, "");
+}
+
+void mgr_ui_pad(void)
+{
+    uint32_t buttons = 0, t = mgr_ms();
+    int odd = 0, a, b, s;
+    uint32_t pad = mgr_plat_pad(&buttons, &odd);
+    /* approving buttons get pad 0 on an implausible status (ng_btnguard.h) */
+    a = ng_btnguard_update(&g_a, odd ? 0 : pad, (buttons & MGR_BTN_A) != 0, t);
+    b = ng_btnguard_sample(&g_b, pad, (buttons & MGR_BTN_B) != 0, odd, t);
+    s = ng_btnguard_update(&g_start, odd ? 0 : pad, (buttons & MGR_BTN_START) != 0, t);
+    /* on the press only: a held button never answers the NEXT prompt */
+    if (b && !b_was) mgr_approval_answer(0);
+    else if (a && !a_was && !b) mgr_approval_answer(1);
+    a_was = a;
+    b_was = b;
+    if (s && !start_was) {
+        g_mgr.allow_all = !g_mgr.allow_all;
+        mgr_log("allow all this boot: %s", g_mgr.allow_all ? "on" : "off");
+    }
+    start_was = s;
+}

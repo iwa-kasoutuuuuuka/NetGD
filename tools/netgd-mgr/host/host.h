@@ -1,0 +1,22 @@
+/* Host build: the same route / guard / session code over FatFs on an image file (netgd-recv's test/dev_file.c)
+   and the packet-level NetGD model (netgd-recv's test/fwctl_sim.c). */
+#ifndef MGR_HOST_H
+#define MGR_HOST_H
+#include <stdint.h>
+
+extern char host_pc_root[512];
+extern int host_quiet;
+extern char host_screen[20][64];
+extern uint32_t host_buttons;
+
+/* a FAT32 image of `mib` MiB (MBR + one partition at 2048), cluster `cluster` bytes; 0 ok */
+int host_mkimage(const char *img, uint32_t mib, uint32_t cluster);
+/* copy a host folder tree into the image's root (or `dest`, "0:/..."); 0 ok */
+int host_import(const char *img, const char *src, const char *dest);
+/* open the image as the card and set up the NetGD b4 model; 0 ok */
+int host_open_card(const char *img);
+void host_close_card(void);
+/* plat_host.c (no FatFs headers there: both define DIR): cb for every entry of a host folder; 0 ok */
+int host_listdir(const char *dir, void (*cb)(void *ctx, const char *name, int isdir), void *ctx);
+
+#endif

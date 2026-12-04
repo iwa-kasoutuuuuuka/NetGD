@@ -1,0 +1,253 @@
+/* netgd-mgr: the Dreamcast-side HTTP/1.1 + JSON server of the NetGD manager.
+   Contract: docs/design/netgd-manager.md (the API spec wins over anything written here).
+
+   Threads (KOS and the host build alike, pthreads):
+     - the accept thread hands connections to MGR_HTTP_THREADS handler threads (one request per connection);
+     - the worker thread runs jobs (image pull / commit, verify), approved operations and the session keepalive;
+     - the UI thread (KOS main) draws the screen and reads the pad (A approve, B deny, START allow-all).
+   Locks: g_sd (every FatFs / ngdev / firmware command except the keepalive's INFO, which uses trylock) and
+   g_st (the small shared state: session, jobs, approvals, events, UI).  Order: g_sd before g_st, never the reverse.
+   g_st is never held across I/O. */
+#ifndef MGR_H
+#define MGR_H
+#include <stdint.h>
+#include <stddef.h>
+#include "mgr_json.h"
+
+#define MGR_APP      "netgd-mgr"
+#define MGR_VERSION  "0.1.0"
+#define MGR_API      1
+
+/* spec 3.5 limits (also reported by GET /api/info) */
+#define MGR_CHUNK              16384u
+#define MGR_MAX_RANGE          (1024u * 1024u)
+#define MGR_DEF_RANGE          (256u * 1024u)
+#define MGR_MAX_PATH           240
+#define MGR_MAX_NAME           127
+#define MGR_LS_PAGE            512
+#define MGR_DELETE_CONFIRM     64
+#define MGR_APPROVAL_TIMEOUT_S 60
+#define MGR_EVENTS_TIMEOUT_S   30
+#define MGR_EVENTS_DEFAULT_S   25
+#define MGR_ARM_TIMEOUT_S      600
+#define MGR_KEEPALIVE_S        30
+#define MGR_CKP_BYTES          (8u * 1024u * 1024u)
+#define MGR_SPACE_MARGIN       (16u * 1024u * 1024u)
+#define MGR_MAX_BODY           (MGR_MAX_RANGE + 128u * 1024u)
+#define MGR_APPROVAL_BODY_MAX  (128u * 1024u + 4096u)
+#define MGR_HTTP_THREADS       3
+#define MGR_TMP_NAME           "~NGTMP.$$$"
+
+/* ------------------------------------------------------------------ request / response */
+
+#define MGR_MAX_SEG 8
+typedef struct mgr_req {
+    char method[8];
+    char path[256];             /* raw URL path (not decoded) */
+    char query[1024];           /* raw query string, without '?' */
+    char seg[MGR_MAX_SEG][96];  /* decoded path segments ("api", "sd", "file") */
+    int nseg;
+    int has_len;
+    uint64_t clen;
+    int chunked;
+    char xcrc[16], xfilecrc[16], ifmatch[24];
+    int has_xcrc, has_xfilecrc;
+    uint8_t *body;
+    uint32_t blen;
+    int approved;               /* replayed by the worker after the DC's A (spec 7.1) */
+} mgr_req_t;
+
+typedef struct mgr_resp {
+    int status;
+    mgr_buf_t body;             /* JSON (or HTML) text */
+    jw_t jw;
+    const char *ctype;
+    char hdr[512];              /* extra header lines, each ending in \r\n */
+    uint8_t *bin;               /* binary body (malloc'd, freed by the sender) instead of `body` */
+    uint32_t binlen;
+    int exit_after;             /* POST /api/session/end exit:true under dcload */
+} mgr_resp_t;
+
+void rs_init(mgr_resp_t *rs);
+void rs_free(mgr_resp_t *rs);
+/* start a JSON object body with this status (any earlier body is dropped); returns the writer */
+jw_t *rs_json(mgr_resp_t *rs, int status);
+/* an error body {"error": code, "message": msg}; add fields through the returned writer */
+jw_t *rs_err(mgr_resp_t *rs, int status, const char *code, const char *msg);
+void rs_header(mgr_resp_t *rs, const char *fmt, ...);
+void rs_finish(mgr_resp_t *rs);         /* close the open JSON containers */
+
+/* query parameters (decoded): 1 present, 0 absent */
+int rq_query(const mgr_req_t *rq, const char *key, char *out, size_t n);
+/* 1 = present and a valid unsigned number, 0 = absent, -1 = present but invalid */
+int rq_query_u64(const mgr_req_t *rq, const char *key, uint64_t *v);
+int rq_flag(const mgr_req_t *rq, const char *key);     /* "1" / "true" / "yes" */
+int url_decode(const char *in, size_t n, char *out, size_t outn);  /* -1 on a bad escape or overflow */
+
+/* the router (mgr_http.c); also used by the unit tests without sockets */
+void mgr_route(mgr_req_t *rq, mgr_resp_t *rs);
+/* parse one request head (request line + headers, NUL-terminated); 0 ok, else the HTTP status to answer */
+int mgr_parse_head(char *head, mgr_req_t *rq);
+/* the accept loop (never returns) and one connection (tests) */
+void mgr_http_run(int port);
+void mgr_http_conn(int fd);
+
+/* ------------------------------------------------------------------ global state (mgr_core.c) */
+
+enum { MODE_STANDALONE = 0, MODE_DCLOAD = 1 };
+
+typedef struct {
+    int mode;
+    char ip[16], mac[18];
+    int allow_all;              /* START on the DC screen: skip the skippable approvals (spec 7.2) */
+    volatile int quit;
+    uint32_t keepalive_ms;      /* MGR_KEEPALIVE_S * 1000; the host tests shorten it */
+} mgr_global_t;
+extern mgr_global_t g_mgr;
+
+void mgr_core_init(void);
+void lock_st(void);
+void unlock_st(void);
+void lock_sd(void);
+int trylock_sd(void);           /* 1 = taken */
+void unlock_sd(void);
+
+/* events (spec 7.3): `json` is the event object without "seq"; it is copied */
+void mgr_event(const char *type, const char *json_fields);
+
+/* jobs (spec 6) */
+enum { JOB_IMAGE = 1, JOB_VERIFY = 2 };
+typedef struct mgr_job mgr_job_t;
+int mgr_busy_job(char *id, size_t n);   /* 1 if a job is running in the worker (SD requests get 409 busy) */
+int mgr_check_busy(mgr_resp_t *rs);     /* the same, writing the 409 busy body; 1 = busy */
+
+/* approvals (spec 7) */
+/* 1: the request has to wait for the DC (a 202 or 409 is in rs); 0: go on (approved replay or allow_all) */
+int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char *prompt, int skippable);
+/* UI: the waiting approval's prompt (0 = none) and the answer */
+int mgr_approval_prompt(char *out, size_t n);
+void mgr_approval_answer(int approve);
+
+/* worker thread body (KOS / host start it) */
+void *mgr_worker_main(void *arg);
+void mgr_worker_kick(void);
+/* host tests: run one keepalive look now */
+void mgr_keepalive_now(void);
+
+/* core routes */
+void api_info(mgr_req_t *rq, mgr_resp_t *rs);
+void api_events(mgr_req_t *rq, mgr_resp_t *rs);
+void api_approval_get(mgr_req_t *rq, mgr_resp_t *rs);
+void api_job_get(mgr_req_t *rq, mgr_resp_t *rs);
+void api_job_delete(mgr_req_t *rq, mgr_resp_t *rs);
+void api_session_arm(mgr_req_t *rq, mgr_resp_t *rs);
+void api_session_end(mgr_req_t *rq, mgr_resp_t *rs);
+
+/* ------------------------------------------------------------------ session (mgr_session.c) */
+
+enum { SES_IDLE = 0, SES_ARMED, SES_LOST, SES_ENDED };
+const char *mgr_session_state_name(void);
+int mgr_session_state(void);
+/* SD handlers call this with g_sd held: arms on the first request; 0 = go on, else rs holds the error */
+int mgr_session_ensure(mgr_resp_t *rs);
+int mgr_session_arm(mgr_resp_t *rs);            /* g_sd held */
+int mgr_session_end(mgr_resp_t *rs);            /* g_sd held; 0 ok */
+void mgr_session_json(jw_t *j, const char *key);
+void mgr_session_keepalive(void);               /* worker: every keepalive_ms (takes g_sd with trylock) */
+void mgr_session_note_write(void);              /* an operation wrote to the card */
+void mgr_session_lost(const char *reason);      /* g_sd held */
+int mgr_session_refused_base(uint32_t *base);   /* INFO's refused count now (0 ok) */
+int mgr_session_fw_json(jw_t *j);               /* "firmware" object */
+int mgr_reset_required(void);
+
+/* ------------------------------------------------------------------ guard (mgr_guard.c) */
+
+/* Spec 8: decoded `in` -> "/A/B" ("/" = the root).  0 ok, -1 bad (why set). */
+int mgr_path_norm(const char *in, char *out, size_t n, const char **why);
+int mgr_path_is_tmp(const char *norm);          /* last component is ~NGTMP.$$$ */
+void mgr_path_fat(const char *norm, char *out, size_t n);   /* "0:/A/B" */
+int mgr_path_under(const char *path, const char *base);     /* path == base or inside it (both normalized, case-folded) */
+const char *mgr_path_last(const char *norm);    /* the last component ("" for the root) */
+int mgr_path_parent(const char *norm, char *out, size_t n); /* 0 ok, -1 for the root */
+
+enum { GUARD_WRITE = 1, GUARD_REMOVE = 2 };     /* WRITE: create/overwrite at path; REMOVE: delete / rename away */
+enum { GUARD_OK = 0, GUARD_PROTECTED = 1, GUARD_READONLY = 2 };
+/* G1..G7 for `norm` (spec 9.1).  *reason: "root" "system_file" "menu" "mounted" "self" "ancestor" (PROTECTED) */
+int mgr_guard_check(const char *norm, int op, const char **reason);
+/* ls / stat: can it be changed at all?  0 no restriction; else the reason or "readonly" */
+const char *mgr_guard_flag(const char *norm);
+/* set at ARM (spec 9.2); NULL = none */
+void mgr_guard_set(const char *mounted, const char *mounted_how, const char *self);
+void mgr_guard_json(jw_t *j);
+void mgr_mounted_json(jw_t *j);
+/* read GDEMU.INI reset_goto / GDEMU.CFG image= with FatFs (mounted volume) -> "/NN" or "" */
+void mgr_guard_detect_mounted(char *out, size_t n, const char **how);
+/* the folder of an active image job (modifications inside: 409 busy); "" none */
+void mgr_guard_set_busy_folder(const char *norm);
+int mgr_guard_in_busy_folder(const char *norm);
+
+/* ------------------------------------------------------------------ SD routes (mgr_sd.c, mgr_image.c) */
+
+void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_stat(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_statfs(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_probe(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_file_get(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_file_delete(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_mkdir(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_rename(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_verify(mgr_req_t *rq, mgr_resp_t *rs);
+void mgr_sd_drop(int unlink_tmp);               /* forget the RAM upload (lost / end); g_sd held */
+void mgr_sd_volume_changed(void);               /* a folder was removed: remount before the next allocation */
+int mgr_sd_remount_if_needed(void);             /* g_sd held; 0 ok */
+int mgr_sd_mounted(void);
+void mgr_sd_set_mounted(int m);
+void mgr_sd_info_json(jw_t *j, const char *key);
+
+void api_image_begin(mgr_req_t *rq, mgr_resp_t *rs);
+void api_image_data(mgr_req_t *rq, mgr_resp_t *rs);
+void api_image_pull(mgr_req_t *rq, mgr_resp_t *rs);
+void api_image_commit(mgr_req_t *rq, mgr_resp_t *rs);
+void mgr_image_lost(void);                      /* stop the image job: session lost (g_sd held) */
+
+/* jobs, shared by mgr_core.c and mgr_image.c / mgr_sd.c */
+#define MGR_JOBS 8
+struct mgr_job {
+    int used;
+    char id[8];
+    int kind;
+    char state[16];
+    uint64_t done, total;
+    char *error;                /* error object JSON or NULL */
+    char *result;               /* result JSON or NULL */
+    volatile int stop;
+    int running;                /* the worker is on it */
+    int (*run)(mgr_job_t *jb);  /* worker step; returns when the state changed */
+    void *ctx;
+    void (*json)(mgr_job_t *jb, jw_t *j);   /* extra fields (image); g_st held */
+    void (*cancel)(mgr_job_t *jb);          /* stop a job that is not running (g_sd held) */
+    int queued;                 /* run() is due in the worker */
+};
+mgr_job_t *mgr_job_new(int kind);               /* takes g_st itself; NULL = table full of running jobs */
+mgr_job_t *mgr_job_find(const char *id);        /* g_st held */
+void mgr_job_json(mgr_job_t *jb, jw_t *j);      /* g_st held */
+void mgr_job_set_state(mgr_job_t *jb, const char *state);   /* takes g_st, emits a job event */
+void mgr_job_fail(mgr_job_t *jb, const char *state, int status, const char *code, const char *msg);
+void mgr_job_start(mgr_job_t *jb);              /* hand to the worker */
+void mgr_job_set_result(mgr_job_t *jb, const char *json);
+
+/* ------------------------------------------------------------------ VMU hook (mgr_vmu.c) */
+
+/* 1 if the request was a /api/vmu one (answered); the stub answers 501 not_implemented */
+int mgr_vmu_route(mgr_req_t *rq, mgr_resp_t *rs);
+void mgr_vmu_info_json(jw_t *j, const char *key);
+
+/* ------------------------------------------------------------------ UI (mgr_ui.c) */
+
+void mgr_ui_last(const char *fmt, ...);         /* the "last request" line */
+void mgr_ui_note(const char *fmt, ...);         /* a status message (e.g. "Reset the Dreamcast") */
+void mgr_ui_render(void);                       /* one frame (UI thread) */
+void mgr_ui_pad(void);                          /* one pad look (UI thread) */
+
+#endif
