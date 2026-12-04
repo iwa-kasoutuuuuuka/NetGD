@@ -41,7 +41,7 @@ fn no_file_is_b7v3() {
     assert_eq!(window(None, None, &i), ((500, Src::Stock), (250, Src::Stock)));
     // b7v3's build overrides still work.
     assert_eq!(window(Some(600), Some(300), &i), ((600, Src::Build), (300, Src::Build)));
-    for build in 1..=99u8 {
+    for build in 1..=99u16 {
         assert_eq!(boot(None, i.reset_goto, build), Boot { first: build, fallback: None, src: BootSrc::Build });
         assert_eq!(reset_target(true, i.reset_goto, BootSrc::Build), None);
     }
@@ -91,13 +91,19 @@ fn boot_precedence() {
     assert_eq!(boot(None, i.reset_goto, 1), Boot { first: 16, fallback: Some(1), src: BootSrc::Ini });
     // Same as the build's: no second try.
     assert_eq!(boot(None, 1, 1), Boot { first: 1, fallback: None, src: BootSrc::Ini });
-    // 0, absent, > 99 (B4 serves 01..99), > 9999 (gamecfg: 0): the build's.
-    for t in [&b"reset_goto=0"[..], b"reset_goto=100", b"reset_goto=9999", b"reset_goto=10000", b"reset_goto=x"] {
+    // 0, absent, > 9999 (gamecfg: 0): the build's. B7 §2.5: 100..9999 are
+    // folders (b7v4..b7v6 served 01..99 only).
+    for t in [&b"reset_goto=0"[..], b"reset_goto=10000", b"reset_goto=x"] {
         let i = from_text(Some(t));
         assert_eq!(boot(None, i.reset_goto, 5), Boot { first: 5, fallback: None, src: BootSrc::Build }, "{t:?}");
         assert_eq!(reset_target(true, i.reset_goto, BootSrc::Build), None);
     }
     assert_eq!(boot(None, 99, 1).first, 99);
+    for (t, n) in [(&b"reset_goto=100"[..], 100u16), (b"reset_goto=0150", 150), (b"reset_goto=9999", 9999)] {
+        let i = from_text(Some(t));
+        assert_eq!(boot(None, i.reset_goto, 5), Boot { first: n, fallback: Some(5), src: BootSrc::Ini }, "{t:?}");
+        assert_eq!(reset_target(true, i.reset_goto, BootSrc::Build), Some(n));
+    }
     // GPBR5's explicit folder wins and has no fallback; GPBR5 with folder 0
     // is the build's folder (and reset_goto still applies).
     let w12 = b4::HOST_MAGIC | 12;
@@ -106,8 +112,10 @@ fn boot_precedence() {
     let w0 = b4::HOST_MAGIC | b4::HOST_T2;
     assert_eq!(host_dir(w0), None);
     assert_eq!(boot(host_dir(w0), 16, b4::cfg(w0, 3).dir), Boot { first: 16, fallback: Some(3), src: BootSrc::Ini });
-    // Not an override word (power-on 0, junk, folder > 99).
-    for w in [0u32, 0xDEAD_BEEF, b4::HOST_MAGIC | 100, b4::HOST_MAGIC | 1 << 20] {
+    // Not an override word (power-on 0, junk, unknown bits); B7 §2.5: the
+    // field's 100..127 are folders.
+    assert_eq!(host_dir(b4::HOST_MAGIC | 100), Some(100));
+    for w in [0u32, 0xDEAD_BEEF, b4::HOST_MAGIC | 1 << 20] {
         assert_eq!(host_dir(w), None, "0x{w:08x}");
     }
 }
@@ -140,7 +148,8 @@ fn dc_reset_target() {
     assert_eq!(reset_target(false, 1, BootSrc::Ini), None);
     assert_eq!(reset_target(true, 1, BootSrc::Host), None);
     assert_eq!(reset_target(true, 0, BootSrc::Build), None);
-    assert_eq!(reset_target(true, 150, BootSrc::Build), None);
+    assert_eq!(reset_target(true, 150, BootSrc::Build), Some(150));
+    assert_eq!(reset_target(true, 10_000, BootSrc::Build), None);
     // Already there: nothing; elsewhere, or empty there: switch.
     assert_eq!(reset_act(Some(1), 1, false), RstAct::Same);
     assert_eq!(reset_act(Some(1), 16, false), RstAct::Go(1));

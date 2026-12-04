@@ -99,13 +99,18 @@ fn host_override() {
     assert_eq!(cfg(0, 1).dir, 1);
     // A bad default falls back to 01.
     assert_eq!(cfg(0, 0).dir, 1);
-    assert_eq!(cfg(0, 100).dir, 1);
+    assert_eq!(cfg(0, 10_000).dir, 1);
+    // B7 §2.5: three and four digits.
+    assert_eq!(cfg(0, 100).dir, 100);
+    assert_eq!(cfg(0, 9999).dir, 9999);
     // The folder.
     assert_eq!(cfg(HOST_MAGIC | 12, 1), Cfg { host: true, dir: 12, t2: false, nop_abrt: false });
     assert_eq!(cfg(HOST_MAGIC | 2, 12).dir, 2);
-    // 0 = the default; 100..127 are not folders: the whole word is ignored.
+    // 0 = the default; B7 §2.5: 100..127 are folders too (b7v6 ignored the
+    // word).
     assert_eq!(cfg(HOST_MAGIC, 7), Cfg { host: true, dir: 7, t2: false, nop_abrt: false });
-    assert!(!cfg(HOST_MAGIC | 100, 7).host);
+    assert_eq!(cfg(HOST_MAGIC | 100, 7), Cfg { host: true, dir: 100, t2: false, nop_abrt: false });
+    assert_eq!(cfg(HOST_MAGIC | 127, 7).dir, 127);
     // Options.
     let c = cfg(HOST_MAGIC | HOST_T2 | HOST_NOP_ABRT | 3, 1);
     assert!(c.host && c.t2 && c.nop_abrt && c.dir == 3);

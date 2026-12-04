@@ -545,49 +545,154 @@ fn gdemu(d: &mut Drv, bc: u16, p: &[u8; 12]) -> HAct {
         _ => HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_FIELD, 0)),
     }
 }
-/// Folders a B5 build can serve (`psload::b4::folder_ok`).
-pub const GD_DIR_MAX: u8 = 99;
-/// The folder `0x52` switches to, from the folders with an image
-/// (`has(n)`, asked lazily: each answer reads the card), the one served
-/// (`cur`) and the boot folder (`dir0`). `Mount(n)`: the n-th folder with
-/// an image, ascending (B5v5; 0 = `dir0`), else None (the command is
-/// refused, the disc stays). `Next`
-/// / `Prev`: the nearest numbered folder with an image after / before `cur`,
-/// wrapping; `cur` itself when it is the only one; None when none has.
-pub fn gd_target(g: Gd, cur: u8, dir0: u8, mut has: impl FnMut(u8) -> bool) -> Option<u8> {
+/// Folders a build can serve (`psload::b4::folder_ok`): numbered folders
+/// `01`..`9999` (B7 §2.5: two to four digits, as the original GDEMU; B5..
+/// b7v6 took two digits, 01..99).
+pub const GD_DIR_MAX: u16 = 9999;
+
+/// Numbered folders one root walk offers ([`GdNear::offer`]: the number a
+/// folder's name stands for, `discimg::slot::number_of`, and its first
+/// cluster).
+pub const GD_BATCH: usize = 16;
+
+/// The [`GD_BATCH`] numbered folders nearest past a bound, in step order
+/// (ascending above it, or descending below it), from one walk of the root
+/// directory in any order. Two folders with one number (`01` and `001`):
+/// the first offered (directory order) is kept.
+#[derive(Clone, Copy, Debug)]
+pub struct GdNear {
+    up: bool,
+    /// Exclusive: numbers above it (`up`) or below it.
+    bound: u32,
+    v: [(u16, u32); GD_BATCH],
+    n: usize,
+}
+impl GdNear {
+    /// Numbers above `x`, ascending.
+    pub const fn above(x: u16) -> Self {
+        GdNear { up: true, bound: x as u32, v: [(0, 0); GD_BATCH], n: 0 }
+    }
+    /// Numbers below `x` (up to `GD_DIR_MAX + 1`: all), descending.
+    pub const fn below(x: u32) -> Self {
+        GdNear { up: false, bound: x, v: [(0, 0); GD_BATCH], n: 0 }
+    }
+    /// A folder numbered `num` whose first cluster is `cl`.
+    pub fn offer(&mut self, num: u16, cl: u32) {
+        let k = num as u32;
+        if num == 0 || num > GD_DIR_MAX || (self.up && k <= self.bound) || (!self.up && k >= self.bound) {
+            return;
+        }
+        let before = |a: u16, b: u16| if self.up { a < b } else { a > b };
+        let mut at = self.n;
+        for (i, &(m, _)) in self.v[..self.n].iter().enumerate() {
+            if m == num {
+                return;
+            }
+            if before(num, m) {
+                at = i;
+                break;
+            }
+        }
+        if at == GD_BATCH {
+            return;
+        }
+        let end = if self.n < GD_BATCH { self.n } else { GD_BATCH - 1 };
+        self.v.copy_within(at..end, at + 1);
+        self.v[at] = (num, cl);
+        if self.n < GD_BATCH {
+            self.n += 1;
+        }
+    }
+    /// The folders found, in step order.
+    pub fn items(&self) -> &[(u16, u32)] {
+        &self.v[..self.n]
+    }
+}
+
+/// The folder `0x52` (and the button) switches to. `scan(b)` walks the root
+/// directory once and offers every numbered folder to `b`; `has(n, cl)` says
+/// whether folder `n` (first cluster `cl`) holds an image (each reads the
+/// card, so both are asked lazily, a batch of [`GD_BATCH`] folders a root
+/// walk). `cur`: the folder served, `dir0`: the boot folder.
+///
+/// `Mount(n)`: the n-th folder with an image, ascending (B5v5; 0 = `dir0`),
+/// else None (the command is refused, the disc stays). `Next` / `Prev`: the
+/// nearest numbered folder with an image after / before `cur`, wrapping;
+/// `cur` itself when it is the only one; None when none has. Only folders
+/// that exist are visited, so a card with `01`..`99` gives what B5..b7v6's
+/// number-by-number search gave.
+pub fn gd_target(
+    g: Gd,
+    cur: u16,
+    dir0: u16,
+    mut scan: impl FnMut(&mut GdNear),
+    mut has: impl FnMut(u16, u32) -> bool,
+) -> Option<u16> {
+    let mut batch = |b: GdNear| {
+        let mut b = b;
+        scan(&mut b);
+        b
+    };
     match g {
         // B5v5 (HW b5-7): `52 82 n` is the n-th image of the list (1-based,
         // ascending folders with an image, the order and skipping of the
         // steps), not the folder number; 0 = the boot folder `dir0`.
         Gd::Mount(0) => {
-            if dir0 >= 1 && dir0 <= GD_DIR_MAX && has(dir0) {
-                Some(dir0)
-            } else {
-                None
+            if dir0 < 1 || dir0 > GD_DIR_MAX {
+                return None;
+            }
+            let b = batch(GdNear::above(dir0 - 1));
+            match b.items().first() {
+                Some(&(f, cl)) if f == dir0 && has(f, cl) => Some(f),
+                _ => None,
             }
         }
         Gd::Mount(n) => {
-            if n > GD_DIR_MAX as u16 {
+            if n > GD_DIR_MAX {
                 return None;
             }
-            let mut k = 0u16;
-            for f in 1..=GD_DIR_MAX {
-                if has(f) {
-                    k += 1;
-                    if k == n {
-                        return Some(f);
+            let (mut k, mut x) = (0u16, 0u16);
+            loop {
+                let b = batch(GdNear::above(x));
+                let it = b.items();
+                let &(last, _) = it.last()?;
+                for &(f, cl) in it {
+                    if has(f, cl) {
+                        k += 1;
+                        if k == n {
+                            return Some(f);
+                        }
                     }
                 }
+                if it.len() < GD_BATCH {
+                    return None; // that was the last batch
+                }
+                x = last;
             }
-            None
         }
         Gd::Next | Gd::Prev => {
-            let m = GD_DIR_MAX as u32;
-            let c = if cur >= 1 && cur <= GD_DIR_MAX { cur as u32 } else { 1 };
-            for k in 1..=m {
-                let n = if g == Gd::Next { (c - 1 + k) % m + 1 } else { (c - 1 + m - k % m) % m + 1 };
-                if has(n as u8) {
-                    return Some(n as u8);
+            let up = g == Gd::Next;
+            let c = if cur >= 1 && cur <= GD_DIR_MAX { cur } else { 1 };
+            // Past `cur` to the end, then (wrapping) from the other end up to
+            // `cur` itself.
+            for wrap in [false, true] {
+                let mut x: u32 = if !wrap { c as u32 } else if up { 0 } else { GD_DIR_MAX as u32 + 1 };
+                loop {
+                    let b = batch(if up { GdNear::above(x as u16) } else { GdNear::below(x) });
+                    let it = b.items();
+                    let Some(&(last, _)) = it.last() else { break };
+                    for &(f, cl) in it {
+                        if wrap && (if up { f > c } else { f < c }) {
+                            return None;
+                        }
+                        if has(f, cl) {
+                            return Some(f);
+                        }
+                    }
+                    if it.len() < GD_BATCH {
+                        break; // that was the last batch
+                    }
+                    x = last as u32;
                 }
             }
             None

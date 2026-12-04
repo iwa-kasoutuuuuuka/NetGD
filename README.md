@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v11**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v11）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R212 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v12**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v12）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R213 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v11** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v11) in LOG entries R205–R212, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v12** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v12) in LOG entries R205–R213, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -39,7 +39,7 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmwar
 | ボタン（動作中）/ Board button while running | 動く / Works | 短く押すと次の番号のフォルダのイメージへ（b7v3）。純正と同じ切替の窓（ディスクなし → 準備中 → Unit Attention 6/28/00）を出し、BIOS の CD プレーヤーが新しいディスクを読み直した。3 s の長押しでドライブを止める（以前の動き）/ A short press switches to the next numbered folder's image (b7v3), with a stock-like disc-change window (no medium → becoming ready → Unit Attention 6/28/00); the BIOS CD player re-read the new disc. Holding it 3 s stops the drive (the old behaviour) |
 | `GDEMU.ini` | 動く / Works | 起動時に読む（b7v4）：`open_time` / `detect_time`（切替の窓の長さ）、`reset_goto`（電源投入時のフォルダ。読めなければビルド時のフォルダ）。ほかのキーは使わない / Read at boot (b7v4): `open_time` / `detect_time` (the change window) and `reset_goto` (the power-on folder, falling back to the build-time folder if it cannot be loaded). Other keys are not used |
 | Dreamcast のリセット / Dreamcast reset | 動く / Works | リセット（DC_RSTn）で `reset_goto` のフォルダに戻る（b7v4）。ゲーム中のソフトリセットで GDmenu に戻った。ただしタイトル画面などでのソフトリセットは DC_RSTn を出さず、本体のメニューに行くだけ / A reset (DC_RSTn) switches back to the `reset_goto` folder (b7v4); an in-game soft reset returned to GDmenu. Some soft resets (e.g. on a title screen) do not pull DC_RSTn and just go to the BIOS menu |
-| イメージの形式・フォルダ / Image formats and folders | 一部 / Partial | cue/bin・MDS/CCD は未対応。フォルダ番号は `01`〜`99` / No cue/bin or MDS/CCD; folder numbers `01`–`99` only |
+| イメージの形式・フォルダ / Image formats and folders | 一部 / Partial | フォルダ番号は `01`〜`9999`（2〜4 桁）。トラックのファイルが細切れでも読める（使い込んだカードで 1 GB のトラックが 144 か所に分かれた Crazy Taxi を確認）。長いファイル名も可（b7v12、R213）。cue/bin・MDS/CCD は未対応 / Folder numbers `01`–`9999` (2–4 digits). Fragmented track files are read (Crazy Taxi with its 1 GB track in 144 pieces verified), long file names work (b7v12, R213). No cue/bin or MDS/CCD |
 | `CD_READ` の変種 / `CD_READ` variants | 未対応 / Not done | MSF 指定・生セクタ・Form 2・`CD_READ2` は拒否 / MSF addressing, raw sectors, Form 2 and `CD_READ2` are refused |
 | 複数枚組の入れ替え / Multi-disc swap | 一部 / Partial | ボタンで次の番号のフォルダに入れ替えられる。複数枚組のゲームでは未確認 / The button swaps to the next numbered folder; not yet tried with a multi-disc game |
 | ファーム更新 / Firmware update | SD と BBA から動く / Works from SD and over the BBA | 16 KB の常駐部（`0x80000`〜`0x83FFF`）が本体（`0x84000`〜）を書き換える。SD のルートに今と違う `NETGD.OGF` を置いて電源を入れるだけで自動で更新（b7v9〜b7v10、R211）。壊れたファイルは書かずに断り、二度と頼まない。書き込み中の電源断は次の電源投入で自動で書き直す。ボタンを押したまま電源を入れると、本体を通さずに常駐部が `NETGD.OGF` を書く（予備）。BBA からは §7 のツール（dcload-ip で走らせる）で更新できる（b7v11、R212）。常駐部そのものは SWD でしか書き換えられない / A 16 KB resident (`0x80000`–`0x83FFF`) rewrites the application (`0x84000`–). Put a different `NETGD.OGF` in the card root and power on: the update runs by itself (b7v9–b7v10, R211). A broken file is refused, never written, and not asked for again; a power cut while writing is repaired at the next power-on. Holding the button at power-on makes the resident write `NETGD.OGF` without going through the application (fallback). Updates over the BBA use the tool in §7, run from dcload-ip (b7v11, R212). The resident itself can only be rewritten over SWD |
@@ -109,9 +109,9 @@ The firmware checks the image's length, checksum and CRC-32 and drives nothing i
   02/ 03/ ...    ゲーム。フォルダごとに .GDI（無ければ .CDI）を 1 つ / games: one .GDI (else .CDI) per folder
 ```
 
-フォルダ番号は `01`〜`99` の 2 桁です。GDmenu の一覧からフォルダを選びます（基板のボタンの短い押しでも次のフォルダへ）。cue/bin は GDI に変換してから置いてください。GDmenu・IP.BIN・ゲームのデータは各自で用意します（このリポジトリには含まれません）。
+フォルダ番号は `01`〜`9999`（2〜4 桁、先頭の 0 は任意）です。GDmenu の一覧からフォルダを選びます（基板のボタンの短い押しでも次のフォルダへ）。cue/bin は GDI に変換してから置いてください。GDmenu・IP.BIN・ゲームのデータは各自で用意します（このリポジトリには含まれません）。
 
-Folder names are two digits, `01`–`99`; GDmenu lists them and boots the one you pick (a short press of the board button also steps to the next folder). Convert cue/bin images to GDI first. You supply GDmenu, IP.BIN and the game data yourself; none of it is in this repository.
+Folder names are numbers `01`–`9999` (2–4 digits, leading zeros optional); GDmenu lists them and boots the one you pick (a short press of the board button also steps to the next folder). Convert cue/bin images to GDI first. You supply GDmenu, IP.BIN and the game data yourself; none of it is in this repository.
 
 ### 5. 書き込み（SWD）/ Flashing over SWD
 

@@ -328,3 +328,223 @@ impl<const N: usize> Window<N> {
         }
     }
 }
+
+/// Clusters a [`ChainMap`] refill may walk past the mark spacing to fill its
+/// window (16 FAT sectors on FAT32 when the runs lie in card order).
+pub const REFILL_SPAN: u32 = 2048;
+
+/// A file's runs in bounded RAM, whatever its fragmentation (NetGD b4/B7).
+///
+/// [`build`](Self::build) walks the whole chain once (as an eager map does)
+/// and keeps:
+///
+/// * the first `W` runs (the *window*). A file of at most `W` runs is held
+///   whole, and [`locate`](Self::locate) is the eager map's [`locate`]: no
+///   FAT read ever again;
+/// * `C` *marks*: the cluster at every `stride`-th cluster of the file
+///   (`stride` = the file's clusters / `C`, rounded up). A mark is 4 bytes:
+///   its file offset is implied by its index.
+///
+/// A read outside the window of a longer file refills the window from the
+/// mark at or before it: at most `stride` clusters walked to reach the read,
+/// then up to `W` runs from it on (at most [`REFILL_SPAN`] clusters further).
+/// On FAT32 that is a FAT sector a 128 clusters when the runs lie in card
+/// order (a PC filling a used card's gaps), at worst one a run when they lie
+/// in random order. So the cost of a miss is bounded by the mark spacing,
+/// forward or backward, unlike [`Window`] (whose backward seek walks the
+/// chain from its start).
+///
+/// Every field is a plain integer, so a map in memory that is not zeroed at
+/// boot (a NOLOAD section) is valid; it is meaningful only after a
+/// successful `build` (the caller keeps that fact, e.g. as the key it was
+/// built for).
+pub struct ChainMap<const W: usize, const C: usize> {
+    g: ClusterGeom,
+    /// First cluster of the file mapped; 0: none.
+    first: u32,
+    size: u32,
+    /// Runs in the whole file (saturating).
+    runs: u32,
+    /// Clusters between two marks (>= 1 once built).
+    stride: u32,
+    exts: [Extent; W],
+    n: u32,
+    /// File offset of `exts[0]`.
+    base_off: u32,
+    marks: [u32; C],
+    /// Window refills since the last `build` (a statistic).
+    pub refills: u32,
+}
+
+impl<const W: usize, const C: usize> ChainMap<W, C> {
+    pub const fn new() -> Self {
+        const { assert!(W > 0 && C > 0) };
+        Self {
+            g: ClusterGeom { data_lba: 0, blocks_per_cluster: 0 },
+            first: 0,
+            size: 0,
+            runs: 0,
+            stride: 0,
+            exts: [Extent::EMPTY; W],
+            n: 0,
+            base_off: 0,
+            marks: [0; C],
+            refills: 0,
+        }
+    }
+
+    /// Forget the file.
+    pub fn reset(&mut self) {
+        self.first = 0;
+        self.n = 0;
+    }
+
+    /// The first cluster of the file mapped, 0 for none.
+    pub fn first_cluster(&self) -> u32 {
+        self.first
+    }
+
+    /// Runs in the whole file (saturating at `u32::MAX`).
+    pub fn runs(&self) -> u32 {
+        self.runs
+    }
+
+    /// The whole file is in the window (at most `W` runs): no FAT read on
+    /// any later [`locate`](Self::locate).
+    pub fn is_whole(&self) -> bool {
+        self.runs as usize <= W
+    }
+
+    /// Clusters between two marks.
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    /// The runs in the window now (the whole file when [`is_whole`](Self::is_whole)).
+    pub fn window(&self) -> &[Extent] {
+        &self.exts[..(self.n as usize).min(W)]
+    }
+
+    /// Map the file of `size` bytes whose chain starts at `first_cluster`.
+    /// `next` is the FAT lookup (see [`walk`]). False (and nothing mapped):
+    /// an empty file, a damaged chain or a failed read.
+    pub fn build(
+        &mut self,
+        g: &ClusterGeom,
+        first_cluster: u32,
+        size: u32,
+        next: &mut dyn FnMut(u32) -> Result<Option<u32>, ()>,
+    ) -> bool {
+        self.reset();
+        self.refills = 0;
+        let bpc = g.blocks_per_cluster;
+        let Some(cur) = Cursor::start(first_cluster, size) else { return false };
+        if bpc == 0 {
+            return false;
+        }
+        let clusters = cur.blocks_left.div_ceil(bpc);
+        let stride = clusters.div_ceil(C as u32).max(1);
+        self.stride = stride;
+        self.runs = 0;
+        let cb = bpc as u64 * 512;
+        let data_lba = g.data_lba;
+        let (exts, n, runs, marks) = (&mut self.exts, &mut self.n, &mut self.runs, &mut self.marks);
+        let r = walk_dyn(g, cur, next, &mut |off, e| {
+            if (*n as usize) < W {
+                exts[*n as usize] = e;
+                *n += 1;
+            }
+            *runs = runs.saturating_add(1);
+            // The marks that fall in this run: cluster index `m * stride`.
+            let ci0 = (off as u64 / cb) as u32;
+            let nc = e.blocks.div_ceil(bpc);
+            let c0 = (e.lba - data_lba) / bpc + 2;
+            let mut m = ci0.div_ceil(stride);
+            while (m as usize) < C && (m as u64 * stride as u64) < ci0 as u64 + nc as u64 {
+                marks[m as usize] = c0 + (m * stride - ci0);
+                m += 1;
+            }
+            true
+        });
+        if r != Walk::Done {
+            self.n = 0;
+            return false;
+        }
+        self.g = *g;
+        self.size = size;
+        self.base_off = 0;
+        self.first = first_cluster;
+        true
+    }
+
+    /// [`locate`](Self::locate) inside the window only: no FAT lookup, so a
+    /// caller can keep the lookup's buffer off its fast path. None: not in
+    /// the window (or nothing mapped).
+    #[inline]
+    pub fn hit(&self, byte_off: u32) -> Option<(u32, u32, u32)> {
+        if self.first == 0 {
+            return None;
+        }
+        locate(&self.exts[..(self.n as usize).min(W)], self.base_off, byte_off)
+    }
+
+    /// `(sd_block, offset in block, contiguous blocks from there)` for byte
+    /// `byte_off` of the mapped file, as [`locate`] over the eager map gives
+    /// it (but the contiguous blocks may stop at the window's end). A read
+    /// outside the window refills it (`next`: the FAT lookup); none inside.
+    /// None: nothing mapped, past the file, or the chain could not be read.
+    pub fn locate(
+        &mut self,
+        byte_off: u32,
+        next: &mut dyn FnMut(u32) -> Result<Option<u32>, ()>,
+    ) -> Option<(u32, u32, u32)> {
+        if self.first == 0 || byte_off as u64 >= blocks_of(self.size) as u64 * 512 {
+            return None;
+        }
+        if let Some(hit) = self.hit(byte_off) {
+            return Some(hit);
+        }
+        if self.is_whole() {
+            return None;
+        }
+        self.refill(byte_off, next);
+        let n = (self.n as usize).min(W);
+        locate(&self.exts[..n], self.base_off, byte_off)
+    }
+
+    #[inline(never)]
+    fn refill(&mut self, target: u32, next: &mut dyn FnMut(u32) -> Result<Option<u32>, ()>) {
+        self.n = 0;
+        self.refills = self.refills.wrapping_add(1);
+        let bpc = self.g.blocks_per_cluster;
+        let m = target / 512 / bpc / self.stride;
+        if m as usize >= C {
+            return;
+        }
+        let mblk = m * self.stride * bpc;
+        // The walk ends at the W-th run kept, or REFILL_SPAN clusters past
+        // the mark spacing (a long last run is cut there), or the file's end.
+        let span = (self.stride as u64 + REFILL_SPAN as u64) * bpc as u64;
+        let left = ((blocks_of(self.size) - mblk) as u64).min(span) as u32;
+        let cur = Cursor { cluster: self.marks[m as usize], file_off: mblk * 512, blocks_left: left };
+        let (exts, n, base) = (&mut self.exts, &mut self.n, &mut self.base_off);
+        let r = walk_dyn(&self.g, cur, next, &mut |off, e| {
+            if off as u64 + e.bytes() <= target as u64 {
+                return true; // wholly before the read
+            }
+            if *n as usize == W {
+                return false;
+            }
+            if *n == 0 {
+                *base = off;
+            }
+            exts[*n as usize] = e;
+            *n += 1;
+            // the W-th run kept: stop before walking the next one
+            (*n as usize) < W
+        });
+        if r == Walk::Broken {
+            self.n = 0;
+        }
+    }
+}

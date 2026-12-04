@@ -132,7 +132,8 @@ const _: () = assert!(MARK_RUN == 0x4E52_3442 && MARK_FAULT == 0x4C46_3442 && MA
 
 /// GPBR5, the host's override (written over SWD before a reset; never
 /// written by the firmware): `0xB4` in bits 31:24, the folder in 6:0
-/// (1..99; 0 = the build's default), `HOST_T2`, `HOST_NOP_ABRT`. Any other
+/// (1..127; 0 = the build's default; b7v6 and before: 1..99; folders past
+/// 127 only by the build's default or GDEMU.INI), `HOST_T2`, `HOST_NOP_ABRT`. Any other
 /// word (0 after a power-on, a stale or unknown one) is ignored: the
 /// build's defaults apply.
 pub const HOST_MAGIC: u32 = 0xB4 << 24;
@@ -149,18 +150,34 @@ pub const HOST_KNOWN: u32 = HOST_MAGIC_MASK | HOST_DIR_MASK | HOST_T2 | HOST_NOP
 pub struct Cfg {
     /// The override word was valid.
     pub host: bool,
-    pub dir: u8,
+    pub dir: u16,
     pub t2: bool,
     pub nop_abrt: bool,
 }
-pub const fn folder_ok(d: u8) -> bool {
-    d >= 1 && d <= 99
+/// A folder number a build serves: `01`..`9999` (B7 §2.5; 01..99 before).
+pub const fn folder_ok(d: u16) -> bool {
+    d >= 1 && d <= run6h::GD_DIR_MAX
+}
+/// A folder number in a diagnostic byte (the flash record's, the boot
+/// record's): 255 stands for 255 and above.
+pub const fn dir8(d: u16) -> u8 {
+    if d > 255 {
+        255
+    } else {
+        d as u8
+    }
+}
+/// The boot record's `P_DISC` word: the folder's low byte | 1 << 8 for a
+/// CDI | the folder's bits 8..13 << 9 | tracks << 16 (a folder up to 255
+/// gives the b7v6 word).
+pub const fn p_disc(dir: u16, cdi: bool, nt: u8) -> u32 {
+    (dir as u32 & 0xFF) | (cdi as u32) << 8 | (dir as u32 >> 8 & 0x3F) << 9 | (nt as u32) << 16
 }
 /// The configuration from GPBR5 and the build's default folder.
-pub const fn cfg(host_word: u32, default_dir: u8) -> Cfg {
+pub const fn cfg(host_word: u32, default_dir: u16) -> Cfg {
     let d0 = if folder_ok(default_dir) { default_dir } else { 1 };
     let ok = host_word & HOST_MAGIC_MASK == HOST_MAGIC && host_word & !HOST_KNOWN == 0;
-    let hd = (host_word & HOST_DIR_MASK) as u8;
+    let hd = (host_word & HOST_DIR_MASK) as u16;
     if !ok || (hd != 0 && !folder_ok(hd)) {
         return Cfg { host: false, dir: d0, t2: false, nop_abrt: false };
     }
@@ -542,7 +559,8 @@ pub const P_PHASE: usize = 6;
 /// still going when the record was last written: cut by a reset or a power
 /// loss).
 pub const P_END: usize = 7;
-/// The folder | 1 << 8 for a CDI | tracks << 16.
+/// The folder | 1 << 8 for a CDI | tracks << 16 ([`p_disc`]: a folder past
+/// 255 has its bits 8..13 in 9..14).
 pub const P_DISC: usize = 8;
 pub const P_NCMD: usize = 9;
 /// DMA reads started / completed, sectors completed.
@@ -573,7 +591,7 @@ pub const P_LAST: usize = 25;
 pub const P_NCHECK: usize = 26;
 /// SD init attempts (`sdcard::init_recover`) | the boot's SD result << 8.
 pub const P_SD: usize = 27;
-/// B5: the folder served | `0x52` switches << 8 (12 bits) | refused << 20.
+/// B5: the folder served ([`dir8`]) | `0x52` switches << 8 (12 bits) | refused << 20.
 pub const P_GD: usize = 28;
 /// B5: the last register read that never agreed (`AB_MODE`'s cause): the
 /// site (`MS_*`) | the slot << 8 | the last value << 16.
@@ -1291,9 +1309,9 @@ impl Trace {
         self.push(tr_entry(false, code, 0, dt, TK_EVENT, 0));
     }
     /// B5v3: a `0x52` remount of `dir` failed (`r`: the parser's reason).
-    pub fn rm_fail(&mut self, dir: u8, r: u8) {
+    pub fn rm_fail(&mut self, dir: u16, r: u8) {
         self.n_rmfail = self.n_rmfail.saturating_add(1);
-        self.rmfail_dir = dir;
+        self.rmfail_dir = dir8(dir);
         self.rmfail_r = r;
     }
     /// A hand-raised INTRQ taken back (a Command write overtook it).
