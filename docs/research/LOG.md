@@ -3211,7 +3211,7 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 ### R224 b4 の CD_READ のいろいろな読み方：17 セクタ以上の PIO、MSF、生セクタ・ヘッダ・サブヘッダ・Form 2、プリギャップ、CD_READ2（Fable）
 
-- 担当：Fable（調査・実装・ホストテスト・試験プログラム・文書）。レビュー：なし（**書き込み前の Sonnet のレビューは未実施**）。実機では何も確かめていない。ブランチ `feat/cdread-variants`（`build/netgd-b4` 48a1e057 から。worktree `H:\OpenGDEmu-wt-cdread`）。
+- 担当：Fable（調査・実装・ホストテスト・試験プログラム・文書）。レビュー：Sonnet の書き込み前レビュー（コミット 2bf97879 まで、「書き込んでよい」、追加の依頼は下の追記）。実機では何も確かめていない。ブランチ `feat/cdread-variants`（`build/netgd-b4` 48a1e057 から。worktree `H:\OpenGDEmu-wt-cdread`）。
 - 問い：b4 の CD_READ は FAD 指定・ユーザーデータ 2,048 B・PIO 16 セクタまで・1 トラックのデータの中だけだった（計画 §2.6）。実際のソフトは何を使うか、純正は何を返すか。価値の順に足す。
 - 調査：
   - **KallistiOS**（`H:\DC\KallistiOS-VN`）：`kernel/arch/dreamcast/hardware/cdrom.c:288-322` `cdrom_change_datatype` が BIOS の「セクタの形」を決める（`sector_part` = 0x2000 データ部 / 0x1000 全体、`track_type` = CD-XA のディスクなら 2048・それ以外 1024、`sector_size`。2,352 のときは全体・型 0）。読みは `cdrom_read_sectors_ex`（`:438` PIOREAD、`:360` DMAREAD）で、パケットを組むのは BIOS。`fs/fs_iso9660.c:832` はファイルの連続部分をセクタ数そのままで 1 回に頼む（`thissect`）。→ KOS のソフトが出すバイト 1 は `0x24`・`0x28`・`0x10`、**PIO でも 17 セクタ以上が普通に出る**（今までは 5/24/00）。`sector_part`・`track_type` の値がバイト 1 の上位にそのまま入る点は、BIOS の記録（`0x24`・`0x28`）と値の形（0x2000 >> 8 = 0x20、0x0400 >> 8 = 4）からの推測。
@@ -3242,6 +3242,13 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 成果物（コミットしない、`tools/pinfind/out/`）：`NETGD-r224cd1.OGF`（114,688 B、イメージ 111,616 B、sha256 `33bc5db27c8e005d…`、`NETGD_BUILD_TAG=r224cd1`）、`r224cd1-app.elf`（`aa68b26f26be8653…`）。作り方は R218 と同じ（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=r224cd1 cargo build --release --no-default-features --features b4,resident` → `fwimage.py --layout 16k seal` → `build --target 2e --format 3 --fill`）。
 - 実機の試験（ユーザー向け）：計画 §2.6「R224 の実機試験」。(1) 普段の遊び方が b7v14 と同じ、(2) cdvar が `ALL PASS`、特に埋めのある DMA（`G_RAW_DMA_1`・`_7`、`C_ANY_F2_DMA`、`C_HEAD_SUBH_DMA`）、(3) gdprobe で純正の記録と照合（任意）。
 - 注意：`feat/read-speed`（R223、別の worktree）も `b4_srv.rs` の `dma_inner` と `b4_card.rs` の窓の読みを触っている。両方を取り込むときは `dma_inner` のチャンクの取り方と終わりの条件の所で手の統合が要る（先読みは `VRd` のある読みでは使わないようにする）。大きさも合わせて測り直す（残り 2,560 B）。
+- **追記（同日、Sonnet の書き込み前レビュー「書き込んでよい」のあとの依頼）**：
+  - ビルド時のスイッチ **`NETGD_CDRD_PAD`**（既定 1）。0 では、合計が 32 B の倍数でない DMA の読みを 5/24/00 で断る（`cdrd::PAD`・`dma_len_ok`、`rd_xp`・`act_ok_x`、`serve` は Form を見たあとにもう一度確かめる）。埋めた末尾が実機で止まり（`ab=11` など）になったときの予備。ホストテスト `pad_off_refuses_odd_dma`。
+  - cdvar：`cases.h` に「何回目に送るか」の欄。新しい形の DMA 3 件を 2 回目、埋めのある DMA 4 件（`G_RAW_DMA_1`・`_7`・`C_ANY_F2_DMA`・`C_HEAD_SUBH_DMA`）を 3 回目（最後）に送る。止まったら `CV_RAN_OK`・`CV_STOPPED_AT`・`CV_NOT_RUN` に件名を出す。依頼の 7 件のうち `G_HEAD_DATA_DMA`（16,416 B）・`C_F2_DMA`（18,592 B）・`C_M2_2336_DMA`（4,672 B）は 32 B の倍数で埋めは無い（`test_late_cases` で確認）。
+  - 細目：DMA の読みの `VRd::blk` はバイト数の上限によらず 0xFFFE、`serve` の最初で `card::var_set(None, false)`。
+  - 大きさ：イメージ **112,128 B**（使用 111,716、PAD=0 は 111,780。上限 114,176、残り 2,048 B）。.text 104,532 / 104,584。
+  - 成果物（上の r224cd1 は消して置き換え）：`NETGD-r224cd2.OGF`（PAD=1、114,688 B、sha256 `f489191c2e72aac2b139c8fd847bc6a3f6ac710876daef82de9e6961e5764f8f`）、`NETGD-r224cd2p0.OGF`（PAD=0、114,688 B、`05dfae0afffe09f3a6f0024ec061e88b42d72bf5278ead1fcb25ed52dd19b44b`）、`r224cd2-app.elf`（`bfb5e61c…`）、`r224cd2p0-app.elf`（`f43ccce9…`）。タグは `r224cd2` / `r224cd2p0`。
+  - 再実行：psload 全テスト（33 組、失敗 0）、`test_cdvar.py` 6 件、`test_mksdcard.py` 23 件、`cdvar.elf` を DreamSDK で作り直し（警告なし）。
 - 信頼度：調査は一次資料（KOS・Flycast のソース、純正の記録）。実装の論理はホストテストで確認済み。ファームの配線と DMA の終わり方は**実機未確認**。
 - 根拠：コミット 8f807b10（ファーム・`cdrd`）、912219be（PIO のブロック分け）、ac40f34d（道具）。
 - 関連：`common/psload/src/cdrd.rs`、`common/psload/src/run6h.rs`（`plan_with`・`HAct::Var`）、`mcu/netgd/src/b4_srv.rs`（`serve`・`data_in`・`dma_inner`）、`mcu/netgd/src/b4_card.rs`（`var_*`）、`common/psload/tests/cdrd.rs`、`common/psload/examples/cdvar_sim.rs`、`tools/cdvar/`、`tools/mksdcard/{mksdcard.py,cdvar_cases.py,tests/test_cdvar.py,README_ja.md}`、`docs/research/ag16k-b7-plan.md` §2.6。

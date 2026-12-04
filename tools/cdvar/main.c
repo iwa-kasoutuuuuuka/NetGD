@@ -39,6 +39,7 @@ typedef struct {
     uint8_t ok;         /* 1 = data expected, 0 = CHECK CONDITION */
     uint32_t len, crc, sense;
     uint8_t spec;       /* 1 = not measured on stock */
+    uint8_t late;       /* the pass it runs in: 0, 1 (DMA of the new forms), 2 (their padded tails) */
 } cv_case;
 #include "cases.h"
 
@@ -163,46 +164,79 @@ static int run_case(const cv_case *k)
     return pass;
 }
 
+/* 0 not run, 1 pass, 2 fail, 3 skipped, 4 the one the drive stopped on */
+static uint8_t g_state[NCASE];
+
+static void list(const char *tag, int st)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < NCASE; i++)
+        n += g_state[i] == st;
+    printf("%s n=%u", tag, n);
+    for (i = 0; i < NCASE; i++)
+        if (g_state[i] == st)
+            printf(" %s", cv_cases[i].name);
+    printf("\n");
+}
+
 int main(int argc, char **argv)
 {
     static const struct { int img, n; } sets[2] = {{20, CV_GDI}, {21, CV_CDI}};
     char line[160];
-    unsigned npass = 0, nfail = 0, nskip = 0, s, i;
+    unsigned npass = 0, nfail = 0, nskip = 0, s, i, pass;
     int stop = 0;
     (void)argc;
     (void)argv;
     gdraw_get_ops(&g_ops);
     gdraw_bus_prepare(line, sizeof(line));
     printf("CV_START cases=%u gdi=%d cdi=%d ret=%d stock=%d bus: %s\n", (unsigned)NCASE, CV_GDI, CV_CDI, CV_RET, CV_STOCK, line);
-    for (s = 0; s < 2 && !stop; s++) {
-        if (sets[s].n == 0 || mount(sets[s].n) != 0 || ident(sets[s].img) != 0) {
+    /* Pass 0: every case but the late ones, image by image. Pass 1: DMA reads of the new forms that are whole
+     * 32-byte blocks. Pass 2: the ones with a padded tail. A drive that stops in a pass has answered every
+     * case of the passes before. */
+    for (pass = 0; pass < 3 && !stop; pass++) {
+        for (s = 0; s < 2 && !stop; s++) {
+            unsigned todo = 0;
+            int up;
             for (i = 0; i < NCASE; i++)
-                nskip += cv_cases[i].img == sets[s].img;
-            continue;
-        }
-        for (i = 0; i < NCASE && !stop; i++) {
-            const cv_case *k = &cv_cases[i];
-            int r;
-            if (k->img != sets[s].img)
-                continue;
-            if (CV_STOCK && k->spec) {
-                nskip++;
-                continue;
+                todo += cv_cases[i].img == sets[s].img && cv_cases[i].late == pass && !(CV_STOCK && cv_cases[i].spec);
+            up = todo != 0 && sets[s].n != 0 && mount(sets[s].n) == 0 && ident(sets[s].img) == 0;
+            for (i = 0; i < NCASE && !stop; i++) {
+                const cv_case *k = &cv_cases[i];
+                int r;
+                if (k->img != sets[s].img || k->late != pass)
+                    continue;
+                if (!up || (CV_STOCK && k->spec)) {
+                    g_state[i] = 3;
+                    nskip++;
+                    continue;
+                }
+                r = run_case(k);
+                if (r < 0) {
+                    printf("CV_ABORT at %s: the drive did not answer; power-cycle before the next run\n", k->name);
+                    g_state[i] = 4;
+                    stop = 1;
+                    nfail++;
+                } else if (r) {
+                    g_state[i] = 1;
+                    npass++;
+                } else {
+                    g_state[i] = 2;
+                    nfail++;
+                }
             }
-            r = run_case(k);
-            if (r < 0) {
-                printf("CV_ABORT at %s: the drive did not answer; power-cycle before the next run\n", k->name);
-                stop = 1;
-                nfail++;
-            } else if (r)
-                npass++;
-            else
-                nfail++;
         }
     }
     if (CV_RET != 0 && !stop)
         (void)mount(CV_RET);
-    printf("CV_SUMMARY pass=%u fail=%u skipped=%u %s\n", npass, nfail, nskip,
-           nfail == 0 && nskip == 0 ? "ALL PASS" : nfail == 0 ? "no failure" : "FAILED");
+    if (nfail)
+        list("CV_FAILED", 2);
+    if (stop) {
+        /* What was answered before the stop, and what was never sent. */
+        list("CV_RAN_OK", 1);
+        list("CV_STOPPED_AT", 4);
+        list("CV_NOT_RUN", 0);
+    }
+    printf("CV_SUMMARY pass=%u fail=%u skipped=%u not_run=%u %s\n", npass, nfail, nskip, (unsigned)NCASE - npass - nfail - nskip,
+           stop ? "ABORTED" : nfail == 0 && nskip == 0 ? "ALL PASS" : nfail == 0 ? "no failure" : "FAILED");
     return 0;
 }

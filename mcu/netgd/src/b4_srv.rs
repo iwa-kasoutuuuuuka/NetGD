@@ -883,6 +883,8 @@ fn pkt_bad(seq: u8) -> R<Option<Pkt>> {
 /// The plan of command `k` and its exchange; the `PF b4 x` line.
 fn serve(k: u32, p: &Pkt) -> R<()> {
     let sv = s();
+    // R224: no `cdrd` read is being served (whatever the last command left).
+    card::var_set(None, false);
     let mut pk = [0u8; 12];
     for i in 0..6 {
         pk[2 * i] = p.pk[i] as u8;
@@ -992,6 +994,10 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         if x0.fl & v::V_FORM != 0 {
             let f2 = x0.zeros < x0.cnt && card::win_load_rec(x0.fad + x0.zeros, 1, &mut || check())? && card::var_form2();
             ha = v::resolve(&x0, f2);
+            // `NETGD_CDRD_PAD=0`: its length is known only now.
+            if !v::act_ok_x(&ha) {
+                ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+            }
         }
         match ha {
             h::HAct::Var(x) => {

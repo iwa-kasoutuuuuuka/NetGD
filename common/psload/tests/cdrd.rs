@@ -400,3 +400,35 @@ fn stream_bytes() {
     assert_eq!(raw_head(11852, 2), discimg::atapi::mode2_raw_header(11852 - 150));
     assert_eq!(raw_head(449_999, 1)[12..15], [0x99, 0x59, 0x74]);
 }
+
+/// `NETGD_CDRD_PAD=0`: a DMA read whose bytes are not a multiple of 32 is refused; PIO and whole-burst DMA reads stay.
+#[test]
+fn pad_off_refuses_odd_dma() {
+    let (g, c) = (gd(), cd());
+    let go = |hd: &HDisc, feat: u8, p: &[u8; 12], pad: bool| {
+        let mut d = drv_new(eff_variant_hd(0, hd));
+        let a = rd_xp(&mut d, hd, 0, feat, 0, p, pad);
+        (a, d.sense)
+    };
+    for (hd, fl, fad, cnt, odd) in [(&g, 0x10u8, 45150u32, 1u32, true), (&g, 0x10, 45150, 7, true), (&g, 0x10, 45150, 2, false), (&g, 0x10, 45150, 16, false), (&c, 0xC8, 11852, 4, true), (&c, 0x2A, 11852, 3, true), (&c, 0x2A, 11852, 8, false), (&c, 0x26, 11852, 2, false), (&g, 0xA4, 45150, 8, false)] {
+        let p = rd_cdb(fl, fad, cnt);
+        let x = var(go(hd, 1, &p, true).0);
+        assert_eq!(x.bytes() % 32 != 0, odd, "fl {fl:#x} cnt {cnt}");
+        assert_eq!(dma_len_ok(&x, false), !odd);
+        if odd {
+            assert_eq!(go(hd, 1, &p, false).1, CK(ASC_BAD_FIELD));
+        } else {
+            assert_eq!(go(hd, 1, &p, false).0, HAct::Var(x));
+        }
+        // PIO is never refused for its length.
+        assert!(matches!(go(hd, 0, &p, false).0, HAct::Var(_)));
+    }
+    // The 2048-byte reads are untouched; an untyped Mode 2 read is judged after its form is known.
+    assert_eq!(go(&g, 1, &rd_cdb(0x24, 45150, 3), false).0, HAct::Dma { fad: 45150, cnt: 3 });
+    let x = var(go(&c, 1, &rd_cdb(0x20, 11852, 3), false).0);
+    assert!(x.fl & V_FORM != 0 && !dma_len_ok(&var(resolve(&x, true)), false) && dma_len_ok(&var(resolve(&x, true)), true));
+    // A DMA read's PIO block size does not follow the byte count.
+    let mut d = drv_new(eff_variant_hd(0, &g));
+    assert_eq!(var(rd_x(&mut d, &g, 0, 1, 2048, &rd_cdb(0x10, 45150, 2))).blk, 0xFFFE);
+    assert!(PAD);
+}

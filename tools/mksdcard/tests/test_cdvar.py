@@ -104,6 +104,15 @@ class CdVar(unittest.TestCase):
         # MSF: the packet carries minute / second / frame of the same FAD
         self.assertEqual(by['G_MSF_PIO'][3][1:5], bytes((0x25, 10, 2, 7)))
 
+    def test_late_cases(self):
+        names = [r[0] for r in self.rows]
+        self.assertEqual(tuple(names[-len(cc.LATE):]), cc.LATE)
+        by = {r[0]: r for r in self.rows}
+        # every DMA read whose length is not a multiple of 32 bytes is among the last four
+        odd = [n for n in names if by[n][2] and by[n][5] % 32]
+        self.assertEqual(odd, list(cc.LATE[-4:]))
+        self.assertTrue(all(by[n][2] for n in cc.LATE))
+
     def test_committed_header(self):
         with open(CASES_H, newline='') as f:
             self.assertEqual(f.read().replace('\r\n', '\n'), cc.header(self.rows),

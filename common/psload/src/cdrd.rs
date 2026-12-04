@@ -111,6 +111,23 @@ pub const fn dma_pad_words(nw: u32) -> u32 {
 /// (`discimg::atapi::DmaPadDrain`, LOG R191).
 pub const PAD_SETTLE_US: u32 = 2_000;
 
+/// `NETGD_CDRD_PAD` at build time. Unset / `1`: a DMA read whose bytes are
+/// not a multiple of 32 is padded ([`dma_pad_words`]). `0`: such a read is
+/// refused 5/24/00 (the fallback, should the padded tail not end cleanly
+/// on hardware); the host reads those by PIO.
+pub const PAD: bool = match option_env!("NETGD_CDRD_PAD") {
+    None => true,
+    Some(v) => match v.as_bytes() {
+        b"" | b"1" => true,
+        b"0" => false,
+        _ => panic!("NETGD_CDRD_PAD: 1 or 0"),
+    },
+};
+/// May a DMA read of `x` go out with padding policy `pad`?
+pub const fn dma_len_ok(x: &VRd, pad: bool) -> bool {
+    pad || !x.dma() || x.bytes() % 32 == 0
+}
+
 /// Where a track's stored sector goes in the raw sector: 0 (2352), 16
 /// (2336: after sync + header), else the user data's place (16 Mode 1, 24
 /// Mode 2).
@@ -261,6 +278,11 @@ pub fn track_of(hd: &HDisc, fad: u32) -> Option<usize> {
 
 /// CD_READ (0x30) / CD_READ2 (0x31) of a b4 build.
 pub fn rd_x(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct {
+    rd_xp(d, hd, v, feat, bc, p, PAD)
+}
+/// [`rd_x`] with the padding policy given (`pad`: [`PAD`]).
+#[inline(always)]
+pub fn rd_xp(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12], pad: bool) -> HAct {
     let ck = |d: &mut Drv, asc: u8| HAct::E2(check(d, SENSE_ILLEGAL, asc, 0));
     let fl = p[1];
     // MSF (binary minute / second / frame of the absolute address) or FAD.
@@ -322,12 +344,16 @@ pub fn rd_x(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) ->
     } else if cnt > MAX_SECTORS_PIO_X || bc == 1 {
         return ck(d, ASC_BAD_FIELD);
     }
-    let blk = if bc == 0 { 0xFFFE } else { bc & !1 };
+    let blk = if dma || bc == 0 { 0xFFFE } else { bc & !1 };
     let x = VRd { fad, cnt, zeros, zb, off, len, blk, ti: ti as u8, fl: (dma as u8) * V_DMA | (form as u8) * V_FORM };
     // `rd`'s read (by PIO: a sector a block, so only with a byte count
     // that holds one; `rd` refused a smaller one, here it is a `VRd`).
     if zeros == 0 && !form && plain(off, len, tm) && (dma || blk as u32 >= SECTOR_BYTES) {
         return plain_act(&x);
+    }
+    // (A read waiting for its form is judged once resolved: `act_ok_x`.)
+    if !form && !dma_len_ok(&x, pad) {
+        return ck(d, ASC_BAD_FIELD);
     }
     HAct::Var(x)
 }
@@ -371,7 +397,7 @@ pub fn act_ok_x(a: &HAct) -> bool {
         HAct::E2(Act::Read { cnt, .. }) => *cnt >= 1,
         HAct::Var(x) => {
             // (`lay` keeps every range even and inside the raw sector.)
-            x.cnt >= 1 && x.zeros <= x.cnt && x.blk >= 2
+            x.cnt >= 1 && x.zeros <= x.cnt && x.blk >= 2 && (x.fl & V_FORM != 0 || dma_len_ok(x, PAD))
         }
         a => act_ok_h(a),
     }
