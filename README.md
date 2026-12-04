@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v10**（feature `b4,resident`、SD から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v10）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R211 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v11**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v11）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R212 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v10** (features `b4,resident`, updatable from the SD card) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v10) in LOG entries R205–R211, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v11** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v11) in LOG entries R205–R212, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -42,7 +42,7 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmwar
 | イメージの形式・フォルダ / Image formats and folders | 一部 / Partial | cue/bin・MDS/CCD は未対応。フォルダ番号は `01`〜`99` / No cue/bin or MDS/CCD; folder numbers `01`–`99` only |
 | `CD_READ` の変種 / `CD_READ` variants | 未対応 / Not done | MSF 指定・生セクタ・Form 2・`CD_READ2` は拒否 / MSF addressing, raw sectors, Form 2 and `CD_READ2` are refused |
 | 複数枚組の入れ替え / Multi-disc swap | 一部 / Partial | ボタンで次の番号のフォルダに入れ替えられる。複数枚組のゲームでは未確認 / The button swaps to the next numbered folder; not yet tried with a multi-disc game |
-| ファーム更新 / Firmware update | SD から動く / Works from SD | 16 KB の常駐部（`0x80000`〜`0x83FFF`）が本体（`0x84000`〜）を書き換える。SD のルートに今と違う `NETGD.OGF` を置いて電源を入れるだけで自動で更新（b7v9〜b7v10、R211）。壊れたファイルは書かずに断り、二度と頼まない。書き込み中の電源断は次の電源投入で自動で書き直す。ボタンを押したまま電源を入れると、本体を通さずに常駐部が `NETGD.OGF` を書く（予備）。BBA からの更新はまだ。常駐部そのものは SWD でしか書き換えられない / A 16 KB resident (`0x80000`–`0x83FFF`) rewrites the application (`0x84000`–). Put a different `NETGD.OGF` in the card root and power on: the update runs by itself (b7v9–b7v10, R211). A broken file is refused, never written, and not asked for again; a power cut while writing is repaired at the next power-on. Holding the button at power-on makes the resident write `NETGD.OGF` without going through the application (fallback). No update over the BBA yet. The resident itself can only be rewritten over SWD |
+| ファーム更新 / Firmware update | SD と BBA から動く / Works from SD and over the BBA | 16 KB の常駐部（`0x80000`〜`0x83FFF`）が本体（`0x84000`〜）を書き換える。SD のルートに今と違う `NETGD.OGF` を置いて電源を入れるだけで自動で更新（b7v9〜b7v10、R211）。壊れたファイルは書かずに断り、二度と頼まない。書き込み中の電源断は次の電源投入で自動で書き直す。ボタンを押したまま電源を入れると、本体を通さずに常駐部が `NETGD.OGF` を書く（予備）。BBA からは §7 のツール（dcload-ip で走らせる）で更新できる（b7v11、R212）。常駐部そのものは SWD でしか書き換えられない / A 16 KB resident (`0x80000`–`0x83FFF`) rewrites the application (`0x84000`–). Put a different `NETGD.OGF` in the card root and power on: the update runs by itself (b7v9–b7v10, R211). A broken file is refused, never written, and not asked for again; a power cut while writing is repaired at the next power-on. Holding the button at power-on makes the resident write `NETGD.OGF` without going through the application (fallback). Updates over the BBA use the tool in §7, run from dcload-ip (b7v11, R212). The resident itself can only be rewritten over SWD |
 | 堅牢性 / Robustness | 一部 / Partial | SD の読み誤りや止まった後の復帰などは B7 の計画の残り / Recovery from SD errors and from stalls is still on the B7 plan |
 | BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
 
@@ -61,9 +61,9 @@ Measured on hardware (Dreamcast + GDEMU 6.0 + v55r) on 2026-12-03, booting Crazy
 純正の値は 16 セクタの PIO 読み 64 回の測定（LOG R119・R124）で、条件は同じではありません。残りの時間は SD（約 1/3）と CRC の残りが主です。
 The stock figure comes from 64 PIO reads of 16 sectors (LOG R119, R124), so the conditions differ. What remains is mostly the SD (~1/3) and the leftover CRC.
 
-残り（イメージの形式、`CD_READ` の変種、BBA からの更新、堅牢性、純正に届かない読み込み速度）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
+残り（イメージの形式、`CD_READ` の変種、堅牢性、純正に届かない読み込み速度）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
 
-The plan and priorities for what remains (image formats, `CD_READ` variants, updates over the BBA, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
+The plan and priorities for what remains (image formats, `CD_READ` variants, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
 
 ## クイックスタート / Quick start
 
@@ -236,6 +236,25 @@ probe-rs download --chip ATSAM3U2E --protocol swd --speed 100 --verify --binary-
 - **予備：** 本体が起動しなくなっても、SD に正しい `NETGD.OGF` を置いて電源を入れれば常駐部が書き直します。ボタンを押したまま電源を入れても同じです。 / **Fallback:** if the application no longer starts, a good `NETGD.OGF` on the card is written at the next power-on; holding the button at power-on does the same.
 - 常駐部は開発中はロックしていません（SWD で直せるように）。ロックすると SWD 以外では二度と書き換えられません。 / The resident is not locked during development (so SWD can still fix it).
 - 戻すときは、常駐部なしの `b4` ビルド（§2）を SWD で書きます。 / To go back, flash the plain `b4` build (§2) over SWD.
+
+### 7. BBA からの更新 / Updating over the BBA
+
+SD カードを抜かずに、PC から Broadband Adapter 経由でファームを更新できます（§6 の常駐部が入っていること）。Dreamcast で dcload-ip を走らせ、[`tools/netgd-ogfput`](tools/netgd-ogfput/README_ja.md) を PC から送ります。
+
+With the resident from §6 installed, the firmware can be updated from a PC over the Broadband Adapter without taking the card out: run dcload-ip on the Dreamcast and send [`tools/netgd-ogfput`](tools/netgd-ogfput/README_ja.md) from the PC.
+
+```sh
+# 更新ファイルは「詰めた」形（114,688 B 固定）で作る / build the update as a FILLED image (always 114,688 bytes)
+python tools/fwimage/fwimage.py --layout 16k build --elf app.elf --target 2e --format 3 --fill -o NETGD.OGF
+# ツール（DreamSDK）。PC の NETGD.OGF を /pc/ から読む / the tool (DreamSDK); it reads NETGD.OGF from the PC through /pc/
+cd tools/netgd-ogfput && make OGF_PATH=/pc/path/to/NETGD.OGF
+dc-tool-ip -t <Dreamcast IP> -x netgd-ogfput.elf
+```
+
+- **最初の 1 回：** 詰めた `NETGD.OGF` を PC で SD のルートに置き、電源を入れて入れておきます（§6 と同じ）。以後はこのファイルの中身を BBA で上書きします。 / **Once:** put a filled `NETGD.OGF` in the card root from a PC and power on (as in §6). From then on its contents are overwritten over the BBA.
+- **書き方：** ドライブはカードの `NETGD.OGF` が占める場所の中だけに書き、FAT・ディレクトリ・MBR には書きません。先頭を無効にしてから中身を書き、ドライブがカードから読み直して照合したあと、先頭を最後に書きます。途中で電源が切れても今のファームのまま起動し、もう一度走らせれば最後まで進みます。 / **How it writes:** the drive only writes inside the sectors the card's `NETGD.OGF` occupies, never the FAT, a directory or the MBR. It invalidates the header, writes the contents, re-reads them from the card to verify, and writes the header last. A power cut leaves the current firmware running; running the tool again finishes the job.
+- **適用：** 画面で A か START を長押しすると、その場で常駐部が書き込みます（約 3 秒）。B なら次の電源投入で入ります。更新を頼めるのは電源投入ごとに 1 回なので、更新した直後の起動では電源を入れ直してください。 / **Applying:** hold A or START on the confirmation screen to install now (about 3 s); B installs at the next power-on. One request per power-on, so power-cycle first if this boot just installed an update.
+- ツールは NetGD 以外のドライブ（純正 GDEMU など）には何も送りません。 / The tool sends nothing to a drive that is not NetGD (e.g. a stock GDEMU).
 
 ## 今のファームウェアにできること / What the firmware does
 

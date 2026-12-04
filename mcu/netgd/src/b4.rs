@@ -185,6 +185,21 @@ pub(crate) const RESET_GOTO: bool = match option_env!("NETGD_B7_RESET_GOTO") {
     },
     None => true,
 };
+/// R212: `NETGD_B4_OGFW=1|0` at build time. Unset / 1 (and only behind
+/// the resident, feature `resident`): the BBA update in place of
+/// `NETGD.OGF` (`b4_ogf.rs`, `psload::b8ogf`): `0xE0` VERSION / INFO /
+/// OPEN / WRITE / VERIFY / APPLY. 0, or without `resident`: `0xE0` stays an
+/// unknown opcode, as before.
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+pub(crate) const OGFW: bool = cfg!(feature = "resident")
+    && match option_env!("NETGD_B4_OGFW") {
+        Some(s) => match s.as_bytes() {
+            b"1" | b"" => true,
+            b"0" => false,
+            _ => panic!("NETGD_B4_OGFW: 1 or 0"),
+        },
+        None => true,
+    };
 /// b7v4: GDEMU.INI found | the reset switch armed << 1 | the boot folder is
 /// `reset_goto`'s << 2 | its folder failed (fallback) << 3, and the reset
 /// switches done (`b7ini::fr_ini`, the flash record's `FR_BTN` bits 24..31).
@@ -1189,6 +1204,24 @@ fn ini_boot(host_word: u32, build_dir: u8) -> b7ini::Boot {
         Relaxed,
     );
     plan
+}
+
+/// R212: APPLY of the BBA update. The run ends the way a stop does (R14
+/// first, then the bus and the FPGA, `fpga_off`; the SD lines), but with
+/// GPBR4 = `B4SP`, which the next boot does not take for an escape; then
+/// R211's request to the resident (GPBR0 + reset), which installs the
+/// card's `NETGD.OGF` and starts it. The caller checked rule X6 (it is
+/// `b8ogf::apply_verdict`'s), so the request does not return; if it did,
+/// the run ends as a stop.
+#[cfg(feature = "resident")]
+pub(crate) fn ogfw_apply_reset() -> ! {
+    HB_ON.store(false, Relaxed);
+    fpga_off();
+    card::sd_off();
+    gpbr_write(t::GPBR_STATE, t::MARK_STOP);
+    error!("PF b4 ogfw apply: R14 released, bus / FPGA / SD off, GPBR4 = B4SP; asking the resident to install NETGD.OGF (reset)");
+    let _ = crate::resident::request_recovery();
+    end(t::ESC_NONE, t::AB_GUARD, Some(t::MARK_STOP))
 }
 
 /// A driving run stops: R14 first (`fpga_off`), the fault marker, the

@@ -346,7 +346,7 @@ fn held_through_update_is_not_a_press() {
 /// The same for the non-switch tracker (`b4::Btn`, A-1's quiesce).
 #[test]
 fn btn_new_held_waits_for_the_release() {
-    use psload::b4::{Btn, BTN_GAP_MS};
+    use psload::b4::{Btn, BTN_GAP_MS, BTN_SAMPLES};
     let mut b = Btn::new_held(0);
     assert!(b.idle_high);
     let mut t = 0u32;
@@ -354,12 +354,52 @@ fn btn_new_held_waits_for_the_release() {
         t += BTN_GAP_MS;
         assert!(!b.poll(t, false));
     }
-    t += BTN_GAP_MS;
-    assert!(!b.poll(t, true));
+    // the release: BTN_SAMPLES idle looks in a row
+    for _ in 0..BTN_SAMPLES {
+        t += BTN_GAP_MS;
+        assert!(!b.poll(t, true));
+    }
+    assert!(!b.wait_up);
     let mut pressed = false;
     for _ in 0..10 {
         t += BTN_GAP_MS;
         pressed |= b.poll(t, false);
     }
     assert!(pressed);
+}
+
+/// Sonnet nit (T6 review): a bounce of the held button (fewer than
+/// `BTN_SAMPLES` idle looks) is not its release, so the rest of the hold is
+/// not a press.
+#[test]
+fn btn_new_held_ignores_a_bounce() {
+    use psload::b4::{Btn, BTN_GAP_MS, BTN_SAMPLES};
+    let mut b = Btn::new_held(0);
+    let mut t = 0u32;
+    for bounce in 1..BTN_SAMPLES {
+        for _ in 0..bounce {
+            t += BTN_GAP_MS;
+            assert!(!b.poll(t, true));
+        }
+        for _ in 0..(3 * BTN_SAMPLES) {
+            t += BTN_GAP_MS;
+            assert!(!b.poll(t, false), "bounce of {bounce} idle looks taken as a release");
+        }
+        assert!(b.wait_up);
+    }
+    // idle looks interrupted by the held level start again from zero
+    for _ in 0..(BTN_SAMPLES - 1) {
+        t += BTN_GAP_MS;
+        b.poll(t, true);
+    }
+    t += BTN_GAP_MS;
+    b.poll(t, false);
+    for _ in 0..(BTN_SAMPLES - 1) {
+        t += BTN_GAP_MS;
+        b.poll(t, true);
+    }
+    assert!(b.wait_up);
+    t += BTN_GAP_MS;
+    b.poll(t, true);
+    assert!(!b.wait_up && b.run == 0);
 }
