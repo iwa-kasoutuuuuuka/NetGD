@@ -1,0 +1,519 @@
+"""HTTP client for netgd-mgr (docs/design/netgd-manager.md).
+
+One request per connection (the Dreamcast closes it), bodies sent in 16 KiB pieces, a CRC-32 on every range,
+retries on dropped connections and CRC errors, typed exceptions keyed by the API's `error` code, and the
+DC A-press approval flow (202 -> /api/approvals/{id} + /api/events).
+"""
+
+import http.client
+import json
+import os
+import time
+import zlib
+from urllib.parse import quote, urlencode
+
+from . import DEFAULT_HOST, DEFAULT_PORT, __version__
+
+CHUNK = 16384                 # KOS TCP: frames >= 32 KiB broke; never send more than this at once
+DEFAULT_RANGE = 256 * 1024
+MAX_RANGE = 1 << 20
+IMAGE_BEGIN_TIMEOUT = 180.0   # contiguous allocation may read the FAT
+
+
+def crc32(data, value=0):
+    return zlib.crc32(data, value) & 0xFFFFFFFF
+
+
+def crc_hex(v):
+    return "%08X" % v
+
+
+# ---------------------------------------------------------------- errors
+
+class NetgdError(Exception):
+    """Base class.  status: HTTP status (0 = no answer); code: the API `error` code; body: the error JSON."""
+
+    def __init__(self, message, status=0, code=None, body=None):
+        Exception.__init__(self, message)
+        self.status = status
+        self.code = code
+        self.body = body or {}
+
+
+class ConnectError(NetgdError):
+    """No answer: cable, IP, netgd-mgr not running, connection dropped."""
+
+
+class ProtocolError(NetgdError):
+    """The answer is not what the API says (bad JSON, CRC of a downloaded range wrong after retries)."""
+
+
+class BadRequest(NetgdError): pass
+class Forbidden(NetgdError): pass
+class Protected(Forbidden): pass
+class ReadOnly(Forbidden): pass
+class Denied(Forbidden): pass
+class Expired(Forbidden): pass
+class CopyProtected(Forbidden): pass
+class NotFound(NetgdError): pass
+class Conflict(NetgdError): pass
+class Exists(Conflict): pass
+class NotEmpty(Conflict): pass
+class Busy(Conflict): pass
+class RearmNeeded(Conflict): pass
+class SessionEnded(Conflict): pass
+class OffsetMismatch(Conflict): pass
+class JobState(Conflict): pass
+class NoDcload(Conflict): pass
+class Fragmented(Conflict): pass
+class PreconditionFailed(NetgdError): pass
+class CrcMismatch(NetgdError): pass
+class FileCrcMismatch(NetgdError): pass
+class Unavailable(NetgdError): pass
+class NoSpace(NetgdError): pass
+class ApprovalTimeout(NetgdError): pass
+class JobFailed(NetgdError): pass
+
+
+ERRORS = {
+    "bad_request": BadRequest, "bad_param": BadRequest, "bad_path": BadRequest, "bad_name": BadRequest,
+    "bad_manifest": BadRequest, "length_required": BadRequest, "too_large": BadRequest,
+    "protected": Protected, "readonly": ReadOnly, "denied": Denied, "expired": Expired, "copy_protected": CopyProtected,
+    "not_found": NotFound, "no_vmu": NotFound,
+    "exists": Exists, "not_empty": NotEmpty, "not_a_dir": Conflict, "is_a_dir": Conflict, "busy": Busy,
+    "rearm_needed": RearmNeeded, "session_ended": SessionEnded, "offset_mismatch": OffsetMismatch,
+    "job_state": JobState, "no_dcload": NoDcload, "fragmented": Fragmented, "game_exists": Conflict,
+    "etag_mismatch": PreconditionFailed, "if_match_required": PreconditionFailed,
+    "crc_mismatch": CrcMismatch, "file_crc_mismatch": FileCrcMismatch, "verify_mismatch": FileCrcMismatch,
+    "no_sdw": Unavailable, "arm_failed": Unavailable, "vmu_unreadable": Unavailable,
+    "no_space": NoSpace, "vmu_full": NoSpace,
+    "src_io": JobFailed, "stopped": JobFailed,
+}
+_BY_STATUS = {400: BadRequest, 403: Forbidden, 404: NotFound, 409: Conflict, 412: PreconditionFailed,
+              422: BadRequest, 428: PreconditionFailed, 503: Unavailable, 507: NoSpace}
+
+
+def error_from(status, body, where=""):
+    body = body if isinstance(body, dict) else {}
+    code = body.get("error")
+    cls = ERRORS.get(code) or _BY_STATUS.get(status) or NetgdError
+    msg = body.get("message") or code or ("HTTP %d" % status)
+    return cls("%s%s" % (where + ": " if where else "", msg), status, code, body)
+
+
+# ---------------------------------------------------------------- responses
+
+class Response(object):
+    __slots__ = ("status", "headers", "body")
+
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def json(self):
+        try:
+            return json.loads(self.body.decode("utf-8")) if self.body else {}
+        except (ValueError, UnicodeDecodeError):
+            raise ProtocolError("the answer is not JSON (HTTP %d)" % self.status, self.status)
+
+    def header(self, name, default=None):
+        return self.headers.get(name.lower(), default)
+
+
+def _source_reader(src):
+    """bytes / bytearray / seekable binary file -> read(offset, n)"""
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        mv = memoryview(src)
+        return lambda off, n: bytes(mv[off:off + n])
+
+    def rd(off, n):
+        src.seek(off)
+        return src.read(n)
+    return rd
+
+
+# ---------------------------------------------------------------- client
+
+class NetgdClient(object):
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=30.0, retries=3, range_bytes=DEFAULT_RANGE):
+        self.host = host
+        self.port = int(port)
+        self.timeout = timeout
+        self.retries = retries
+        self.range_bytes = min(int(range_bytes), MAX_RANGE)
+        self.poll_s = 0.5          # job polling interval
+        self.backoff_s = 0.5
+
+    def __repr__(self):
+        return "NetgdClient(%s:%d)" % (self.host, self.port)
+
+    # ---- transport
+
+    def _once(self, method, path, query=None, body=None, headers=None, timeout=None):
+        url = path + ("?" + urlencode(query) if query else "")
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout or self.timeout)
+        try:
+            conn.putrequest(method, url, skip_accept_encoding=True)
+            hdrs = {"Connection": "close", "User-Agent": "netgd/" + __version__}
+            if headers:
+                hdrs.update(headers)
+            if body is not None or method in ("PUT", "POST", "PATCH"):
+                hdrs["Content-Length"] = str(len(body) if body is not None else 0)
+            for k, v in hdrs.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            if body:
+                mv = memoryview(body)
+                for i in range(0, len(mv), CHUNK):
+                    conn.send(mv[i:i + CHUNK])
+            resp = conn.getresponse()
+            data = resp.read()
+            return Response(resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), data)
+        except (OSError, http.client.HTTPException) as e:
+            raise ConnectError("%s:%d %s %s: %s" % (self.host, self.port, method, path, e or type(e).__name__))
+        finally:
+            conn.close()
+
+    def raw(self, method, path, query=None, body=None, headers=None, timeout=None, retry=False):
+        """One request; retried on ConnectError when retry=True.  Returns Response (any status)."""
+        tries = self.retries + 1 if retry else 1
+        for n in range(tries):
+            try:
+                return self._once(method, path, query, body, headers, timeout)
+            except ConnectError:
+                if n + 1 >= tries:
+                    raise
+                time.sleep(self.backoff_s * (2 ** n))
+
+    def request(self, method, path, query=None, body=None, headers=None, json_body=None, timeout=None, retry=None,
+                on_approval=None, wait_approval=True):
+        """Request -> parsed JSON (or Response for binary answers).  Raises the typed error for 4xx/5xx and
+        settles a 202 approval (calls on_approval(info) once, then waits for the DC)."""
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            headers = dict(headers or {}, **{"Content-Type": "application/json"})
+        if retry is None:
+            retry = method == "GET"
+        r = self.raw(method, path, query, body, headers, timeout, retry)
+        if r.status >= 400:
+            raise error_from(r.status, _safe_json(r), "%s %s" % (method, path))
+        if (r.header("content-type") or "").startswith("application/json"):
+            j = r.json()
+            if r.status == 202 and j.get("pending") == "approval" and wait_approval:
+                if on_approval:
+                    on_approval(j)
+                return self.wait_approval(j["approval"], timeout=j.get("expires_s", 60) + 30)
+            return j
+        return r
+
+    # ---- info / session
+
+    def info(self):
+        return self.request("GET", "/api/info")
+
+    def ping(self, timeout=2.0):
+        try:
+            self._once("GET", "/api/info", timeout=timeout)
+            return True
+        except ConnectError:
+            return False
+
+    def session_arm(self):
+        return self.request("POST", "/api/session/arm", retry=True, timeout=60)
+
+    def session_end(self, abort=False, exit=False):
+        return self.request("POST", "/api/session/end", json_body={"abort": bool(abort), "exit": bool(exit)})
+
+    # ---- jobs, approvals, events
+
+    def job(self, job_id):
+        return self.request("GET", "/api/jobs/%s" % quote(str(job_id)))
+
+    def cancel_job(self, job_id):
+        return self.request("DELETE", "/api/jobs/%s" % quote(str(job_id)))
+
+    def wait_job(self, job_id, progress=None, timeout=None):
+        """Poll until the job leaves running/pulling/verifying.  progress(job) is called on every poll."""
+        end = time.monotonic() + timeout if timeout else None
+        while True:
+            j = self.job(job_id)
+            if progress:
+                progress(j)
+            if j.get("state") not in ("running", "pulling", "verifying"):
+                return j
+            if end and time.monotonic() > end:
+                raise JobFailed("job %s: still %s after %ss" % (job_id, j.get("state"), timeout), 0, "timeout", j)
+            time.sleep(self.poll_s)
+
+    def approval(self, approval_id):
+        return self.request("GET", "/api/approvals/%s" % quote(str(approval_id)))
+
+    def events(self, since=None, timeout=25):
+        q = {} if since is None else {"since": since, "timeout": timeout}
+        return self.request("GET", "/api/events", query=q, timeout=(timeout or 0) + 15)
+
+    def wait_approval(self, approval_id, timeout=None, on_approval=None):
+        """Wait for the DC A/B press.  Returns the operation's result; raises Denied / Expired / its error."""
+        end = time.monotonic() + (timeout or 120)
+        seq = self.events().get("seq", 0)
+        while True:
+            a = self.approval(approval_id)
+            st = a.get("state")
+            if st in ("done", "denied", "expired"):
+                if a.get("error") or (a.get("status") or 200) >= 400:
+                    raise error_from(a.get("status") or 403, a.get("error") or {"error": st}, "approval %s" % approval_id)
+                return a.get("result") or {}
+            left = end - time.monotonic()
+            if left <= 0:
+                raise ApprovalTimeout("no answer from the Dreamcast for approval %s" % approval_id, 0, "timeout", a)
+            ev = self.events(since=seq, timeout=max(1, min(25, int(left))))
+            seq = ev.get("seq", seq)
+
+    # ---- SD: reading
+
+    def ls(self, path="/", classify=False):
+        """All entries of a folder (pages joined)."""
+        out, start = [], 0
+        while True:
+            j = self.request("GET", "/api/sd/ls", {"path": path, "start": start, "limit": 512,
+                                                    "classify": int(bool(classify))})
+            out.extend(j.get("entries", []))
+            start += len(j.get("entries", []))
+            if not j.get("entries") or start >= j.get("total", 0):
+                return out
+
+    def stat(self, path):
+        return self.request("GET", "/api/sd/stat", {"path": path})
+
+    def exists(self, path):
+        try:
+            self.stat(path)
+            return True
+        except NotFound:
+            return False
+
+    def statfs(self, exact=False):
+        return self.request("GET", "/api/sd/statfs", {"exact": int(bool(exact))}, timeout=120 if exact else None)
+
+    def probe(self, path):
+        return self.request("GET", "/api/sd/probe", {"path": path})
+
+    def read_range(self, path, offset, length):
+        """-> (data, file_size).  The range CRC is checked; a bad range is fetched again."""
+        last = None
+        for n in range(self.retries + 1):
+            r = self.raw("GET", "/api/sd/file", {"path": path, "offset": offset, "length": length}, retry=True)
+            if r.status >= 400:
+                raise error_from(r.status, _safe_json(r), "GET %s" % path)
+            want = r.header("x-crc32")
+            if want is None or int(want, 16) == crc32(r.body):
+                return r.body, int(r.header("x-file-size", offset + len(r.body)))
+            last = "range %d+%d of %s: CRC %08X, expected %s" % (offset, length, path, crc32(r.body), want)
+            time.sleep(self.backoff_s)
+        raise ProtocolError(last)
+
+    def read_file(self, path, out, offset=0, length=None, progress=None):
+        """Copy [offset, offset+length) of an SD file into the binary file object `out`.  Returns bytes copied."""
+        done, pos, size = 0, offset, None
+        while True:
+            want = self.range_bytes if length is None else min(self.range_bytes, length - done)
+            if want <= 0 and length is not None:
+                break
+            data, size = self.read_range(path, pos, want)
+            out.write(data)
+            done += len(data)
+            pos += len(data)
+            if progress:
+                progress(done, (size - offset) if length is None else length)
+            if not data or pos >= size:
+                break
+        return done
+
+    def get_file(self, path, local, progress=None):
+        with open(local, "wb") as f:
+            return self.read_file(path, f, progress=progress)
+
+    # ---- SD: writing
+
+    def _put_range(self, path, offset, size, data, overwrite, force, file_crc, on_approval):
+        q = {"path": path, "offset": offset, "size": size}
+        if overwrite:
+            q["overwrite"] = 1
+        if force:
+            q["force"] = 1
+        h = {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"}
+        if file_crc is not None:
+            h["X-File-CRC32"] = crc_hex(file_crc)
+        return self.request("PUT", "/api/sd/file", q, data, h, retry=False, on_approval=on_approval)
+
+    def write_file(self, path, src, size, overwrite=False, force=False, progress=None, on_approval=None, file_crc=None):
+        """Upload `size` bytes from src (bytes or a seekable binary file) to the SD path, resumable range by range.
+        Returns the final JSON ({"path","size","crc32","complete": true})."""
+        read = _source_reader(src)
+        off, fails = 0, 0
+        while True:
+            n = min(self.range_bytes, size - off)
+            data = read(off, n)
+            if len(data) != n:
+                raise NetgdError("the local file changed while sending (short read at %d)" % off)
+            last = off + n >= size
+            try:
+                r = self._put_range(path, off, size, data, overwrite, force, file_crc if last else None, on_approval)
+            except OffsetMismatch as e:
+                have = int(e.body.get("have", 0))
+                if have == 0 and last and off > 0 and self._already_there(path, size, file_crc, read):
+                    return {"path": path, "size": size, "complete": True}
+                fails += 1
+                if fails > self.retries + 2:
+                    raise
+                off = have if have <= size else 0
+                continue
+            except Exists:
+                # a retried single-range upload whose first answer was lost: the file may already be complete
+                if fails and last and off == 0 and self._already_there(path, size, file_crc, read):
+                    return {"path": path, "size": size, "complete": True}
+                raise
+            except (CrcMismatch, ConnectError):
+                fails += 1
+                if fails > self.retries:
+                    raise
+                time.sleep(self.backoff_s)
+                continue
+            fails = 0
+            if r.get("complete"):
+                if progress:
+                    progress(size, size)
+                return r
+            off = int(r.get("have", off + n))
+            if progress:
+                progress(off, size)
+
+    def _already_there(self, path, size, file_crc, read):
+        """after a lost answer to the last range: is the finished file on the card?"""
+        try:
+            st = self.stat(path)
+        except NotFound:
+            return False
+        if st.get("size") != size:
+            return False
+        if file_crc is None:
+            c = 0
+            for o in range(0, size, 1 << 20):
+                c = crc32(read(o, min(1 << 20, size - o)), c)
+            file_crc = c
+        res = self.verify(path, crc32=file_crc)
+        return bool(res.get("ok"))
+
+    def put_file(self, local, path, overwrite=False, force=False, progress=None, on_approval=None):
+        size = os.path.getsize(local)
+        with open(local, "rb") as f:
+            c = 0
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                c = crc32(chunk, c)
+            return self.write_file(path, f, size, overwrite, force, progress, on_approval, file_crc=c)
+
+    def mkdir(self, path, parents=False):
+        return self.request("POST", "/api/sd/mkdir", {"path": path, "parents": int(bool(parents))})
+
+    def rename(self, src, dst, overwrite=False, force=False, on_approval=None):
+        return self.request("POST", "/api/sd/rename", json_body={"from": src, "to": dst, "overwrite": bool(overwrite),
+                                                                  "force": bool(force)}, on_approval=on_approval)
+
+    def delete(self, path, recursive=False, force=False, on_approval=None):
+        q = {"path": path}
+        if recursive:
+            q["recursive"] = 1
+        if force:
+            q["force"] = 1
+        return self.request("DELETE", "/api/sd/file", q, on_approval=on_approval)
+
+    def verify(self, path, crc32=None, progress=None, timeout=None):
+        """Start POST /api/sd/verify and wait.  Returns the job's result (raises JobFailed if the job failed)."""
+        body = {"path": path}
+        if crc32 is not None:
+            body["crc32"] = crc_hex(crc32) if isinstance(crc32, int) else crc32
+        j = self.request("POST", "/api/sd/verify", json_body=body)
+        j = self.wait_job(j["job"], progress, timeout)
+        if j.get("state") != "done":
+            err = j.get("error") or {"error": "stopped"}
+            raise error_from(404 if err.get("error") == "not_found" else 422, err, "verify %s" % path)
+        return j.get("result") or {}
+
+    # ---- SD: images (spec 11.3)
+
+    def image_begin(self, manifest_text, sources=None, mode="resume", allow_fragmented=False):
+        body = {"manifest": manifest_text, "mode": mode, "allow_fragmented": bool(allow_fragmented)}
+        if sources is not None:
+            body["sources"] = list(sources)
+        return self.request("POST", "/api/sd/image", json_body=body, timeout=IMAGE_BEGIN_TIMEOUT)
+
+    def image_put(self, job_id, index, offset, data):
+        return self.request("PUT", "/api/sd/image/%s/data" % quote(str(job_id)), {"index": index, "offset": offset},
+                            data, {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"},
+                            retry=False)
+
+    def image_pull(self, job_id):
+        return self.request("POST", "/api/sd/image/%s/pull" % quote(str(job_id)))
+
+    def image_commit(self, job_id, verify=True):
+        return self.request("POST", "/api/sd/image/%s/commit" % quote(str(job_id)), json_body={"verify": bool(verify)})
+
+    # ---- VMU (spec 10)
+
+    def vmu_slots(self):
+        return self.request("GET", "/api/vmu").get("slots", [])
+
+    def vmu_list(self, slot):
+        return self.request("GET", "/api/vmu/%s" % slot)
+
+    def vmu_check(self, slot):
+        return self.request("GET", "/api/vmu/%s/check" % slot)
+
+    def _vmu_bytes(self, path, query=None):
+        r = self.request("GET", path, query)
+        if isinstance(r, dict):
+            raise ProtocolError("%s: expected binary data" % path)
+        return r.body, (r.header("etag") or "").strip('"')
+
+    def vmu_image(self, slot):
+        """-> (128 KiB bytes, etag)"""
+        return self._vmu_bytes("/api/vmu/%s/image" % slot)
+
+    def vmu_file(self, slot, name, fmt="dci"):
+        """-> (bytes, etag)"""
+        return self._vmu_bytes("/api/vmu/%s/file/%s" % (slot, quote(name, safe="")), {"fmt": fmt})
+
+    def vmu_put_image(self, slot, data, etag, on_approval=None):
+        return self.request("PUT", "/api/vmu/%s/image" % slot, None, bytes(data),
+                            {"If-Match": '"%s"' % etag, "Content-Type": "application/octet-stream"},
+                            on_approval=on_approval)
+
+    def vmu_put_file(self, slot, name, data, etag, fmt="dci", overwrite=False, type_="data", protected=False,
+                     keep_date=False, on_approval=None):
+        q = {"fmt": fmt, "overwrite": int(bool(overwrite)), "keep_date": int(bool(keep_date))}
+        if fmt == "raw":
+            q.update(type=type_, protected=int(bool(protected)))
+        return self.request("PUT", "/api/vmu/%s/file/%s" % (slot, quote(name, safe="")), q, bytes(data),
+                            {"If-Match": '"%s"' % etag, "Content-Type": "application/octet-stream"},
+                            on_approval=on_approval)
+
+    def vmu_delete(self, slot, name, etag, on_approval=None):
+        return self.request("DELETE", "/api/vmu/%s/file/%s" % (slot, quote(name, safe="")), None, None,
+                            {"If-Match": '"%s"' % etag}, on_approval=on_approval)
+
+    def vmu_copy(self, slot, to, etag, names=None, on_approval=None):
+        body = {"to": to}
+        if names is not None:
+            body["names"] = list(names)
+        return self.request("POST", "/api/vmu/%s/copy" % slot, json_body=body, headers={"If-Match": '"%s"' % etag},
+                            on_approval=on_approval)
+
+
+def _safe_json(r):
+    try:
+        return r.json()
+    except ProtocolError:
+        return {"message": r.body[:200].decode("latin-1", "replace")}
+
+
+__all__ = ["NetgdClient", "NetgdError", "ConnectError", "ProtocolError", "ERRORS", "error_from", "crc32", "crc_hex",
+           "CHUNK", "DEFAULT_RANGE", "MAX_RANGE"] + [c.__name__ for c in set(ERRORS.values())]

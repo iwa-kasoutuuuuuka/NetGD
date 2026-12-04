@@ -1,0 +1,287 @@
+"""Higher-level operations on top of NetgdClient: send a game image, copy files.
+
+Image checks, 8.3 names, name.txt / NETGD.ART and the manifest come from tools/netgd-send (netgd_send), imported
+here, never copied: a folder written by `netgd send` is byte-identical to one written by netgd-recv / the menu.
+"""
+
+import os
+import re
+import sys
+import time
+
+from . import client as cl
+from . import paths
+
+_SEND_DIR = os.environ.get("NETGD_SEND_PATH") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "netgd-send")
+if _SEND_DIR not in sys.path:
+    sys.path.insert(0, _SEND_DIR)
+
+from netgd_send import estimate as estmod  # noqa: E402
+from netgd_send import image as imgmod  # noqa: E402
+from netgd_send import job as jobmod  # noqa: E402
+from netgd_send import push as pushmod  # noqa: E402
+from netgd_send.manifest import FileEntry, Manifest, ManifestError  # noqa: E402
+
+ImageError = imgmod.ImageError
+__all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put", "estimate_lines", "ImageError",
+           "ManifestError"]
+
+
+class ImagePlan(object):
+    """What goes onto the card: kind ("gdi"/"cdi"), descriptor name and the netgd_send.push.PushFile list
+    (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART)."""
+
+    def __init__(self, image, kind, descriptor, files, folder=None):
+        self.image, self.kind, self.descriptor, self.files, self.folder = image, kind, descriptor, files, folder
+
+    def manifest(self, folder=None):
+        m = Manifest(folder or self.folder, self.kind, [FileEntry(f.size, f.crc, f.name) for f in self.files],
+                     self.descriptor)
+        m.validate()
+        return m
+
+    def total_bytes(self):
+        return sum(f.size for f in self.files)
+
+
+def plan_image(image, slot=None, name=None, title=None, art=None):
+    """Check the image and hash its files (nothing is sent).  slot: int, "auto" or None; name: ASCII folder.
+    art: a picture path (PNG) or a finished NETGD.ART; None = no box art.  folder is None for slot="auto"."""
+    art_bytes = None
+    if art:
+        from netgd_send import art as artmod
+        art_bytes = artmod.make_art(art)
+    kind, desc, files = pushmod.plan_push(image, title=title, art=art_bytes)
+    folder = None
+    if slot != "auto":
+        folder = imgmod.folder_name(slot, name, image)
+    elif name is not None:
+        raise ImageError("use either --slot or --name, not both")
+    return ImagePlan(os.path.abspath(image), kind, desc, files, folder)
+
+
+def choose_slot(client, plan):
+    """--slot auto: an unfinished numbered folder holding this same manifest is resumed first, otherwise the lowest
+    free number from 02 (01 is the menu).  Returns (folder, resuming)."""
+    entries = client.ls("/", classify=True)
+    used = set()
+    partial = []
+    for e in entries:
+        if e.get("type") == "dir" and re.fullmatch(r"\d{2,4}", e["name"]) and int(e["name"]) >= 1:
+            used.add(int(e["name"]))
+            if e.get("class") == "partial" and int(e["name"]) >= 2:
+                partial.append(e["name"])
+    for nm in sorted(partial, key=int):
+        try:
+            pr = client.probe("/" + nm)
+        except cl.NetgdError:
+            continue
+        mf = pr.get("mf_crc")
+        if mf and int(mf, 16) == plan.manifest(nm).crc():
+            return nm, True
+    return imgmod.slot_folder(pushmod.first_free_slot(used)), False
+
+
+def default_pc_drive(default=None):
+    """The drive dc-tool-ip serves as /pc/ (from netgd.launch's state file, else the current drive)."""
+    from . import launch
+    st = launch.read_state() or {}
+    d = st.get("drive") or default or os.path.splitdrive(os.getcwd())[0]
+    return d.lower()
+
+
+def _pc_source(path, drive):
+    if os.path.splitdrive(os.path.abspath(path))[0].lower() != drive:
+        return None
+    try:
+        return "pc:" + jobmod.to_pc_path(path)
+    except jobmod.JobError:
+        return None
+
+
+def estimate_lines(plan, via):
+    if via == "pc":
+        return estmod.format_estimate(plan.total_bytes(), len(plan.files))
+    return []
+
+
+def _emit(log, key, **kw):
+    if log:
+        log(key, kw)
+
+
+def send_image(client, image, slot="auto", name=None, title=None, art=None, mode="resume", via="auto",
+               allow_fragmented=False, verify=True, pc_drive=None, progress=None, log=None, plan=None):
+    """Write a .gdi/.cdi to the SD card (spec 11.3).  Resumable: running it again continues.
+
+    via: "http" (the PC sends everything), "pc" (files on the /pc/ drive are pulled by the DC under dcload;
+    in-memory files still go over HTTP), "auto" (pc under dcload, else http).
+    progress(done_bytes, total_bytes, file_name); log(key, fields) for messages.
+    Returns {"folder", "files", "bytes", "resumed", "via", "seconds", "job"}.  Raises client errors."""
+    t0 = time.monotonic()
+    if name is not None and slot == "auto":
+        slot = None
+    elif slot is None and name is None:
+        slot = "auto"
+    plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
+    info = client.info()
+    dcload = info.get("mode") == "dcload"
+    if via == "auto":
+        via = "pc" if dcload else "http"
+    if via == "pc" and not dcload:
+        raise cl.NoDcload("netgd-mgr is not running under dcload: use --via http", 409, "no_dcload")
+    resuming = False
+    if plan.folder is None:
+        folder, resuming = choose_slot(client, plan)
+        plan.folder = folder
+    m = plan.manifest()
+    folder_path = paths.norm_path("/" + m.image)
+    g = info.get("guard") or {}
+    hit = paths.guard(folder_path, "write", g.get("mounted"), g.get("self"))
+    if hit and hit[0] == "protected":
+        raise cl.Protected("%s is protected (%s)" % (folder_path, hit[1]), 403, "protected",
+                           {"error": "protected", "path": folder_path, "reason": hit[1]})
+    drive = (pc_drive or default_pc_drive()).lower()
+    sources = []
+    for f in plan.files:
+        src = _pc_source(f.path, drive) if (via == "pc" and f.path) else None
+        sources.append(src or "http")
+    _emit(log, "send_plan", folder=folder_path, files=len(plan.files), bytes=plan.total_bytes(), via=via,
+          resuming=resuming, pc_files=sum(1 for s in sources if s != "http"))
+    for ln in estimate_lines(plan, via if any(s != "http" for s in sources) else "http"):
+        _emit(log, "estimate", line=ln)
+    text = m.render()
+    total = plan.total_bytes()
+    rearms = 0
+    while True:
+        try:
+            j = client.image_begin(text, sources, mode, allow_fragmented)
+            resumed = bool(j.get("resumed")) or resuming
+            j = _drive_job(client, j, plan, total, progress, verify, log)
+            return {"folder": folder_path, "files": len(plan.files), "bytes": total, "resumed": resumed, "via": via,
+                    "seconds": round(time.monotonic() - t0, 2), "job": j.get("job")}
+        except cl.RearmNeeded:
+            rearms += 1
+            if rearms > 1:
+                raise
+            _emit(log, "rearm")
+            client.session_arm()
+            mode = "resume"
+
+
+def _drive_job(client, j, plan, total, progress, verify, log):
+    jid = j["job"]
+    crc_fails = 0
+    readers = {}
+
+    def done_bytes(job):
+        return sum(int(f.get("have", 0)) for f in job.get("files", []))
+
+    try:
+        while True:
+            st = j.get("state")
+            if progress:
+                progress(done_bytes(j), total, None)
+            if st == "complete":
+                return j
+            if st in ("stopped", "failed"):
+                err = j.get("error") or {"error": st}
+                raise cl.error_from(422 if st == "failed" else 409, err, "image %s" % plan.folder)
+            if st in ("pulling", "verifying"):
+                j = client.wait_job(jid, (lambda x: progress(done_bytes(x), total, None)) if progress else None)
+                continue
+            if st == "written":
+                _emit(log, "commit", verify=verify)
+                client.image_commit(jid, verify)
+                j = client.wait_job(jid, (lambda x: progress(done_bytes(x), total, None)) if progress else None)
+                continue
+            # transfer: the next file needs data
+            idx = j.get("next")
+            fj = j["files"][idx]
+            if fj.get("src") != "http":
+                _emit(log, "pull", name=fj["name"])
+                client.image_pull(jid)
+                j = client.wait_job(jid, (lambda x: progress(done_bytes(x), total, fj["name"])) if progress else None)
+                continue
+            pf = plan.files[idx]
+            rd = readers.get(idx)
+            if rd is None:
+                rd = readers[idx] = _Reader(pf)
+            off, size = int(fj.get("have", 0)), int(fj["size"])
+            n = min(client.range_bytes, size - off)
+            data = rd.read(off, n)
+            try:
+                j = client.image_put(jid, idx, off, data)
+                crc_fails = 0
+            except cl.OffsetMismatch:
+                j = client.job(jid)
+            except (cl.CrcMismatch, cl.ConnectError, cl.FileCrcMismatch) as e:
+                crc_fails += 1
+                if crc_fails > client.retries:
+                    raise
+                if isinstance(e, cl.ConnectError):
+                    time.sleep(client.backoff_s)
+                j = client.job(jid)
+    finally:
+        for r in readers.values():
+            r.close()
+
+
+class _Reader(object):
+    def __init__(self, pf):
+        self.pf, self.fh = pf, None
+
+    def read(self, off, n):
+        if self.pf.data is not None:
+            return bytes(self.pf.data[off:off + n])
+        if self.fh is None:
+            self.fh = open(self.pf.path, "rb")
+        self.fh.seek(off)
+        data = self.fh.read(n)
+        if len(data) != n:
+            raise cl.NetgdError("%s changed while sending" % self.pf.path)
+        return data
+
+    def close(self):
+        if self.fh:
+            self.fh.close()
+
+
+# ---------------------------------------------------------------- plain files
+
+def remote_target(client, local, remote):
+    """put: a remote folder (existing, or ending in '/') gets the local file name"""
+    if remote.endswith("/"):
+        return paths.join(paths.norm_path(remote), os.path.basename(local))
+    remote = paths.norm_path(remote)
+    try:
+        if client.stat(remote).get("type") == "dir":
+            return paths.join(remote, os.path.basename(local))
+    except cl.NotFound:
+        pass
+    return remote
+
+
+def put(client, local, remote, overwrite=False, force=False, progress=None, on_approval=None):
+    target = remote_target(client, local, remote)
+    return client.put_file(local, target, overwrite, force, progress, on_approval)
+
+
+def get(client, remote, local=None, progress=None):
+    """Download an SD file.  local: a file path, a folder, or None (current folder).  Returns the local path.
+    A partial download is removed."""
+    remote = paths.norm_path(remote)
+    name = paths.split(remote)[1]
+    if local is None:
+        local = name
+    elif os.path.isdir(local):
+        local = os.path.join(local, name)
+    tmp = local + ".part"
+    try:
+        client.get_file(remote, tmp, progress)
+        os.replace(tmp, local)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return local
