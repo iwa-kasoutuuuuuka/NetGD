@@ -3138,6 +3138,24 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - **実機（2026-12-04、R215/R216 の T1）**：`NETGD-b8sdw2.OGF` を BBA 更新で入れた（「Installed」、末尾 0x4384aef7）。`netgd-send prepare gd_b0hello/disc.gdi --job H:
 etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ付きの道を扱えない）、dc_run で `netgd-recv.elf`。**デバイス 1 が実機で初めて動いた**：ARM → 6 ファイル（1,043,967 B）を `NGD:DONE 0001 ok`・`NGD:FINISH ok`、`PF b4 sdw end=1 wr_cmds=195 wr_sec=2166 rd_sec=62868 refused=0 io_err=0`、ファイルごとの VERIFY はすべて ok（2.2 MB/s）。ドライブのカード書き込みは `wr_kbps=1224`（card_us の大半）、全体は `rate≈37 KB/s`（`/pc/` 読みか KOS g1ata の PIO が律速、未切り分け）。リセット後 GDmenu にフォルダ 160 が出てカラーバー。PC で 6 ファイルとも元とバイト一致（`DISC.GDI` は大文字・`NETGD.MF` が増える、日付は 1998-12-02＝KOS の時計）、他のファイルの一覧・ハッシュは前と同じ、chkdsk 問題なし。残り：全体の速さ（1 GB で数時間）、T2〜T4。
 
+### R217 BBA → SD 書き込みの速さ：`/pc/` の stdio、マウントの FAT 全走査、時間の内訳（Opus）
+
+- 担当：Opus（分析・netgd-recv・netgd-send・文書）。ブランチ build/netgd-b4（push しない）。実機・probe-rs・SD カードには触れていない。ファームは変更なし（b8sdw2 のまま）。
+- 問い：R215/R216 の T1（1 MB で約 49 s：マウント 21 s + 37 KB/s）を速くする。
+- 結論（分析、`ag16k-b8-bba-sdwrite-plan.md` 11.1）：
+  - 書き込みの律速は **`/pc/` の読み**。KOS の dcload ファイルに fstat が無く newlib の FILE バッファが 1 KiB、`fread` 16 KiB が dcload の読み 16 回になり、dc-tool-ip の `send_data` は `-f` なしで転送ごとに 25 ms 待つ → 約 37 KB/s（T1 の値と一致）。b4 側の card / host 時間はわずかで、KOS g1ata の PIO も律速ではない。
+  - マウントの 21 s は `scan_fat`（FAT 約 30,500 セクタを 2 回読み、1.65 MB/s）。
+- 変更：
+  - `xport_pc.c`：ソースは `open`/`read`（stdio を通さない）。SD 書き込みセッションの読みは 256 KiB（`iobuf` 256 KiB）。
+  - `ngfs.c`：速いマウント `ngfs_mount_fast`（FSInfo の空き数を見積もりに、FAT は読まない。妥当でなければ全走査）、連続領域の表の遅延走査（「次の空き」から 256 セクタずつ、ランをつなぐ、1 周で完全、あふれたら stale）、`ngfs_exact_free`、claim は必要なセクタだけ読む、`ngfs_scan_sectors`。`recv_core.c`：SDW では既定で速いマウント（`ng_cfg.fast_mount=-1`、`fullscan.req` で 0）、見積もりが必要量 + 16 MiB + 1 GiB（`est_margin_mib`）未満・確保途中の CKP があれば数えてから判定、`NGD:TIME session …` と put ごとの `NGD:TIME <番号> …`（prep/alloc/open/src/crc/dev/ckp/ui/verify/commit、KOS は `timer_us_gettime64`）、MOUNT・HELLO に `free_src=`。`ngblk.c`：FNV 照合の無いセッションは 1 コマンド 256 セクタ。
+  - netgd-send：`estimate.py`（区間ごとの見積もり）、`prepare` が 2 行出す、`collect` が `NGD:TIME` を「time: …」で表示。`tools/netgd-recv/test/make_big_gdi.py`（試験用の大きい GDI、コミットしない）。
+- 見積もり（128 GB）：T1 の 1 MB 約 5 s（以前 49 s）、100 MB 約 3 分（以前 約 47 分）、1 GB 約 30 分（以前 約 8 時間）。律速はカードの CMD25 1.2 MB/s、`/pc/` 約 3.5 MB/s、VERIFY 2.2 MB/s。`-f` で約 1 割速い。
+- 試験：netgd-recv 64 件（+5 `TestFastMount`：大きな FAT で mount 0 セクタ・put の読みコマンド 316（全走査 690）、FSInfo が壊れていれば全走査、漏れたクラスタで ENOSPC、開始点をまたぐランをつなぐ（つながないと失敗することも確認）、確保中の電源断の再開で数え直す。`TestSdw` のビット化け試験は `--read 16384` でコマンド番号を保つ）、netgd-menu 105 件、netgd-t2 46 件、netgd-send 110 件（+2）。KOS ビルド：`netgd-recv.elf`（DreamSDK R4、警告なし、text 358,304 / bss 826,496）。
+- 成果物（コミットしない）：`tools/netgd-recv/netgd-recv.elf` = `tools/pinfind/out/netgd-recv-r217.elf`（sha256 `2dd4090e7c678139…`）。
+- 信頼度：分析はコード（dc-tool-ip・KOS・newlib の振る舞い）と T1 の数字の一致から。速さは**推測**（実機未測定。計画 11.4）。
+- 未決：`/pc/` と書き込みの重ね合わせ（残り約 2 割）、LBA48 の大きいコマンド、速いマウントを F6 / メニューにも使うか。R216 の実機記録の `--job H:\netgd\dc1` は改行に化けている（正しくは `H:\netgd\dc1`）。
+- 関連：`tools/netgd-recv/src/{xport_pc,ngfs,recv_core,ngblk,main}.c`、`src/{ng,ngfs,recv_core}.h`、`test/{run_tests.py,test_host.c,make_big_gdi.py}`、`README_ja.md`、`tools/netgd-send/netgd_send/{estimate,job,__main__}.py`、`tests/test_netgd_send.py`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` 11。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

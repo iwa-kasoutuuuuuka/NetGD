@@ -117,3 +117,47 @@ SRAM1 は変わらない（15,656 B）。SRAM0 の静的領域 +112 B（スタ�
 - R214 の tick 経路の復帰リセットが CMD25 の途中に来たときのカードの振る舞い（CMD0 で戻る見込み）。
 - FAT・ディレクトリの書き込みの照合（いまは無し）。必要なら VERIFY を 1 セクタずつ使う。
 - SDW の約 10.5 KB を製品に入れると残りは 1 KB。既定にする前にログを減らすか決める。
+
+## 11. 速さ（R217）**[コード][試験]**（実機は未測定）
+
+### 11.1 T1 の分析（2026-12-04、1 MB の GDI、128 GB・32 KiB クラスタ）
+
+| 区間 | 実測 | 原因 |
+|------|------|------|
+| マウント | 約 21 s（`fat_sectors=30477`、b4 の読み 57,608 セクタ ≒ 2 × FAT） | `ngfs.c` `scan_fat`：空き数を数えるため FAT 全体を 2 回読み（設計どおり）。b4 の読みは 1.65 MB/s **[測定]** |
+| 書き込み | 約 28 s、37 KB/s。b4 側は 10 s あたり card 約 70 ms・host_us わずか | **`/pc/` の読み**：KOS の dcload ファイルには fstat が無く、newlib は FILE に BUFSIZ（1 KiB）のバッファを付ける。`fread` 16 KiB は 1 KiB の dcload 読み 16 回になり、dc-tool-ip の `send_data` は `-f` なしだと転送ごとに `PACKET_TIMEOUT/10`＝25 ms 待つ → 1 KiB / 27 ms ≒ 37 KB/s **[コード]** `dcload-ip/host-src/tool/dc-tool.c` `send_data`・`dc_read`。KOS g1ata の PIO（セクタごとに BSY 解除を待つだけ、語ごとの DRQ 確認は無い）は律速ではない |
+| コマンド | `wr_cmds=195` / 2,166 セクタ | 16 KiB 読み = 32 セクタの書き込み + FatFs の FAT・ディレクトリの 1 セクタ書き |
+
+INFO / チェックポイントは既に 8 MiB ごと（`ckp_bytes`）で、律速ではない。
+
+### 11.2 変更（netgd-recv だけ。ファームは変えない）
+
+1. **速いマウント**（`ngfs_mount_fast`、SD 書き込みセッションの既定、`fullscan.req` で従来どおり）：FSInfo が妥当なら空き数は見積もりとして使い、FAT を読まない。連続領域の表は確保のときに FSInfo の「次の空き」から 256 セクタずつ遅延して作り、見つかった時点で止める（境目のランはつなぐ、1 周して無ければ従来の判定）。見積もりが必要量 + 16 MiB + 1 GiB に満たないとき、確保途中の `NETGD.CKP` があるときは FAT を数えてから判定する。確保は今までどおり FAT そのものを見るので、FSInfo が間違っていても重ならない。claim は必要なセクタだけ読む（小さいファイルで 256 → 1 セクタ）。
+2. **`/pc/` の読み**：stdio をやめ `open`/`read`。1 回 256 KiB＝dcload の転送 1 回。
+3. **書き込みコマンド**：FNV 照合の無いセッションでは 1 コマンド 256 セクタ（LBA28 のセクタ数 0、b4 は 256 として扱う **[コード]** `psload::sdw`）。LBA48 で 1 コマンド 512 セクタ以上にもできるが、CMD25 の開閉は 256 セクタで 5% 未満と見て見送り。
+4. **時間の内訳** `NGD:TIME`（セッション 1 行、put ごとに 1 行。`tools/netgd-recv/README_ja.md`）、`netgd-send prepare` の見積もり（`netgd_send/estimate.py`）、`collect` の「time: …」。
+
+見送り：自前の PIO 書き込み（b4 は 2 ブロックの FIFO で PIO とカードを重ねるので、KOS の語ごとのループは律速でない）、G1 DMA（b4 の IDENTIFY は DMA なし）、`/pc/` 読みと書き込みの重ね合わせ（dcload の呼び出しも g1ata の待ちも CPU を占有するので、スレッドでは重ならない。重ねるなら残り約 20%）。
+
+### 11.3 見積もり（`estimate.py`、128 GB カード）
+
+| 対象 | マウント | 書き込み（src + crc + card） | VERIFY | 合計 | 以前 |
+|------|---------|-------------------------------|--------|------|------|
+| T1 1 MB・6 ファイル | 0.1 s | 約 1.5 s | 0.5 s | **約 5 s** | 49 s |
+| 96〜100 MB | 0.1 s | 約 125 s（0.79 MiB/s。`-f` なら 0.94） | 約 47 s | **約 3 分**（`-f` 2 分 40 秒） | 約 47 分 |
+| 1 GB | 0.1 s | 約 21 分 | 約 8 分 | **約 30 分**（`-f` 26 分） | 約 8 時間 |
+
+律速はカードの CMD25（1.2 MB/s、b4 側）。`/pc/` は 256 KiB で約 3.5 MB/s（`-f` なしの 25 ms 込み）の見込み。
+
+### 11.4 実機の測定計画（P4 の T3 の前に、ユーザーの作業）
+
+ファームは b8sdw2 のまま（変更なし）。アプリ：`tools/netgd-recv/netgd-recv.elf`（`tools/pinfind/out/netgd-recv-r217.elf` と同じ）。
+
+1. 試験用の大きい GDI（コミットしない）：`python tools\netgd-recv\test\make_big_gdi.py H:\DC\netgd-images\gd_b0hello H:\netgd-test\big96 --mib 96`
+2. `python tools\netgd-send\netgd-send.py prepare H:\netgd-test\big96\disc.gdi --job H:\netgd\dc1 --slot 161`（見積もりが 2 行出る）
+3. `H:\DC\tools\dc-bba-tools\scripts\dc_run.ps1 H:\OpenGDEmu-b4\tools\netgd-recv\netgd-recv.elf -PcRoot H:\ -Log <log>`（`-f` なし）
+4. `python tools\netgd-send\netgd-send.py collect --job H:\netgd\dc1`（「time: …」）→ Dreamcast をリセット → GDmenu に 161、起動。PC で chkdsk、`fc /b`。
+5. 同じジョブを `prepare … --mode overwrite`（または新しい `--slot 162`）で、`dc_run.ps1 … -Fast`（dc-tool-ip `-f`）でもう 1 回。
+6. 比べたい場合：ジョブフォルダに `fullscan.req` を置いて 1 回（マウントの差）。
+
+見る数字：`NGD:MOUNT … fat_sectors=0 … free_src=fsinfo`、`NGD:TIME session … mount_ms`、`NGD:TIME 0001` の `src_kibps`（期待 3,000 前後、`-f` で 6,000 以上）・`dev_kibps`（期待 1,100〜1,200）・`dev_cmds`（約 800 = 256 セクタずつ + FAT・ディレクトリ）・`verify_kibps`（約 2,100）・`ui_ms`・`ckp_n`（11）。RTT：`PF b4 sdw sum … wr_kbps= card_us= host_us=`。だめな形：`src_kibps` が数百（stdio のまま・dcload の再送）、`dev_kibps` が 1,200 より大きく下がる（PIO が律速 → 自前の PIO 書き込みを検討）、`NGD:ALLOC` の行が出る（遅延走査が全周した・FSInfo が使えない）。
