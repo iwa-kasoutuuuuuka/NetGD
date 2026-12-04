@@ -626,9 +626,15 @@ fn bit(g: &fat::Geometry) -> Result<(), u8> {
 }
 
 /// Every 32-byte entry of the directory at `cluster` until `f` says stop.
+// b7v13 (B7 §2.8): its two blocks in the scratch (`scr`, free outside a
+// window read: the walks run at mount / remount / a switch's scan, between
+// commands, and `f` reads nothing). On the stack they sat in `gdi`'s frame
+// under the track lookups of the parse, the deepest chain (a `52 82` or
+// button remount while serving).
 fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -> bool {
-    let mut buf = [0u8; 512];
-    let mut fbuf = [0u8; 512];
+    let (b0, b1) = scr().split_at_mut(512);
+    let buf: &mut [u8; 512] = b0.try_into().unwrap();
+    let fbuf: &mut [u8; 512] = (&mut b1[..512]).try_into().unwrap();
     let mut cl = cluster;
     let mut cached = 0u32;
     let mut hops = 0;
@@ -639,7 +645,7 @@ fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -
         }
         let Some(base) = g.cluster_lba(cl) else { return false };
         for b in 0..g.blocks_per_cluster {
-            if !read_block(base + b, &mut buf) {
+            if !read_block(base + b, buf) {
                 return false;
             }
             for e in buf.chunks_exact(32) {
@@ -656,7 +662,7 @@ fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -
                 }
             }
         }
-        match fat::fat_next(g, cl, &mut cached, &mut fbuf) {
+        match fat::fat_next(g, cl, &mut cached, fbuf) {
             Ok(Some(n)) => cl = n,
             _ => return true,
         }
@@ -679,12 +685,14 @@ impl discimg::TrackSink for Sink {
         if self.r != h::GDI_OK {
             return Ok(());
         }
-        let mut buf = [0u8; 512];
+        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
+        // more of `gdi`'s frame.
+        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
         let name = d.filename.as_str();
         let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
         let e = short
-            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, &mut buf))
-            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), &mut buf))
+            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
+            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
             .filter(|e| !e.is_dir);
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
@@ -717,7 +725,6 @@ impl discimg::TrackSink for Sink {
 /// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
 /// file found and sized.
 fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
-    let mut buf = [0u8; 512];
     let Some(dcl) = find_folder(g, dir) else {
         LAST_R.store(1, Relaxed);
         info!("PF b4 gdi r=1 dir={=u16} (no folder)", dir);
@@ -760,9 +767,12 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     let mut ext: Vec<Extent, 16> = Vec::new();
     let mut ok = len <= text.len() && fat::map_extents(g, &ge, &mut ext).is_ok();
     let mut off = 0;
+    // b7v13: the scratch's first block (`walk_dir`'s note); done with it
+    // before the parse's lookups take it.
+    let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
     while ok && off < len {
         match fat::locate(&ext, off as u32) {
-            Some((lba, _, _)) if read_block(lba, &mut buf) => {
+            Some((lba, _, _)) if read_block(lba, buf) => {
                 let m = (len - off).min(512);
                 text[off..off + m].copy_from_slice(&buf[..m]);
                 off += m;
@@ -1396,3 +1406,4 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
     SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
     Ok(ok)
 }
+
