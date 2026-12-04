@@ -99,11 +99,11 @@
 - 計画：(1) 断片化：`fat.rs` の `lazy-extents` の窓を b4 でも（または 32 → 64、RAM 約 256 B）。市販の 1 GB のトラックは、使い込んだカードで 32 を超えうる。(2) 3〜4 桁のフォルダ（GDmenu の一覧の上限 99 行には注意）。(3) GDI の名前 32 B 超。
 - 実機の試し方：mksdcard で作る GDI の変種（`06_gdi-variants` と同じ）、わざと断片化させたトラック（PC で小さいファイルを挟んでコピー）で gd_b0hello を起動し CRC を見る。
 - **R213（B7 項目 5、実装済み・実機未確認）**：
-  - **断片化**：トラック（データ用 `TMAP`・CD-DA 用 `AMAP`）の地図を `fatmap::extent::ChainMap<32, 64>` に。起動後最初の読みでチェーンを 1 回たどり、最初の 32 連続領域（窓）と 64 個の目印（ファイルの `stride` クラスタごとのクラスタ番号、4 B ずつ）を持つ。**32 領域以下のファイルは今までと同じ**（全部が窓に入り、以後 FAT を読まない）。それより多いファイルは、窓の外の読みで、その位置の手前の目印から FAT をたどって窓を詰め直す（目印から読みの位置まで最大 `stride` クラスタ、そこから 32 領域、最大 2,048 クラスタ先まで）。1 GB・32 KB クラスタなら `stride` = 512 クラスタ = FAT 4 セクタ。後ろへのシークも同じ上限（主ファームの `Window` は先頭からたどり直す）。FAT の 512 B は詰め直しのときだけのスタック（`map_build` / `map_miss`）、窓に当たる読みの道は変わらない。RAM：`TMAP` 552 B（SRAM1、残り 472 B）、`AMAP` 552 B（.bss、以前の `TEXT` + `AEXT` 512 B と差し引き、フォルダの変更と合わせて SRAM0 の静的領域は +52 B）。`NETGD.BIT`（16）・GDI の本文（16）・`NETGD.OGF`（16、設計どおり）は変えていない。ログ：`PF b4 map cl= size= runs= stride= (fragmented: windowed)`（32 領域を超えたファイル）、要約に `PF b4 map builds= frag= miss=`。
+  - **断片化**：トラック（データ用 `TMAP`・CD-DA 用 `AMAP`）の地図を `fatmap::extent::ChainMap<32, 64>` に。起動後最初の読みでチェーンを 1 回たどり、最初の 32 連続領域（窓）と 64 個の目印（ファイルの `stride` クラスタごとのクラスタ番号、4 B ずつ）を持つ。**32 領域以下のファイルは今までと同じ**（全部が窓に入り、以後 FAT を読まない）。それより多いファイルは、窓の外の読みで、その位置の手前の目印から FAT をたどって窓を詰め直す（目印から読みの位置まで最大 `stride` クラスタ、そこから 32 領域、最大 2,048 クラスタ先まで）。1 GB・32 KB クラスタなら `stride` = 512 クラスタ = FAT 4 セクタ。後ろへのシークも同じ上限（主ファームの `Window` は先頭からたどり直す）。FAT の 512 B は詰め直しのときだけのスタック（`map_build` / `map_miss`）、窓に当たる読みの道は変わらない。RAM：`TMAP` 552 B（SRAM1、残り 472 B）、`AMAP` 552 B（.bss、以前の `TEXT` + `AEXT` 512 B と差し引き、フォルダの変更と合わせて SRAM0 の静的領域は +52 B）。`NETGD.BIT`（16）・GDI の本文（16）・`NETGD.OGF`（16、設計どおり）は変えていない。ログ：`PF b4 map cl= size= runs= stride= (fragmented: windowed)`（32 領域を超えたファイル）、要約に `PF b4 map builds= frag= miss= miss_fail= miss_us=`。詰め直しの時間は b7v1 の遅さの判定から除く（`b7::gather_card_us`）、FAT たどりの間も心拍を打つ（Sonnet のレビュー）。
   - **フォルダ**：番号フォルダは 8.3 名が 2〜4 桁の数字（拡張子なし）のディレクトリ、01〜9999。`01` と `001` のように同じ番号が 2 つあればディレクトリ順で先のもの。`52 82 n`（n 番目）・`52 81`（次 / 前）・ボタン・`reset_goto`・`NETGD_B4_DIR`（1〜4 桁）すべて。`run6h::gd_target` は番号を 1 つずつ聞く（最大 9,999 回ルートを読む）のをやめ、ルートを 1 回読んで近い 16 個（`GdNear`）を集め、存在するフォルダだけ中身を見る。01〜99 だけのカードでは答えは同じ（旧テストをそのまま通す）。GPBR5 の 7 ビットの欄は 1〜127 を受け付ける。記録の語：`P_DISC` は 256 以上の番号の上位を bit 9〜14 に（`p_disc`、255 以下は同じ語）、`P_GD`・`TR_C52`・`FR_BTN` の番号は 255 / 127 で飽和。
   - **長い名前**：R86 から 128 B まで対応済み。R213 では試験だけ足した。
   - 試験（ホスト）：`fatmap/tests/extent.rs`（`ChainMap` 6 件）、`fatmap/tests/b7_long_frag.rs`（FAT32 イメージ、フォルダ 0150、33〜128 B の長い名前、1 ブロック 1 領域）、`psload/tests/b7_frag.rs`（合成 FAT32、2〜1,000 領域の 2048 / 2352 B トラックを `gather_sectors` で 1,500 回ずつ読み全バイト一致、読みが領域をまたがない、窓に収まるファイルは FAT を読まない、詰め直しの FAT 読み回数の上限）、`psload/tests/run6h.rs`（3・4 桁、画像なしのフォルダ、300 フォルダの n 番目とルートの読み回数、`GdNear`）、`tools/mksdcard/tests/test_fragcopy.py`。
-  - 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096）：イメージ 97,280 → **98,816 B**（使用 97,156 → 98,628、上限 114,176）。
+  - 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096）：イメージ 97,280 → **99,328 B**（使用 97,156 → 99,140、上限 114,176、レビューの修正込み）。
 
 #### R213 の実機試験（手順）
 
@@ -116,7 +116,7 @@ PC で用意するもの（SD はいつものカードでよい。消すのは�
 実機で見ること（R213 の ELF、RTT）：
 
 - 起動して GDmenu から 150 を選ぶ：`PF b4 gd ... to=150 ok=true`、`PF b4 gdi r=0 dir=150`、最初の読みで `PF b4 map cl=... runs=<33 以上> stride=... (fragmented: windowed)`。gd_b0hello が最後まで動き CRC が合う（いつもどおりの画面）。
-- 要約 `PF b4 map builds= frag=<1 以上> miss=<数>` と `PF b4 sdm ... fallback=0`。`PF b4 sdt` の `g_max` が普段（連続のカード）と大きく変わらないこと（詰め直しは数 ms）。
+- 要約 `PF b4 map builds= frag=<1 以上> miss=<数> miss_fail=0 miss_us=<数>`、`PF b4 sdt ... trips=0` と `PF b4 sdm ... fallback=0`。`PF b4 sdt` の `g_max` が普段（連続のカード）と大きく変わらないこと（詰め直しは数 ms）。
 - 市販ゲーム（0151）：起動・ロードが普段のフォルダと同じくらい（ロード時間を普段のフォルダの同じゲームと比べる）。`miss` が 1 回のロードで数十〜数百なら想定どおり。
 - 0152：`PF b4 trk n=.. found=true ... file=NetGD fragmented long track name test (Track 03).bin` が全トラック、起動して CRC が合う。
 - ボタン（短押し）で 99 → 150 → 0151 … と番号順に進み、最後から 01 に戻る。GDEMU.INI に `reset_goto=150` を書けば電源投入で 150 が出る（`PF b4 ini eff ... boot=150 src=ini`）。

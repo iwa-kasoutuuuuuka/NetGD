@@ -3071,6 +3071,8 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 未決：`NETGD.BIT` も 16 領域まで（4 KB クラスタのカードで断片化すると起動しない：今までどおり ESC_BIT）。同じ `ChainMap` にするか（約 +550 B）。データの地図は 1 つなので、2 つのデータトラック（トラック 3 と最後）を行き来するゲームでは切り替えのたびにチェーンを全部たどり直す（R213 前から同じ。1 GB・32 KB クラスタで FAT 256 セクタ）。
 - 関連：`common/fatmap/src/extent.rs`、`common/fatmap/tests/{extent,b7_long_frag}.rs`、`common/psload/src/{run6h,b4,b7ini,b7sw}.rs`、`common/psload/tests/{b7_frag,run6h,b4,b7ini}.rs`、`mcu/netgd/src/{b4_card,b4_srv,b4}.rs`、`tools/pinfind/psmodel.py`、`tools/mksdcard/fragcopy.py`、`docs/research/ag16k-b7-plan.md` §2.5。
 
+- **Sonnet の書き込み前レビュー**：OK、ただし 2 点を直してから。(1) `read_sectors` の時間に窓の詰め直し（FAT の読み）が入り、b7v1 の `gather_slow` が 1 回の詰め直しで CMD18 を電源断まで止めうる → 詰め直しの us（`MAP_MISS_US`）を差し引いて判定（`b7::gather_card_us`、ホスト試験 `b7.rs`）。`PF b4 sdt` の数字もカードの分だけ。(2) `map_build` / `map_miss` の FAT たどりで心拍が打たれず、長いチェーンで `HB_MS`（10 s）を超えうる → FAT の 1 参照ごとに `beat()`。細目：詰め直しの失敗を数えて最初の 1 回をログ（`PF b4 map miss failed`）、要約は `PF b4 map builds= frag= miss= miss_fail= miss_us=`。イメージ 98,816 → **99,328 B**（使用 99,140）、.bss +8 B。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

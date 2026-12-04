@@ -322,6 +322,10 @@ fn raw_window_errors() {
 fn guard_budget() {
     // HW b7-1: 25 sectors in ~3 s (one gather a sector, ~120 ms each): slow.
     assert!(gather_slow(120_000, 1));
+    // R213: a map refill inside the gather is not the card's time
+    assert!(gather_slow(9_000, 1) && !gather_slow(gather_card_us(9_000, 2_000), 1));
+    assert_eq!(gather_card_us(1_000, 3_000), 0);
+    assert_eq!(gather_card_us(5_000, 0), 5_000);
     assert!(gather_slow(30_000, 4));
     // A CMD17-like 4 ms a sector or better is not.
     assert!(!gather_slow(8_000, 1));

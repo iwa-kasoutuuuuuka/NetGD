@@ -1018,6 +1018,11 @@ fn tmap() -> &'static mut Map {
 pub static MAP_BUILDS: AtomicU32 = AtomicU32::new(0);
 pub static MAP_FRAG: AtomicU32 = AtomicU32::new(0);
 pub static MAP_MISS: AtomicU32 = AtomicU32::new(0);
+/// R213 review: refills that found no block (a FAT read failed, or past the
+/// file), and the us all refills took (`read_sectors` takes them out of a
+/// gather's time before the b7v1 guard; `PF b4 map`).
+pub static MAP_MISS_FAIL: AtomicU32 = AtomicU32::new(0);
+pub static MAP_MISS_US: AtomicU32 = AtomicU32::new(0);
 
 /// `m` built for the file at `cl` of `size` bytes (one walk of its chain).
 /// The FAT block buffer is this frame's (a build is rare). False: nothing
@@ -1026,7 +1031,12 @@ pub static MAP_MISS: AtomicU32 = AtomicU32::new(0);
 fn map_build(m: &mut Map, g: &fat::Geometry, cl: u32, size: u32) -> bool {
     let mut buf = [0u8; 512];
     let mut cached = 0u32;
-    let ok = m.build(&g.cluster_geom(), cl, size, &mut |c| fat::fat_next(g, c, &mut cached, &mut buf));
+    // A long (or scrambled) chain is many FAT reads: the heartbeat beats
+    // through the walk (R213 review: HB_MS).
+    let ok = m.build(&g.cluster_geom(), cl, size, &mut |c| {
+        super::beat();
+        fat::fat_next(g, c, &mut cached, &mut buf)
+    });
     MAP_BUILDS.fetch_add(1, Relaxed);
     if ok && !m.is_whole() {
         MAP_FRAG.fetch_add(1, Relaxed);
@@ -1056,9 +1066,18 @@ fn map_at(m: &mut Map, off: u32) -> Option<(u32, u32, u32)> {
 fn map_miss(m: &mut Map, off: u32) -> Option<(u32, u32, u32)> {
     let g = card().geom?;
     MAP_MISS.fetch_add(1, Relaxed);
+    let c0 = super::dwt::now();
     let mut buf = [0u8; 512];
     let mut cached = 0u32;
-    m.locate(off, &mut |c| fat::fat_next(&g, c, &mut cached, &mut buf))
+    let r = m.locate(off, &mut |c| {
+        super::beat();
+        fat::fat_next(&g, c, &mut cached, &mut buf)
+    });
+    MAP_MISS_US.fetch_add(us_of(super::dwt::now().wrapping_sub(c0)), Relaxed);
+    if r.is_none() && MAP_MISS_FAIL.fetch_add(1, Relaxed) == 0 {
+        error!("PF b4 map miss failed cl={=u32} off={=u32} runs={=u32}", m.first_cluster(), off, m.runs());
+    }
+    r
 }
 /// SD read time (cycles) since the last `take_sd_us`.
 static SD_CYC: AtomicU32 = AtomicU32::new(0);
@@ -1205,8 +1224,12 @@ fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> Option<u32> {
     let n = dst.len() & !(h::SECTOR_WORDS as usize - 1);
     let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2) };
     let c0 = super::dwt::now();
+    let m0 = MAP_MISS_US.load(Relaxed);
     let r = b7::gather_sectors(&mut Gc { ext }, at, ss, k, bytes, scr());
-    let us = us_of(super::dwt::now().wrapping_sub(c0));
+    // R213 review: a map refill inside the gather (FAT reads) is not the
+    // card's multi-block time the guard and the `PF b4 sdt` figures judge.
+    let map_us = MAP_MISS_US.load(Relaxed).wrapping_sub(m0);
+    let us = b7::gather_card_us(us_of(super::dwt::now().wrapping_sub(c0)), map_us);
     match r {
         Ok((nrd, got)) => {
             SD_NRD.fetch_add(nrd, Relaxed);
