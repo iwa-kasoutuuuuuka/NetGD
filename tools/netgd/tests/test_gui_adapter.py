@@ -380,7 +380,7 @@ class FakeDcEndToEnd(unittest.TestCase):
         state["armed"] = False
         self.view.transfer_progress = orig
         client = self.be.client
-        client.range_bytes = 65536
+        client.range_bytes = client.put_bytes = 65536
         put_range = client._put_range
 
         def cancel_in_b(path, offset, *a_, **kw):

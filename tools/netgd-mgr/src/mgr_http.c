@@ -1,6 +1,8 @@
-/* A small HTTP/1.1 server: one request per connection (Connection: close), Content-Length bodies only
-   (no chunked uploads), every recv() / send() at most MGR_CHUNK = 16 KiB (KOS TCP broke on frames of 32 KiB
-   and more, spec D4).  The whole body is read into RAM before the handler runs (at most MGR_MAX_BODY), so a
+/* A small HTTP/1.1 server: persistent connections (keep-alive, spec 3.2; Connection: close is honoured), Content-Length
+   bodies only (no chunked uploads), every recv() / send() at most MGR_CHUNK = 16 KiB (KOS TCP broke on frames of 32 KiB
+   and more, spec D4).  KOS 2.3 TCP sends no window update when recv() frees room, so a body larger than the 20 KiB
+   window crawls (R175/R178: 4-6 KB/s); PUT ranges of 16 KiB, one request after the other on one connection, keep it
+   at the NGTP speed: each answer carries the reopened window.  The whole body is read into RAM before the handler runs (at most MGR_MAX_BODY), so a
    range's CRC is checked before anything is written.  The router is a plain function (mgr_route) that the
    unit tests call without sockets. */
 #include <stdio.h>
@@ -183,6 +185,7 @@ int mgr_parse_head(char *head, mgr_req_t *rq)
     target = sp1 + 1;
     sp2 = strchr(target, ' ');
     if (!sp2 || strncmp(sp2 + 1, "HTTP/1.", 7)) return 400;
+    rq->http10 = sp2[8] == '0';
     *sp2 = 0;
     if (strlen(line) >= sizeof rq->method) return 405;
     strcpy(rq->method, line);
@@ -242,6 +245,12 @@ int mgr_parse_head(char *head, mgr_req_t *rq)
             } else if (kl == 12 && ieq_n(line, "x-file-crc32", 12)) {
                 hdr_val(v, rq->xfilecrc, sizeof rq->xfilecrc);
                 rq->has_xfilecrc = 1;
+            } else if (kl == 10 && ieq_n(line, "connection", 10)) {
+                char s[64];
+                hdr_val(v, s, sizeof s);
+                for (char *c = s; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
+                if (strstr(s, "close")) rq->conn_close = 1;
+                if (strstr(s, "keep-alive")) rq->conn_keep = 1;
             } else if (kl == 8 && ieq_n(line, "if-match", 8)) {
                 hdr_val(v, rq->ifmatch, sizeof rq->ifmatch);
             } else if (kl == 4 && ieq_n(line, "host", 4)) {
@@ -511,16 +520,18 @@ static const char *reason(int s)
     }
 }
 
-/* recv() that gives up: after idle_ms without a byte, or once total_ms have passed since t0.  <= 0: closed / error /
-   timeout */
+/* recv() that gives up: after idle_ms without a byte, or once total_ms have passed since t0.  > 0 bytes; 0 the peer
+   closed; < 0 an error or the time is up */
 static int recv_wait(int fd, void *buf, int n, uint32_t t0, uint32_t total_ms, uint32_t idle_ms)
 {
     uint32_t el = mgr_ms() - t0, left;
+    int r;
     if (el >= total_ms) return -1;
     left = total_ms - el;
     if (left > idle_ms) left = idle_ms;
-    if (!mgr_sock_wait(fd, 0, left)) return -1;
-    return mgr_sock_recv(fd, buf, n);
+    r = mgr_sock_recv(fd, buf, n, left);
+    if (r > 0) g_net_rx += (uint32_t)r;
+    return r == 0 ? 0 : r < 0 ? -1 : r;
 }
 
 static int send_all(int fd, const void *buf, size_t n)
@@ -528,9 +539,7 @@ static int send_all(int fd, const void *buf, size_t n)
     const uint8_t *p = (const uint8_t *)buf;
     while (n) {
         int c = (int)(n > MGR_CHUNK ? MGR_CHUNK : n);
-        int r;
-        if (!mgr_sock_wait(fd, 1, MGR_IO_TIMEOUT_MS)) return -1;   /* a client that does not read */
-        r = mgr_sock_send(fd, p, c);
+        int r = mgr_sock_send(fd, p, c, MGR_IO_TIMEOUT_MS);       /* a client that does not read: -1 */
         if (r <= 0) return -1;
         p += r;
         n -= (size_t)r;
@@ -538,7 +547,8 @@ static int send_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
-static void send_resp(int fd, mgr_resp_t *rs)
+/* 0 = sent; keep: the connection stays open for the next request (HTTP/1.1 keep-alive) */
+static int send_resp(int fd, mgr_resp_t *rs, int keep)
 {
     char head[1536], cors[400];
     const void *body;
@@ -557,15 +567,21 @@ static void send_resp(int fd, mgr_resp_t *rs)
         snprintf(cors, sizeof cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n"
                  "Access-Control-Expose-Headers: ETag, X-CRC32, X-File-Size, X-Offset\r\n", rs->cors);
     n = snprintf(head, sizeof head,
-                 "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: close\r\n"
+                 "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nConnection: %s\r\n"
                  "X-Content-Type-Options: nosniff\r\n%s%s\r\n",
-                 rs->status, reason(rs->status), rs->ctype ? rs->ctype : "application/json", (unsigned)blen, cors, rs->hdr);
-    if (n < 0 || (size_t)n >= sizeof head) return;
-    if (send_all(fd, head, (size_t)n)) return;
-    if (blen) send_all(fd, body, blen);
+                 rs->status, reason(rs->status), rs->ctype ? rs->ctype : "application/json", (unsigned)blen,
+                 keep ? "keep-alive" : "close", cors, rs->hdr);
+    if (n < 0 || (size_t)n >= sizeof head) return -1;
+    /* head and a small body in one send: one segment for the usual JSON answer */
+    if (blen && (size_t)n + blen <= sizeof head && !rs->bin) {
+        memcpy(head + n, body, blen);
+        return send_all(fd, head, (size_t)n + blen);
+    }
+    if (send_all(fd, head, (size_t)n)) return -1;
+    return blen ? send_all(fd, body, blen) : 0;
 }
 
-/* answer an error before routing (no body read) */
+/* answer an error before routing (no body read); the connection is closed after it */
 static void early(int fd, int status, const char *code, const char *msg, uint32_t max)
 {
     mgr_resp_t rs;
@@ -573,34 +589,56 @@ static void early(int fd, int status, const char *code, const char *msg, uint32_
     rs_init(&rs);
     j = rs_err(&rs, status, code, msg);
     if (max) jw_u64(j, "max", max);
-    send_resp(fd, &rs);
+    send_resp(fd, &rs, 0);
     rs_free(&rs);
 }
 
-void mgr_http_conn(int fd, const char *peer)
+static volatile int s_queued;           /* connections waiting for a handler (an idle keep-alive gives way) */
+
+/* One request on fd.  head[0..*have) holds what was received after the previous request (keep-alive); on return it
+   holds what came after this one.  1 = the connection may serve another request, 0 = close it. */
+static int http_one(int fd, const char *peer, char *head, int *have, int hb, int first)
 {
     static const int head_max = 4096;
-    char *head = (char *)malloc((size_t)head_max + 1);
     mgr_req_t *rq = (mgr_req_t *)malloc(sizeof *rq);
     mgr_resp_t rs;
-    int got = 0, st;
+    int got = *have, st, keep = 0;
     char *end = NULL;
-    uint32_t extra = 0, t0 = mgr_ms();
-    if (!head || !rq) { free(head); free(rq); return; }
+    uint32_t extra = 0, t0 = mgr_ms(), body_off;
+    if (!rq) return 0;
     rq->body = NULL;
+    *have = 0;
+    head[got] = 0;
+    end = got ? strstr(head, "\r\n\r\n") : NULL;
     /* the head, byte-wise bounded by head_max; what follows it is the start of the body */
     while (!end) {
         int r;
         if (got >= head_max) { early(fd, 431, "bad_request", "request head larger than 4 KiB", 0); goto out; }
-        r = recv_wait(fd, head + got, head_max - got, t0, MGR_HEAD_TIMEOUT_MS, MGR_HEAD_TIMEOUT_MS);
-        if (r <= 0) goto out;                   /* closed, or a head that does not come: nothing is answered */
+        if (!got && !first) {
+            /* keep-alive: wait for the next request in short steps; give the thread up to a waiting connection, or
+               after MGR_KEEPALIVE_IDLE_MS */
+            mgr_hb(hb, 'k');
+            r = mgr_sock_recv(fd, head, head_max, 100);
+            if (r == MGR_SOCK_TIMEOUT) {
+                if (s_queued || g_mgr.quit || mgr_ms() - t0 >= MGR_KEEPALIVE_IDLE_MS) goto out;
+                continue;
+            }
+            if (r <= 0) goto out;
+            g_net_rx += (uint32_t)r;
+            t0 = mgr_ms();
+        } else {
+            mgr_hb(hb, 'h');
+            r = recv_wait(fd, head + got, head_max - got, t0, MGR_HEAD_TIMEOUT_MS, MGR_HEAD_TIMEOUT_MS);
+            if (r <= 0) goto out;               /* closed, or a head that does not come: nothing is answered */
+        }
         got += r;
         head[got] = 0;
         end = strstr(head, "\r\n\r\n");
         /* a NUL inside the head (the start of a binary body after it is fine) */
         if (!end && strlen(head) < (size_t)got) { early(fd, 400, "bad_request", "malformed request", 0); goto out; }
     }
-    extra = (uint32_t)(got - (int)(end + 4 - head));
+    body_off = (uint32_t)(end + 4 - head);
+    extra = (uint32_t)got - body_off;
     end[2] = 0;                                 /* keep the last header's \r\n */
     st = mgr_parse_head(head, rq);
     if (st) {
@@ -616,7 +654,7 @@ void mgr_http_conn(int fd, const char *peer)
     rs_init(&rs);
     if (mgr_access_check(rq, &rs)) {
         mgr_log("HTTP %s %s refused (peer %s host %s origin %s)", rq->method, rq->path, rq->peer, rq->host, rq->origin);
-        send_resp(fd, &rs);
+        send_resp(fd, &rs, 0);
         rs_free(&rs);
         goto out;
     }
@@ -634,27 +672,42 @@ void mgr_http_conn(int fd, const char *peer)
         }
         goto out;
     }
+    /* HTTP/1.1 keeps the connection unless the client says close; HTTP/1.0 only with keep-alive */
+    keep = rq->http10 ? rq->conn_keep : !rq->conn_close;
     t0 = mgr_ms();
-    if (rq->clen) {
-        uint32_t have = 0, want = (uint32_t)rq->clen;
-        rq->body = (uint8_t *)malloc(want + 1);
-        if (!rq->body) { rs_free(&rs); early(fd, 500, "internal", "out of memory for the body", 0); goto out; }
-        if (extra > want) extra = want;
-        memcpy(rq->body, end + 4, extra);
-        have = extra;
-        while (have < want) {
-            uint32_t c = want - have > MGR_CHUNK ? MGR_CHUNK : want - have;
-            int r = recv_wait(fd, rq->body + have, (int)c, t0, MGR_BODY_TIMEOUT_MS, MGR_IO_TIMEOUT_MS);
-            if (r <= 0) { rs_free(&rs); goto out; }     /* the client went away or stalled: nothing is done */
-            have += (uint32_t)r;
+    {
+        uint32_t want = (uint32_t)rq->clen, bh = 0, more = 0;
+        if (extra > want) { more = extra - want; extra = want; }       /* the next request's start (pipelined) */
+        if (want) {
+            /* the whole body in RAM before anything is done with it: no lock is ever held while the PC sends */
+            rq->body = (uint8_t *)malloc(want + 1);
+            if (!rq->body) { rs_free(&rs); early(fd, 500, "internal", "out of memory for the body", 0); keep = 0; goto out; }
+            memcpy(rq->body, head + body_off, extra);
+            bh = extra;
+            mgr_hb(hb, 'b');
+            while (bh < want) {
+                uint32_t c = want - bh > MGR_CHUNK ? MGR_CHUNK : want - bh;
+                int r = recv_wait(fd, rq->body + bh, (int)c, t0, MGR_BODY_TIMEOUT_MS, MGR_IO_TIMEOUT_MS);
+                if (r <= 0) { rs_free(&rs); keep = 0; goto out; }    /* the client went away or stalled: nothing is done */
+                bh += (uint32_t)r;
+                mgr_hb(hb, 'b');
+            }
+            rq->body[want] = 0;
+            rq->blen = want;
         }
-        rq->body[want] = 0;
-        rq->blen = want;
+        if (more) {
+            memmove(head, head + body_off + extra, more);
+            *have = (int)more;
+        }
     }
+    mgr_hb(hb, 'r');
     mgr_route(rq, &rs);
+    g_net_requests++;
     mgr_ui_last("%s %s %d", rq->method, rq->path, rs.status);
     mgr_log("HTTP %s %s?%s %d", rq->method, rq->path, rq->query, rs.status);
-    send_resp(fd, &rs);
+    if (rs.exit_after) keep = 0;
+    mgr_hb(hb, 's');
+    if (send_resp(fd, &rs, keep)) keep = 0;
     if (rs.exit_after) {
         mgr_sock_close(fd);
         rs_free(&rs);
@@ -662,8 +715,18 @@ void mgr_http_conn(int fd, const char *peer)
     }
     rs_free(&rs);
 out:
-    if (rq) free(rq->body);
+    if (!keep) *have = 0;
+    free(rq->body);
     free(rq);
+    return keep;
+}
+
+void mgr_http_conn(int fd, const char *peer, int hb)
+{
+    char *head = (char *)malloc(4096 + 1);
+    int have = 0, first = 1;
+    if (!head) return;
+    while (http_one(fd, peer, head, &have, hb, first)) first = 0;
     free(head);
 }
 
@@ -678,10 +741,11 @@ static mgr_cond_t q_cv;
 
 static void *handler_main(void *arg)
 {
-    (void)arg;
+    int hb = (int)(intptr_t)arg;
     for (;;) {
         int fd;
         char peer[20];
+        mgr_hb(hb, 'i');
         mx_lock(&q_mx);
         while (!q_n) cv_wait(&q_cv, &q_mx);
         fd = q_fd[0];
@@ -689,8 +753,9 @@ static void *handler_main(void *arg)
         memmove(q_fd, q_fd + 1, sizeof q_fd[0] * (size_t)(q_n - 1));
         memmove(q_peer, q_peer + 1, sizeof q_peer[0] * (size_t)(q_n - 1));
         q_n--;
+        s_queued = q_n;
         mx_unlock(&q_mx);
-        mgr_http_conn(fd, peer);
+        mgr_http_conn(fd, peer, hb);
         mgr_sock_close(fd);
     }
     return NULL;
@@ -705,16 +770,19 @@ void mgr_http_run(int port)
     }
     mx_init(&q_mx);
     cv_init(&q_cv);
-    for (int i = 0; i < MGR_HTTP_THREADS; i++) mgr_thread(handler_main, NULL, 128 * 1024);
+    for (int i = 0; i < MGR_HTTP_THREADS; i++) mgr_thread(handler_main, (void *)(intptr_t)(HB_H0 + i), 128 * 1024);
     mgr_log("netgd-mgr: listening on port %d", port);
     while (!g_mgr.quit) {
         char peer[48];
-        int fd = mgr_sock_accept(ls, peer, sizeof peer);
-        if (fd < 0) { mgr_sleep_ms(50); continue; }
+        int fd;
+        mgr_hb(HB_ACCEPT, 'a');
+        fd = mgr_sock_accept(ls, peer, sizeof peer);
+        if (fd < 0) { mgr_sleep_ms(10); continue; }             /* KOS: non-blocking, nobody yet */
         mx_lock(&q_mx);
         if (q_n < QLEN) {
             snprintf(q_peer[q_n], sizeof q_peer[0], "%s", peer);
             q_fd[q_n++] = fd;
+            s_queued = q_n;
             fd = -1;
             cv_signal(&q_cv);
         }

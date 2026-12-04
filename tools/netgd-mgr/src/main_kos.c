@@ -72,12 +72,30 @@ static void *http_main(void *arg)
     return NULL;
 }
 
+/* The heartbeat row, drawn every 500 ms by its own thread above the default priority: it takes no lock and draws from
+   the RAM font, so it keeps going when the UI thread is stuck on a lock (the "U" number stops) or a handler spins.
+   If this line freezes too, nothing below priority 9 runs: a spinning BBA receive thread (priority 1), interrupts
+   left off, or a stalled bus.  "t" is the seconds since start. */
+static void *hb_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        char l[80], hb[64];
+        mgr_ui_hb_line(hb, sizeof hb);
+        snprintf(l, sizeof l, "%s t%u", hb, (unsigned)(mgr_ms() / 1000u % 100000u));
+        mgr_plat_draw(MGR_HB_ROW, l);
+        thd_sleep(500);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     uint32_t last_draw = 0, last_vmu = 0;
     (void)argc; (void)argv;
     vid_set_mode(DM_640x480, PM_RGB565);
     vid_empty();
+    mgr_plat_font_init();                       /* the BIOS font to RAM: no ROM reads from the screen from now on */
     g_mgr.mode = dcload_type == DCLOAD_TYPE_IP ? MODE_DCLOAD : MODE_STANDALONE;
     g_mgr.pc_sources = 0;                       /* KOS owns the BBA: no dcload /pc/ (see the top) */
     snprintf(g_mgr.ip, sizeof g_mgr.ip, "%s", NET_IP);
@@ -95,16 +113,29 @@ int main(int argc, char **argv)
     mgr_ui_note("ready: the SD card is armed on the first SD request");
     mgr_thread(mgr_worker_main, NULL, 128 * 1024);
     mgr_thread(http_main, NULL, 32 * 1024);
+    g_hb_on = 1;
+    {
+        kthread_attr_t at = { 0 };
+        at.create_detached = 1;
+        at.stack_size = 16 * 1024;
+        at.prio = PRIO_DEFAULT - 1;
+        at.label = "netgd-mgr hb";
+        thd_create_ex(&at, hb_main, NULL);
+    }
     for (;;) {
+        mgr_hb(HB_UI, 'p');
         mgr_ui_pad();
         if (mgr_ms() - last_draw >= 250) {
             last_draw = mgr_ms();
+            mgr_hb(HB_UI, 'd');
             mgr_ui_render();
         }
         if (mgr_ms() - last_vmu >= 500) {
             last_vmu = mgr_ms();
+            mgr_hb(HB_UI, 'v');
             mgr_vmu_poll();
         }
+        mgr_hb(HB_UI, 's');
         thd_sleep(20);
     }
     return 0;

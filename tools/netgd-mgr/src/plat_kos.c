@@ -1,4 +1,5 @@
-/* KOS platform glue: time, console, sockets, dcload /pc/ (off), screen (BIOS font), pad, FatFs clock, the exit to dcload. */
+/* KOS platform glue: time, console, sockets, dcload /pc/ (off), screen (BIOS font, cached), pad, FatFs clock, the exit to
+   dcload. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -6,11 +7,11 @@
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <errno.h>
 #include <kos.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <poll.h>
 #include <dc/video.h>
 #include <dc/biosfont.h>
 #include <dc/maple.h>
@@ -36,6 +37,12 @@ void mgr_log(const char *fmt, ...)
 
 /* ------------------------------------------------------------------ sockets */
 
+static void set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
 int mgr_sock_listen(int port)
 {
     struct sockaddr_in a;
@@ -51,6 +58,7 @@ int mgr_sock_listen(int port)
     a.sin_port = htons((uint16_t)port);
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, 4) < 0) { close(s); return -1; }
+    set_nonblock(s);                            /* the accept loop sleeps between looks (mgr_http_run) */
     return s;
 }
 
@@ -62,23 +70,38 @@ int mgr_sock_accept(int ls, char *peer, size_t n)
     if (c >= 0) {
         const uint8_t *b = (const uint8_t *)&p.sin_addr.s_addr;
         snprintf(peer, n, "%d.%d.%d.%d", b[0], b[1], b[2], b[3]);
+        set_nonblock(c);
     }
     return c;
 }
 
-int mgr_sock_recv(int fd, void *buf, int n) { return (int)recv(fd, buf, (size_t)n, 0); }
-int mgr_sock_send(int fd, const void *buf, int n) { return (int)send(fd, buf, (size_t)n, 0); }
-void mgr_sock_close(int fd) { close(fd); }
-
-/* KOS TCP has no SO_RCVTIMEO / SO_SNDTIMEO; its poll() does wake on data, room in the send buffer and a hang-up */
-int mgr_sock_wait(int fd, int wr, uint32_t ms)
+/* KOS TCP has no SO_RCVTIMEO / SO_SNDTIMEO, and its poll() can deadlock the receive thread (mgr_plat.h): non-blocking
+   calls and a 1 ms sleep, as netgd-menu's nm_net_recv_all (about 2 MB/s on hardware, R178) */
+int mgr_sock_recv(int fd, void *buf, int n, uint32_t ms)
 {
-    struct pollfd p;
-    p.fd = fd;
-    p.events = wr ? POLLWRNORM : POLLRDNORM;
-    p.revents = 0;
-    return poll(&p, 1, (int)ms) != 0;           /* > 0 ready / hang-up, < 0 error: let recv / send report it */
+    uint32_t t0 = mgr_ms();
+    for (;;) {
+        int r = (int)recv(fd, buf, (size_t)n, 0);
+        if (r >= 0) return r;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        if (mgr_ms() - t0 >= ms) return MGR_SOCK_TIMEOUT;
+        thd_sleep(1);
+    }
 }
+
+int mgr_sock_send(int fd, const void *buf, int n, uint32_t ms)
+{
+    uint32_t t0 = mgr_ms();
+    for (;;) {
+        int r = (int)send(fd, buf, (size_t)n, 0);
+        if (r > 0) return r;
+        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return -1;
+        if (mgr_ms() - t0 >= ms) return -1;     /* the PC does not read */
+        thd_sleep(1);
+    }
+}
+
+void mgr_sock_close(int fd) { close(fd); }
 
 /* ------------------------------------------------------------------ /pc/
    Never used on the KOS build (g_mgr.pc_sources = 0, main_kos.c): KOS networking owns the BBA, and dcload's /pc/
@@ -89,20 +112,56 @@ int32_t mgr_pc_read(int fd, void *buf, uint32_t n) { return (int32_t)read(fd, bu
 int mgr_pc_seek(int fd, uint32_t off) { return lseek(fd, (off_t)off, SEEK_SET) == (off_t)off ? 0 : -1; }
 void mgr_pc_close(int fd) { close(fd); }
 
-/* ------------------------------------------------------------------ screen + pad */
+/* ------------------------------------------------------------------ screen + pad
+   The BIOS font lives in the boot ROM, on the G1 bus with the drive's ATA registers (NetGD).  Drawing straight from
+   it (bfont_draw_str) read the ROM from the screen thread in the middle of the handlers' PIO transfers and the
+   firmware commands; and e9eaaac8 found that the bus-protection read-through must not be interleaved with ROM reads.
+   So ASCII 32..126 is copied to RAM once (mgr_plat_font_init, main thread, before any other thread) and every draw
+   uses the copy: after start-up only fw_bus_enable reads the ROM. */
 
 #define LINE_H 24
 #define COLS 50
+#define GLYPH_BYTES (BFONT_THIN_WIDTH * BFONT_HEIGHT / 8)       /* 36: 12 x 24, 1 bit per pixel */
+
+extern int lock_bfont(void);            /* KOS biosfont.c (the BIOS font lock syscall) */
+extern int unlock_bfont(void);
+
+static uint8_t s_glyph[95][GLYPH_BYTES];
+static int s_font_ok;
+
+void mgr_plat_font_init(void)
+{
+    if (s_font_ok) return;
+    lock_bfont();
+    for (int c = 32; c < 127; c++) memcpy(s_glyph[c - 32], bfont_find_char((uint32_t)c), GLYPH_BYTES);
+    unlock_bfont();
+    s_font_ok = 1;
+}
+
+static void row12(uint16_t *d, uint32_t bits)
+{
+    for (int x = 0; x < BFONT_THIN_WIDTH; x++) d[x] = (bits & (0x800u >> x)) ? 0xFFFF : 0x0000;
+}
+
+static void draw_glyph(uint16_t *dst, int c)
+{
+    const uint8_t *g;
+    if (c < 32 || c > 126) c = '?';
+    g = s_glyph[c - 32];
+    /* bfont_draw_ex's layout: 3 bytes hold 2 rows of 12 bits */
+    for (int y = 0; y < BFONT_HEIGHT; y += 2, g += 3) {
+        row12(dst + y * 640, ((uint32_t)g[0] << 4) | (g[1] >> 4));
+        row12(dst + (y + 1) * 640, (((uint32_t)g[1] & 0x0F) << 8) | g[2]);
+    }
+}
 
 void mgr_plat_draw(int row, const char *text)
 {
-    char buf[COLS + 1];
-    int y = 24 + row * LINE_H;
-    if (row < 0 || row >= mgr_plat_rows()) return;
-    memset(buf, ' ', COLS);
-    buf[COLS] = 0;
-    memcpy(buf, text, strlen(text) > COLS ? COLS : strlen(text));    /* one draw: the old text is overwritten */
-    bfont_draw_str(vram_s + y * 640 + 16, 640, 1, buf);
+    size_t l = strlen(text);
+    uint16_t *base;
+    if (row < 0 || row >= mgr_plat_rows() || !s_font_ok) return;
+    base = vram_s + (24 + row * LINE_H) * 640 + 16;
+    for (int i = 0; i < COLS; i++) draw_glyph(base + i * BFONT_THIN_WIDTH, i < (int)l ? (unsigned char)text[i] : ' ');
 }
 
 int mgr_plat_rows(void) { return 18; }

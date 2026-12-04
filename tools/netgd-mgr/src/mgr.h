@@ -2,12 +2,14 @@
    Contract: docs/design/netgd-manager.md (the API spec wins over anything written here).
 
    Threads (KOS and the host build alike, pthreads):
-     - the accept thread hands connections to MGR_HTTP_THREADS handler threads (one request per connection);
+     - the accept thread hands connections to MGR_HTTP_THREADS handler threads (keep-alive: one connection serves
+       requests one after the other; an idle one gives its thread up to a waiting connection);
      - the worker thread runs jobs (image pull / commit, verify), approved operations and the session keepalive;
      - the UI thread (KOS main) draws the screen and reads the pad (A approve, B deny, START allow-all).
    Locks: g_sd (every FatFs / ngdev / firmware command except the keepalive's INFO, which uses trylock) and
    g_st (the small shared state: session, jobs, approvals, events, UI).  Order: g_sd before g_st, never the reverse.
-   g_st is never held across I/O. */
+   g_st is never held across I/O, and neither lock across a socket call (a body is in RAM before its handler runs).
+   Every thread beats g_hb (lock-free) so that the screen shows which one stopped (mgr_ui_hb_line). */
 #ifndef MGR_H
 #define MGR_H
 #include <stdint.h>
@@ -21,7 +23,8 @@
 /* spec 3.5 limits (also reported by GET /api/info) */
 #define MGR_CHUNK              16384u
 #define MGR_MAX_RANGE          (1024u * 1024u)
-#define MGR_DEF_RANGE          (256u * 1024u)
+#define MGR_DEF_RANGE          (256u * 1024u)   /* GET ranges (the DC sends; the PC's window is large) */
+#define MGR_PUT_RANGE          16384u           /* PUT ranges: <= the 20 KiB receive window with the head (R178) */
 #define MGR_MAX_PATH           240
 #define MGR_MAX_NAME           127
 #define MGR_LS_PAGE            512
@@ -35,11 +38,12 @@
 #define MGR_SPACE_MARGIN       (16u * 1024u * 1024u)
 #define MGR_MAX_BODY           (MGR_MAX_RANGE + 128u * 1024u)
 #define MGR_APPROVAL_BODY_MAX  (128u * 1024u + 4096u)
-#define MGR_HTTP_THREADS       3
+#define MGR_HTTP_THREADS       4
 /* a connection that says nothing must not keep one of the MGR_HTTP_THREADS handlers */
 #define MGR_HEAD_TIMEOUT_MS    10000u           /* the whole request head */
 #define MGR_IO_TIMEOUT_MS      15000u           /* one recv() / send() of the body */
 #define MGR_BODY_TIMEOUT_MS    120000u          /* the whole body (at most MGR_MAX_BODY) */
+#define MGR_KEEPALIVE_IDLE_MS  5000u            /* an idle keep-alive connection is closed after this */
 #define MGR_TMP_NAME           "~NGTMP.$$$"
 #define MGR_RELEASE_HOLD_MS    2000u            /* X held this long on the DC: the owning PC is released (spec 3.1) */
 
@@ -63,6 +67,8 @@ typedef struct mgr_req {
     char host[64], origin[128], fetch_site[16]; /* Host / Origin / Sec-Fetch-Site (spec 3.1: who may ask) */
     int has_origin;
     char peer[20];              /* the client's IPv4 address ("" in the unit tests) */
+    int http10;                 /* HTTP/1.0 */
+    int conn_close, conn_keep;  /* Connection: close / keep-alive */
 } mgr_req_t;
 
 typedef struct mgr_resp {
@@ -99,7 +105,7 @@ void mgr_route(mgr_req_t *rq, mgr_resp_t *rs);
 int mgr_parse_head(char *head, mgr_req_t *rq);
 /* the accept loop (never returns) and one connection (tests) */
 void mgr_http_run(int port);
-void mgr_http_conn(int fd, const char *peer);
+void mgr_http_conn(int fd, const char *peer, int hb);   /* hb: the g_hb slot of the calling thread */
 /* Spec 3.1 "who may ask" (before routing): Host must be an IPv4 literal or localhost (DNS rebinding), a browser's
    Origin must be a local one (CSRF), and the first client address owns the server until it exits.
    0 = go on; else a 403 forbidden is in rs. */
@@ -127,6 +133,13 @@ typedef struct {
 extern mgr_global_t g_mgr;
 
 void mgr_core_init(void);
+
+/* thread heartbeats (lock-free: the KOS screen watchdog reads them even when a lock is stuck) */
+enum { HB_UI = 0, HB_ACCEPT, HB_WORKER, HB_H0, HB_N = HB_H0 + MGR_HTTP_THREADS };
+typedef struct { volatile uint32_t beat; volatile char stage; } mgr_hb_t;
+extern mgr_hb_t g_hb[HB_N];
+extern volatile uint32_t g_net_rx, g_net_requests;     /* bytes received on HTTP connections, requests answered */
+static inline void mgr_hb(int t, char stage) { g_hb[t].beat++; g_hb[t].stage = stage; }
 void lock_st(void);
 void unlock_st(void);
 void lock_sd(void);
@@ -283,6 +296,10 @@ void mgr_ui_note(const char *fmt, ...);         /* a status message (e.g. "Reset
 void mgr_ui_diag(int slot, const char *fmt, ...);   /* G1 diagnostics: slot 0 row 6 (bus), slot 1 row 11 (E0) */
 void mgr_ui_netlog(const char *line);           /* one network bring-up step: the last 3 stay at the bottom */
 void mgr_ui_render(void);                       /* one frame (UI thread) */
+/* the heartbeat line ("U12d A34a W56w 0:78k ..."): no lock taken (the KOS watchdog thread draws it too) */
+void mgr_ui_hb_line(char *out, size_t n);
+#define MGR_HB_ROW 15                           /* the screen row of the heartbeat line once the network is up */
+extern volatile int g_hb_on;
 void mgr_ui_pad(void);                          /* one pad look (UI thread) */
 
 #endif

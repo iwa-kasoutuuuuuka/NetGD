@@ -67,6 +67,31 @@ void mgr_ui_netlog(const char *line)
     mgr_log("NET: %s", line);           /* reaches the dcload console only until the KOS network takes the BBA */
 }
 
+volatile int g_hb_on;
+
+/* Row MGR_HB_ROW once the network is up: every thread's heartbeat (2 digits) and what it is doing, the requests answered
+   and the KiB received.  U ui (d draw, p pad, v vmu, s sleep), A accept (a), W worker (w wait, l g_st, a approval,
+   j job, k keepalive INFO), H the handlers (i idle, h head, b body, r route, s send, k keep-alive wait).  A number
+   that stops moving names the thread that hangs; the whole line frozen = nothing runs (bus stall / IRQs off). */
+static size_t hb_one(char *out, size_t n, const char *tag, int i)
+{
+    char c = g_hb[i].stage;
+    int w = snprintf(out, n, "%s%02u%c ", tag, (unsigned)(g_hb[i].beat % 100u), c >= 0x21 && c < 0x7F ? c : '-');
+    return w < 0 ? 0 : (size_t)w < n ? (size_t)w : n ? n - 1 : 0;
+}
+
+void mgr_ui_hb_line(char *out, size_t n)
+{
+    size_t l = 0;
+    if (!n) return;
+    out[0] = 0;
+    l += hb_one(out + l, n - l, "U", HB_UI);
+    l += hb_one(out + l, n - l, "A", HB_ACCEPT);
+    l += hb_one(out + l, n - l, "W", HB_WORKER);
+    for (int i = HB_H0; i < HB_N; i++) l += hb_one(out + l, n - l, i == HB_H0 ? "H" : "", i);
+    if (l + 1 < n) snprintf(out + l, n - l, "r%u %uK", (unsigned)(g_net_requests % 100000u), (unsigned)((g_net_rx >> 10) % 100000u));
+}
+
 void mgr_ui_render(void)
 {
     char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52], diag[2][52];
@@ -128,7 +153,14 @@ void mgr_ui_render(void)
        (ended, or lost: a lost session's writes are on the card too) */
     if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
     else mgr_plat_draw(14, "");
-    for (int i = 0; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
+    if (g_hb_on) {
+        char hb[64];
+        mgr_ui_hb_line(hb, sizeof hb);
+        mgr_plat_draw(MGR_HB_ROW, hb);
+        for (int i = 1; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
+    } else {
+        for (int i = 0; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
+    }
 }
 
 void mgr_ui_pad(void)

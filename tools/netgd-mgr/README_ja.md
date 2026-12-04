@@ -38,7 +38,7 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 |----------|------|
 | `src/main_kos.c` | KOS の起動、BBA を上げる、スレッド、画面ループ |
 | `src/plat_kos.c` | KOS の時計・ソケット・`/pc/`・画面（BIOS フォント）・パッド・FatFs の時計 |
-| `src/mgr_http.c` | HTTP サーバ（1 接続 1 要求、`Content-Length` の本体だけ、送受信は 16 KiB 以下）、ルータ |
+| `src/mgr_http.c` | HTTP サーバ（keep-alive、`Content-Length` の本体だけ、送受信は 16 KiB 以下、PUT の範囲は 16 KiB が既定）、ルータ |
 | `src/mgr_json.c` | JSON の書き出しと読み取り |
 | `src/mgr_core.c` | 鍵、イベント（`/api/events`）、ジョブ、許可（A／B）、作業スレッド、`/api/info` |
 | `src/mgr_session.c` | ARM・keepalive・lost・再 ARM・終了 |

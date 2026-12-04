@@ -7,6 +7,8 @@
 #include "mgr_plat.h"
 
 mgr_global_t g_mgr;
+mgr_hb_t g_hb[HB_N];
+volatile uint32_t g_net_rx, g_net_requests;
 static mgr_mutex_t m_st, m_sd;          /* mgr_core_init */
 
 void lock_st(void) { mx_lock(&m_st); }
@@ -573,6 +575,7 @@ void *mgr_worker_main(void *arg)
         appr_t *run_a = NULL, *exp_a = NULL;
         mgr_job_t *run_j = NULL;
         g_kick = 0;
+        mgr_hb(HB_WORKER, 'l');                 /* taking g_st */
         lock_st();
         if (g_wait) {
             if (!strcmp(g_wait->state, "approved")) run_a = g_wait;
@@ -587,8 +590,9 @@ void *mgr_worker_main(void *arg)
             }
         unlock_st();
         if (exp_a) appr_close(exp_a, "expired", "expired", "no answer on the Dreamcast within 60 s");
-        if (run_a) appr_run(run_a);
+        if (run_a) { mgr_hb(HB_WORKER, 'a'); appr_run(run_a); }
         if (run_j) {
+            mgr_hb(HB_WORKER, 'j');
             run_j->run(run_j);
             lock_st();
             run_j->running = 0;
@@ -596,8 +600,10 @@ void *mgr_worker_main(void *arg)
         }
         if (mgr_ms() - last_ka >= g_mgr.keepalive_ms) {
             last_ka = mgr_ms();
+            mgr_hb(HB_WORKER, 'k');
             mgr_session_keepalive();
         }
+        mgr_hb(HB_WORKER, 'w');
         if (!run_a && !run_j) {
             for (int i = 0; i < 5 && !g_kick; i++) mgr_sleep_ms(10);
         }
@@ -640,6 +646,8 @@ void api_info(mgr_req_t *rq, mgr_resp_t *rs)
     jw_u64(j, "chunk_bytes", MGR_CHUNK);
     jw_u64(j, "max_range_bytes", MGR_MAX_RANGE);
     jw_u64(j, "default_range_bytes", MGR_DEF_RANGE);
+    jw_u64(j, "put_range_bytes", MGR_PUT_RANGE);
+    jw_bool(j, "keep_alive", 1);
     jw_int(j, "max_path_bytes", MGR_MAX_PATH);
     jw_int(j, "max_name_bytes", MGR_MAX_NAME);
     jw_int(j, "ls_page", MGR_LS_PAGE);

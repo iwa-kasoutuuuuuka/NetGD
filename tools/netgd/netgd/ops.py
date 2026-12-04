@@ -265,7 +265,7 @@ def _drive_job_inner(client, j, plan, total, progress, verify, log):
             if rd is None:
                 rd = readers[idx] = _Reader(pf)
             off, size = int(fj.get("have", 0)), int(fj["size"])
-            n = min(client.range_bytes, size - off)
+            n = min(client.upload_bytes, size - off)
             data = rd.read(off, n)
             try:
                 j = client.image_put(jid, idx, off, data)

@@ -41,7 +41,7 @@ from netgd_send.manifest import ManifestError, parse_manifest  # noqa: E402
 CHUNK = 16384
 MAX_RANGE = 1 << 20
 MIB = 1024 * 1024
-LIMITS = {"chunk_bytes": CHUNK, "max_range_bytes": MAX_RANGE, "default_range_bytes": 262144,
+LIMITS = {"chunk_bytes": CHUNK, "max_range_bytes": MAX_RANGE, "default_range_bytes": 262144, "put_range_bytes": 16384,
           "max_path_bytes": paths.MAX_PATH_BYTES, "max_name_bytes": paths.MAX_NAME_BYTES, "ls_page": 512,
           "delete_confirm_files": paths.DELETE_CONFIRM_FILES, "approval_timeout_s": 60, "events_timeout_s": 30,
           "arm_timeout_s": 600, "keepalive_s": 30, "ckp_bytes": 8 * MIB, "space_margin_bytes": 16 * MIB}

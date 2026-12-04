@@ -31,7 +31,7 @@
 | D1 | 通信 | DC が HTTP/1.1 サーバ（ポート 80）、JSON + バイナリ。認証なし（直結前提。危険な操作は DC の A ボタンとガードで守る） |
 | D2 | 起動 | 単体 CDI と dcload の両方。dcload のときだけ `/pc/` 直読み（`src: "pc:..."`） |
 | D3 | SD セッション | G1 バス保護の解除 → ARM（`E0 10`、600 秒）→ 30 秒ごとの INFO で維持 → 終了時 DISARM + 「Dreamcast をリセット」。ARM を失ったら SD の要求は全部 `409 rearm_needed` |
-| D4 | TCP | KOS の TCP は 32 KiB 以上のフレームで壊れた。**送受信は 16 KiB 以下の単位**。アップロードは範囲（既定 256 KiB、最大 1 MiB）ごとに `X-CRC32` |
+| D4 | TCP | KOS の TCP は 32 KiB 以上のフレームで壊れた。**送受信は 16 KiB 以下の単位**。アップロードは範囲（PUT は既定 16 KiB、最大 1 MiB）ごとに `X-CRC32`。KOS 2.3 は `recv()` で窓が空いても窓の更新を送らないので、受信窓（20 KiB）より大きい本体は 4〜6 KB/s に落ちる（R175/R178、2026-12-04 の実機で 256 KiB の範囲が 4.7 KiB/s）。**PUT は 16 KiB ずつ、keep-alive の 1 本の接続で 1 要求ずつ**（応答が開いた窓を運ぶ） |
 | D5 | 汎用ファイル | `~NGTMP.$$$` に書いてから名前変更（途中で切れても本物は壊れない） |
 | D6 | イメージ | netgd-recv と同じ（`NETGD.MF`・`NETGD.CKP`・連続確保・`.NGP` で書いて拡張子 3 バイトの書き換えで確定） |
 | D7 | ガード | DC 側で名前を見て拒否（§9）。`/NETGD.BIT`・`/NETGD.OGF`・`01` とその中・マウント中のイメージのフォルダ・netgd-mgr 自身のフォルダ・ルートは消さない・名前を変えない・上書きしない。`GDEMU.ini` は `force=1` + DC の A でだけ書ける |
@@ -45,7 +45,7 @@
 
 ### 3.1 接続
 
-- `http://192.168.10.2:80`。HTTP/1.1。**1 接続 1 要求**：DC は応答に `Connection: close` を付けて閉じる。PC はパイプラインしない。
+- `http://192.168.10.2:80`。HTTP/1.1。**keep-alive**（2026-12-04 から）：DC は 1 本の接続で要求を順に受ける（応答に `Connection: keep-alive`）。`Connection: close` の要求、HTTP/1.0（`keep-alive` なし）、本体を読む前に断った要求（`400`・`403`・`411`・`413`・`431` など）、`exit: true` のあとは閉じる（`Connection: close`）。何も来ない接続は 5 秒、または別の接続が処理スレッドを待っているときはすぐに DC が閉じる（PC は閉じられた接続を 1 回だけ開き直す）。PC はパイプラインしない（DC は続けて届いた要求も順に答える）。KOS 版は KOS の `poll()` を使わない（下の §13）。
 - DC は要求を 1 つずつ処理してよい。ただし **長い処理（イメージの引き取り・検証・確定）は作業スレッドで行い**、その間も `GET /api/info`・`GET /api/jobs/{id}`・`GET /api/events`・`GET /api/approvals/{id}` には答える（それ以外の SD 要求は `409 busy`）。
 - 要求の本体は `Content-Length` 必須（`Transfer-Encoding: chunked` は使わない。無ければ `411 length_required`）。
 - DC は本体を **16 KiB 以下の `recv()`** で読み、応答も 16 KiB 以下の `send()` で書く。PC も 16 KiB ずつ送る（`tools/netgd` の `client.py` は `CHUNK = 16384`）。
@@ -128,7 +128,9 @@
 |------|----|------|
 | `chunk_bytes` | 16384 | TCP の 1 回の送受信 |
 | `max_range_bytes` | 1048576 | 1 回の PUT／GET の本体（DC は範囲を RAM に受けて CRC を確かめてから書く） |
-| `default_range_bytes` | 262144 | PC の既定 |
+| `default_range_bytes` | 262144 | PC の既定（GET） |
+| `put_range_bytes` | 16384 | PC の既定（PUT：ヘッダと本体が DC の受信窓 20 KiB に入る。D4） |
+| `keep_alive` | true | 1 本の接続で要求を続けて送ってよい（§3.1） |
 | `max_path_bytes` | 240 | パス全体（先頭の `/` を含む） |
 | `max_name_bytes` | 127 | 1 要素 |
 | `ls_page` | 512 | `ls` の 1 回の最大件数 |
@@ -540,9 +542,12 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 
 ## 13. DC 側の実装メモ（`tools/netgd-mgr`）
 
-- 土台：セーブマネージャの `httpd.c`（1 接続ずつ、`Connection: close`）、netgd-recv の `ngfs.c`・`fwctl.c`・`manifest.c`・`crc32.c`、網の立ち上げは netgd-menu の `nm_net`（`net_kos.c`・`nm_netup.c`）。
+- 土台：セーブマネージャの `httpd.c`（keep-alive を足した）、netgd-recv の `ngfs.c`・`fwctl.c`・`manifest.c`・`crc32.c`、網の立ち上げは netgd-menu の `nm_net`（`net_kos.c`・`nm_netup.c`）。
 - 網（2026-12-04 実機で直した）：セーブマネージャ `net.c` の上げ方（`net_init` のあと `fs_dclsocket_init`）は dcload の下で `fs_dclsocket_init()` が PC の ARP で回り続け、画面が「bringing up the BBA ...」のまま 80 番が開かなかった。いまは `nm_net_up`：`eth_init()` 1 回、全 netif に IP（DHCP を聞かせない）、`net_init(0)` を別スレッドで 30 秒まで、PC の ARP を 8 秒まで、`fs_dclsocket` は終了時の DC00（dc-tool-ip に戻す）のためだけ。各段階を画面の下 3 行に出す。`net_init` が失敗したら二度目は呼ばない（KOS 2.3 の assert）。受付は `bind` の前に `SO_RCVBUF` 20 KiB。
-- 受信：ヘッダ 4 KiB まで。本体は `recv()` 16 KiB ずつ RAM（最大 1 MiB + 128 KiB）へ。**CRC を確かめてから書く**。
+- 受信：ヘッダ 4 KiB まで。本体は `recv()` 16 KiB ずつ RAM（最大 1 MiB + 128 KiB）へ。**CRC を確かめてから書く**。本体を全部 RAM に受けてから処理するので、`g_sd`／`g_st` を持ったままソケットを待つことは無い。
+- ソケット（KOS、2026-12-04 実機の固まりのあと）：受付も接続も非ブロッキング、待ちは `recv`／`send` + `thd_sleep(1)`（netgd-menu の `nm_net` と同じ）。**KOS の `poll()` は使わない**：KOS 2.3 の `poll()` は自分の一覧の mutex を持ったままソケットの mutex を取り、BBA の受信スレッド（優先度 1）はソケットの mutex を持ったまま `__poll_event_trigger` で同じ一覧の mutex を取るので、両方が待ち合って受信が止まる（ping も返らない）。
+- 画面の文字：BIOS のフォント（G1 バスの ROM）は起動時に RAM へ写し、以後の描画は RAM から（画面スレッドが処理スレッドの G1 の PIO・ファームのコマンドの最中に ROM を読まない。e9eaaac8 のバス保護の解除とも重ならない）。
+- 心拍（画面 15 行目、ネットワークが上がったあと）：`U12d A34a W56w H12k 34i 56i 78i r123 456K t789` = 画面 U（d 描画・p パッド・v VMU・s 休み）、受付 A、作業 W（w 待ち・l `g_st`・a 許可・j 作業・k INFO）、処理スレッド H（i 空き・h ヘッダ・b 本体・r 処理・s 送信・k keep-alive 待ち）の 2 桁の心拍と今の段階、答えた要求の数、受けた KiB、起動からの秒。優先度 9 の別スレッドが鍵を取らずに 0.5 秒ごとに描く。止まった数字が固まったスレッド。行ごと止まれば何も動いていない（優先度 1 の受信スレッドの空回り・割り込み禁止・バスの停止）。
 - 送信：16 KiB ずつ。範囲の GET は読みながら送る（CRC はヘッダに要るので、範囲を先に読んで RAM で計算してから送る）。
 - 作業スレッド：引き取り・検証・確定・INFO の keepalive。HTTP スレッドとは状態を鍵で分ける。作業中の SD の変更要求は `409 busy`。
 - `/pc/` の読み：netgd-recv R217 と同じ `open`/`read` で 256 KiB。dc-tool-ip の `-x` で起動され、`pc_sources: true` のときだけ。KOS 版は KOS の網が BBA を持つので **使わない**（dcload のシステムコールが同じ BBA に触る。`fs_dclsocket` の `/pc/` は未試験）。PC 側のテスト用サーバ（`netgd-mgr-host --mode dcload`）だけが `true`（`--no-pc-sources` で `false`）。
@@ -555,7 +560,8 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 
 ```python
 from netgd.client import NetgdClient, NetgdError   # + 型付きの例外（client.py の ERRORS）
-c = NetgdClient(host="192.168.10.2", port=80, timeout=30.0, retries=3, range_bytes=262144)
+c = NetgdClient(host="192.168.10.2", port=80, timeout=30.0, retries=3, range_bytes=262144, put_bytes=16384, keep_alive=True)
+c.close()   # このスレッドの keep-alive の接続を閉じる
 c.info(); c.ping()
 c.session_arm(); c.session_end(abort=False, exit=False)
 c.ls(path, classify=False); c.stat(path); c.statfs(exact=False); c.probe(path)
@@ -593,7 +599,7 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 - LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。X を 2 秒押して外す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
 - 応答の送信（KOS の `send()`）には時間切れが無い（送る前に書けるようになるのを 15 秒待つだけ）。読まない相手が処理スレッドを塞ぐ余地は残る。
 
-- KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（netgd-recv は `/pc/` だけで、HTTP の PUT は実機未確認）。不安定なら `max_range_bytes` を下げる（`/api/info` の `limits` を PC は見る）。
+- KOS の TCP で 16 KiB の PUT を keep-alive で続けたときの速さ（期待：書き込み込みで 500 KiB/s 以上。2026-12-04 の 256 KiB の範囲は 4.7 KiB/s、16 KiB を 1 要求 1 接続では 30 秒の時間切れのあと DC ごと固まった：KOS の `poll()` の待ち合い（§13）が有力）。
 - ファームから「いまマウント中のフォルダ」を読む手段（§9.2 の (1)）は b4 に無いかもしれない。無ければ `GDEMU.ini`／`GDEMU.CFG` の既定だけ。
 - dcload の下での `nm_net` の立ち上げと、`exit: true` での dc-tool-ip への戻り（`fs_dclsocket` の DC00）。`pc:` をまた使うなら、`fs_dclsocket` の `/pc/`（KOS の UDP の上）で 256 KiB を読めるかを先に実機で確かめる。
 - 600 秒の ARM と 30 秒の INFO で、ファームの無通信タイムアウトが本当に延びるか（`left_s` を実機で見る）。

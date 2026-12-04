@@ -613,5 +613,73 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(st, 200)
 
 
+    def test_17_keep_alive(self):
+        # HTTP/1.1 keep-alive: 16 KiB PUT ranges one after the other on ONE connection (the KOS window stays open)
+        st, b = self.s.req("POST", "/api/session/arm")
+        self.assertEqual(st, 200, b)
+        st, info = self.s.req("GET", "/api/info")
+        self.assertEqual(info["limits"]["put_range_bytes"], 16384)
+        self.assertTrue(info["limits"]["keep_alive"])
+        data = pattern(5 * 16384 + 77, 17)
+        path = "/17/ka.bin"
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/17")[0], 201)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            sock = None
+            off = 0
+            while off < len(data):
+                chunk = data[off:off + 16384]
+                h = {"X-CRC32": hx(crc(chunk))}
+                c.request("PUT", "/api/sd/file?path=%s&offset=%d&size=%d" % (quote(path), off, len(data)), body=chunk, headers=h)
+                r = c.getresponse()
+                body = json.loads(r.read().decode())
+                self.assertIn(r.status, (200, 201), body)
+                self.assertEqual(r.getheader("Connection"), "keep-alive")
+                if sock is None:
+                    sock = c.sock
+                self.assertIs(c.sock, sock)                 # the same TCP connection all along
+                off += len(chunk)
+            self.assertTrue(body["complete"])
+            self.assertEqual(body["crc32"], hx(crc(data)))
+            # an error answer keeps the connection too (offset_mismatch), and the next request works on it
+            c.request("PUT", "/api/sd/file?path=%s&offset=5&size=9" % quote(path), body=b"x", headers={"X-CRC32": hx(crc(b"x"))})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 409)
+            c.request("GET", "/api/sd/stat?path=%s" % quote(path))
+            r = c.getresponse()
+            self.assertEqual(json.loads(r.read().decode())["size"], len(data))
+            self.assertIs(c.sock, sock)
+        finally:
+            c.close()
+        # two requests in one send (pipelined): both answered, in order; then Connection: close ends it
+        two = (b"GET /api/sd/stat?path=/17/ka.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+               b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        out = self.raw(two)
+        self.assertEqual(out.count(b"HTTP/1.1 200 "), 2, out[:300])
+        self.assertIn(b"Connection: keep-alive", out)
+        self.assertTrue(out.rstrip().endswith(b"}"))
+        # HTTP/1.0 without keep-alive: closed after the answer
+        out = self.raw(b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        self.assertIn(b"Connection: close", out)
+        # an idle keep-alive connection gives its handler thread up as soon as another connection waits
+        idle = []
+        try:
+            for i in range(6):
+                k = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+                k.request("GET", "/api/info")
+                k.getresponse().read()
+                idle.append(k)
+            t0 = time.time()
+            st, b = self.s.req("GET", "/api/info")
+            self.assertEqual(st, 200)
+            self.assertLess(time.time() - t0, 3.0)
+        finally:
+            for k in idle:
+                k.close()
+        st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
+        self.assertEqual(st, 200, b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

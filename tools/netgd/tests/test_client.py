@@ -224,3 +224,80 @@ class ApprovalTest(DcTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeepAliveTest(unittest.TestCase):
+    """The transport against a keep-alive server (netgd-mgr since 2026-12-04): one connection per thread, 16 KiB PUT
+    ranges, and a kept connection the server has closed in the meantime is reopened without an error."""
+
+    def setUp(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        test = self
+        self.nconn, self.puts, self.close_after = 0, [], 0
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def setup(self):
+                BaseHTTPRequestHandler.setup(self)
+                test.nconn += 1
+
+            def _answer(self, body):
+                data = body.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+                if test.close_after:                   # an idle limit: closed without saying so
+                    test.close_after -= 1
+                    self.close_connection = True
+
+            def do_GET(self):
+                self._answer('{"ok": true}')
+
+            def do_PUT(self):
+                n = int(self.headers["Content-Length"])
+                body = self.rfile.read(n)
+                test.puts.append(len(body))
+                q = self.path.split("?", 1)[1]
+                kv = dict(p.split("=", 1) for p in q.split("&"))
+                have = int(kv["offset"]) + len(body)
+                self._answer('{"have": %d, "complete": %s}' % (have, "true" if have == int(kv["size"]) else "false"))
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.th = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.th.start()
+        self.c = cl.NetgdClient("127.0.0.1", self.srv.server_address[1], timeout=10, retries=0)
+
+    def tearDown(self):
+        self.c.close()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_one_connection_and_16k_ranges(self):
+        data = pattern(5 * 16384 + 100, 9)
+        r = self.c.write_file("/ka.bin", data, len(data))
+        self.assertTrue(r["complete"])
+        self.assertEqual(self.puts, [16384] * 5 + [100])
+        for _ in range(3):
+            self.c.request("GET", "/api/info")
+        self.assertEqual(self.nconn, 1)            # nine requests, one TCP connection
+
+    def test_stale_connection_is_reopened(self):
+        self.c.request("GET", "/api/info")
+        self.close_after = 1                            # the next answer, then the server closes
+        self.c.request("GET", "/api/info")
+        time.sleep(0.2)
+        self.assertEqual(self.c.request("GET", "/api/info"), {"ok": True})     # no ConnectError
+        self.assertEqual(self.nconn, 2)
+
+    def test_keep_alive_off(self):
+        c = cl.NetgdClient("127.0.0.1", self.srv.server_address[1], timeout=10, retries=0, keep_alive=False)
+        for _ in range(3):
+            c.request("GET", "/api/info")
+        self.assertEqual(self.nconn, 3)

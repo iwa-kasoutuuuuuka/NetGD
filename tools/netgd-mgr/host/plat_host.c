@@ -101,10 +101,8 @@ int mgr_sock_accept(int ls, char *peer, size_t n)
     return c;
 }
 
-int mgr_sock_recv(int fd, void *buf, int n) { return (int)recv(fd, (char *)buf, n, 0); }
-int mgr_sock_send(int fd, const void *buf, int n) { return (int)send(fd, (const char *)buf, n, 0); }
-
-int mgr_sock_wait(int fd, int wr, uint32_t ms)
+/* 1 ready (or closed / an error: the recv / send tells), 0 after ms without it */
+static int sock_wait(int fd, int wr, uint32_t ms)
 {
     fd_set s;
     struct timeval tv;
@@ -113,6 +111,22 @@ int mgr_sock_wait(int fd, int wr, uint32_t ms)
     tv.tv_sec = (long)(ms / 1000u);
     tv.tv_usec = (long)(ms % 1000u) * 1000;
     return select(fd + 1, wr ? NULL : &s, wr ? &s : NULL, NULL, &tv) != 0;
+}
+
+int mgr_sock_recv(int fd, void *buf, int n, uint32_t ms)
+{
+    int r;
+    if (!sock_wait(fd, 0, ms)) return MGR_SOCK_TIMEOUT;
+    r = (int)recv(fd, (char *)buf, n, 0);
+    return r < 0 ? -1 : r;
+}
+
+int mgr_sock_send(int fd, const void *buf, int n, uint32_t ms)
+{
+    int r;
+    if (!sock_wait(fd, 1, ms)) return -1;       /* a client that does not read */
+    r = (int)send(fd, (const char *)buf, n, 0);
+    return r <= 0 ? -1 : r;
 }
 
 void mgr_sock_close(int fd)

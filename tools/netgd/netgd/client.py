@@ -1,13 +1,18 @@
 """HTTP client for netgd-mgr (docs/design/netgd-manager.md).
 
-One request per connection (the Dreamcast closes it), bodies sent in 16 KiB pieces, a CRC-32 on every range,
-retries on dropped connections and CRC errors, typed exceptions keyed by the API's `error` code, and the
-DC A-press approval flow (202 -> /api/approvals/{id} + /api/events).
+Keep-alive: each thread keeps one connection and sends its requests one after the other on it (a stale one is
+reopened once); uploads go in 16 KiB ranges (PUT_RANGE), one request each, because KOS TCP never reopens a full
+receive window by itself (R175/R178: a body larger than the DC's 20 KiB window crawls at 4-6 KB/s, 16 KiB pieces
+answered one by one run at about 2 MB/s).  Bodies are sent in 16 KiB pieces, a CRC-32 on every range, retries on
+dropped connections and CRC errors, typed exceptions keyed by the API's `error` code, and the DC A-press approval
+flow (202 -> /api/approvals/{id} + /api/events).
 """
 
 import http.client
 import json
 import os
+import socket
+import threading
 import time
 import zlib
 from urllib.parse import quote, urlencode
@@ -15,7 +20,8 @@ from urllib.parse import quote, urlencode
 from . import DEFAULT_HOST, DEFAULT_PORT, __version__
 
 CHUNK = 16384                 # KOS TCP: frames >= 32 KiB broke; never send more than this at once
-DEFAULT_RANGE = 256 * 1024
+DEFAULT_RANGE = 256 * 1024   # GET ranges (the DC sends; the PC's window is large)
+PUT_RANGE = 16384             # PUT ranges: head + body fit in the DC's 20 KiB receive window (R178)
 MAX_RANGE = 1 << 20
 IMAGE_BEGIN_TIMEOUT = 180.0   # contiguous allocation may read the FAT
 
@@ -148,44 +154,99 @@ def _source_reader(src):
 # ---------------------------------------------------------------- client
 
 class NetgdClient(object):
-    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=30.0, retries=3, range_bytes=DEFAULT_RANGE):
+    def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=30.0, retries=3, range_bytes=DEFAULT_RANGE,
+                 put_bytes=PUT_RANGE, keep_alive=True):
         self.host = host
         self.port = int(port)
         self.timeout = timeout
         self.retries = retries
         self.range_bytes = min(int(range_bytes), MAX_RANGE)
+        self.put_bytes = min(int(put_bytes), MAX_RANGE)
+        self.keep_alive = keep_alive
         self.poll_s = 0.5          # job polling interval
         self.backoff_s = 0.5
+        self._local = threading.local()
 
     def __repr__(self):
         return "NetgdClient(%s:%d)" % (self.host, self.port)
 
+    @property
+    def upload_bytes(self):
+        """the size of one PUT range: range_bytes, at most put_bytes (16 KiB: see the top)"""
+        return max(1, min(self.range_bytes, self.put_bytes))
+
     # ---- transport
+
+    def close(self):
+        """close this thread's kept connection (the others close when their threads end)"""
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            conn.close()
+
+    def _conn(self, timeout):
+        """this thread's connection (new or kept) and whether it was kept from an earlier request"""
+        conn = getattr(self._local, "conn", None) if self.keep_alive else None
+        if conn is not None and conn.sock is not None:
+            conn.timeout = timeout
+            conn.sock.settimeout(timeout)
+            return conn, True
+        if conn is not None:
+            conn.close()
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        conn.connect()
+        try:
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)    # each range answered at once
+        except OSError:
+            pass
+        if self.keep_alive:
+            self._local.conn = conn
+        return conn, False
 
     def _once(self, method, path, query=None, body=None, headers=None, timeout=None):
         url = path + ("?" + urlencode(query) if query else "")
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout or self.timeout)
-        try:
-            conn.putrequest(method, url, skip_accept_encoding=True)
-            hdrs = {"Connection": "close", "User-Agent": "netgd/" + __version__}
-            if headers:
-                hdrs.update(headers)
-            if body is not None or method in ("PUT", "POST", "PATCH"):
-                hdrs["Content-Length"] = str(len(body) if body is not None else 0)
-            for k, v in hdrs.items():
-                conn.putheader(k, v)
-            conn.endheaders()
-            if body:
-                mv = memoryview(body)
-                for i in range(0, len(mv), CHUNK):
-                    conn.send(mv[i:i + CHUNK])
-            resp = conn.getresponse()
-            data = resp.read()
-            return Response(resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), data)
-        except (OSError, http.client.HTTPException) as e:
-            raise ConnectError("%s:%d %s %s: %s" % (self.host, self.port, method, path, e or type(e).__name__))
-        finally:
-            conn.close()
+        for attempt in (0, 1):
+            conn = None
+            got_answer = False
+            try:
+                conn, kept = self._conn(timeout or self.timeout)
+                conn.putrequest(method, url, skip_accept_encoding=True)
+                hdrs = {"Connection": "keep-alive" if self.keep_alive else "close", "User-Agent": "netgd/" + __version__}
+                if headers:
+                    hdrs.update(headers)
+                if body is not None or method in ("PUT", "POST", "PATCH"):
+                    hdrs["Content-Length"] = str(len(body) if body is not None else 0)
+                for k, v in hdrs.items():
+                    conn.putheader(k, v)
+                if body and len(body) <= CHUNK:
+                    conn.endheaders(bytes(body))        # head and a 16 KiB range in one send
+                else:
+                    conn.endheaders()
+                    if body:
+                        mv = memoryview(body)
+                        for i in range(0, len(mv), CHUNK):
+                            conn.send(mv[i:i + CHUNK])
+                resp = conn.getresponse()
+                got_answer = True
+                data = resp.read()
+                if resp.will_close or not self.keep_alive:
+                    self._drop(conn)
+                return Response(resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), data)
+            except (OSError, http.client.HTTPException) as e:
+                if conn is not None:
+                    self._drop(conn)
+                # a kept connection the DC had already closed (its idle limit): once more on a new one.  Nothing
+                # answered, so the DC either never saw the request or a range comes back as offset_mismatch.
+                if (attempt == 0 and conn is not None and kept and not got_answer
+                        and isinstance(e, (http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError,
+                                           BrokenPipeError))):
+                    continue
+                raise ConnectError("%s:%d %s %s: %s" % (self.host, self.port, method, path, e or type(e).__name__))
+
+    def _drop(self, conn):
+        conn.close()
+        if getattr(self._local, "conn", None) is conn:
+            self._local.conn = None
 
     def raw(self, method, path, query=None, body=None, headers=None, timeout=None, retry=False):
         """One request; retried on ConnectError when retry=True.  Returns Response (any status)."""
@@ -377,7 +438,7 @@ class NetgdClient(object):
         read = _source_reader(src)
         off, fails = 0, 0
         while True:
-            n = min(self.range_bytes, size - off)
+            n = min(self.upload_bytes, size - off)
             data = read(off, n)
             if len(data) != n:
                 raise NetgdError("the local file changed while sending (short read at %d)" % off)
