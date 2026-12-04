@@ -2044,6 +2044,21 @@ pub(super) const RD_V4: bool = match option_env!("NETGD_B7_RD") {
         _ => panic!("NETGD_B7_RD: v5 or v4"),
     },
 };
+/// R223: `NETGD_B8_RD` at build time ([`b7r::Rd`]). Unset / `v6`: b7v6's
+/// path (each chunk: SD, push, arm, drain, DMA off). `v7`: the next chunk's
+/// window is read from the card while the host drains the armed one; the
+/// CRC of a chunk with a successor runs while the DMAC pushes it. `v7n`:
+/// `v7` without the DMA read's CRC (`PF b4 x` / `PF b4 r` show 0).
+pub(super) const RD: b7r::Rd = match b7r::Rd::parse(option_env!("NETGD_B8_RD")) {
+    Some(r) => r,
+    None => panic!("NETGD_B8_RD: v6, v7 or v7n"),
+};
+const _: () = assert!(!(RD_V4 && RD.prefetch()), "NETGD_B7_RD=v4 goes with NETGD_B8_RD=v6 only");
+/// The read path's name in `PF b4 v5` / `PF b4 tp` (`v4`, `v6`, `v7`, `v7n`;
+/// `v6` is what b7v5 / b7v6 logged as `v5`).
+pub(super) const fn rd_name() -> &'static str {
+    if RD_V4 { "v4" } else { RD.name() }
+}
 /// The CRC-32 of one pushed word (PIO data-in / data-out): the table unless
 /// `NETGD_B7_RD=v4` (both give `run6e::crc_word`'s value).
 #[inline(always)]
@@ -2078,6 +2093,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
     let c0 = dwt::now();
     let t0 = ms();
     let max_ms = h::h_max_ms(cnt);
+    // R223: the window already holds this chunk (read ahead while the host
+    // drained the one before).
+    let mut pre = false;
     loop {
         let n = g::chunk_words(nw - done);
         let (s0, off, ns) = h::window(done, n);
@@ -2085,7 +2103,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_HOST);
         }
-        if !card::win_load_rec(fad + s0, ns, &mut || check())? {
+        if !pre && !card::win_load_rec(fad + s0, ns, &mut || check())? {
             q[h::R_SD_US] += card::take_sd_us();
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_SD);
@@ -2096,7 +2114,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
         // SMC + DMAC, then the level must be the chunk (DMA off: nothing
         // pops). A short chunk cannot be taken back: no completion (B3's
         // RES_PUSH; B3 fell back to bit-banged pushes, B4 has none).
-        let ok = bus::push(wds)?;
+        // R223 (v7): a chunk that is read over as soon as it is armed has
+        // its CRC done here, piece by piece under the DMAC.
+        let in_push = b7r::crc_in_push(RD, done, n, nw);
+        let ok = if in_push {
+            let mut cc = 0u32;
+            let r = bus::push_with(wds, |p| {
+                let c = dwt::now();
+                crc = b7r::crc_words(crc, p);
+                cc = cc.wrapping_add(dwt::now().wrapping_sub(c));
+            })?;
+            crc_c = crc_c.wrapping_add(cc);
+            r
+        } else {
+            bus::push(wds)?
+        };
         check()?;
         let lv = crd(r6::SL_RLVL)? as u32;
         if !ok || lv != n {
@@ -2111,8 +2143,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
             q[h::R_W0] = wds.first().map_or(0, |&w| w as u32);
         }
         // b7v4: the whole chunk's CRC now; b7v5: in slices in the drain wait
-        // (`cpos` = words of this chunk in the CRC so far).
-        let mut cpos = 0u32;
+        // (`cpos` = words of this chunk in the CRC so far). R223: done in
+        // the push, or no CRC at all (`v7n`).
+        let mut cpos = if in_push || !RD.crc() { n } else { 0 };
         if RD_V4 {
             let c = dwt::now();
             for &w in wds {
@@ -2147,6 +2180,21 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
         let mut lvp = n;
         let mut moved = false;
         let mut cm = cm0;
+        // R223 (v7 / v7n): the chunk is in the FIFO and the host is taking
+        // it: the window is free, the next chunk's sectors are read now
+        // (CMD18 on DMAC channel 1; nothing touches the SMC meanwhile). A
+        // read that fails is done again at the loop's top the b7v6 way
+        // (DMA off, with the recovery). `wds` is stale from here on (the
+        // CRC is done: `cpos` = n). The start / stall clocks run from the
+        // read-ahead's end: the host is judged by what it did while watched.
+        let mut pf = 0u32;
+        pre = false;
+        if let Some((s2, ns2)) = b7r::next_window(RD, done, n, nw) {
+            pre = card::win_prefetch(fad + s2, ns2, &mut || check())?;
+            q[h::R_SD_US] += card::take_sd_us();
+            cm = dwt::now();
+            pf = cm.wrapping_sub(cm0);
+        }
         let mut zeros = 0u8;
         let mut bad = 0u8;
         let mut it = 0u32;
@@ -2195,7 +2243,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
             }
         };
         let dw = dwt::now().wrapping_sub(cm0);
-        wait_c = wait_c.wrapping_add(dw);
+        wait_c = wait_c.wrapping_add(b7r::wait_net(dw, pf));
         q[h::R_DRAIN_MAX_US] = q[h::R_DRAIN_MAX_US].max(cyc_us(dw));
         if res != h::RES_OK {
             q[h::R_PUSHED] = done + n;
@@ -2221,7 +2269,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
     sp.crc = cyc_us(crc_c);
     sp.crc_out = cyc_us(crc_o);
     q[h::R_EMPTY_US] = us_since(ca);
-    q[h::R_CRC] = !crc;
+    // R223: `v7n` computes none (0 in the lines).
+    let crc = if RD.crc() { !crc } else { 0 };
+    q[h::R_CRC] = crc;
     let _ = c0;
     dma_off(q)?;
     byte_count(g::dma_bc(done * 2), &mut x.rt)?;
@@ -2229,7 +2279,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
     q[h::R_H25] = crd(r6::SL_HOSTDATA)? as u32;
     q[h::R_RES] = h::RES_OK as u32;
     x.n = done * 2;
-    x.crc = !crc;
+    x.crc = crc;
     Ok(true)
 }
 
@@ -2292,7 +2342,7 @@ pub fn log_sum() {
         // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
         let ph = |i: usize| card::SD_PH_MAX[i].load(Relaxed);
         diag!(
-            "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32}",
+            "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32} c18={=u32} blk={=u32} ph_sum=[{=u32},{=u32},{=u32},{=u32}]",
             card::SD_G_N.load(Relaxed),
             card::SD_G_US.load(Relaxed),
             card::SD_G_MAX.load(Relaxed),
@@ -2304,7 +2354,13 @@ pub fn log_sum() {
             ph(3),
             card::SD17_N.load(Relaxed),
             card::SD17_US.load(Relaxed),
-            card::SD17_MAX.load(Relaxed)
+            card::SD17_MAX.load(Relaxed),
+            card::SD_PH_N.load(Relaxed),
+            card::SD_PH_BLK.load(Relaxed),
+            card::SD_PH_SUM[0].load(Relaxed),
+            card::SD_PH_SUM[1].load(Relaxed),
+            card::SD_PH_SUM[2].load(Relaxed),
+            card::SD_PH_SUM[3].load(Relaxed)
         );
         // b7v2: the last CD_READs, oldest first, 4 words each (`SDL`).
         let l = unsafe { &*core::ptr::addr_of!(SDL) };
@@ -2319,7 +2375,7 @@ pub fn log_sum() {
         let p = *tp();
         diag!(
             "PF b4 tp rd={=str} sd_hz={=u32} n={=u32} big={=u32} bytes={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} best={=u32} worst={=u32}",
-            if RD_V4 { "v4" } else { "v5" },
+            rd_name(),
             card::SD_HZ,
             p.n,
             p.big,

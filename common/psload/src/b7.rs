@@ -344,3 +344,98 @@ impl Tp {
         true
     }
 }
+
+// ---- R223 (B8 read speed): the next chunk's SD read under the host's drain ----------------------
+
+/// R223: how a DMA read's chunks are pipelined (`NETGD_B8_RD` at build
+/// time). HW b7v6 (24 MHz, Crazy Taxi, 32-sector reads, `PF b4 rt`): a read
+/// is 33.3 ms = SD 16.4 + push 5.6 + drain wait 5.9 + CRC outside the wait
+/// 5.2, one after the other, per chunk (4,080 words): SD 1.82 ms, push
+/// 0.62, wait 0.66, CRC out 0.58. The window is free once its chunk is in
+/// the FPGA's FIFO, so the next chunk's CMD18 can run while the host drains
+/// (the wait then costs nothing; the CRC has to be done before the window
+/// is read again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rd {
+    /// b7v5 / b7v6's path: SD, push, arm, drain (the table CRC in slices in
+    /// the drain wait), DMA off, the next chunk's SD read.
+    V6,
+    /// The next chunk's window is read right after the arming; the CRC of a
+    /// chunk that has a successor runs while the DMAC pushes it (the last
+    /// chunk's as in `V6`). Same CRC value.
+    V7,
+    /// `V7` without the DMA read's CRC (it only feeds the RTT lines `PF b4
+    /// x` / `PF b4 r`: they then show 0).
+    V7n,
+}
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+impl Rd {
+    /// `NETGD_B8_RD`: unset / empty / `v6`, `v7`, `v7n`. None: anything else.
+    pub const fn parse(v: Option<&str>) -> Option<Rd> {
+        match v {
+            None => Some(Rd::V6),
+            Some(s) => {
+                if str_eq(s, "") || str_eq(s, "v6") {
+                    Some(Rd::V6)
+                } else if str_eq(s, "v7") {
+                    Some(Rd::V7)
+                } else if str_eq(s, "v7n") {
+                    Some(Rd::V7n)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    pub const fn name(self) -> &'static str {
+        match self {
+            Rd::V6 => "v6",
+            Rd::V7 => "v7",
+            Rd::V7n => "v7n",
+        }
+    }
+    /// The next chunk's window is read while the host drains this one.
+    pub const fn prefetch(self) -> bool {
+        !matches!(self, Rd::V6)
+    }
+    /// The DMA read's CRC-32 is computed.
+    pub const fn crc(self) -> bool {
+        !matches!(self, Rd::V7n)
+    }
+}
+/// The window (first sector relative to the read, sectors) of the chunk
+/// after the one of `n` words at word `done` of a read of `nw` words, to be
+/// read ahead. None: no read-ahead in this mode, or that chunk is the last.
+pub const fn next_window(rd: Rd, done: u32, n: u32, nw: u32) -> Option<(u32, u32)> {
+    let d2 = done + n;
+    if !rd.prefetch() || d2 >= nw {
+        return None;
+    }
+    let (s, _, ns) = crate::run6h::window(d2, crate::run6g::chunk_words(nw - d2));
+    Some((s, ns))
+}
+/// Where the CRC of the chunk of `n` words at `done` is computed. True:
+/// piece by piece while the DMAC pushes it (the window is read again as
+/// soon as the chunk is armed); false: in the drain wait as b7v5 does (no
+/// read-ahead follows), or not at all ([`Rd::crc`]).
+pub const fn crc_in_push(rd: Rd, done: u32, n: u32, nw: u32) -> bool {
+    rd.crc() && next_window(rd, done, n, nw).is_some()
+}
+/// `PF b4 rt`'s wait of one chunk: arming to empty (`dw` cycles) without
+/// the read-ahead inside it (`pf` cycles; that time is in `sd`).
+pub const fn wait_net(dw: u32, pf: u32) -> u32 {
+    dw.saturating_sub(pf)
+}
