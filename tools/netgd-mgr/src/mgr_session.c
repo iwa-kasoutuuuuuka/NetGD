@@ -356,13 +356,15 @@ int mgr_session_arm(mgr_resp_t *rs)
     lock_st();
     mgr_guard_set(mounted[0] ? mounted : NULL, how,
                   nself ? self[0] : g_mgr.mode == MODE_STANDALONE && mounted[0] ? mounted : NULL);
-    for (int i = 1; i < nself; i++) mgr_guard_add_self(self[i]);
+    for (int i = 1; i < nself && i < MGR_SELF_MAX; i++) mgr_guard_add_self(self[i]);
+    if (nself > MGR_SELF_MAX) mgr_guard_self_overflow();
     s_refused_base = in.refused;
     s_armed_at = s_info_at = mgr_ms();
     s_info_left = MGR_ARM_TIMEOUT_S;
     unlock_st();
     set_state(SES_ARMED, NULL);
-    mgr_ui_note("SD session armed%s%s", mounted[0] ? ", mounted " : "", mounted);
+    if (nself > MGR_SELF_MAX) mgr_ui_note("%d folders hold NETGD-MGR.TAG (max %d): no SD changes", nself, MGR_SELF_MAX);
+    else mgr_ui_note("SD session armed%s%s", mounted[0] ? ", mounted " : "", mounted);
     mgr_log("session armed: cap=%u part=%u mounted=%s", (unsigned)in.cap, (unsigned)in.part_lba, mounted[0] ? mounted : "-");
     return 0;
 }

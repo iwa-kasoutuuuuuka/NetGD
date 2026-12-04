@@ -531,15 +531,23 @@ static int kos_bcd(int n) { return (int)((((unsigned)(n % 10)) & 0xffu) | ((((un
 int vc_decode_timestamp(const uint8_t ts[8], int v[6]) {
     static const int lo[5] = { 1, 1, 0, 0, 0 }, hi[5] = { 12, 31, 23, 59, 59 };
     int c = from_bcd(ts[0]), y = from_bcd(ts[1]), year = -1, fixed = 0;
+    /* 2 進数として読んだ年 (1980〜2099 のときだけ) */
+    int bin = (ts[0] == 19 || ts[0] == 20) && ts[1] < 100 ? ts[0] * 100 + ts[1] : -1;
+    if(bin < 1980 || bin > 2099) bin = -1;
     if(!memcmp(ts, "\0\0\0\0\0\0\0", 7)) return 0;
-    if(c >= 0 && y >= 0) year = c * 100 + y;
+    if(c >= 0 && y >= 0) {
+        year = c * 100 + y;
+        /* BCD としては読めてもありえない年 (2 進数の 1998 = 13 62 は BCD で 1362): 2 進数で読めればそちら。
+         * どちらでもなければ BCD のまま (西暦 100 年未満の日時も壊さない) */
+        if((year < 1980 || year > 2099) && bin >= 0) year = bin;
+    }
     else if(ts[0] == 0x1a && y >= 0) year = 2000 + y;           /* KOS: dec_to_bcd(1) + 0x19 */
     else if(ts[0] == 0x19) {                                     /* KOS before 2000: 1999 = 19 ff, 1998 = 19 fe */
         for(int n = -1; n >= -99 && year < 0; n--)
             if(kos_bcd(n) == ts[1]) year = 2000 + n;
-    } else if((ts[0] == 19 || ts[0] == 20) && ts[1] < 100) year = ts[0] * 100 + ts[1];   /* 2 進数 */
+    } else if(bin >= 0) year = bin;                              /* 2 進数 */
     if(year < 0) return -1;
-    if(c < 0 || y < 0) fixed = 1;
+    if(c < 0 || y < 0 || year != c * 100 + y) fixed = 1;
     v[0] = year;
     for(int i = 0; i < 5; i++) {
         v[i + 1] = ts_field(ts[i + 2], lo[i], hi[i]);

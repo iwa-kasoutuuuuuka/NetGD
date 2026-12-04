@@ -301,7 +301,7 @@ class FakeDC(object):
     def _guard_info(self):
         prot = ["/"] + [p for p, _r in paths.protected_roots(self.mounted, self.self_folder)]
         return {"protected": prot, "readonly": list(paths.READONLY_FILES), "mounted": self.mounted, "self": self.self_folder,
-                "self_folders": [self.self_folder] if self.self_folder else []}
+                "self_folders": [self.self_folder] if self.self_folder else [], "self_overflow": False}
 
     def _arm(self):
         if not self.fw_sdw:
@@ -337,6 +337,8 @@ class FakeDC(object):
 
     def _guard(self, path, action, force=False):
         """None: allowed; "approve": readonly + force (always the A button)"""
+        if action in ("write", "mkdir") and path.rsplit("/", 1)[-1].upper() == SELF_TAG:
+            raise ApiError(403, "protected", "%s is not written through the API" % SELF_TAG, path=path, reason="tag")
         hit = paths.guard(path, action, self.mounted, self.self_folder)
         if hit is None:
             return None
@@ -846,6 +848,8 @@ class FakeDC(object):
         except paths.PathError as e:
             raise ApiError(400, "bad_path", str(e))
         self._guard(folder, "write")
+        if any(f.name.upper() == SELF_TAG for f in m.files):
+            raise ApiError(403, "protected", "%s is not written through the API" % SELF_TAG, path=folder, reason="tag")
         j = self._new_job(ImageJob, folder, m, text, sources)
         try:
             return self._image_setup(j, folder, m, text, mode, o)
@@ -1231,6 +1235,8 @@ def _json(b):
         raise ApiError(400, "bad_request", "the body must be a JSON object")
     return o
 
+SELF_TAG = "NETGD-MGR.TAG"      # the marker of netgd-mgr's own folder (spec 9.2): never written through the API
+
 
 # ---------------------------------------------------------------- game titles (spec 11.1 GET /api/sd/title)
 
@@ -1270,7 +1276,8 @@ def gdi_boot_track(text):
 
 
 def cdi_boot(data):
-    """(offset, sector size) of the first data track of the last session of a DiscJuggler v3 / v3.5 CDI, or None"""
+    """(offset, sector size) of the first track of the last session (the boot track) of a DiscJuggler v3 / v3.5 CDI,
+    or None"""
     n = len(data)
     try:
         if n < 16:
@@ -1292,7 +1299,6 @@ def cdi_boot(data):
         for _s in range(sessions):
             tc = struct.unpack_from("<H", data, cur + 1)[0]
             cur += 7
-            first, has_data = True, False
             for ti in range(tc):
                 tracks += 1
                 if tracks > 99:
@@ -1300,14 +1306,13 @@ def cdi_boot(data):
                 td = cur + 25 + data[cur + 24] + 31
                 if td + 188 > n:
                     return None
-                pregap, total, rmode, ctrl = (struct.unpack_from("<I", data, td + k)[0] for k in (2, 36, 56, 60))
+                pregap, total, rmode = (struct.unpack_from("<I", data, td + k)[0] for k in (2, 36, 56))
                 ss = {0: 2048, 1: 2336, 2: 2352}.get(rmode)
                 if ss is None:
                     return None
                 foff = base + pregap * ss
-                if first or (not has_data and ctrl & 4):
+                if ti == 0:
                     pick = (foff, ss) if foff + ss <= n else None
-                    has_data, first = bool(ctrl & 4), False
                 base += total * ss
                 cur = td + (188 if ti + 1 == tc else 180)
         return pick
@@ -1324,7 +1329,10 @@ def folder_title(n):
     ntxt = next((k for k in files if k.name.lower() == "name.txt"), None)
     img, kind, ip = (gdi, "gdi", None) if gdi else (cdi, "cdi", None) if cdi else (None, None, None)
     if gdi:
-        bt = gdi_boot_track(bytes(gdi.data[:8192]).decode("latin-1"))
+        text = bytes(gdi.data[:8192])
+        if len(gdi.data) > 8192:                # only whole lines
+            text = text[:max(text.rfind(b"\n"), text.rfind(b"\r")) + 1]
+        bt = gdi_boot_track(text.decode("latin-1"))
         tr = n.child(bt[0]) if bt and not re.search(r'[/\\:]', bt[0]) else None
         if tr is not None and not tr.dir and len(tr.data) >= bt[1]:
             ip = ipbin_parse(bytes(tr.data[:bt[1]]))

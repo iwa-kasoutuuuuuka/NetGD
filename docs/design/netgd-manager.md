@@ -160,7 +160,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
   "mounted": {"folder": "/02", "how": "default_cfg"},          // §9.2。分からなければ null
   "guard": {"protected": ["/", "/NETGD.BIT", "/NETGD.OGF", "/01", "/02"],
             "readonly": ["/GDEMU.INI", "/GDEMU.CFG"], "mounted": "/02", "self": null,
-            "self_folders": []},                               // §9.2（2026-12-05 追加。self はその先頭）
+            "self_folders": [], "self_overflow": false},       // §9.2（2026-12-05 追加。self はその先頭）
   "approval": {"allow_all": false, "waiting": null},          // waiting: 今 DC が出している許可の id
   "busy": null,                                               // 長い処理中ならそのジョブの id
   "limits": {...},                                            // §3.5
@@ -337,7 +337,7 @@ G1〜G6 は `force` でも変えられない（`403 protected`）。`force=1` �
 ### 9.2 マウント中・自身のフォルダの決め方
 
 - `mounted.folder`：(1) ファームから読めればそれ（`how: "firmware"`）、(2) 無ければ `GDEMU.ini`／`GDEMU.CFG` の既定イメージ（netgd-recv の `ngfs_default_image`、`how: "default_cfg"`）。決まらなければ `null`（G4 なし）。
-- `guard.self`／`guard.self_folders`：単体起動のとき、netgd-mgr 自身のフォルダ。b4 には GDmenu が起動したフォルダを答えるコマンドが無い（E0 13 INFO・52 00 VERSION にも無い。§15）ので、**目印のファイル `NETGD-MGR.TAG` があるルート直下のフォルダ**を ARM のたびに探す（フォルダごとに `f_stat` 1 回、最大 8 個）。`self_folders` が全部、`self` はその先頭（古いクライアント用）。目印が 1 つも無ければ以前どおり既定のイメージのフォルダ（`mounted`）を `self` にする。dcload の下では `null`／`[]`（カードから動いていない）。`make cdi` が目印入りのフォルダ `build/sd/netgd-mgr/` を作る（`tools/netgd-mgr/README_ja.md`）。
+- `guard.self`／`guard.self_folders`：単体起動のとき、netgd-mgr 自身のフォルダ。b4 には GDmenu が起動したフォルダを答えるコマンドが無い（E0 13 INFO・52 00 VERSION にも無い。§15）ので、**目印のファイル `NETGD-MGR.TAG` があるルート直下のフォルダ**を ARM のたびに探す（ルートを 1 回読み、各フォルダはそのエントリの開始クラスタから開いて目印を探す：フォルダ数に比例。最大 32 個）。目印のあるフォルダが 32 を超えたら `guard.self_overflow: true`、画面に出し、そのセッションでは**変更を全部断る**（`403 protected`、`reason: "self_unknown"`。余分な目印をカードリーダーで消してから ARM し直す）。**目印は API では作れない**：最後の要素が `NETGD-MGR.TAG`（大文字・小文字を問わない）の書き込み・名前変更の先・フォルダ作成・イメージのファイルは `403 protected`（`reason: "tag"`。一度置くとそのフォルダが消せなくなるため）。`self_folders` が全部、`self` はその先頭（古いクライアント用）。目印が 1 つも無ければ以前どおり既定のイメージのフォルダ（`mounted`）を `self` にする。dcload の下では `null`／`[]`（カードから動いていない）。`make cdi` が目印入りのフォルダ `build/sd/netgd-mgr/` を作る（`tools/netgd-mgr/README_ja.md`）。
 - 両方とも ARM のときに決め、`/api/info` の `guard` に出す。PC はこれで事前に確かめてよいが、**正は DC の判定**。
 
 ## 10. VMU（セーブマネージャ §6 と互換）
@@ -428,10 +428,10 @@ ARM していなければ最初の要求で ARM する（§5.2）。どの要求
 ```
 
 - 名前はイメージの IP.BIN（`source: "ip.bin"`）、無ければ `name.txt` の 1 行目（`"name.txt"`）、どちらも無ければ `title`・`source` が `null`。
-- IP.BIN の場所：GDI は LBA 45000 のデータトラック（高密度領域の始め。無ければデータのトラック 3、それも無ければ最初のデータトラック）の最初のセクタ、CDI は最後のセッションの最初のデータトラックの最初のセクタ（DiscJuggler v3／v3.5 の記述子。`common/discimg` の `cdi.rs` と同じ計算）。セクタの中の位置は 0・8・16・24 バイト目（2048・2336・2352 の形）で `"SEGA SEGAKATANA "` を探す。題名は 0x80 の 128 バイト、`product` 0x40（10）、`version` 0x4A（6）、`date` 0x50（8）、`region` 0x30（8）。表示できる ASCII に直し、空白はまとめる。
+- IP.BIN の場所：GDI は LBA 45000 のデータトラック（高密度領域の始め。無ければデータのトラック 3、それも無ければ最初のデータトラック）の最初のセクタ、CDI は最後のセッションの最初のトラック（ファームが起動するトラック、`common/discimg` の `cdi.rs` の `boot_track`。DiscJuggler v3／v3.5 の記述子）の最初のセクタ。そこが音声なら IP.BIN は無い。セクタの中の位置は 0・8・16・24 バイト目（2048・2336・2352 の形）で `"SEGA SEGAKATANA "` を探す。題名は 0x80 の 128 バイト、`product` 0x40（10）、`version` 0x4A（6）、`date` 0x50（8）、`region` 0x30（8）。表示できる ASCII に直し、空白はまとめる。
 - `image`／`kind`：見たイメージ（フォルダで最初の `.gdi`、無ければ最初の `.cdi`）。無ければ `null`。`ipbin`：IP.BIN が読めなければ `null`。`name_txt`：無ければ `null`。
 - 壊れた `.gdi`・CDI（トラックのファイル名に `/` `\` `:`、ファイルの外を指す記述子など）は名前なしで `200`。エラーにしない。
-- 費用：毎回フォルダを 1 回読み（ディレクトリの中身の CRC で変化を見る）、前と同じなら RAM のキャッシュ（256 フォルダ、マウントのたびに捨てる）。変わっていれば `.gdi`（最大 8 KiB）と 1 セクタ、または CDI の記述子（ファイルの終わりの数百バイト）と 1 セクタ。長い処理の途中は他の SD 要求と同じく `409 busy`。
+- 費用：毎回フォルダを 1 回読み（ディレクトリの中身の CRC で変化を見る）、前と同じなら RAM のキャッシュ（256 フォルダ、マウントのたびに捨てる）。変わっていれば `.gdi`（最大 8 KiB。それより長いときは途中で切れた最後の行を使わない）と 1 セクタ、または CDI の記述子（ファイルの終わりの数百バイト）と 1 セクタ。長い処理の途中は他の SD 要求と同じく `409 busy`。
 - `path` がファイル → `409 not_a_dir`、無い → `404 not_found`。
 
 **`GET /api/sd/stat?path=...`**：`{"path","name","type","size","mtime","protected","reason"}`（`reason` は `protected` の理由か `readonly`、無ければ `null`）。ルートは `type: "dir"`。

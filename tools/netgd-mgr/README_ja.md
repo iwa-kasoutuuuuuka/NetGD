@@ -27,11 +27,11 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 2. SD のルートに空いている番号のフォルダ（例 `/90`）を作り、`build/sd/netgd-mgr/` の 3 つのファイルを入れる。GDmenu の一覧を作り直す道具（GDMenu Card Manager など）を使うなら、それで足してもよい（`NETGD-MGR.TAG` を消さないこと）。
 3. GDmenu から「NETGD MANAGER」を起動する。画面に `(standalone)` と IP が出る。
 
-**`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 8 個）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
+**`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 32 個。超えたら変更を全部断る：`self_unknown`）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。**目印は API では作れない**（`reason: "tag"`。置くのはカードリーダーか `make cdi` のフォルダ）。探すのはルートを 1 回読むだけ（各フォルダはエントリのクラスタから開く）で、ARM の時間はフォルダ数に比例。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
 
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）
 
-フォルダのイメージの IP.BIN（GDI は LBA 45000 のデータトラック、CDI は最後のセッションの最初のデータトラックの最初のセクタ）から題名・品番・版・日付・地域を読み、無ければ `name.txt` の 1 行目（`src/mgr_title.c`）。フォルダの中身の CRC で変化を見て RAM にキャッシュする（256 フォルダ、マウントのたびに捨てる）。壊れた `.gdi`・CDI は名前なしで、エラーにしない。仕様 §11.1。
+フォルダのイメージの IP.BIN（GDI は LBA 45000 のデータトラック、CDI は最後のセッションの最初のトラック（ファームが起動するトラック）の最初のセクタ）から題名・品番・版・日付・地域を読み、無ければ `name.txt` の 1 行目（`src/mgr_title.c`）。フォルダの中身の CRC で変化を見て RAM にキャッシュする（256 フォルダ、マウントのたびに捨てる）。壊れた `.gdi`・CDI は名前なしで、エラーにしない。仕様 §11.1。
 
 ## SD 書き込みセッション
 
@@ -62,7 +62,7 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 | `src/mgr_ui.c` | 画面と A／B／START（netgd-recv の `ng_btnguard` で「離したのを見てから」数える） |
 | `src/mgr_vmu.c` | VMU：取り込んだセーブマネージャ（`third_party/savemgr`）の答えを仕様の形に直す（エラーの形、許可、イベント、引数） |
 | `src/vmu_kos.c` | KOS の VMU（セーブマネージャの `store.c`：変わったブロックだけをデータ → FAT → ディレクトリ → ルートの順に書き、読み直して確かめる） |
-| `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、f0ae20d、MIT） |
+| `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、fd43d79、MIT） |
 | `host/` | ホスト版：イメージファイルの上の FatFs、`/api/test/*`（ボタン・ARM 喪失・画面・シミュレータの数） |
 | `test/test_unit.c` | C の単体テスト（パス・ガード・JSON・要求の解析・ルートを直接呼ぶ） |
 | `test/test_http.py` | ホスト版を起動して `http.client` で API を通しで試す（`tools/mksdcard --small` のカードから FAT32 イメージを作る） |
@@ -71,13 +71,13 @@ netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fw
 
 ## VMU
 
-`/api/vmu/...` はセーブマネージャ（vmu-workbench `dc/savemgr` の `vmuapi.c`／`vmucore.c`／`store.c`、f0ae20d）をそのまま使い、`src/mgr_vmu.c` が仕様の形に直す：
+`/api/vmu/...` はセーブマネージャ（vmu-workbench `dc/savemgr` の `vmuapi.c`／`vmucore.c`／`store.c`、fd43d79）をそのまま使い、`src/mgr_vmu.c` が仕様の形に直す：
 
 - エラー：`{"error": メッセージ, "code": c}` → `{"error": 仕様のコード, "message": ...}`（`no_space` → `507 vmu_full` など）。
 - 書き込み：セーブマネージャが RAM で組み立てて止めた操作（202）を netgd-mgr の許可（`/api/approvals/{id}`、`approval` イベント）にする。DC の A で `store_commit_if`（版が同じときだけ書く）、B で拒否。START の「全部許可」中は待たずに書いて `200`。
 - 引数：`type`・`protected`・`overwrite`（既定 0）・`keep_date` をセーブマネージャのヘッダ・引数に直す。
 - VMU の抜き差しは画面のスレッドが 0.5 秒ごとに見て `vmu` イベントにする。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
-- 日時（`date`）：BCD でない書き方（KOS の vmufs は 1998 年を `19 fe`、2000 年以降の世紀を `0x1a` で書く。R219 の実機で `BLEEMMC`・`KOSVN00` などが「19fe」と出た）はセーブマネージャの `vc_decode_timestamp`（f0ae20d）が直して読み、読めなければ `null`。
+- 日時（`date`）：BCD でない書き方（KOS の vmufs は 1998 年を `19 fe`、2000 年以降の世紀を `0x1a` で書く。R219 の実機で `BLEEMMC`・`KOSVN00` などが「19fe」と出た）はセーブマネージャの `vc_decode_timestamp`（fd43d79）が直して読み、読めなければ `null`。
 - 仕様と違うところ：`copy` の結果の `copied` は名前の並びでなく数（セーブマネージャが名前を残さない）。
 
 ## ビルド

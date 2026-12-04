@@ -9,6 +9,7 @@
 #include "host.h"
 #include "simdisk.h"
 #include "crc32.h"
+#include "ff.h"
 #include "vmucore.h"
 
 static int fails, checks;
@@ -406,6 +407,20 @@ static void t_titles(void)
         CHECK(put_bin("/74/x.cdi", cdi, n, 1) == 200);
         CHECK(call("GET", "/api/sd/title?path=/74", NULL, 0, NULL) == 200 && has("\"title\":null"));
     }
+    {
+        /* a .gdi longer than the 8 KiB looked at: the line cut at 8192 is not used (its name would be another file) */
+        static char big[8300];
+        size_t l = 0;
+        CHECK(call("POST", "/api/sd/mkdir?path=/75", NULL, 0, NULL) == 201);
+        l += (size_t)snprintf(big + l, sizeof big - l, "3%c", 10);
+        while (l < 8192 - 22) big[l++] = ' ';      /* the track line starts at 8171 */
+        big[l++] = 10;
+        l += (size_t)snprintf(big + l, sizeof big - l, "3 45000 4 2048 track03.iso 0%c", 10);   /* cut after "track0" */
+        CHECK(put_bin("/75/disc.gdi", big, (uint32_t)l, 0) == 201);
+        CHECK(put_bin("/75/track0", sec, 2048, 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/75", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"gdi\""));
+        CHECK(call("DELETE", "/api/sd/file?path=/75&recursive=1", NULL, 0, NULL) == 200);
+    }
     CHECK(call("GET", "/api/sd/title?path=/70/disc.gdi", NULL, 0, NULL) == 409);
     CHECK(call("GET", "/api/sd/title?path=/79", NULL, 0, NULL) == 404);
 
@@ -418,6 +433,22 @@ static void t_titles(void)
     CHECK(call("DELETE", "/api/sd/file?path=/72&recursive=1", NULL, 0, NULL) == 200);
     CHECK(call("DELETE", "/api/sd/file?path=/73&recursive=1", NULL, 0, NULL) == 200);
     CHECK(call("DELETE", "/api/sd/file?path=/74&recursive=1", NULL, 0, NULL) == 200);
+}
+
+/* a file written straight with FatFs (a card reader, as far as netgd-mgr knows) */
+static int fat_put(const char *fat, const char *text)
+{
+    FIL fp;
+    UINT w = 0;
+    FRESULT r;
+    lock_sd();
+    r = f_open(&fp, fat, FA_CREATE_ALWAYS | FA_WRITE);
+    if (r == FR_OK) {
+        r = f_write(&fp, text, (UINT)strlen(text), &w);
+        if (f_close(&fp) != FR_OK) r = FR_DISK_ERR;
+    }
+    unlock_sd();
+    return r == FR_OK ? 0 : -1;
 }
 
 static volatile unsigned appr_denied;
@@ -469,24 +500,74 @@ static void t_routes(const char *img)
     CHECK(call("GET", "/api/sd/statfs", NULL, 0, NULL) == 200 && has("free_bytes"));
     t_titles();
 
-    /* standalone: netgd-mgr's own folder is the one marked NETGD-MGR.TAG (b4 cannot name the folder GDmenu started) */
+    /* standalone: netgd-mgr's own folder is the one marked NETGD-MGR.TAG (b4 cannot name the folder GDmenu started).
+       The API never writes a tag (it would protect its folder for good): it is put there with a card reader. */
     CHECK(g_mgr.mode == MODE_STANDALONE);
     CHECK(call("POST", "/api/sd/mkdir?path=/66", NULL, 0, NULL) == 201);
     CHECK(put("/api/sd/file?path=/66/netgd-mgr.cdi&offset=0&size=3", "cdi") == 201);
-    CHECK(put("/api/sd/file?path=/66/NETGD-MGR.TAG&offset=0&size=0", "") == 201);
+    CHECK(put("/api/sd/file?path=/66/NETGD-MGR.TAG&offset=0&size=0", "") == 403 && has("\"reason\":\"tag\""));
+    CHECK(put("/api/sd/file?path=/66/netgd-mgr.tag&offset=0&size=0", "") == 403 && has("\"reason\":\"tag\""));
+    snprintf(t, sizeof t, "{\"from\":\"/66/netgd-mgr.cdi\",\"to\":\"/66/Netgd-Mgr.Tag\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("\"reason\":\"tag\""));
+    {
+        const char *mf = "NETGD-MANIFEST 1\\nimage 67\\ntype cdi\\ndescriptor x.cdi\\nfile 1 00000000 x.cdi\\nfile 0 00000000 NETGD-MGR.TAG\\nend\\n";
+        snprintf(t, sizeof t, "{\"manifest\":\"%s\"}", mf);
+        CHECK(call("POST", "/api/sd/image", t, (uint32_t)strlen(t), NULL) == 403 && has("\"reason\":\"tag\""));
+    }
+    CHECK(fat_put("0:/66/NETGD-MGR.TAG", "card reader") == 0);
     CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200);
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
-    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self\":\"/66\"") && has("\"self_folders\":[\"/66\"]"));
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self\":\"/66\"") && has("\"self_folders\":[\"/66\"]") &&
+          has("\"self_overflow\":false"));
     CHECK(call("DELETE", "/api/sd/file?path=/66/netgd-mgr.cdi", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
     CHECK(call("DELETE", "/api/sd/file?path=/66&recursive=1", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
     CHECK(put("/api/sd/file?path=/66/new&offset=0&size=1", "z") == 403);
     CHECK(call("GET", "/api/sd/ls?path=/66", NULL, 0, NULL) == 200);    /* reading is always allowed */
+    /* the scan is one pass over the root (the subfolders opened at their clusters; 1 KiB clusters here, so the window
+       crosses many cluster boundaries and the f_stat fallback runs too): every tag is found, the others are not */
+    {
+        char f[64];
+        int ok = 1;
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "/api/sd/mkdir?path=/many%%20folder%%20number%%20%02d", i);
+            ok &= call("POST", f, NULL, 0, NULL) == 201;
+            if (i % 3 == 0) {
+                snprintf(f, sizeof f, "0:/many folder number %02d/NETGD-MGR.TAG", i);
+                ok &= fat_put(f, "") == 0;
+            }
+        }
+        CHECK(ok);
+        CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"/many folder number 39\"") &&
+              has("\"/many folder number 00\"") && !has("\"/many folder number 01\"") && !has("\"/many folder number 38\"") &&
+              has("\"self_overflow\":false"));
+        /* more tags than MGR_SELF_MAX: nothing may change until the extra tags are gone */
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "0:/many folder number %02d/NETGD-MGR.TAG", i);
+            ok &= fat_put(f, "") == 0;
+        }
+        CHECK(ok);
+        CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self_overflow\":true"));
+        CHECK(call("POST", "/api/sd/mkdir?path=/zz", NULL, 0, NULL) == 403 && has("self_unknown"));
+        CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200);
+    }
     g_mgr.mode = MODE_DCLOAD;                   /* under dcload it is not running from the card: no G5 */
     CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200);
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
     CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self\":null") && has("\"self_folders\":[]"));
     CHECK(call("DELETE", "/api/sd/file?path=/66&recursive=1", NULL, 0, NULL) == 200);
+    {
+        char f[64];
+        int ok = 1;
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "/api/sd/file?path=/many%%20folder%%20number%%20%02d&recursive=1", i);
+            ok &= call("DELETE", f, NULL, 0, NULL) == 200;
+        }
+        CHECK(ok);
+    }
     g_mgr.mode = MODE_STANDALONE;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
 
     /* folders */
     CHECK(call("POST", "/api/sd/mkdir?path=/d", NULL, 0, NULL) == 201);
@@ -681,6 +762,10 @@ static void t_vmu_date(void)
     CHECK(vc_decode_timestamp(kos26, v) == 2 && v[0] == 2026);
     CHECK(vc_decode_timestamp(bcd, v) == 1 && v[0] == 2026 && v[1] == 12 && v[4] == 8);
     CHECK(vc_decode_timestamp(bad, v) == -1);
+    {
+        static const uint8_t bin98[8] = { 19, 98, 11, 27, 11, 59, 58, 0 };     /* binary: BCD would say 1362 */
+        CHECK(vc_decode_timestamp(bin98, v) == 2 && v[0] == 1998 && v[3] == 11);
+    }
     CHECK(vc_decode_timestamp(zero, v) == 0);
 }
 

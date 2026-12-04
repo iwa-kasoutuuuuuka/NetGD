@@ -1,6 +1,6 @@
 /* A game folder's title (spec 11.1 GET /api/sd/title, GET /api/sd/ls?titles=1): IP.BIN of the image, else name.txt.
      GDI: the data track at LBA 45000 (else data track 3, else the first data track), its first sector.
-     CDI: the first data track of the last session (the DiscJuggler descriptor at the end of the file, the same
+     CDI: the first track of the last session (the DiscJuggler descriptor at the end of the file, the same
           arithmetic as common/discimg/src/cdi.rs), its first sector.
    IP.BIN: "SEGA SEGAKATANA " at 0, then area symbols 0x30 (8), product number 0x40 (10), version 0x4A (6), release
    date 0x50 (8 of 16), title 0x80 (128); the text is cleaned to printable ASCII (nm_text_clean).
@@ -182,6 +182,8 @@ static void from_gdi(const char *fat_dir, const char *gdi, mgr_title_t *t)
     snprintf(p, sizeof p, "%s/%s", fat_dir, gdi);
     if (f_open(&fp, p, FA_READ) != FR_OK) return;
     if (f_read(&fp, s_buf, GDI_MAX, &got) != FR_OK) got = 0;
+    if (got == GDI_MAX && f_size(&fp) > GDI_MAX)        /* cut: only whole lines (a cut name would be another file) */
+        while (got && s_buf[got - 1] != '\n' && s_buf[got - 1] != '\r') got--;
     f_close(&fp);
     if (!got || !mgr_gdi_boot_track((const char *)s_buf, got, track, sizeof track, &ss) || !name_ok(track)) return;
     snprintf(p, sizeof p, "%s/%s", fat_dir, track);
@@ -197,7 +199,8 @@ static uint32_t cdi_sector_size(uint32_t read_mode)
     return read_mode == 0 ? 2048u : read_mode == 1 ? 2336u : read_mode == 2 ? 2352u : 0u;
 }
 
-/* the file offset and stored sector size of the first data track of the last session (else its first track).
+/* the file offset and stored sector size of the first track of the last session (the boot track, as the firmware's
+   common/discimg cdi.rs).
    0 ok, -1 not a CDI this understands (v3 / v3.5 only, as the firmware) */
 int mgr_cdi_boot(FIL *fp, uint32_t *off, uint32_t *ssz)
 {
@@ -219,12 +222,11 @@ int mgr_cdi_boot(FIL *fp, uint32_t *off, uint32_t *ssz)
     cur = desc + 1;
     for (unsigned s = 0; s < one; s++) {
         uint32_t tc;
-        int first_in_session = 1, data_in_session = 0;
         if (rd_at(fp, cur, sh, 7)) return -1;
         tc = (uint32_t)sh[1] | (uint32_t)sh[2] << 8;
         cur += 7;
         for (uint32_t ti = 0; ti < tc; ti++) {
-            uint32_t td_at, ss, pregap, total, ctrl;
+            uint32_t td_at, ss, pregap, total;
             uint64_t foff;
             if (++ntracks > CDI_MAX_TRACKS) return -1;
             if (rd_at(fp, cur, head, 25)) return -1;
@@ -233,15 +235,13 @@ int mgr_cdi_boot(FIL *fp, uint32_t *off, uint32_t *ssz)
             pregap = le32(td + 2);
             total = le32(td + 36);
             ss = cdi_sector_size(le32(td + 56));
-            ctrl = le32(td + 60) & 0x0Fu;
             if (!ss) return -1;
             foff = base + (uint64_t)pregap * ss;
-            /* the first track of a session starts a new pick; a data track (control bit 2) wins over it */
-            if (first_in_session || (!data_in_session && (ctrl & 4u))) {
+            /* the first track of every non-empty session: the last one is the track the Dreamcast boots (cdi.rs
+               boot_track); an audio track there has no IP.BIN, and gives no title */
+            if (ti == 0) {
                 if (foff + ss <= flen) { *off = (uint32_t)foff; *ssz = ss; have = 1; }
                 else have = 0;
-                data_in_session = (ctrl & 4u) != 0;
-                first_in_session = 0;
             }
             base += (uint64_t)total * ss;
             if (base > flen) return -1;
