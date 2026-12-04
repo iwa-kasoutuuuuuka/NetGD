@@ -3073,6 +3073,8 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 
 - **Sonnet の書き込み前レビュー**：OK、ただし 2 点を直してから。(1) `read_sectors` の時間に窓の詰め直し（FAT の読み）が入り、b7v1 の `gather_slow` が 1 回の詰め直しで CMD18 を電源断まで止めうる → 詰め直しの us（`MAP_MISS_US`）を差し引いて判定（`b7::gather_card_us`、ホスト試験 `b7.rs`）。`PF b4 sdt` の数字もカードの分だけ。(2) `map_build` / `map_miss` の FAT たどりで心拍が打たれず、長いチェーンで `HB_MS`（10 s）を超えうる → FAT の 1 参照ごとに `beat()`。細目：詰め直しの失敗を数えて最初の 1 回をログ（`PF b4 map miss failed`）、要約は `PF b4 map builds= frag= miss= miss_fail= miss_us=`。イメージ 98,816 → **99,328 B**（使用 99,140）、.bss +8 B。
 
+- **実機（2026-12-04）**：b7v12（`NETGD-b7v12.OGF` fef1827b…、99,328 B の本体）を SD の自動更新で入れた（0x4EB10601、0x84000〜 が一致）。カードに `fragcopy.py` で 150（gd_b0hello、32 KB ごと）、0151（Crazy Taxi、256 KB ごと）、0152（gd_b0hello、長い名前）を足した。GDmenu の一覧は 17〜19 行目に 150・0151・0152 を出した（3〜4 桁の番号が一覧と選択で通る）。0151：トラック 03（1,185,760,800 B）は 4,524 回に分けて書いたが FAT 上は 144 か所（`map cl=3867193 runs=144 stride=566 (fragmented: windowed)`）。起動して遊べた。要約は `map builds=22 frag=2 miss=20 miss_fail=0 miss_us=193504`（たどり直し 1 回あたり約 10 ms）、`sdm fallback=0`、`sdt trips=0`、平均 1,692 KiB/s（普段のフォルダと同じ）。0152：`trk … file=NetGD fragmented long track name test (Track 01).iso` などで 5 トラックを見つけ、カラーバー。150：カラーバー。ボタンでの 99 → 150 の順は未確認。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
