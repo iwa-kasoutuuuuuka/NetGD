@@ -133,7 +133,11 @@ static int run_case(const cv_case *k)
         memset(g_buf, FILL, blen + GUARD);
         rc = g_ops.packet_dma(g_ops.ctx, k->cdb, g_buf, blen + GUARD, k->len, 30000, &r, &d);
         if (rc == GD_OK && d.done) {
-            got = k->len - (d.len_left == 0xFFFFFFFFu ? 0 : d.len_left);
+            /* The engine went idle: it moved the programmed length. (G1_ATA_DMA_LENGTH reads back the length
+             * programmed, not what is left -- HW 2026-12-05: left = len on every good read -- so `left` is
+             * only printed.) The CRC over those bytes says whether they are the sectors: bytes that never
+             * came are still the fill; `ext` is where the written part ends. */
+            got = k->len;
             for (ext = blen + GUARD; ext > 0 && g_buf[ext - 1] == FILL; ext--)
                 ;
         }

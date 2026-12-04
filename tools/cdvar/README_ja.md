@@ -53,7 +53,7 @@ CV_SUMMARY pass=57 fail=0 skipped=0 not_run=0 ALL PASS
 **送る順**：3 回に分けて回る（イメージの切替は最大 6 回）。1 回目 = 下の 2 回目・3 回目以外の全部、2 回目 = 新しい形の DMA で 32 B の倍数のもの（`G_HEAD_DATA_DMA`・`C_F2_DMA`・`C_M2_2336_DMA`）、3 回目 = **末尾を 0 で埋める DMA**（`G_RAW_DMA_1`・`G_RAW_DMA_7`・`C_ANY_F2_DMA`・`C_HEAD_SUBH_DMA`）。ドライブが止まるとしたら最後の組なので、止まってもほかの結果は全部出ている。
 
 - `PASS`：バイト数と CRC が期待どおり（断られる読みはセンスが期待どおり）。`FAIL want ...` に期待値が出る。
-- DMA の行の `ext` は G1 DMA が書いた範囲の終わり（32 B 単位なので `len` を 32 の倍数に切り上げた値まで）、`left` は残りの長さ、
+- DMA の行の `ext` は G1 DMA が書いた範囲の終わり（32 B 単位なので `len` を 32 の倍数に切り上げた値まで）、`left` は終了後に読み返した G1 DMA の長さレジスタ（実機では組んだ長さがそのまま読める。残りではない）、
   `drq=1` はドライブ側にバイトが残ったことを表す。
 - `CV_IDENT ... not the cdvar image`：その位置にあるのが cdvar のイメージではない（`GDI=`・`CDI=` を見直す）。その組は `skipped` になる。
 - `CV_ABORT`：ドライブが応答しなくなった。続けて `CV_RAN_OK`（そこまでに通った件名）・`CV_STOPPED_AT`（止まった件名）・`CV_NOT_RUN`（送っていない件名）が出て、`CV_SUMMARY ... ABORTED` で終わる。失敗があれば `CV_FAILED` に件名が並ぶ。**電源を入れ直してから**次を試す（RTT があれば `PF b4 x` の最後の行と `PF b4 stop` を控える）。
