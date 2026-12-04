@@ -11,9 +11,13 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 | 形態 | 起動 | できること |
 |------|------|------------|
 | 単体 | `make cdi` で作った `netgd-mgr.cdi` を SD のフォルダに置き、GDmenu から起動 | HTTP だけ（イメージは `PUT .../data` で送る） |
-| dcload | `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` | HTTP に加えて、イメージのファイルを `/pc/` から DC が直接読む（`sources: "pc:/pc/..."`、`POST .../pull`） |
+| dcload | `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` | HTTP だけ（2026-12-04 から）。`/api/info` は `pc_sources: false`、`pc:` の取り込みは `409 no_dcload`（`netgd` の `via="auto"` は HTTP に切り替える）。`POST /api/session/end` の `exit: true` で dc-tool-ip に戻る |
 
-- IP は固定（DHCP を待たない。セーブマネージャ `net.c` と同じ上げ方）。dcload のときは dcload の IP を使い、dcload のコンソールと `/pc/` を `fs_dclsocket` に引き継ぐ。
+- 網の立ち上げは netgd-menu の `nm_net` 層（`../netgd-menu/src/net_kos.c` と `nm_netup.c` をその場でコンパイル、読むだけ）。IP は固定（`NET_IP`、DHCP を待たない）、dcload のときは dcload の IP。`eth_init()` を 1 回 → 全 netif に IP → `net_init(0)` を別スレッドで時間制限つき（30 秒）→ PC の ARP を 8 秒まで → `fs_dclsocket` は終了の引き渡し（DC00）のためだけ。`net_init` が失敗したら二度目はしない（KOS 2.3 は assert で落ちる）。
+  - 2026-12-04 実機：前の上げ方（セーブマネージャ `net.c` と同じ、`net_init` のあと `fs_dclsocket_init`）は dcload の下で「bringing up the BBA ...」のまま止まった（ping は返るが 80 番が開かない。`fs_dclsocket_init()` が PC の ARP で回り続ける、R175）。
+  - 各段階は画面の下 3 行（`net: ...`）に出る。dcload のコンソールに出るのは KOS が BBA を取るまで（`NET: DC ... PC ...` あたりまで）。そのあとは画面だけ。
+  - KOS が BBA を持っている間は dcload の `/pc/`（同じ BBA で dcload のシステムコール）を使わない。`fs_dclsocket` の `/pc/`（KOS の網の上）は未試験なので使わない（`g_mgr.pc_sources = 0`）。
+  - 受付のソケットは `bind`/`listen` の前に `SO_RCVBUF` = 20 KiB（受けたソケットが引き継ぐ。16 KiB の `recv` が窓に入る、R178）。受付は 1 回だけ作って閉じない（KOS 2.3 は受付の受信バッファを解放しない）。
 - 画面：版と IP、SD セッションの状態（ARM の残り秒）、最後の要求、許可の確認（**A：許可／B：拒否**）、「Dreamcast をリセットしてください」。**START** で「この起動中は全部許可」（`GDEMU.ini` の書き込みは対象外）。
 
 ## SD 書き込みセッション
@@ -82,13 +86,13 @@ make -f Makefile.host test      # 単体テスト + HTTP テスト
 ```sh
 build/netgd-mgr-host mkimage sd.img 128 1024
 build/netgd-mgr-host import sd.img <フォルダ>
-build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" にするフォルダ>
+build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" にするフォルダ>   # --no-pc-sources で KOS 版と同じ pc_sources: false
 ```
 
 ## 実機でしか確かめられないこと
 
 - KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（不安定なら `MGR_MAX_RANGE` を下げる。PC は `/api/info` の `limits` を見る）。
-- dcload の下で BBA（KOS の網）と `fs_dclsocket` が同居できるか（`/pc/` の引き取り）。
+- dcload の下で `nm_net` の立ち上げ（画面の `net:` 行が `PC ... answered ARP` まで進み、`http://<IP>/` が開くか）。`exit: true` で dc-tool-ip に戻るか（DC00）。
 - 600 秒の ARM と 30 秒の INFO で無通信タイムアウトが本当に延びるか（`left_s`）。
 - KOS のスレッド 5 本（受付・HTTP 3・作業）と g1ata の鍵の組み合わせ。デバイス 1 が答えないときは dev_kos.c の 60 秒の見張りが `arch_abort` する。
 - 画面の表示とパッド（A／B／START）。

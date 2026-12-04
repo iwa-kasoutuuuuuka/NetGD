@@ -141,6 +141,21 @@ class SendTest(DcTest):
             ops.send_image(self.c, self.make_gdi(), via="pc")
 
 
+class PcOffTest(DcTest):
+    """dcload, but the DC's KOS network owns the BBA: no /pc/ reads (pc_sources: false)"""
+    dc_kwargs = {"mode": "dcload", "pc_sources": False}
+
+    def test_auto_falls_back_to_http(self):
+        r = ops.send_image(self.c, self.make_gdi())
+        self.assertEqual(r["via"], "http")
+        self.assertFalse([p for m, p in self.dc.requests if m == "POST" and p.endswith("/pull")])
+        self.assertTrue(self.c.verify(r["folder"])["ok"])
+
+    def test_pc_refused(self):
+        with self.assertRaises(cl.NoDcload):
+            ops.send_image(self.c, self.make_gdi(), via="pc")
+
+
 class PcSendTest(DcTest):
     dc_kwargs = {"mode": "dcload"}
 

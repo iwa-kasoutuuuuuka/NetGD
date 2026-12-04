@@ -115,6 +115,10 @@ enum { MODE_STANDALONE = 0, MODE_DCLOAD = 1 };
 
 typedef struct {
     int mode;
+    /* the DC may read pc: image sources from dcload's /pc/.  The KOS build: never (0) - its network stack owns the BBA,
+       and dcload's /pc/ syscalls on the same BBA are not safe (main_kos.c).  The host build: dcload mode, unless
+       --no-pc-sources. */
+    int pc_sources;
     char ip[16], mac[18];
     int allow_all;              /* START on the DC screen: skip the skippable approvals (spec 7.2) */
     volatile int quit;
@@ -274,6 +278,7 @@ void mgr_vmu_poll(void);                        /* UI thread: VMUs plugged in / 
 
 void mgr_ui_last(const char *fmt, ...);         /* the "last request" line */
 void mgr_ui_note(const char *fmt, ...);         /* a status message (e.g. "Reset the Dreamcast") */
+void mgr_ui_netlog(const char *line);           /* one network bring-up step: the last 3 stay at the bottom */
 void mgr_ui_render(void);                       /* one frame (UI thread) */
 void mgr_ui_pad(void);                          /* one pad look (UI thread) */
 

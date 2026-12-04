@@ -433,6 +433,25 @@ static void t_routes(const char *img)
     CHECK(call("POST", "/api/sd/mkdir?path=/0%C3%A91", NULL, 0, NULL) == 400);
     CHECK(call("DELETE", "/api/sd/file?path=/%2e%2e/01&recursive=1", NULL, 0, NULL) == 400);
 
+    /* pc: sources: only under dcload with pc_sources (the KOS build never: its network stack owns the BBA) */
+    {
+        char mf[256], body[600];
+        int mode = g_mgr.mode, pcs = g_mgr.pc_sources;
+        snprintf(mf, sizeof mf, "NETGD-MANIFEST 1\\nimage 78\\ntype gdi\\ndescriptor disc.gdi\\nfile 1 %08X disc.gdi\\nend\\n",
+                 (unsigned)ng_crc32(0, "1", 1));
+        snprintf(body, sizeof body, "{\"manifest\":\"%s\",\"sources\":[\"pc:/pc/g/disc.gdi\"]}", mf);
+        g_mgr.mode = MODE_DCLOAD;
+        g_mgr.pc_sources = 0;
+        CHECK(call("POST", "/api/sd/image", body, (uint32_t)strlen(body), NULL) == 409 && has("no_dcload") && has("pc_sources"));
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"pc_sources\":false"));
+        g_mgr.mode = MODE_STANDALONE;
+        g_mgr.pc_sources = 1;
+        CHECK(call("POST", "/api/sd/image", body, (uint32_t)strlen(body), NULL) == 409 && has("no_dcload"));
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"pc_sources\":false"));
+        g_mgr.mode = mode;
+        g_mgr.pc_sources = pcs;
+    }
+
     /* an image write does not empty a folder of more than MGR_DELETE_CONFIRM files (that is DELETE's, with the A) */
     CHECK(call("POST", "/api/sd/mkdir?path=/77", NULL, 0, NULL) == 201);
     for (int i = 0; i < MGR_DELETE_CONFIRM + 1; i++) {

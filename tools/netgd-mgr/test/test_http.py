@@ -139,6 +139,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(i["app"], "netgd-mgr")
         self.assertEqual(i["mode"], "dcload")
+        self.assertTrue(i["pc_sources"])
         self.assertEqual(i["session"]["state"], "idle")
         self.assertIsNone(i["sd"])
         self.assertEqual(i["limits"]["max_range_bytes"], 1 << 20)

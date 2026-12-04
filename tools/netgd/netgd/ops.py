@@ -116,7 +116,7 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     """Write a .gdi/.cdi to the SD card (spec 11.3).  Resumable: running it again continues.
 
     via: "http" (the PC sends everything), "pc" (files on the /pc/ drive are pulled by the DC under dcload;
-    in-memory files still go over HTTP), "auto" (pc under dcload, else http).
+    in-memory files still go over HTTP), "auto" (pc under dcload unless /api/info says pc_sources: false, else http).
     progress(done_bytes, total_bytes, file_name); log(key, fields) for messages.
     Returns {"folder", "files", "bytes", "resumed", "via", "seconds", "job"}.  Raises client errors."""
     t0 = time.monotonic()
@@ -127,9 +127,14 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
     info = client.info()
     dcload = info.get("mode") == "dcload"
+    # pc_sources false: started from dcload-ip, but KOS networking owns the BBA, so the DC cannot read /pc/
+    # (netgd-mgr 2026-12-04); an older DC build has no such field
+    pc_ok = dcload and info.get("pc_sources", True) is not False
     if via == "auto":
-        via = "pc" if dcload else "http"
-    if via == "pc" and not dcload:
+        via = "pc" if pc_ok else "http"
+    if via == "pc" and not pc_ok:
+        if dcload:
+            raise cl.NoDcload("netgd-mgr cannot read /pc/ (pc_sources: false): use --via http", 409, "no_dcload")
         raise cl.NoDcload("netgd-mgr is not running under dcload: use --via http", 409, "no_dcload")
     resuming = False
     if plan.folder is None:

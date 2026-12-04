@@ -292,6 +292,7 @@ void api_image_begin(mgr_req_t *rq, mgr_resp_t *rs)
     if (rc < 0 || sp.bad) { jw_str(rs_err(rs, 400, "bad_param", sp.why[0] ? sp.why : "sources must be an array of strings"), "param", "sources"); goto out; }
     if (rc > 0 && sp.n != im.m.nfiles) { jw_str(rs_err(rs, 400, "bad_param", "sources must have one entry per manifest file"), "param", "sources"); goto out; }
     if (sp.pc && g_mgr.mode != MODE_DCLOAD) { rs_err(rs, 409, "no_dcload", "pc: sources need netgd-mgr started under dcload-ip"); goto out; }
+    if (sp.pc && !g_mgr.pc_sources) { rs_err(rs, 409, "no_dcload", "pc: sources are off (pc_sources false: the DC's network stack owns the BBA); use http"); goto out; }
     snprintf(im.folder, sizeof im.folder, "/%s", im.m.image);
     mgr_path_fat(im.folder, im.dir, sizeof im.dir);
     if (sd_guard(rs, im.folder, GUARD_WRITE, 0, NULL)) goto out;
@@ -579,7 +580,7 @@ void api_image_pull(mgr_req_t *rq, mgr_resp_t *rs)
     jw_t *j;
     if (sd_begin(rs)) return;
     if (!(jb = job_of(rq, rs))) goto out;
-    if (g_mgr.mode != MODE_DCLOAD) { rs_err(rs, 409, "no_dcload", "not running under dcload"); goto out; }
+    if (g_mgr.mode != MODE_DCLOAD || !g_mgr.pc_sources) { rs_err(rs, 409, "no_dcload", "not running under dcload, or pc_sources false"); goto out; }
     if (strcmp(jb->state, "transfer") || im.next >= im.m.nfiles || !im.src[im.next]) {
         jw_str(rs_err(rs, 409, "job_state", "the next file is not a pc: source"), "state", jb->state);
         goto out;

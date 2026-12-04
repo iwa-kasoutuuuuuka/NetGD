@@ -3,7 +3,8 @@
 #     make              release ELF: netgd-mgr.elf          make DEBUG=1   (-g -O0)
 #     make cdi          + netgd-mgr.cdi (GDmenu, standalone)  make NET_IP=192.168.10.2 (the default)
 #     make clean
-# netgd-recv's FatFs layer is compiled IN PLACE from ../netgd-recv (read-only: the objects go to build/kos/).
+# netgd-recv's FatFs layer is compiled IN PLACE from ../netgd-recv (read-only: the objects go to build/kos/), and
+# netgd-menu's network layer (net_kos.c + nm_netup.c, the BBA bring-up without DHCP) from ../netgd-menu the same way.
 # Host build and tests: Makefile.host.
 
 TARGET = netgd-mgr.elf
@@ -13,6 +14,7 @@ MKDCDISC ?= /h/DC/tools/mkdcdisc_bin/mkdcdisc_win/mkdcdisc64.exe
 CDI_FLAGS ?=
 
 RECV  = ../netgd-recv
+MENU  = ../netgd-menu
 FATFS = $(RECV)/third_party/fatfs
 B     = build/kos
 
@@ -21,14 +23,15 @@ RECV_SRCS = crc32 manifest ngblk fwctl ngfs diskio dev_kos fwxfer_kos
 FF_SRCS   = ff ffunicode ffsystem
 SAVEMGR   = third_party/savemgr
 SM_SRCS   = vmucore vmuapi store
+MENU_SRCS = net_kos nm_netup
 
 OBJS = $(addprefix $(B)/,$(addsuffix .o,$(MGR_SRCS))) \
        $(addprefix $(B)/recv_,$(addsuffix .o,$(RECV_SRCS))) \
        $(addprefix $(B)/ff_,$(addsuffix .o,$(FF_SRCS))) \
-       $(addprefix $(B)/sm_,$(addsuffix .o,$(SM_SRCS)))
+       $(addprefix $(B)/sm_,$(addsuffix .o,$(SM_SRCS)))        $(addprefix $(B)/menu_,$(addsuffix .o,$(MENU_SRCS)))
 
 CFLAGS_COMMON = -I src -I $(RECV)/src -I $(FATFS) -I $(SAVEMGR) -std=gnu11 -Wall -Wno-unused-function -Wno-format-truncation
-MGR_CFLAGS = $(CFLAGS_COMMON) -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
+MGR_CFLAGS = $(CFLAGS_COMMON) -I $(MENU)/src -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 ifdef NET_IP
   MGR_CFLAGS += -DNET_IP=\"$(NET_IP)\"
 endif
@@ -54,6 +57,9 @@ $(B)/recv_%.o: $(RECV)/src/%.c | $(B)
 $(B)/ff_%.o: $(FATFS)/%.c | $(B)
 	kos-cc $(CFLAGS_COMMON) $(OPT) -c $< -o $@
 
+$(B)/menu_%.o: $(MENU)/src/%.c $(MENU)/src/nm_net.h $(MENU)/src/nm_netup.h | $(B)
+	kos-cc -I $(MENU)/src -std=gnu11 -Wall -Wno-unused-function -Wno-format-truncation $(OPT) -c $< -o $@
+
 $(B)/sm_%.o: $(SAVEMGR)/%.c $(SAVEMGR)/*.h | $(B)
 	kos-cc $(CFLAGS_COMMON) -Wextra -Wno-unused-parameter $(OPT) -c $< -o $@
 
@@ -69,7 +75,7 @@ clean: rm-elf
 rm-elf:
 	-rm -f $(TARGET)
 
-# make run DC_IP=192.168.10.2   (dc-tool-ip -x: dcload mode, /pc/ sources work)
+# make run DC_IP=192.168.10.2   (dc-tool-ip -x: dcload mode; HTTP only, /pc/ sources are off: KOS owns the BBA)
 run: $(TARGET)
 	dc-tool-ip -t $(DC_IP) -x $(TARGET)
 

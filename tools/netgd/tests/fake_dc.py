@@ -155,8 +155,10 @@ class VerifyJob(object):
 class FakeDC(object):
     def __init__(self, mode="standalone", total_bytes=256 * MIB, cluster=4096, mounted=None, self_folder=None,
                  ckp_bytes=8 * MIB, space_margin=MIB, approval="approve", approval_delay=0.02, pc_root=None,
-                 vmus=("a1",), clock=time.monotonic):
+                 vmus=("a1",), clock=time.monotonic, pc_sources=None):
         self.mode, self.total_bytes, self.cluster = mode, total_bytes, cluster
+        # /api/info pc_sources: None = the field is left out (an older DC build)
+        self.pc_sources = pc_sources
         self.mounted, self.self_folder = mounted, self_folder
         self.ckp_bytes, self.space_margin = ckp_bytes, space_margin
         self.approval, self.approval_delay, self.allow_all = approval, approval_delay, False
@@ -433,6 +435,7 @@ class FakeDC(object):
         vm = self.r_vmu_slots(q, h, b)[1]["slots"]
         return 200, {"app": "netgd-mgr", "version": "0.1.0-fake", "api": 1, "mode": self.mode, "ip": "192.168.10.2",
                      "mac": "00:d0:f1:00:00:01",
+                     **({} if self.pc_sources is None else {"pc_sources": self.pc_sources}),
                      "firmware": {"netgd": True, "proto": 1, "caps": 0x20 if self.fw_sdw else 0, "fwstr": "fake",
                                   "sdw": self.fw_sdw},
                      "session": self._session(), "sd": self._statfs() if self.state == "armed" else None,
@@ -816,8 +819,8 @@ class FakeDC(object):
         for s in sources:
             if s != "http" and not (isinstance(s, str) and s.startswith("pc:/pc/")):
                 raise ApiError(400, "bad_param", "bad source %r" % (s,), param="sources")
-            if s != "http" and self.mode != "dcload":
-                raise ApiError(409, "no_dcload", "pc: sources need netgd-mgr under dcload")
+            if s != "http" and (self.mode != "dcload" or self.pc_sources is False):
+                raise ApiError(409, "no_dcload", "pc: sources need netgd-mgr under dcload (and pc_sources)")
         mode = o.get("mode", "resume")
         if mode not in ("new", "resume", "overwrite"):
             raise ApiError(400, "bad_param", "mode", param="mode")
@@ -958,8 +961,8 @@ class FakeDC(object):
     def r_image_pull(self, q, h, b, jid):
         self._sd_gate()
         j = self._job(jid)
-        if self.mode != "dcload":
-            raise ApiError(409, "no_dcload", "not running under dcload")
+        if self.mode != "dcload" or self.pc_sources is False:
+            raise ApiError(409, "no_dcload", "not running under dcload (or pc_sources off)")
         if j.kind != "image" or j.state != "transfer" or j.files[j.next]["src"] != "pc":
             raise ApiError(409, "job_state", "nothing to pull", state=j.state)
         j.state = "pulling"

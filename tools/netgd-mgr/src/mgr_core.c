@@ -616,6 +616,7 @@ void api_info(mgr_req_t *rq, mgr_resp_t *rs)
     jw_str(j, "version", MGR_VERSION);
     jw_int(j, "api", MGR_API);
     jw_str(j, "mode", g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
+    jw_bool(j, "pc_sources", g_mgr.mode == MODE_DCLOAD && g_mgr.pc_sources);
     jw_str(j, "ip", g_mgr.ip);
     jw_str(j, "mac", g_mgr.mac);
     {

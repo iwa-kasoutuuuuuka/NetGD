@@ -11,6 +11,8 @@
 #include "ng_btnguard.h"
 
 static char u_last[64], u_note[64];
+#define NETLOG_N 3
+static char u_net[NETLOG_N][52];        /* the last network bring-up steps (rows 15..17) */
 static ng_btnguard_t g_a, g_b, g_start, g_x;
 static int start_was, a_was, b_was;
 static uint32_t x_since;                /* when the current hold of X began (0 = not held) */
@@ -41,15 +43,25 @@ void mgr_ui_note(const char *fmt, ...)
     mgr_log("UI: %s", t);
 }
 
+void mgr_ui_netlog(const char *line)
+{
+    lock_st();
+    memmove(u_net[0], u_net[1], sizeof u_net[0] * (NETLOG_N - 1));
+    snprintf(u_net[NETLOG_N - 1], sizeof u_net[0], "net: %.46s", line);
+    unlock_st();
+    mgr_log("NET: %s", line);           /* reaches the dcload console only until the KOS network takes the BBA */
+}
+
 void mgr_ui_render(void)
 {
-    char l[80], last[64], note[64], prompt[110];
+    char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52];
     int st = mgr_session_state(), have_prompt;
     mgr_buf_t b;
     jw_t j;
     lock_st();
     snprintf(last, sizeof last, "%s", u_last);
     snprintf(note, sizeof note, "%s", u_note);
+    memcpy(net, u_net, sizeof net);
     unlock_st();
     snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
     mgr_plat_draw(0, l);
@@ -98,6 +110,7 @@ void mgr_ui_render(void)
        (ended, or lost: a lost session's writes are on the card too) */
     if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
     else mgr_plat_draw(14, "");
+    for (int i = 0; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
 }
 
 void mgr_ui_pad(void)

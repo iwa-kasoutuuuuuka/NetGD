@@ -21,6 +21,7 @@
 - **2 つの起動形態**：
   - 単体（standalone）：GDmenu から CDI として起動。HTTP だけ。
   - dcload の下（`dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf`）：HTTP に加えて、イメージのファイルを dcload の `/pc/` から DC が直接引く（速い経路。`tools/netgd-recv` で 96 MiB を 2 分 19 秒、実機で確認済み）。
+    **2026-12-04 から KOS 版では止めている**：KOS の網が BBA を持つあいだ dcload の `/pc/` は同じ BBA を使うので安全でない。`/api/info` の `pc_sources: false`、`pc:` は `409 no_dcload`、PC の `via="auto"` は HTTP にする（§13）。
 - **SD 書き込みセッション**：最初の SD 要求で G1 バス保護を外し、ファームの SD 書き込みセッションを ARM（`E0 10`、600 秒）、30 秒ごとに INFO（`E0 13`）で保つ。終わりに DISARM して「Dreamcast をリセット」と出す（b4 のファームはリセットのあとでしかカードを読み直さない）。
 
 ## 2. 決めたこと（2026-12-04 ユーザー判断）
@@ -101,7 +102,7 @@
 | `session_ended` | 409 | `POST /api/session/end` の後 | |
 | `offset_mismatch` | 409 | 範囲の先頭が DC の持っている位置と違う | `have`（汎用）、`index`・`have`（イメージ） |
 | `job_state` | 409 | ジョブがその操作を受けられる状態でない | `state` |
-| `no_dcload` | 409 | `pc:` の取り込みは dcload の下でだけ | |
+| `no_dcload` | 409 | `pc:` の取り込みは dcload の下で、`pc_sources: true` のときだけ | |
 | `fragmented` | 409 | 連続領域が取れない（`allow_fragmented` なし） | |
 | `game_exists` | 409 | VMU にミニゲームが既にある | |
 | `length_required` | 411 | | |
@@ -147,6 +148,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
 {
   "app": "netgd-mgr", "version": "0.1.0", "api": 1,
   "mode": "standalone",                       // または "dcload"
+  "pc_sources": false,                        // pc: の取り込みができるか（KOS 版はいつも false、§13）
   "ip": "192.168.10.2", "mac": "00:d0:f1:..",
   "client": "192.168.10.1",                   // 受けている PC のアドレス（§3.1。最初の要求の前は null）
   "firmware": {"netgd": true, "proto": 1, "caps": 32, "fwstr": "NetGD b7v14", "sdw": true},
@@ -474,7 +476,7 @@ netgd-recv（`docs/design/bba-sd-write.md` 5.2）と同じ置き方。PC はマ�
  "mode": "resume", "allow_fragmented": false}
 ```
 
-- `sources`：マニフェストの `file` 行と同じ数・同じ順。`"http"`（PC が `PUT .../data` で送る）か `"pc:" + dcload のパス`（`/pc/` で始まる。DC が開いて読む）。省略 = 全部 `http`。単体起動で `pc:` があれば `409 no_dcload`。
+- `sources`：マニフェストの `file` 行と同じ数・同じ順。`"http"`（PC が `PUT .../data` で送る）か `"pc:" + dcload のパス`（`/pc/` で始まる。DC が開いて読む）。省略 = 全部 `http`。単体起動、または `pc_sources: false` で `pc:` があれば `409 no_dcload`。
 - `mode`：`new`（フォルダが無いか空）／`resume`（既定：`NETGD.MF` が同じなら `NETGD.CKP` から続け、もう完成していれば何もしない。違うものがあれば `409 exists`）／`overwrite`（中身を消してから。ただし消すファイルが 64 を超えるフォルダは `409 exists`（`files` に数）：先に `DELETE ...?recursive=1`（G8 の A が要る）で消す）。
 - 検査：マニフェスト（`422 bad_manifest`）、フォルダのガード（§9、`force` は無い）、空き（必要量 + 16 MiB、`507 no_space`）。
 - DC：フォルダ作成 → `NETGD.MF` → `NETGD.CKP`（確保中）→ 全ファイルを連続確保（`ngfs_alloc_file`。取れなければ `409 fragmented`、`allow_fragmented` なら断片化で続ける）、記述子は `.NGP` → `NETGD.CKP`（転送中）。確保は FAT を読むので数十秒かかることがある（PC の待ちは 180 秒）。
@@ -536,11 +538,12 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 
 ## 13. DC 側の実装メモ（`tools/netgd-mgr`）
 
-- 土台：セーブマネージャの `httpd.c`（1 接続ずつ、`Connection: close`）と `net.c`（DHCP なしで IP を入れる、dcload のときは dcload の IP と `fs_dclsocket`）、netgd-recv の `ngfs.c`・`fwctl.c`・`manifest.c`・`crc32.c`。
+- 土台：セーブマネージャの `httpd.c`（1 接続ずつ、`Connection: close`）、netgd-recv の `ngfs.c`・`fwctl.c`・`manifest.c`・`crc32.c`、網の立ち上げは netgd-menu の `nm_net`（`net_kos.c`・`nm_netup.c`）。
+- 網（2026-12-04 実機で直した）：セーブマネージャ `net.c` の上げ方（`net_init` のあと `fs_dclsocket_init`）は dcload の下で `fs_dclsocket_init()` が PC の ARP で回り続け、画面が「bringing up the BBA ...」のまま 80 番が開かなかった。いまは `nm_net_up`：`eth_init()` 1 回、全 netif に IP（DHCP を聞かせない）、`net_init(0)` を別スレッドで 30 秒まで、PC の ARP を 8 秒まで、`fs_dclsocket` は終了時の DC00（dc-tool-ip に戻す）のためだけ。各段階を画面の下 3 行に出す。`net_init` が失敗したら二度目は呼ばない（KOS 2.3 の assert）。受付は `bind` の前に `SO_RCVBUF` 20 KiB。
 - 受信：ヘッダ 4 KiB まで。本体は `recv()` 16 KiB ずつ RAM（最大 1 MiB + 128 KiB）へ。**CRC を確かめてから書く**。
 - 送信：16 KiB ずつ。範囲の GET は読みながら送る（CRC はヘッダに要るので、範囲を先に読んで RAM で計算してから送る）。
 - 作業スレッド：引き取り・検証・確定・INFO の keepalive。HTTP スレッドとは状態を鍵で分ける。作業中の SD の変更要求は `409 busy`。
-- `/pc/` の読み：netgd-recv R217 と同じ `open`/`read` で 256 KiB。dc-tool-ip の `-x` で起動されたときだけ（`mode: "dcload"`）。
+- `/pc/` の読み：netgd-recv R217 と同じ `open`/`read` で 256 KiB。dc-tool-ip の `-x` で起動され、`pc_sources: true` のときだけ。KOS 版は KOS の網が BBA を持つので **使わない**（dcload のシステムコールが同じ BBA に触る。`fs_dclsocket` の `/pc/` は未試験）。PC 側のテスト用サーバ（`netgd-mgr-host --mode dcload`）だけが `true`（`--no-pc-sources` で `false`）。
 - 画面：IP、モード、セッションの状態（ARM の残り秒）、最後の要求、許可の確認（A／B）、「Dreamcast をリセットしてください」。START で「この起動中は全部許可」。
 - テスト：PC 上で `tools/netgd/tests/fake_dc.py` と同じ応答になるか、`tools/netgd` のテストを実機に向けて確かめる（`NETGD_HOST`）。
 
@@ -590,5 +593,5 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 
 - KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（netgd-recv は `/pc/` だけで、HTTP の PUT は実機未確認）。不安定なら `max_range_bytes` を下げる（`/api/info` の `limits` を PC は見る）。
 - ファームから「いまマウント中のフォルダ」を読む手段（§9.2 の (1)）は b4 に無いかもしれない。無ければ `GDEMU.ini`／`GDEMU.CFG` の既定だけ。
-- dcload の下で HTTP（KOS の BBA ドライバ）と `fs_dclsocket` が同居できるか（セーブマネージャ §13 と同じ心配）。
+- dcload の下での `nm_net` の立ち上げと、`exit: true` での dc-tool-ip への戻り（`fs_dclsocket` の DC00）。`pc:` をまた使うなら、`fs_dclsocket` の `/pc/`（KOS の UDP の上）で 256 KiB を読めるかを先に実機で確かめる。
 - 600 秒の ARM と 30 秒の INFO で、ファームの無通信タイムアウトが本当に延びるか（`left_s` を実機で見る）。

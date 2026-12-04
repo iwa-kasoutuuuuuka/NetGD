@@ -26,7 +26,8 @@ static void *ui_main(void *arg)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: netgd-mgr-host mkimage <img> <MiB> [cluster] | import <img> <dir> [0:/dest] | serve <img> [options]\n");
+    fprintf(stderr, "usage: netgd-mgr-host mkimage <img> <MiB> [cluster] | import <img> <dir> [0:/dest] | serve <img> [options]\n"
+                    "  serve: --port N --mode standalone|dcload --pc-root DIR --no-pc-sources --keepalive-ms N --quiet\n");
     return 2;
 }
 
@@ -44,14 +45,17 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "serve")) return usage();
     g_mgr.mode = MODE_STANDALONE;
+    int no_pc = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc) g_mgr.mode = !strcmp(argv[++i], "dcload") ? MODE_DCLOAD : MODE_STANDALONE;
         else if (!strcmp(argv[i], "--pc-root") && i + 1 < argc) snprintf(host_pc_root, sizeof host_pc_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) g_mgr.keepalive_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--quiet")) host_quiet = 1;
+        else if (!strcmp(argv[i], "--no-pc-sources")) no_pc = 1;
         else return usage();
     }
+    g_mgr.pc_sources = g_mgr.mode == MODE_DCLOAD && !no_pc;
     if (host_open_card(argv[2])) { fprintf(stderr, "cannot open the image %s\n", argv[2]); return 1; }
     snprintf(g_mgr.ip, sizeof g_mgr.ip, "127.0.0.1");
     snprintf(g_mgr.mac, sizeof g_mgr.mac, "00:00:00:00:00:00");
