@@ -30,6 +30,30 @@
 
 static uint64_t g_deadline;
 
+/* The G1 ATA bus protection (KOS cdrom_init's first half, without its syscall_gdrom_init: no
+ * command goes to the drive). After a MIL-CD boot (dcload-ip from GDmenu) the system ASIC keeps the
+ * GD-ROM registers blocked until the BIOS is read across the bus once; without this no packet ever
+ * reaches the drive (HW 12-04, P4-1: b4 saw no command at all). Returns the status before (3 = passed). */
+uint32_t ata_kos_bus_enable(void)
+{
+    volatile uint32_t *react = (volatile uint32_t *)(G1_ATA_BUS_PROTECTION | 0xA0000000);
+    volatile uint32_t *state = (volatile uint32_t *)(G1_ATA_BUS_PROTECTION_STATUS | 0xA0000000);
+    volatile uint32_t *bios = (volatile uint32_t *)0xA0000000;
+    uint32_t before = *state, p;
+    if (before != G1_ATA_BUS_PROTECTION_STATUS_PASSED) {
+        g1_ata_mutex_lock();
+        if (*(volatile uint16_t *)0xA0000000 == 0xe6ff) {
+            *react = 0x3ff;
+            for (p = 0; p < 0x400 / 4; p++) (void)bios[p];
+        } else {
+            *react = 0x1fffff;
+            for (p = 0; p < 0x200000 / 4; p++) (void)bios[p];
+        }
+        g1_ata_mutex_unlock();
+    }
+    return before;
+}
+
 /* (Alt Status & mask) == want before the command's deadline; 0 ok, -1 timeout */
 static int wait_for(uint8_t mask, uint8_t want)
 {

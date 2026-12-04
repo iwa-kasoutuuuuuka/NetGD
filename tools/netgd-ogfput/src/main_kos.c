@@ -7,6 +7,7 @@
  * card), writes it over the card's NETGD.OGF header-last (b4 writes only inside that file), shows the
  * result and waits for A / START held (B: not now) before APPLY. */
 #include <kos.h>
+#include <dc/g1ata.h>
 #include <dc/biosfont.h>
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
@@ -149,6 +150,11 @@ int main(int argc, char **argv)
     d.progress = k_progress;
     d.log = k_log;
 
+    {
+        uint32_t before = ata_kos_bus_enable();
+        printf("[netgd-ogfput] G1 bus protection: %lu before, %lu now\n", (unsigned long)before,
+               (unsigned long)*(volatile uint32_t *)(G1_ATA_BUS_PROTECTION_STATUS | 0xA0000000));
+    }
     rc = ogp_probe(&d, &v);
     if (rc != OGP_OK) {
         drawf(2, COL_RED, "Drive: %s", ogp_rc_text(rc));
