@@ -18,6 +18,7 @@ static void *ui_main(void *arg)
     (void)arg;
     while (!g_mgr.quit) {
         mgr_ui_render();
+        mgr_vmu_poll();
         mgr_sleep_ms(200);
     }
     return NULL;

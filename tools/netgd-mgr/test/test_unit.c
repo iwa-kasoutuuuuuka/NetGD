@@ -198,7 +198,9 @@ static void t_routes(const char *img)
     CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"state\":\"idle\"") && has("\"sd\":null"));
     CHECK(call("GET", "/api/nope", NULL, 0, NULL) == 404);
     CHECK(call("DELETE", "/api/info", NULL, 0, NULL) == 405);
-    CHECK(call("GET", "/api/vmu", NULL, 0, NULL) == 501);
+    CHECK(call("GET", "/api/vmu", NULL, 0, NULL) == 200 && has("\"slots\""));
+    CHECK(call("GET", "/api/vmu/a1", NULL, 0, NULL) == 404 && has("no_vmu"));
+    CHECK(call("GET", "/api/vmu/z9", NULL, 0, NULL) == 404);
     CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && has("\"total\":0"));
     CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"state\":\"armed\"") && has("\"fs\":\"FAT32\""));
     CHECK(sim_session == 1);

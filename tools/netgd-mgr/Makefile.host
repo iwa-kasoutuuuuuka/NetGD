@@ -10,7 +10,7 @@ RECV     = ../netgd-recv
 FATFS    = $(RECV)/third_party/fatfs
 CFLAGS  ?= -O1 -g
 CFLAGS  += -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers
-CFLAGS  += -std=gnu11 -DNG_HOST -DMGR_HOST -Isrc -Ihost -I$(RECV)/src -I$(FATFS) -I$(RECV)/test
+CFLAGS  += -std=gnu11 -DNG_HOST -DMGR_HOST -Isrc -Ihost -I$(RECV)/src -I$(FATFS) -I$(RECV)/test -Ithird_party/savemgr
 ifeq ($(OS),Windows_NT)
   LIBS = -lws2_32 -lpthread
   EXE  = .exe
@@ -20,11 +20,11 @@ else
 endif
 
 MGR   = src/mgr_http.c src/mgr_json.c src/mgr_core.c src/mgr_session.c src/mgr_guard.c src/mgr_sd.c src/mgr_image.c \
-        src/mgr_ui.c src/mgr_vmu.c host/plat_host.c host/host_card.c
+        src/mgr_ui.c src/mgr_vmu.c host/plat_host.c host/host_card.c host/vmu_host.c         third_party/savemgr/vmucore.c third_party/savemgr/vmuapi.c
 RECVS = $(RECV)/src/crc32.c $(RECV)/src/manifest.c $(RECV)/src/ngblk.c $(RECV)/src/fwctl.c $(RECV)/src/ngfs.c \
         $(RECV)/src/diskio.c $(RECV)/test/dev_file.c $(RECV)/test/fwctl_sim.c $(RECV)/test/plat_host.c \
         $(FATFS)/ff.c $(FATFS)/ffunicode.c $(FATFS)/ffsystem.c
-HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h)
+HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h third_party/savemgr/*.h)
 
 SERVER = build/netgd-mgr-host$(EXE)
 UNIT   = build/test_unit$(EXE)

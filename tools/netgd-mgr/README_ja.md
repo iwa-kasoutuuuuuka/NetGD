@@ -1,7 +1,7 @@
 # netgd-mgr：NetGD マネージャの Dreamcast 側サーバ
 
 Dreamcast で動く HTTP/1.1 + JSON のサーバ。BBA の直結ケーブル（PC 192.168.10.1 ／ DC 192.168.10.2、ポート 80）で、
-PC 側の `tools/netgd`（CLI・GUI・MCP）から SD カード（と、のちに VMU）を操作する。
+PC 側の `tools/netgd`（CLI・GUI・MCP）から SD カードと VMU を操作する。
 API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tests/fake_dc.py`）。この README は作りと使い方だけ。
 
 **状態（2026-12-04）：KOS ビルドは警告なしで通る。PC 上のホスト版で単体テストと HTTP テストが通る。実機では何も確かめていない。**
@@ -42,12 +42,24 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 | `src/mgr_sd.c` | ls／stat／statfs／probe／範囲の GET・PUT（`~NGTMP.$$$` → 名前変更）／mkdir／rename／delete／verify |
 | `src/mgr_image.c` | イメージのジョブ（netgd-recv と同じ置き方：`NETGD.MF`・`NETGD.CKP`・連続確保・8 MiB ごとの確認点・`.NGP` → `.GDI`） |
 | `src/mgr_ui.c` | 画面と A／B／START（netgd-recv の `ng_btnguard` で「離したのを見てから」数える） |
-| `src/mgr_vmu.c` | VMU の口（いまは `501 not_implemented`）。セーブマネージャを入れる場所 |
+| `src/mgr_vmu.c` | VMU：取り込んだセーブマネージャ（`third_party/savemgr`）の答えを仕様の形に直す（エラーの形、許可、イベント、引数） |
+| `src/vmu_kos.c` | KOS の VMU（セーブマネージャの `store.c`：変わったブロックだけをデータ → FAT → ディレクトリ → ルートの順に書き、読み直して確かめる） |
+| `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、320275f、MIT） |
 | `host/` | ホスト版：イメージファイルの上の FatFs、`/api/test/*`（ボタン・ARM 喪失・画面・シミュレータの数） |
 | `test/test_unit.c` | C の単体テスト（パス・ガード・JSON・要求の解析・ルートを直接呼ぶ） |
 | `test/test_http.py` | ホスト版を起動して `http.client` で API を通しで試す（`tools/mksdcard --small` のカードから FAT32 イメージを作る） |
 
 netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fwxfer_kos.c`・`manifest.c`・`crc32.c` と FatFs は `../netgd-recv` から**その場でコンパイルする**（写さない。オブジェクトは `build/` に出す）。ホスト版は netgd-recv のテスト用の `test/dev_file.c`（カード）と `test/fwctl_sim.c`（NetGD b4 のファームのモデル）を使う。
+
+## VMU
+
+`/api/vmu/...` はセーブマネージャ（vmu-workbench `dc/savemgr` の `vmuapi.c`／`vmucore.c`／`store.c`、320275f）をそのまま使い、`src/mgr_vmu.c` が仕様の形に直す：
+
+- エラー：`{"error": メッセージ, "code": c}` → `{"error": 仕様のコード, "message": ...}`（`no_space` → `507 vmu_full` など）。
+- 書き込み：セーブマネージャが RAM で組み立てて止めた操作（202）を netgd-mgr の許可（`/api/approvals/{id}`、`approval` イベント）にする。DC の A で `store_commit_if`（版が同じときだけ書く）、B で拒否。START の「全部許可」中は待たずに書いて `200`。
+- 引数：`type`・`protected`・`overwrite`（既定 0）・`keep_date` をセーブマネージャのヘッダ・引数に直す。
+- VMU の抜き差しは画面のスレッドが 0.5 秒ごとに見て `vmu` イベントにする。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
+- 仕様と違うところ：`copy` の結果の `copied` は名前の並びでなく数（セーブマネージャが名前を残さない）。
 
 ## ビルド
 
@@ -80,3 +92,5 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 - 600 秒の ARM と 30 秒の INFO で無通信タイムアウトが本当に延びるか（`left_s`）。
 - KOS のスレッド 5 本（受付・HTTP 3・作業）と g1ata の鍵の組み合わせ。デバイス 1 が答えないときは dev_kos.c の 60 秒の見張りが `arch_abort` する。
 - 画面の表示とパッド（A／B／START）。
+- VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
+- `make cdi` の CDI は mkdcdisc の既定でデータトラックを詰め物で埋めるので約 740 MB（セーブマネージャと同じ）。`make cdi CDI_FLAGS=-N` で小さくなるが GDEMU では未確認。

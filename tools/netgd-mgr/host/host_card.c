@@ -163,6 +163,17 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_arr(j, "lines");
         for (int i = 0; i < 20; i++) jw_str(j, NULL, host_screen[i]);
         jw_end(j);
+    } else if (!strcmp(rq->seg[2], "vmu")) {
+        static const char *const sl[8] = { "a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2" };
+        int s = -1;
+        rq_query(rq, "slot", v, sizeof v);
+        for (int i = 0; i < 8; i++) if (!strcmp(v, sl[i])) s = i;
+        if (s < 0) { rs_err(rs, 400, "bad_param", "slot=a1..d2"); return; }
+        rq_query(rq, "op", v, sizeof v);
+        if (!strcmp(v, "remove")) host_vmu_remove(s);
+        else host_vmu_insert(s, strcmp(v, "blank") != 0);
+        mgr_vmu_poll();
+        jw_str(rs_json(rs, 200), "slot", sl[s]);
     } else if (!strcmp(rq->seg[2], "quit")) {
         g_mgr.quit = 1;
         jw_bool(rs_json(rs, 200), "quit", 1);

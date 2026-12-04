@@ -9,20 +9,25 @@
 TARGET = netgd-mgr.elf
 CDI ?= netgd-mgr.cdi
 MKDCDISC ?= /h/DC/tools/mkdcdisc_bin/mkdcdisc_win/mkdcdisc64.exe
+# mkdcdisc pads the data track to a full disc (~740 MB CDI, as savemgr.cdi); CDI_FLAGS=-N makes it small (untried on GDEMU)
+CDI_FLAGS ?=
 
 RECV  = ../netgd-recv
 FATFS = $(RECV)/third_party/fatfs
 B     = build/kos
 
-MGR_SRCS  = main_kos plat_kos mgr_http mgr_json mgr_core mgr_session mgr_guard mgr_sd mgr_image mgr_ui mgr_vmu
+MGR_SRCS  = main_kos plat_kos mgr_http mgr_json mgr_core mgr_session mgr_guard mgr_sd mgr_image mgr_ui mgr_vmu vmu_kos
 RECV_SRCS = crc32 manifest ngblk fwctl ngfs diskio dev_kos fwxfer_kos
 FF_SRCS   = ff ffunicode ffsystem
+SAVEMGR   = third_party/savemgr
+SM_SRCS   = vmucore vmuapi store
 
 OBJS = $(addprefix $(B)/,$(addsuffix .o,$(MGR_SRCS))) \
        $(addprefix $(B)/recv_,$(addsuffix .o,$(RECV_SRCS))) \
-       $(addprefix $(B)/ff_,$(addsuffix .o,$(FF_SRCS)))
+       $(addprefix $(B)/ff_,$(addsuffix .o,$(FF_SRCS))) \
+       $(addprefix $(B)/sm_,$(addsuffix .o,$(SM_SRCS)))
 
-CFLAGS_COMMON = -I src -I $(RECV)/src -I $(FATFS) -std=gnu11 -Wall -Wno-unused-function -Wno-format-truncation
+CFLAGS_COMMON = -I src -I $(RECV)/src -I $(FATFS) -I $(SAVEMGR) -std=gnu11 -Wall -Wno-unused-function -Wno-format-truncation
 MGR_CFLAGS = $(CFLAGS_COMMON) -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 ifdef NET_IP
   MGR_CFLAGS += -DNET_IP=\"$(NET_IP)\"
@@ -49,11 +54,14 @@ $(B)/recv_%.o: $(RECV)/src/%.c | $(B)
 $(B)/ff_%.o: $(FATFS)/%.c | $(B)
 	kos-cc $(CFLAGS_COMMON) $(OPT) -c $< -o $@
 
+$(B)/sm_%.o: $(SAVEMGR)/%.c $(SAVEMGR)/*.h | $(B)
+	kos-cc $(CFLAGS_COMMON) -Wextra -Wno-unused-parameter $(OPT) -c $< -o $@
+
 $(TARGET): $(OBJS)
 	kos-cc -o $(TARGET) $(OBJS) -lm
 
 cdi: rm-elf $(TARGET)
-	$(MKDCDISC) -e $(TARGET) -o $(CDI) -n "NETGD MANAGER"
+	$(MKDCDISC) $(CDI_FLAGS) -e $(TARGET) -o $(CDI) -n "NETGD MANAGER"
 
 clean: rm-elf
 	-rm -rf $(B) $(CDI)

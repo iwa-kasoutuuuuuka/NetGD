@@ -77,7 +77,7 @@ static void *http_main(void *arg)
 
 int main(int argc, char **argv)
 {
-    uint32_t last_draw = 0;
+    uint32_t last_draw = 0, last_vmu = 0;
     (void)argc; (void)argv;
     vid_set_mode(DM_640x480, PM_RGB565);
     vid_empty();
@@ -100,6 +100,10 @@ int main(int argc, char **argv)
         if (mgr_ms() - last_draw >= 250) {
             last_draw = mgr_ms();
             mgr_ui_render();
+        }
+        if (mgr_ms() - last_vmu >= 500) {
+            last_vmu = mgr_ms();
+            mgr_vmu_poll();
         }
         thd_sleep(20);
     }

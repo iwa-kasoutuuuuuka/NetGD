@@ -122,6 +122,12 @@ int mgr_busy_job(char *id, size_t n);   /* 1 if a job is running in the worker (
 int mgr_check_busy(mgr_resp_t *rs);     /* the same, writing the 409 busy body; 1 = busy */
 
 /* approvals (spec 7) */
+/* an approval whose work is not an HTTP replay (the VMU writes): exec runs on the worker after the A and fills the
+   status and the result / error JSON (malloc'd); deny is called on B or expiry.  0 = 202 in rs, -1 = 409 in rs */
+typedef void (*mgr_appr_exec_t)(unsigned ext, int *status, char **result, char **error);
+typedef void (*mgr_appr_deny_t)(unsigned ext);
+int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mgr_appr_exec_t exec, mgr_appr_deny_t deny,
+                          unsigned ext);
 /* 1: the request has to wait for the DC (a 202 or 409 is in rs); 0: go on (approved replay or allow_all) */
 int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char *prompt, int skippable);
 /* UI: the waiting approval's prompt (0 = none) and the answer */
@@ -239,9 +245,10 @@ void mgr_job_set_result(mgr_job_t *jb, const char *json);
 
 /* ------------------------------------------------------------------ VMU hook (mgr_vmu.c) */
 
-/* 1 if the request was a /api/vmu one (answered); the stub answers 501 not_implemented */
+/* /api/vmu...: the vendored savemgr core behind the spec's shapes; always answers (1) */
 int mgr_vmu_route(mgr_req_t *rq, mgr_resp_t *rs);
 void mgr_vmu_info_json(jw_t *j, const char *key);
+void mgr_vmu_poll(void);                        /* UI thread: VMUs plugged in / out -> "vmu" events */
 
 /* ------------------------------------------------------------------ UI (mgr_ui.c) */
 

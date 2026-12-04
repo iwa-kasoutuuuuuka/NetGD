@@ -142,7 +142,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(i["session"]["state"], "idle")
         self.assertIsNone(i["sd"])
         self.assertEqual(i["limits"]["max_range_bytes"], 1 << 20)
-        self.assertEqual(i["vmu"], [])
+        self.assertEqual([v["present"] for v in i["vmu"]], [False] * 8)
         st, _ = self.s.req("OPTIONS", "/api/sd/file")
         self.assertEqual(st, 204)
 
@@ -343,7 +343,58 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((st, b["session"]["state"]), (200, "armed"))
         self.assertEqual(self.s.req("GET", "/api/sd/stat?path=/20")[0], 200)
 
-    def test_10_end(self):
+    def test_10_vmu(self):
+        st, ev = self.s.req("GET", "/api/events")
+        seq = ev["seq"]
+        self.s.req("POST", "/api/test/vmu?slot=a1")
+        self.s.req("POST", "/api/test/vmu?slot=b1")
+        st, ev = self.s.req("GET", "/api/events?since=%d&timeout=2" % seq)
+        self.assertTrue(any(e["type"] == "vmu" and e["slot"] == "a1" and e["present"] for e in ev["events"]), ev)
+        st, v = self.s.req("GET", "/api/vmu")
+        slots = {x["slot"]: x for x in v["slots"]}
+        self.assertTrue(slots["a1"]["present"] and slots["a1"]["formatted"])
+        self.assertFalse(slots["c1"]["present"])
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(len(i["vmu"]), 8)
+        st, body, h = self.s.req("GET", "/api/vmu/a1", raw=True)
+        self.assertEqual(st, 200)
+        etag = h["etag"].strip('"')
+        self.assertEqual(json.loads(body)["files"], [])
+        data = pattern(1024, 4)
+        st, b = self.s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", data)
+        self.assertEqual((st, b["error"]), (428, "if_match_required"))
+        st, b = self.s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", data, {"If-Match": '"00000000"'})
+        self.assertEqual((st, b["error"]), (412, "etag_mismatch"))
+        st, b = self.s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", data, {"If-Match": '"%s"' % etag})
+        self.assertEqual((st, b["pending"], b["op"]), (202, "approval", "vmu.put_file"), b)
+        self.s.req("POST", "/api/test/button?b=A")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["state"], a["status"]), ("done", 200), a)
+        self.assertEqual((a["result"]["slot"], a["result"]["name"], a["result"]["blocks"] > 0), ("a1", "TESTSAVE", True))
+        etag2 = a["result"]["etag"]
+        st, body, h = self.s.req("GET", "/api/vmu/a1/file/TESTSAVE?fmt=raw", raw=True)
+        self.assertEqual((st, body[:len(data)]), (200, data))
+        self.assertEqual(h["etag"].strip('"'), etag2)
+        st, b = self.s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", data, {"If-Match": etag2})
+        self.assertEqual((st, b["error"]), (409, "exists"))
+        st, b = self.s.req("DELETE", "/api/vmu/a1/file/TESTSAVE", None, {"If-Match": etag2})
+        self.assertEqual(st, 202)
+        self.s.req("POST", "/api/test/button?b=B")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["state"], a["error"]["error"]), ("denied", "denied"))
+        st, body, h = self.s.req("GET", "/api/vmu/b1", raw=True)
+        self.s.req("POST", "/api/test/button?b=START")              # allow all this boot
+        try:
+            st, b = self.s.req("POST", "/api/vmu/a1/copy", {"to": "b1", "names": ["TESTSAVE"]},
+                               {"If-Match": h["etag"]})
+            self.assertEqual(st, 200, b)
+            self.assertEqual((b["slot"], b["copied"]), ("b1", 1))
+        finally:
+            self.s.req("POST", "/api/test/button?b=START")
+        st, b = self.s.req("GET", "/api/vmu/d2")
+        self.assertEqual((st, b["error"], b["slot"]), (404, "no_vmu", "d2"))
+
+    def test_11_end(self):
         st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
         self.assertEqual(st, 200, b)
         self.assertEqual(b["session"]["state"], "ended")

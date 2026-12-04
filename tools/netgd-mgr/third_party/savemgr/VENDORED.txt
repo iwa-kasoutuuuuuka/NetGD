@@ -1,0 +1,9 @@
+Vendored from the VMU save manager (vmu-workbench, MIT License, Copyright (c) 2026 iwa-kasoutuuuuuka):
+  repository: H:\DC\tools\vmu-workbench (branch feat/savemgr)
+  commit:     320275f "savemgr phase 4: VMU write API with DC A-press approval"
+  files:      dc/savemgr/vmucore.c, vmucore.h   (VMU file system core, KOS-free)
+              dc/savemgr/vmuapi.c, vmuapi.h     (VMU HTTP API, KOS-free; hooks provided by netgd-mgr)
+              dc/savemgr/store.c, store.h       (real VMUs over maple; KOS build only)
+Copied byte for byte (git show 320275f:dc/savemgr/<file>).  Do not edit here: change savemgr and copy again.
+netgd-mgr adapts the API to docs/design/netgd-manager.md in src/mgr_vmu.c (errors, approvals, events, parameters);
+the hooks are in src/vmu_kos.c (KOS, on store.c) and host/vmu_host.c (host build, VMUs in RAM).

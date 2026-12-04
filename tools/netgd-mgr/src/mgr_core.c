@@ -288,7 +288,10 @@ typedef struct {
     uint32_t t0;
     int status;
     char *result, *error;
-    mgr_req_t *rq;
+    mgr_req_t *rq;              /* SD: the request, replayed after the A */
+    mgr_appr_exec_t exec;       /* VMU: the write, run by the worker after the A */
+    mgr_appr_deny_t deny;       /* VMU: tell the owner it was denied / expired */
+    unsigned ext;
 } appr_t;
 static appr_t g_ap[NAP];
 static unsigned g_ap_next = 1;
@@ -331,10 +334,61 @@ static void appr_event(appr_t *a)
     free(s);
 }
 
+/* a free record (g_st held); NULL never: the oldest is reused */
+static appr_t *appr_slot(void)
+{
+    appr_t *a = NULL;
+    for (int i = 0; i < NAP; i++) if (!g_ap[i].used) return &g_ap[i];
+    for (int i = 0; i < NAP; i++)
+        if (!a || strlen(g_ap[i].id) < strlen(a->id) || (strlen(g_ap[i].id) == strlen(a->id) && strcmp(g_ap[i].id, a->id) < 0))
+            a = &g_ap[i];
+    free(a->result);
+    free(a->error);
+    if (a->rq) { free(a->rq->body); free(a->rq); }
+    memset(a, 0, sizeof *a);
+    return a;
+}
+
+static void appr_202(mgr_resp_t *rs, appr_t *a)
+{
+    jw_t *j = rs_json(rs, 202);
+    jw_str(j, "pending", "approval");
+    jw_str(j, "approval", a->id);
+    jw_str(j, "op", a->op);
+    jw_str(j, "prompt", a->prompt);
+    jw_int(j, "expires_s", MGR_APPROVAL_TIMEOUT_S);
+}
+
+int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mgr_appr_exec_t exec, mgr_appr_deny_t deny,
+                          unsigned ext)
+{
+    appr_t *a;
+    lock_st();
+    if (g_wait) {
+        unlock_st();
+        jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", g_wait->id);
+        return -1;
+    }
+    a = appr_slot();
+    a->used = 1;
+    snprintf(a->id, sizeof a->id, "a%u", g_ap_next++);
+    snprintf(a->op, sizeof a->op, "%s", op);
+    snprintf(a->prompt, sizeof a->prompt, "%s", prompt);
+    snprintf(a->state, sizeof a->state, "waiting");
+    a->t0 = mgr_ms();
+    a->exec = exec;
+    a->deny = deny;
+    a->ext = ext;
+    g_wait = a;
+    appr_202(rs, a);
+    unlock_st();
+    mgr_log("approval %s waiting: %s", a->id, a->prompt);
+    return 0;
+}
+
 int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char *prompt, int skippable)
 {
     appr_t *a = NULL;
-    jw_t *j;
     if (rq->approved) return 0;
     if (skippable && g_mgr.allow_all) return 0;
     if (rq->blen > MGR_APPROVAL_BODY_MAX) {
@@ -347,16 +401,7 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
         jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", g_wait->id);
         return 1;
     }
-    for (int i = 0; i < NAP; i++) if (!g_ap[i].used) { a = &g_ap[i]; break; }
-    if (!a) {                                   /* reuse the oldest finished one */
-        for (int i = 0; i < NAP; i++)
-            if (!a || strlen(g_ap[i].id) < strlen(a->id) || (strlen(g_ap[i].id) == strlen(a->id) && strcmp(g_ap[i].id, a->id) < 0))
-                a = &g_ap[i];
-        free(a->result);
-        free(a->error);
-        appr_free_req(a);
-    }
-    memset(a, 0, sizeof *a);
+    a = appr_slot();
     a->used = 1;
     snprintf(a->id, sizeof a->id, "a%u", g_ap_next++);
     snprintf(a->op, sizeof a->op, "%s", op);
@@ -381,12 +426,7 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     }
     a->rq->approved = 1;
     g_wait = a;
-    j = rs_json(rs, 202);
-    jw_str(j, "pending", "approval");
-    jw_str(j, "approval", a->id);
-    jw_str(j, "op", a->op);
-    jw_str(j, "prompt", a->prompt);
-    jw_int(j, "expires_s", MGR_APPROVAL_TIMEOUT_S);
+    appr_202(rs, a);
     unlock_st();
     mgr_log("approval %s waiting: %s", a->id, a->prompt);
     return 1;
@@ -416,6 +456,7 @@ static void appr_close(appr_t *a, const char *state, const char *code, const cha
     jw_str(&j, "message", msg);
     jw_str(&j, "approval", a->id);
     jw_end(&j);
+    if (a->deny) a->deny(a->ext);
     lock_st();
     snprintf(a->state, sizeof a->state, "%s", state);
     a->status = 403;
@@ -464,6 +505,21 @@ static void appr_run(appr_t *a)
 {
     mgr_resp_t rs;
     char *body;
+    if (a->exec) {
+        int status = 500;
+        char *res = NULL, *err = NULL;
+        a->exec(a->ext, &status, &res, &err);
+        lock_st();
+        a->status = status;
+        a->result = res;
+        a->error = err;
+        snprintf(a->state, sizeof a->state, "done");
+        if (g_wait == a) g_wait = NULL;
+        unlock_st();
+        appr_event(a);
+        mgr_ui_last("approved %s -> %d", a->op, status);
+        return;
+    }
     rs_init(&rs);
     mgr_route(a->rq, &rs);
     rs_finish(&rs);
