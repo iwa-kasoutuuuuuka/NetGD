@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v13**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。**製品候補 b7v14** は b7v13 に BBA 経由の SD 書き込み（§8）を既定で足したもの（実機の確認待ち、R218）。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v13）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R214 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v13**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。**製品候補 b7v14** は b7v13 に BBA 経由の SD 書き込み（§8）を既定で足したもの（実機の確認済み、R218）。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v13）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R214 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v13** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; the **product candidate b7v14** adds SD writes over the BBA (§8) by default (hardware sign-off pending, R218); **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v13) in LOG entries R205–R214, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v13** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; the **product candidate b7v14** adds SD writes over the BBA (§8) by default (verified on hardware, R218); **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v13) in LOG entries R205–R214, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -281,6 +281,26 @@ py -3 tools\netgd-send\netgd-send.py collect --job H:\netgd\dc1
 - **安全：** ドライブは書き込みの間（鍵つきの ARM の間）だけ SD を 2 台目のディスクとして見せ、MBR・ブートセクタ・`NETGD.BIT`・`NETGD.OGF`・今出しているイメージへの書き込みは断ります。普段の遊びでは何も変わりません。書いたファイルはドライブがカードから読み直して照合します。 / **Safety:** the drive exposes the card as a second disk only while a keyed session is armed, and refuses writes to the MBR, boot sector, `NETGD.BIT`, `NETGD.OGF` and the image being served. Nothing changes in normal play. Written files are read back from the card by the drive and verified.
 - **途中で止まったら：** 電源断・B ボタン・`cancel.req` で止まっても、書きかけのフォルダは GDmenu に出ません。`--mode resume` で作ったジョブなら、同じ手順をもう一度実行すると続きから書きます。 / **If it stops:** after a power cut, the B button or `cancel.req`, the half-written folder stays invisible; with a `--mode resume` job, run the same steps again to continue.
 - **dc-tool-ip を強制終了しない**でください（Dreamcast の電源の入れ直しが必要になります）。ときどき PC でカードを `chkdsk` してください。 / **Do not kill dc-tool-ip** (the Dreamcast then needs a power cycle). Check the card with `chkdsk` on a PC now and then.
+
+### 9. 管理ツール一式（SD と VMU を PC から）/ The manager tool suite (SD card and VMUs from the PC)
+
+Dreamcast で管理プログラム [`tools/netgd-mgr`](tools/netgd-mgr/README_ja.md)（HTTP/JSON）を動かし、PC から SD カードの一覧・送信・取り出し・名前の変更・削除・フォルダ作成と、VMU の一覧・バックアップ・書き戻しができます（R219、実機で確認：送信 約 635 KiB/s）。PC 側は [`tools/netgd`](tools/netgd/README_ja.md)：コマンド `netgd`、GUI（PySide6、`README_gui_ja.md`）、Claude Code・Antigravity から使う MCP サーバー（`mcp/README_ja.md`）。
+
+Run the manager [`tools/netgd-mgr`](tools/netgd-mgr/README_ja.md) (HTTP/JSON) on the Dreamcast to list, send, fetch, rename, delete and create folders on the SD card and to list, back up and restore VMUs from the PC (R219, verified on hardware: uploads about 635 KiB/s). PC side: [`tools/netgd`](tools/netgd/README_ja.md) — the `netgd` command, a PySide6 GUI and an MCP server for Claude Code / Antigravity.
+
+```powershell
+cd tools
+etgd
+py -3 -m netgd start          # Dreamcast で dcload-ip を起動しておく / with dcload-ip running on the Dreamcast
+py -3 -m netgd ls /
+py -3 -m netgd send D:\games\mygame\disc.gdi --slot auto
+py -3 -m netgd vmu backup a1
+py -3 -m netgd end            # 終わったら Dreamcast をリセット / then reset the Dreamcast
+py -3 -m netgd.gui            # GUI
+```
+
+- **保護：** `NETGD.BIT`・`NETGD.OGF`・フォルダ `01`・使用中のイメージは変更・削除できません。大量削除・`GDEMU.ini`・VMU への書き込みには Dreamcast で A の確認が要ります。管理プログラムを操作できるのは最初につないだ PC だけで、Dreamcast で X を 2 秒押すと解除できます。 / **Protection:** `NETGD.BIT`, `NETGD.OGF`, folder `01` and the image in use cannot be changed; bulk deletes, `GDEMU.ini` and VMU writes need A on the Dreamcast. Only the first PC that connects can operate it; hold X for 2 s on the Dreamcast to release it.
+- 今は dcload-ip から起動します（SD から単体で起動する形は準備中）。 / Started from dcload-ip for now (a standalone start from the SD card is in progress).
 
 ## 今のファームウェアにできること / What the firmware does
 
