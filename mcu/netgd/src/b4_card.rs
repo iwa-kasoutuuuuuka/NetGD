@@ -1326,6 +1326,10 @@ pub static SD_G_MAX: AtomicU32 = AtomicU32::new(0);
 pub static SD_G_MAX_K: AtomicU32 = AtomicU32::new(0);
 pub static SD_TRIP: AtomicU32 = AtomicU32::new(0);
 pub static SD_PH_MAX: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// R223 (diag builds): CMD18s, their blocks, the four phases' us sums.
+pub static SD_PH_N: AtomicU32 = AtomicU32::new(0);
+pub static SD_PH_BLK: AtomicU32 = AtomicU32::new(0);
+pub static SD_PH_SUM: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 pub static SD17_N: AtomicU32 = AtomicU32::new(0);
 pub static SD17_US: AtomicU32 = AtomicU32::new(0);
 pub static SD17_MAX: AtomicU32 = AtomicU32::new(0);
@@ -1355,6 +1359,15 @@ impl b7::Card for Gc<'_> {
         let ok = unsafe { hsmci::read_blocks_dma_raw(lba, dst) }.is_ok();
         for (m, p) in SD_PH_MAX.iter().zip(hsmci::RB_PHASE.iter()) {
             m.fetch_max(us_of(p.load(Relaxed)), Relaxed);
+        }
+        // R223: the phases' sums and the blocks (`PF b4 sdt`, diag builds):
+        // what a CMD18 costs beyond its blocks' time on the bus.
+        if super::DIAG {
+            for (m, p) in SD_PH_SUM.iter().zip(hsmci::RB_PHASE.iter()) {
+                m.fetch_add(us_of(p.load(Relaxed)), Relaxed);
+            }
+            SD_PH_N.fetch_add(1, Relaxed);
+            SD_PH_BLK.fetch_add(dst.len() as u32 / 512, Relaxed);
         }
         ok
     }
@@ -1591,6 +1604,23 @@ pub fn win_load_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>
         return Ok(true);
     }
     win_rec(fad0, ns, tick, ok, inj)
+}
+
+/// R223 (`NETGD_B8_RD=v7` / `v7n`): the next chunk's window read ahead,
+/// while the FPGA's FIFO holds the current chunk and the host drains it.
+/// The fast path only ([`win_load`]). Ok(false): not loaded -- the caller
+/// then loads it the usual way ([`win_load_rec`], DMA off, with the
+/// recovery); a failed read leaves the window empty, so nothing stale is
+/// served. In an injection build (`NETGD_B7_SDERR_N`) a load that is due
+/// to fail is left to `win_load_rec` (the window untouched).
+pub fn win_prefetch(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    if SDERR_N != 0 {
+        if rob::inj_due(NLOAD.load(Relaxed).wrapping_add(1), SDERR_N) {
+            return Ok(false);
+        }
+        NLOAD.fetch_add(1, Relaxed);
+    }
+    win_load(fad0, ns, tick)
 }
 
 /// Every sector of `fad0 .. fad0 + ns` is in a track (a failed load there
