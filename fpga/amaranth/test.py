@@ -957,6 +957,58 @@ async def tb_pio_write_data_reaches_fifo(ctx, dut):
     assert first == 0x1000, f"first word should be 0x1000, got {first:#06x}"
 
 
+async def tb_secondary_pio_write_pipelined(ctx, dut):
+    """R215 (b4_sdw.rs write1): a 2-sector WRITE SECTORS on device 1 with PIO
+    write flow control, the way the firmware streams it into one CMD25.
+
+    The core raises BSY after each block's 256th word; the MCU puts the next
+    block's DRQ up as soon as a block is whole in the FIFO (before it pops
+    it), so the host writes block 2 while block 1 goes to the card. The
+    512-word FIFO holds both blocks: the MCU then pops them in order."""
+    await release_reset(ctx, dut)
+    await ide_write(ctx, dut, CSN_CMD, ADDR_DEVICE, 0x50)        # DEV=1, LBA
+    await ide_write(ctx, dut, CSN_CMD, ADDR_SECTOR_COUNT, 2)
+    await ide_write(ctx, dut, CSN_CMD, ADDR_LBA_LOW, 0x34)
+    await ide_write(ctx, dut, CSN_CMD, ADDR_COMMAND, 0x30)       # WRITE SECTORS
+    hw = await mcu_read(ctx, dut, MCU_HW_INFO)
+    assert hw & 0x0003 == 0x0003, f"device 1 with a command pending, got {hw:#06x}"
+    tok = hw & 0xFF00
+    # the firmware's order: ack by number, flow control (masked), first DRQ
+    await mcu_write(ctx, dut, MCU_HW_INFO, tok)
+    await mcu_write(ctx, dut, MCU_DMA_MODE, 0x0F04)
+    await mcu_write(ctx, dut, MCU_STATUS, 0x58)
+    st = await ide_read(ctx, dut, CSN_CTRL, ADDR_ALT_STATUS) & 0xFF
+    assert st == 0x58, f"DRQ for block 1, got {st:#04x}"
+    for i in range(256):
+        await ide_write(ctx, dut, CSN_CMD, ADDR_DATA, 0x1000 + i)
+    st = await ide_read(ctx, dut, CSN_CTRL, ADDR_ALT_STATUS) & 0xFF
+    assert st & 0x80 and not st & 0x08, f"BSY after block 1's 256th word, got {st:#04x}"
+    level = await mcu_read(ctx, dut, MCU_WRITE_FIFO_LEVEL)
+    assert level == 256, f"block 1 whole in the FIFO, got {level}"
+    # pipelined: block 2's DRQ (with INTRQ) before block 1 is popped
+    await mcu_write(ctx, dut, MCU_STATUS, 0x158)
+    st = await ide_read(ctx, dut, CSN_CTRL, ADDR_ALT_STATUS) & 0xFF
+    assert st == 0x58, f"DRQ for block 2 with block 1 still queued, got {st:#04x}"
+    for i in range(256):
+        await ide_write(ctx, dut, CSN_CMD, ADDR_DATA, 0x2000 + i)
+    st = await ide_read(ctx, dut, CSN_CTRL, ADDR_ALT_STATUS) & 0xFF
+    assert st & 0x80 and not st & 0x08, f"BSY after block 2, got {st:#04x}"
+    level = await mcu_read(ctx, dut, MCU_WRITE_FIFO_LEVEL)
+    assert level == 512, f"both blocks in the 512-word FIFO, got {level}"
+    for blk, base in ((0, 0x1000), (1, 0x2000)):
+        for i in range(256):
+            w = await mcu_read(ctx, dut, MCU_READ_FIFO)
+            assert w == base + i, f"block {blk + 1} word {i}: {w:#06x}"
+    level = await mcu_read(ctx, dut, MCU_WRITE_FIFO_LEVEL)
+    assert level == 0, f"FIFO drained, got {level}"
+    # the completion after CMD12: flow control off, 0x50 with INTRQ
+    await mcu_write(ctx, dut, MCU_DMA_MODE, 0x0F00)
+    await mcu_write(ctx, dut, MCU_STATUS, 0x150)
+    st = await ide_read(ctx, dut, CSN_CTRL, ADDR_ALT_STATUS) & 0xFF
+    assert st == 0x50, f"GOOD, got {st:#04x}"
+    assert (await mcu_read(ctx, dut, MCU_INTRQ_PENDING)) & 1, "INTRQ with the completion"
+
+
 async def tb_packet_cdb_raises_bsy(ctx, dut):
     """The last CDB word of a PACKET command must raise BSY and drop DRQ.
 
@@ -1650,6 +1702,7 @@ TESTBENCHES = [
     ("packet_cdb_raises_bsy", tb_packet_cdb_raises_bsy, True),
     ("dma_pop_survives_burst_end", tb_dma_pop_survives_burst_end, True),
     ("secondary_reports_ata_signature", tb_secondary_reports_ata_signature, False),
+    ("secondary_pio_write_pipelined", tb_secondary_pio_write_pipelined, False),
     ("dma_write_fills_write_fifo", tb_dma_write_fills_write_fifo, False),
     ("ack_keeps_command_written_after_snapshot",
      tb_ack_keeps_command_written_after_snapshot, True),
