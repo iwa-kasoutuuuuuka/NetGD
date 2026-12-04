@@ -134,7 +134,10 @@ pub async fn mount_card() -> Result<(), u8> {
     if cd0 {
         info!("PF b4 sd cd0=true cd={=bool} cd_wait={=u32} (PA1 high at mount start)", cd, cd_wait);
     }
-    crate::sdcard::hostdiag::log_start(super::ms(), cd_wait);
+    // R218: the register dump (`PF b4 sd early` / `sd host`) in DIAG builds only.
+    if super::DIAG {
+        crate::sdcard::hostdiag::log_start(super::ms(), cd_wait);
+    }
     SD_ON.store(true, Relaxed);
     // The HSMCI from scratch (PMC clock off / on, SWRST, pins), its divider
     // from the MCK the PMC registers say (MCK_HZ = 96 MHz expected).

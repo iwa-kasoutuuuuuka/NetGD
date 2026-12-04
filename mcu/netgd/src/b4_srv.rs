@@ -57,7 +57,7 @@ type R<T> = Result<T, u8>;
 #[cfg(feature = "resident")]
 #[path = "b4_ogf.rs"]
 mod ogf;
-/// R215: the SD write session (`psload::sdw`), `NETGD_B4_SDW=1` builds.
+/// R215: the SD write session (`psload::sdw`); off in `NETGD_B4_SDW=0` builds.
 #[cfg(feature = "resident")]
 #[path = "b4_sdw.rs"]
 mod sdw;
@@ -263,7 +263,7 @@ fn au_event(ev: c::Ev) -> R<()> {
         c::Ev::Pause | c::Ev::Stop => au::halt()?,
     }
     let pl = *au::play();
-    info!(
+    diag!(
         "PF b4 au ev={=u8} au={=u8} start={=u32} end={=u32} rep={=u8} fad={=u32} t={=u32}",
         ev as u8,
         pl.au as u8,
@@ -321,7 +321,7 @@ fn audio_on() -> R<()> {
     au::set_grp();
     to_core()?;
     cwr(c::SL_CTRL, c::CTRL_CLEAR_UF | c::CTRL_FLUSH)?;
-    info!("PF b4 au grp lv2=0x{=u16:04x} t={=u32}", lv2, ms());
+    diag!("PF b4 au grp lv2=0x{=u16:04x} t={=u32}", lv2, ms());
     Ok(())
 }
 #[inline(never)]
@@ -1248,7 +1248,7 @@ fn sw_step() -> R<()> {
     match sv.sw.tick(now) {
         None => return Ok(()),
         Some(w7::Phase::Done) => sw_closed(now, 0),
-        Some(p) => info!(
+        Some(p) => diag!(
             "PF b4 btn win phase={=u8} t={=u32} dt={=u32} secnr=0x{=u8:02x}",
             p.code(),
             now,
@@ -1265,7 +1265,7 @@ fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
     let sv = s();
     let now = ms();
     if cmd == h::ATA_DEVICE_RESET && sv.sw.device_reset(now) {
-        info!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
+        diag!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
     }
     let was_on = sv.sw.on;
     let g = sv.sw.gate(now, cmd, pk);
@@ -1274,7 +1274,7 @@ fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
     }
     if sv.sw_log > 0 {
         sv.sw_log -= 1;
-        info!(
+        diag!(
             "PF b4 btn cmd dt={=u32} cmd=0x{=u8:02x} op=0x{=u8:02x} phase={=u8} gate=0x{=u32:06x} ua={=bool}",
             now.wrapping_sub(sv.sw_t0),
             cmd,
@@ -1966,7 +1966,7 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         sp.push = q[h::R_PUSH_US];
         // b7v5: a big read's split (`PF b4 rt`), the run's sums (`PF b4 tp`).
         if tp().add(cnt, &sp) {
-            info!(
+            diag!(
                 "PF b4 rt i={=u32} fad={=u32} cnt={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} nch={=u32}",
                 sv.nserved - 1,
                 fad,
@@ -1992,7 +1992,7 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         h::RES_PUSH => count(t::C_NPUSHBAD, 1),
         _ => {}
     }
-    info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
+    diag!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
     let boot = card::disc().boot_lba() + 150;
     let (rs, pushed, ok, now) = (q[h::R_RES], q[h::R_PUSHED] / h::SECTOR_WORDS, matches!(res, Ok(true)), ms());
     LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
@@ -2291,7 +2291,7 @@ pub fn log_sum() {
         // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,
         // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
         let ph = |i: usize| card::SD_PH_MAX[i].load(Relaxed);
-        info!(
+        diag!(
             "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32}",
             card::SD_G_N.load(Relaxed),
             card::SD_G_US.load(Relaxed),
@@ -2314,10 +2314,10 @@ pub fn log_sum() {
             let j = (l.1 as usize - n + i) % SDL_N;
             w[4 * i..4 * i + 4].copy_from_slice(&l.0[j]);
         }
-        info!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
+        diag!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
         // b7v5: completed DMA reads, the big ones' (>= 16 sectors) sums.
         let p = *tp();
-        info!(
+        diag!(
             "PF b4 tp rd={=str} sd_hz={=u32} n={=u32} big={=u32} bytes={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} best={=u32} worst={=u32}",
             if RD_V4 { "v4" } else { "v5" },
             card::SD_HZ,

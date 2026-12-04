@@ -1,7 +1,8 @@
 //! R215: writing files to the SD card from the Dreamcast over the BBA,
 //! b4's side (`docs/research/ag16k-b8-bba-sdwrite-plan.md`; the pure part,
 //! the rules and their tests: `psload::sdw`). Only behind the resident with
-//! the OGF update on, and only in a `NETGD_B4_SDW=1` build.
+//! the OGF update on, and not in a `NETGD_B4_SDW=0` build (on by default since
+//! b7v14, R218).
 //!
 //! NetGD's vendor packet `0xE0` on the primary (the GD-ROM), answered before
 //! every table of the service:
@@ -79,8 +80,10 @@ fn fix() -> Option<sd::Fixed> {
 fn us_of(c: u32) -> u32 {
     c / (bootcore::part::MCK_HZ / 1_000_000)
 }
+/// The first `NLOG_MAX` per-command lines (`sdw r` / `sdw w` / `sdw cmd`),
+/// `NETGD_B4_DIAG=1` builds only (R218); failed commands are always logged.
 fn logit() -> bool {
-    NLOG.fetch_add(1, Relaxed) < NLOG_MAX
+    crate::b4::DIAG && NLOG.fetch_add(1, Relaxed) < NLOG_MAX
 }
 
 /// Device 1 answers (the session is armed).

@@ -26,6 +26,19 @@
 //! writes GPBR4 = `B4FL` and halts with RTT readable (`fpga_off`).
 //! Logged as `PF b4 ...` (psmodel `--b4`).
 
+/// R218: a verbose bring-up line (per-command / per-read traces, timing
+/// splits, bus bring-up values). Logged only in a `NETGD_B4_DIAG=1` build;
+/// in the product (unset / 0) the call site and its arguments are compiled
+/// out. Error lines, the boot record, the summaries (`PF b4 sum` / `map` /
+/// `rec`, `sdw end`, `ogfw`) stay plain `info!` / `error!`.
+macro_rules! diag {
+    ($($a:tt)*) => {
+        if crate::b4::DIAG {
+            defmt::info!($($a)*);
+        }
+    };
+}
+
 #[path = "b4_cdda.rs"]
 mod au;
 #[path = "b4_bus.rs"]
@@ -200,22 +213,33 @@ pub(crate) const OGFW: bool = cfg!(feature = "resident")
         },
         None => true,
     };
-/// R215: `NETGD_B4_SDW=1|0` at build time. 1 (and only behind the resident
-/// with the OGF update on): the SD write session (`b4_sdw.rs`,
-/// `psload::sdw`): `0xE0` ARM / DISARM / VERIFY / INFO, and device 1
-/// answered as an ATA disk over the card while armed. Unset / 0 (the
-/// product until the HW sign-off): device 1 is never answered, `0xE0
-/// 10..13` are unknown sub-commands, as before.
+/// R215: `NETGD_B4_SDW=1|0` at build time. Unset / 1 (R218, the product
+/// since b7v14; only behind the resident with the OGF update on): the SD
+/// write session (`b4_sdw.rs`, `psload::sdw`): `0xE0` ARM / DISARM /
+/// VERIFY / INFO, and device 1 answered as an ATA disk over the card, only
+/// while armed. 0: device 1 is never answered, `0xE0 10..13` are unknown
+/// sub-commands (b7v13).
 #[cfg_attr(not(feature = "resident"), allow(dead_code))]
 pub(crate) const SDW: bool = OGFW
     && match option_env!("NETGD_B4_SDW") {
         Some(s) => match s.as_bytes() {
-            b"1" => true,
-            b"0" | b"" => false,
+            b"1" | b"" => true,
+            b"0" => false,
             _ => panic!("NETGD_B4_SDW: 1 or 0"),
         },
-        None => false,
+        None => true,
     };
+/// R218: `NETGD_B4_DIAG=1|0` at build time. Unset / 0 (the product): the
+/// `diag!` lines are compiled out. 1: they are logged as in b7v13 / b8sdw2
+/// (bench builds; with the SD write session on the image may not fit).
+pub(crate) const DIAG: bool = match option_env!("NETGD_B4_DIAG") {
+    Some(s) => match s.as_bytes() {
+        b"1" => true,
+        b"0" | b"" => false,
+        _ => panic!("NETGD_B4_DIAG: 1 or 0"),
+    },
+    None => false,
+};
 /// b7v13 (B7 §2.8): `NETGD_B7_STOP_AT=N` at build time (test builds only;
 /// unset / 0 = off): after N completed DMA reads the service stops with
 /// `AB_WRITE` (class "recover", `psload::b7rob`), on the power-on boot only,
@@ -886,14 +910,22 @@ pub async fn run() -> ! {
     flash::log_boot();
     let mut cfg = t::cfg(host, DEFAULT_DIR);
     cfg.t2 |= DEFAULT_T2;
+    // R218: one banner (was `PF b4 v5`, `PF b4 b7 v13` and `PF b4 sdw build`).
     info!(
-        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18 gdemu=0x52 tag={=str}",
+        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} tag={=str} rec_n={=u8} rec_max={=u8} sderr_n={=u32} stop_at={=u32} stop_all={=bool} sdw={=bool} diag={=bool}",
         nop_name(DEFAULT_NOP),
         AUTOQ_S,
         t::FLASH_REC_ADDR,
-        BUILD_TAG
+        BUILD_TAG,
+        REC_N.load(Relaxed),
+        t::REC_MAX,
+        card::SDERR_N,
+        STOP_AT,
+        STOP_ALL,
+        SDW,
+        DIAG
     );
-    info!(
+    diag!(
         "PF b4 b7 v4 btn={=str} long_ms={=u32} open_env={=?} detect_env={=?} rst_goto={=bool} (window: build > GDEMU.INI > 500/250)",
         if BTN_SWITCH { "switch" } else { "quiesce" },
         b7sw::LONG_MS,
@@ -901,23 +933,12 @@ pub async fn run() -> ! {
         SW_DETECT_ENV,
         RESET_GOTO
     );
-    info!(
+    diag!(
         "PF b4 b7 v5 rd={=str} sd_hz={=u32} (rd: v5 = table CRC in the drain wait, v4 = b7v4's serial bit-wise CRC; PF b4 rt / tp)",
         if srv::RD_V4 { "v4" } else { "v5" },
         card::SD_HZ
     );
-    info!(
-        "PF b4 b7 v13 rec_n={=u8} rec_max={=u8} sderr_n={=u32} stop_at={=u32} stop_all={=bool} (B7 2.8: SD retry / re-init, recovery resets; PF b4 rec)",
-        REC_N.load(Relaxed),
-        t::REC_MAX,
-        card::SDERR_N,
-        STOP_AT,
-        STOP_ALL
-    );
-    if SDW {
-        info!("PF b4 sdw build (R215: E0 10..13, device 1 answered while armed)");
-    }
-    info!(
+    diag!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
         if AUDIO_EARLY { "early" } else { "late" },
         EARLY_REC
@@ -944,7 +965,7 @@ pub async fn run() -> ! {
     }
     let wdt_mr = unsafe { core::ptr::read_volatile(WDT_MR as *const u32) };
     WDT_ON.store(wdt_mr & WDT_MR_WDDIS == 0, Relaxed);
-    info!(
+    diag!(
         "PF b4 wdt mr=0x{=u32:08x} wddis={=bool}{=str}",
         wdt_mr,
         wdt_mr & WDT_MR_WDDIS != 0,
@@ -1051,7 +1072,7 @@ pub async fn run() -> ! {
         for (i, v) in [a0, b0, a1, b1].into_iter().enumerate() {
             C1[i].store(v, Relaxed);
         }
-        info!(
+        diag!(
             "PF b4 c1 ncfg_low before: pa1={=bool} sd=0x{=u32:03x} cd={=bool} ns={=bool} after 100ms: pa1={=bool} sd=0x{=u32:03x} cd={=bool} ns={=bool} pioa=0x{=u32:08x}/0x{=u32:08x} piob=0x{=u32:08x}/0x{=u32:08x}",
             a0 & 2 != 0,
             a0 & SD_PADS_A,
@@ -1120,7 +1141,7 @@ pub async fn run() -> ! {
     if !bus::capture_boot() {
         for p in 0..3 {
             let (psr, osr, mdsr) = bus::boot_word(p);
-            info!("PF b4 boot port={=u8} psr=0x{=u32:08x} osr=0x{=u32:08x} mdsr=0x{=u32:08x}", p as u8, psr, osr, mdsr);
+            diag!("PF b4 boot port={=u8} psr=0x{=u32:08x} osr=0x{=u32:08x} mdsr=0x{=u32:08x}", p as u8, psr, osr, mdsr);
         }
         end(t::ESC_UP, t::AB_GUARD, Some(t::MARK_STOP));
     }
@@ -1198,7 +1219,7 @@ fn ini_boot(host_word: u32, build_dir: u16) -> b7ini::Boot {
     let inn = match &r {
         Some(f) => {
             let (i, d) = (&f.ini, &f.diag);
-            info!(
+            diag!(
                 "PF b4 ini found=true size={=u32} read={=u32} cut={=bool} rd_err={=bool} keys={=u8} bad={=u8} clamped={=u8} unknown={=u8} nonascii={=u8} noeq={=u8} long={=u8} cut_tail={=bool} ms={=u32}",
                 f.size,
                 d.bytes,
@@ -1214,7 +1235,7 @@ fn ini_boot(host_word: u32, build_dir: u16) -> b7ini::Boot {
                 d.cut_tail,
                 ms().wrapping_sub(t0)
             );
-            info!(
+            diag!(
                 "PF b4 ini keys open_time={=u16} set={=bool} detect_time={=u16} set={=bool} reset_goto={=u16} image_tests={=bool} high_speed={=bool} read_limit={=i16} (image_tests / high_speed / read_limit: not used by B4)",
                 i.open_time,
                 i.open_time_set,
