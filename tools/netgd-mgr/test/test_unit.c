@@ -5,6 +5,7 @@
 #include <string.h>
 #include "mgr.h"
 #include "mgr_plat.h"
+#include "mgr_title.h"
 #include "mgr_thread.h"
 #include "host.h"
 #include "simdisk.h"
@@ -420,6 +421,38 @@ static void t_titles(void)
         CHECK(put_bin("/75/track0", sec, 2048, 0) == 201);
         CHECK(call("GET", "/api/sd/title?path=/75", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"gdi\""));
         CHECK(call("DELETE", "/api/sd/file?path=/75&recursive=1", NULL, 0, NULL) == 200);
+    }
+    {
+        /* a Redump cue/bin set (LOG R222): IP.BIN in the first data track after "REM HIGH-DENSITY AREA", at its
+           INDEX 01 (here one sector into its file), raw 2352 (the 16-byte header first) */
+        static uint8_t bin[2 * 2352];
+        static const char *cue =
+            "REM SINGLE-DENSITY AREA\r\nFILE \"G (Track 1).bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
+            "FILE \"G (Track 2).bin\" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n"
+            "rem high-density area\r\nfile \"G (Track 3).bin\" binary\r\n  track 03 mode1/2352\r\n    index 00 00:00:00\r\n"
+            "    index 01 00:00:01\r\n";
+        const char *cd = "FILE \"a.bin\" BINARY\n TRACK 01 MODE1/2352\n  INDEX 01 00:00:00\n";      /* a CD's cue */
+        const char *au = "REM HIGH-DENSITY AREA\nFILE a.bin BINARY\n TRACK 03 AUDIO\n  INDEX 01 00:00:00\n";
+        const char *bad = "REM HIGH-DENSITY AREA\nFILE a.bin BINARY\n TRACK 03 MODE1/2352\n  INDEX 01 00:61:00\n";
+        char fn[64];
+        unsigned ss = 0;
+        uint32_t off = 0;
+        CHECK(mgr_cue_boot_track(cue, strlen(cue), fn, sizeof fn, &ss, &off) == 1 && !strcmp(fn, "G (Track 3).bin") &&
+              ss == 2352 && off == 2352);
+        CHECK(mgr_cue_boot_track(cue, strlen(cue), fn, 15, &ss, &off) == 0);             /* the name does not fit */
+        CHECK(mgr_cue_boot_track(cue, strlen(cue) - 22, fn, sizeof fn, &ss, &off) == 0); /* cut before INDEX 01 */
+        CHECK(mgr_cue_boot_track(cd, strlen(cd), fn, sizeof fn, &ss, &off) == 0);
+        CHECK(mgr_cue_boot_track(au, strlen(au), fn, sizeof fn, &ss, &off) == 0);
+        CHECK(mgr_cue_boot_track(bad, strlen(bad), fn, sizeof fn, &ss, &off) == 0);
+        CHECK(call("POST", "/api/sd/mkdir?path=/76", NULL, 0, NULL) == 201);
+        CHECK(put_bin("/76/G.cue", cue, (uint32_t)strlen(cue), 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/76", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"cue\""));
+        memset(bin, 0, sizeof bin);
+        ipbin(bin + 2352 + 16, "T-1234N", "CUE GAME");
+        CHECK(put_bin("/76/G%20(Track%203).bin", bin, sizeof bin, 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/76", NULL, 0, NULL) == 200 && has("\"title\":\"CUE GAME\"") &&
+              has("\"kind\":\"cue\"") && has("\"image\":\"G.cue\""));
+        CHECK(call("DELETE", "/api/sd/file?path=/76&recursive=1", NULL, 0, NULL) == 200);
     }
     CHECK(call("GET", "/api/sd/title?path=/70/disc.gdi", NULL, 0, NULL) == 409);
     CHECK(call("GET", "/api/sd/title?path=/79", NULL, 0, NULL) == 404);
