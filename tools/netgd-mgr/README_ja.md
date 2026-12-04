@@ -100,8 +100,9 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 認証は無い（直結前提）。その代わり DC は次を必ず確かめ、外れた要求は `403 forbidden` にする。
 
 - `Host` は IP アドレスそのもの（DNS リバインディング対策）。ブラウザのページからの要求（`Origin`）は PC 上のもの（`localhost`・`127.0.0.1`）と DC 自身だけ（CSRF 対策）。CORS のヘッダもそのときだけ返す（`*` は返さない）。
-- 最初に要求した PC のアドレスだけを、netgd-mgr が終わるまで受ける。画面の `PC:` と `/api/info` の `client` に出る。
+- 最初に要求した PC のアドレスだけを、netgd-mgr が終わるまで受ける。画面の `PC:` と `/api/info` の `client` に出る。外すのは DC のパッドだけ：X を 2 秒押し続ける（次に要求した PC が持ち主になる。API からは外せない）。
 - 黙った接続は 10 秒（ヘッダ）／15 秒（本体の 1 回の受信）で閉じる。
+- アップロード中・途中で切れたときの `~NGTMP.$$$` は `GET /api/sd/ls` に出さない（`all=1` で出る）。
 - 8.3 の別名（`SONICA~1` のような名前）を通した変更は断る（`reason: "alias"`）。
 
 テスト：`make -f Makefile.host test`（単体テスト、パーサのファザ `test/test_fuzz.c`、HTTP テスト）。

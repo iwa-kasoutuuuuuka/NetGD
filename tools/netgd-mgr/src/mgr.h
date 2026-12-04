@@ -41,6 +41,7 @@
 #define MGR_IO_TIMEOUT_MS      15000u           /* one recv() / send() of the body */
 #define MGR_BODY_TIMEOUT_MS    120000u          /* the whole body (at most MGR_MAX_BODY) */
 #define MGR_TMP_NAME           "~NGTMP.$$$"
+#define MGR_RELEASE_HOLD_MS    2000u            /* X held this long on the DC: the owning PC is released (spec 3.1) */
 
 /* ------------------------------------------------------------------ request / response */
 
@@ -104,7 +105,9 @@ void mgr_http_conn(int fd, const char *peer);
    0 = go on; else a 403 forbidden is in rs. */
 int mgr_access_check(const mgr_req_t *rq, mgr_resp_t *rs);
 void mgr_access_owner(char *out, size_t n);     /* "" until the first request */
-void mgr_access_reset(void);                    /* tests */
+/* forget the owner: the next client becomes it.  Only the DC's pad (X held, mgr_ui.c) and the tests call this;
+   there is no route to it. */
+void mgr_access_reset(void);
 
 /* ------------------------------------------------------------------ global state (mgr_core.c) */
 

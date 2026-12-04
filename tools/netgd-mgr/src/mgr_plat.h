@@ -32,6 +32,7 @@ int mgr_plat_rows(void);
 #define MGR_BTN_A     0x01
 #define MGR_BTN_B     0x02
 #define MGR_BTN_START 0x04
+#define MGR_BTN_X     0x08
 uint32_t mgr_plat_pad(uint32_t *buttons, int *odd);
 
 /* back to dcload (session end with exit:true); never returns */

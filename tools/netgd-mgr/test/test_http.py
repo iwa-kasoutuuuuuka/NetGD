@@ -473,6 +473,15 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((b["error"], b["reason"], b["owner"]), ("forbidden", "client", "127.0.0.1"))
         st, scr = self.s.req("GET", "/api/test/screen")
         self.assertTrue(any("PC: 127.0.0.1" in l for l in scr["lines"]), scr)
+        self.assertTrue(any("hold X" in l for l in scr["lines"]), scr)
+        # the owner is released with the DC's pad only (X held 2 s): nothing on the network does it
+        for method, path in (("POST", "/api/test/button?b=X"), ("POST", "/api/session/end"), ("DELETE", "/api/client"),
+                             ("POST", "/api/client/release")):
+            self.s.req(method, path)
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(i["client"], "127.0.0.1")
+        out = self.raw(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", src="127.0.0.2")
+        self.assertTrue(out.startswith(b"HTTP/1.1 403 "), out[:200])
 
     def test_14_broken_requests(self):
         for _ in range(30):

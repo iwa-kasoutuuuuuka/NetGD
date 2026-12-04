@@ -239,13 +239,24 @@ int sd_file_crc(const char *fat, uint32_t *size, uint32_t *crc, int *by_fw, mgr_
     return ngfs_file_crc(fat, size, crc, s_iobuf, sizeof s_iobuf, crc_tick, &t);
 }
 
+static int ieq_name(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+
 /* ------------------------------------------------------------------ read routes */
 
 void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
 {
     char norm[NG_PATH_BUF], fat[NG_PATH_BUF], child[NG_PATH_BUF];
     uint64_t start = 0, limit = MGR_LS_PAGE;
-    int classify = rq_flag(rq, "classify"), k;
+    int classify = rq_flag(rq, "classify"), all = rq_flag(rq, "all"), k;
     FILINFO fno;
     DIR d;
     FRESULT r;
@@ -271,6 +282,9 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
         fno.fname[0] = 0;
         r = f_readdir(&d, &fno);
         if (r != FR_OK || !fno.fname[0]) break;
+        /* an upload's ~NGTMP.$$$ (the running one, or what a cut-off one left) is not the user's file: listed
+           only with all=1; a new upload to the folder, the session's end or the folder's deletion removes it */
+        if (!all && !(fno.fattrib & AM_DIR) && ieq_name(fno.fname, MGR_TMP_NAME)) continue;
         if (total >= start && total < start + limit) {
             char mt[24];
             const char *flag;
@@ -744,8 +758,8 @@ static int count_tree(const char *fat, int depth, cnt_t *c)
                 c->dirs++;
                 if (snprintf(child, NG_PATH_BUF, "%s/%s", fat, fno->fname) >= NG_PATH_BUF) { rc = -1; break; }
                 if (count_tree(child, depth + 1, c)) { rc = -1; break; }
-            } else {
-                c->files++;
+            } else if (!ieq_name(fno->fname, MGR_TMP_NAME)) {
+                c->files++;                     /* a leftover ~NGTMP.$$$ does not make a folder "not empty" */
             }
         }
         f_closedir(d);

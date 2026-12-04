@@ -216,6 +216,29 @@ static void t_access(void)
     mgr_access_owner(c, sizeof c);
     CHECK(!c[0]);
     mgr_access_reset();
+    /* the owner is released on the DC only: X held for 2 s (not a tap, not a button that was never up) */
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.1", NULL, 0) == 0);
+    host_buttons = MGR_BTN_X;                                               /* down from the start: never counts */
+    for (int i = 0; i < 125; i++) { mgr_ui_pad(); mgr_sleep_ms(20); }
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.77", NULL, 0) != 0);
+    host_buttons = 0;
+    for (int i = 0; i < 15; i++) { mgr_ui_pad(); mgr_sleep_ms(20); }        /* seen released */
+    host_buttons = MGR_BTN_X;
+    for (int i = 0; i < 40; i++) { mgr_ui_pad(); mgr_sleep_ms(20); }        /* 0.8 s: a tap */
+    host_buttons = 0;
+    for (int i = 0; i < 5; i++) { mgr_ui_pad(); mgr_sleep_ms(20); }
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.77", NULL, 0) != 0);
+    host_buttons = MGR_BTN_X | MGR_BTN_A;
+    for (int i = 0; i < 110; i++) { mgr_ui_pad(); mgr_sleep_ms(20); }       /* 2.2 s */
+    host_buttons = 0;
+    mgr_ui_pad();
+    mgr_access_owner(c, sizeof c);
+    CHECK(!c[0]);
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.77", NULL, 0) == 0);
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.1", NULL, 0) != 0);
+    mgr_ui_render();
+    CHECK(strstr(host_screen[2], "192.168.10.77") && strstr(host_screen[13], "hold X"));
+    mgr_access_reset();
     /* the headers as the parser hands them over */
     strcpy(h, "POST /api/sd/mkdir?path=/x HTTP/1.1\r\nHOST:  192.168.10.2:80 \r\norigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n");
     CHECK(mgr_parse_head(h, &rq) == 0 && !strcmp(rq.host, "192.168.10.2:80") && rq.has_origin &&
@@ -299,7 +322,8 @@ static void t_routes(const char *img)
 
     /* range upload */
     CHECK(put("/api/sd/file?path=/a.txt&offset=0&size=10", "hello") == 200 && has("\"have\":5"));
-    CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && has("~NGTMP.$$$"));
+    CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && !has("~NGTMP.$$$") && has("\"total\":0"));   /* hidden */
+    CHECK(call("GET", "/api/sd/ls?path=/&all=1", NULL, 0, NULL) == 200 && has("~NGTMP.$$$") && has("\"total\":1"));
     CHECK(put("/api/sd/file?path=/a.txt&offset=3&size=10", "xx") == 409 && has("offset_mismatch") && has("\"have\":5"));
     CHECK(call("PUT", "/api/sd/file?path=/a.txt&offset=5&size=10", "world", 5, "00000000") == 422 && has("crc_mismatch"));
     CHECK(call("PUT", "/api/sd/file?path=/a.txt&offset=5&size=10", "world", 5, NULL) == 400);
@@ -367,6 +391,15 @@ static void t_routes(const char *img)
     CHECK(call("GET", "/api/sd/stat?path=/late", NULL, 0, NULL) == 200 && has("\"type\":\"dir\""));
     CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && !has("~NGTMP.$$$"));
     CHECK(call("DELETE", "/api/sd/file?path=/late", NULL, 0, NULL) == 200);
+
+    /* a cut-off upload's leftover: not listed, does not make its folder "not empty", goes with the folder */
+    CHECK(call("POST", "/api/sd/mkdir?path=/cut", NULL, 0, NULL) == 201);
+    CHECK(put("/api/sd/file?path=/cut/f&offset=0&size=4", "ab") == 200);
+    mgr_sd_drop(0);                                     /* the DC forgets the upload, the file stays */
+    CHECK(call("GET", "/api/sd/ls?path=/cut", NULL, 0, NULL) == 200 && has("\"total\":0"));
+    CHECK(call("GET", "/api/sd/ls?path=/cut&all=1", NULL, 0, NULL) == 200 && has("~NGTMP.$$$"));
+    CHECK(call("DELETE", "/api/sd/file?path=/cut", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/sd/stat?path=/cut", NULL, 0, NULL) == 404);
 
     /* a long-named protected folder cannot be reached through its 8.3 alias (FatFs does resolve it) */
     CHECK(call("POST", "/api/sd/mkdir?path=/Sonic%20Adventure", NULL, 0, NULL) == 201);
@@ -460,6 +493,7 @@ int main(int argc, char **argv)
     t_guard();
     t_json();
     t_head();
+    mgr_core_init();
     t_access();
     t_routes(img);
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "OK", checks, fails);

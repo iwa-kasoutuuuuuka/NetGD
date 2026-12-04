@@ -11,8 +11,10 @@
 #include "ng_btnguard.h"
 
 static char u_last[64], u_note[64];
-static ng_btnguard_t g_a, g_b, g_start;
+static ng_btnguard_t g_a, g_b, g_start, g_x;
 static int start_was, a_was, b_was;
+static uint32_t x_since;                /* when the current hold of X began (0 = not held) */
+static int x_fired;                     /* this hold has released the owner already */
 
 void mgr_ui_last(const char *fmt, ...)
 {
@@ -91,6 +93,7 @@ void mgr_ui_render(void)
     }
     snprintf(l, sizeof l, "START: allow all this boot [%s]", g_mgr.allow_all ? "ON" : "off");
     mgr_plat_draw(12, l);
+    mgr_plat_draw(13, "hold X 2 s: release the PC (the next one owns)");
     /* after a write NetGD serves the old card contents until a reset: say so whenever no session is open
        (ended, or lost: a lost session's writes are on the card too) */
     if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
@@ -116,4 +119,17 @@ void mgr_ui_pad(void)
         mgr_log("allow all this boot: %s", g_mgr.allow_all ? "on" : "off");
     }
     start_was = s;
+    /* X held for MGR_RELEASE_HOLD_MS: the owning PC is forgotten, the next client to ask becomes the owner.
+       Like the approvals, never on an implausible status, and only after X was seen released */
+    if (ng_btnguard_update(&g_x, odd ? 0 : pad, (buttons & MGR_BTN_X) != 0, t)) {
+        if (!x_since) x_since = t ? t : 1;
+        if (!x_fired && t - x_since >= MGR_RELEASE_HOLD_MS) {
+            x_fired = 1;
+            mgr_access_reset();
+            mgr_ui_note("PC released: the next client owns netgd-mgr");
+        }
+    } else {
+        x_since = 0;
+        x_fired = 0;
+    }
 }

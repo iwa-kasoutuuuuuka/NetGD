@@ -51,7 +51,7 @@
 - **誰の要求を受けるか**（認証は無い：D1。その代わりに次を DC が必ず確かめ、外れた要求は本体を読まずに `403 forbidden`、`reason` = `host`／`origin`／`client`）：
   - `Host` は IPv4 アドレスそのもの（か `localhost`）であること。ホスト名は断る（PC のブラウザを使った DNS リバインディング対策）。`Host` なし（HTTP/1.0）は可。
   - `Origin` があるとき（＝ブラウザのページから）：`http(s)://localhost`・`127.0.0.1`・`[::1]`（PC 上の GUI）か DC 自身のアドレスだけ受ける。それ以外（よそのサイト、`null`）は断る。`Origin` が無くても `Sec-Fetch-Site: cross-site`／`same-site` は断る（PC でたまたま開いたページが DC を操作する CSRF 対策）。`tools/netgd` は `Origin` を送らないので影響なし。
-  - **最初に要求を出した PC のアドレスだけ**を、netgd-mgr が終わるまで受ける（LAN の別の機械は `403`、`owner` に持ち主のアドレス）。持ち主は DC の画面（`PC: ...`）と `/api/info` の `client` に出る。変えるには DC で netgd-mgr を起動し直す。
+  - **最初に要求を出した PC のアドレスだけ**を、netgd-mgr が終わるまで受ける（LAN の別の機械は `403`、`owner` に持ち主のアドレス）。持ち主は DC の画面（`PC: ...`）と `/api/info` の `client` に出る。持ち主を外せるのは **DC のパッドだけ**：netgd-mgr の画面で X を 2 秒押し続けると持ち主を忘れ、次に要求した PC が持ち主になる（画面に `hold X 2 s: release the PC` と出ている。API からは外せない）。
 - CORS：`Origin` が上の「受けるもの」のときだけ、その値を `Access-Control-Allow-Origin` に返す（`Vary: Origin`、`Access-Control-Expose-Headers: ETag, X-CRC32, X-File-Size, X-Offset`）。`*` は返さない。`OPTIONS` には `204`（`Access-Control-Allow-Methods: GET, PUT, POST, PATCH, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, If-Match, X-CRC32, X-File-CRC32`）。
 - 時間切れ：要求のヘッダは 10 秒以内、本体は 1 回の受信 15 秒・全体 120 秒以内に届かなければ DC は何も実行せずに接続を閉じる（黙った接続が処理スレッドを塞がないように）。`GET /api/events` の待ちは同時に 2 つまで（3 つ目以降はすぐ返る）。
 
@@ -303,7 +303,7 @@ DC は直近 64 件を持つ。`since` がそれより古ければ `"reset": tru
 - 要素：1〜127 バイト、`\ : * ? " < > |` を含まない、`.`・`..` でない、前後に空白が無い、`.` で終わらない。
 - 空の要素（`//`）と末尾の `/` は無視（正規化）。正規化したパス全体は 240 バイト以下。ルートは `/`。
 - 大文字・小文字は区別しない（FAT）。新しく作る名前はそのまま（LFN）、既存の名前の綴りは変えない。
-- `~NGTMP.$$$` は予約：これを最後の要素にした書き込み・名前変更は `400 bad_path`（一覧には出る。削除はできる）。
+- `~NGTMP.$$$` は予約：これを最後の要素にした書き込み・名前変更は `400 bad_path`（`GET /api/sd/ls` には出さない。`all=1` を付けたときだけ出る。削除はできる。途中で切れたアップロードの残りは、同じフォルダへの次のアップロード・フォルダの削除で消え（進行中のものはセッションの終了でも消える）、フォルダの「空でない」の判定にも数えない）。
 - 応答のパスは正規化した形（DC が SD で見つけた綴り）。
 
 ## 9. ガード（DC 側で必ず守る）
@@ -397,7 +397,7 @@ ARM していなければ最初の要求で ARM する（§5.2）。どの要求
 
 ### 11.1 読み
 
-**`GET /api/sd/ls?path=/&start=0&limit=512&classify=0`**
+**`GET /api/sd/ls?path=/&start=0&limit=512&classify=0[&all=1]`**（`all=1`：`~NGTMP.$$$` も出す。§8）
 
 ```json
 {"path": "/", "start": 0, "total": 3, "entries": [
@@ -585,7 +585,7 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 ## 15. 未確認・心配な点
 
 - 単体起動のとき netgd-mgr 自身のフォルダ（G5）は分からない：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
-- LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。起動し直す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
+- LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。X を 2 秒押して外す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
 - 応答の送信（KOS の `send()`）には時間切れが無い（送る前に書けるようになるのを 15 秒待つだけ）。読まない相手が処理スレッドを塞ぐ余地は残る。
 
 - KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（netgd-recv は `/pc/` だけで、HTTP の PUT は実機未確認）。不安定なら `max_range_bytes` を下げる（`/api/info` の `limits` を PC は見る）。
