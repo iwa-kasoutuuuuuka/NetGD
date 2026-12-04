@@ -3331,6 +3331,26 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 根拠：コミット 8f807b10（ファーム・`cdrd`）、912219be（PIO のブロック分け）、ac40f34d（道具）。
 - 関連：`common/psload/src/cdrd.rs`、`common/psload/src/run6h.rs`（`plan_with`・`HAct::Var`）、`mcu/netgd/src/b4_srv.rs`（`serve`・`data_in`・`dma_inner`）、`mcu/netgd/src/b4_card.rs`（`var_*`）、`common/psload/tests/cdrd.rs`、`common/psload/examples/cdvar_sim.rs`、`tools/cdvar/`、`tools/mksdcard/{mksdcard.py,cdvar_cases.py,tests/test_cdvar.py,README_ja.md}`、`docs/research/ag16k-b7-plan.md` §2.6。
 
+### R225 b8 の統合：cue/bin（R222）・読みの速さ（R223）・CD_READ の読み方（R224）を 1 本に、フラッシュの予算に収める（Opus）
+
+- 担当：Opus（統合・競合の解消・大きさ・ホストテスト・成果物）。ブランチ `feat/b8-integration`（worktree `H:\OpenGDEmu-wt-int`、`build/netgd-b4` の e9975aa9 から。R221 の netgd-mgr の仕上げ 22f37b28 / 6e7a0df4 / e9975aa9 を含む）。push していない。実機では何も確かめていない。
+- コミット：611adacf（merge `feat/cue-bin`）、60916584（merge `feat/read-speed`）、5ca9554d（merge `feat/cdread-variants`、`dma_inner` の手の統合）、44704c93（大きさ）、この LOG。
+- 競合：
+  - `docs/research/LOG.md`：3 回とも判断の表の末尾の行だけ。両方の行を残した（日付順のまま）。
+  - `mcu/netgd/src/b4_srv.rs` `dma_inner`（R223 の `!pre && !win_load_rec` と R224 の `var_chunk` / `pad`）：両方残し、普通の読みは `pre || win_load_rec`、変種は `var_chunk`。`b4_card.rs`（`win_prefetch` と `var_*`）・netgd-mgr の題名（R222 と R221）は自動で合わさった（中身を確認、selftag は CDI だけを数えるので CUE と干渉しない）。
+- 先読み（v7 / v7n）と変種の読み（R224）の決まり：**変種（`card::var()` が Some）は `NETGD_B8_RD` によらず先読みせず、CRC も押し込みの間には回さない**（`psload::b7::next_window_v` / `crc_in_push_v`、`var` で None / false）。理由：変種のチャンクは `VCHUNK_WORDS`（3,584 語）で窓の頭に組み立て、元の生セクタは窓の末尾 `VR_AT`（3,072 B）にあり、最後のチャンクは埋めの語で終わる。`next_window` は 2,048 B の窓の割り方で、先読みの `win_load` は変種のときは `var_load`（窓の末尾）になるので、どちらも当てはまらない。CRC は v6 と同じく排出待ちの間にデータの語だけ（埋めは数えない）、`v7n` では変種でも 0。普通の読みは R223 のまま。変種のあと（`var_set(None)` で `WIN_N` = 0）の普通の読みはカードから読み直す。
+- ホストテスト（psload `tests/b7.rs` +3）：`rd_variants_never_read_ahead_plain_reads_unchanged`（普通の読みは `next_window` と同じ、変種は全モード・全チャンクで None / false）、`rd_variant_stream_never_reads_ahead`（2,352 / 2,336 / 2,324 / 2,052 / 2,056 / 2,340 / 2,328 / 12 / 16 / 4 / 8 B × 1〜100 セクタ、埋めつきの最後のチャンク、CRC はデータの語だけ）、`rd_plain_after_variant_reads_the_card_again`（v7 / v7n で普通 → 普通 → 変種が窓の頭を書き潰す → 普通 → 普通、語・CRC・カードの読みが正しい）。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、イメージ = 埋める前の OGF の中身、上限 114,176 B）：
+  - 統合しただけ：**114,176 B（中身 114,084、残り 92 B）**。予定どおり（109,056 + 2,048 + 3,072）。
+  - 節約（機能は何も外していない）：(1) `prev::with` の枠（割り込み止め・記録の写し・時刻・CRC・書き戻し）を `open` / `close` の 1 つにし、クロージャだけを呼ぶ所に展開（14 個の単態化の重複、約 −920 B、割り込みを止める範囲と順は同じ）。(2) `[profile.release.package.discimg]`・`gamecfg` を `opt-level = "z"`（マウント・起動時だけの GDI / CUE / CDI / GDEMU.INI の解析、−240 B）。熱い道の crate（netgd・psload・embassy-atsam3・lzma・fatmap）は `s` のまま。`bootcore`・`embedded-sdmmc` も `z` にすると逆に +84 B だったので入れない。`prev::with` を `dyn FnMut` にする案は +136 B で不採用。
+  - 結果：製品 `v6` **113,152 B（中身 112,928、残り 1,024 B / 中身で 1,248 B）**、`v7n` 113,152（中身 112,988）、`v7` 113,664（中身 113,540、残り 512）、`NETGD_B4_CUE=0` 111,104、`NETGD_CDRD_PAD=0` 113,152（中身 112,976）。A/B 用の `NETGD_B4_DIAG=1 NETGD_B4_SDW=0`：v6 / v7 / v7n = 107,008 / 107,520 / 107,008。`NETGD_B4_DIAG=1`（SDW あり）はもう入らない（v6 で 3,584 B 超え）。
+  - 注：中身の終わりが 512 の境目のすぐ手前だと、空の `.gnu.sgstubs`（32 B 揃え）が境目に押し出し、末尾の 4 B のために 1 ブロック増える（v7n は最初 中身 113,132 でイメージ 113,664 だった）。リンカのスクリプトは触っていない。
+- スイッチ（既定）：`NETGD_B8_RD`（`v6`）、`NETGD_B4_CUE`（1）、`NETGD_CDRD_PAD`（1）は変えていない。
+- 試験：psload 35 組 394 件、discimg 11 組 186 件、`tools/mksdcard` 33 件、netgd-mgr `make -f Makefile.host test`（434 checks）＋ `test_http.py` 25 件（1 skip：netgd-mgr.cdi なし）、`tools/netgd` 242 件（offscreen）、すべて成功。ファームは `b4`（resident なし）と上の組み合わせがビルドできる。
+- 成果物（コミットしない、`tools/pinfind/out/`、fwimage `--layout 16k seal` → `build --target 2e --format 3 --fill`、どちらも 114,688 B、イメージ 113,152 B）：`NETGD-b8i-v6.OGF`（タグ `b8i6`、sha256 `74b01fb2441dd85c372fde43672a82032333e302cf4f9f10cda7422469fa8e21`）、`NETGD-b8i-v7n.OGF`（タグ `b8i7n`、`b2276f84e8c3660973c593a994dedd1738dd5275cec702c31a7b7234238f1973`）、`b8i6-app.elf`（`993e4fbf…`）、`b8i7n-app.elf`（`ff099a2e…`）。
+- 残る危険：(1) 3 つとも実機未確認、組み合わせも未確認（特に v7n のあとの変種 DMA、埋めつきの DMA）。(2) `prev::with` の形が変わった（記録の書き方は同じはずだが、実機でリセット後の `PF b4 prev` を一度見る）。(3) `discimg`・`gamecfg` の `z` はマウントの時間をわずかに延ばしうる（未計測、読みの道には無い）。(4) 製品の残りは 1,024 B、`v7` を既定にすると 512 B。
+- 信頼度：統合の論理はホストテストで確認。ファームの配線・時間は実機未確認。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3426,3 +3446,5 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-05 | b4 の CD_READ：今まで読めた形は同じ act・同じ道のまま、ほかの形（生セクタ・ヘッダ・サブヘッダ・Form 2・音声・プリギャップ・短いバイト数の上限）は別の 1 セクタずつの道（`psload::cdrd` の `VRd`）で返す。新しいバッファは作らず窓を 7,168 + 3,072 B に分ける | 実機で通っている読みの速さと順序を変えない。SRAM に余りが無い。変わった読みはまれなので速さより確かさ（R224） | Fable |
 | 2026-12-05 | 型なし `0x20` で Mode 2 のトラックを読むときは最初のセクタの Form で全体を決める（Form 1 なら今までの道）。セクタごとの長さ（純正の動き）にはしない | BIOS・KOS は型つきで読むので 1 回の先読みは gdprobe などにしか掛からない。混ざる読みは長さが先に決まらず DMA の作りが変わる。使うソフトは未確認（R224） | Fable |
 | 2026-12-05 | 32 B の倍数でない DMA は末尾を 0 で埋め、FIFO が空か「埋めだけ残って 2 ms」で終わりにする。PIO でバイト数の上限より長いセクタは上限の長さに分けて送る | コアは 16 語たまらないと DMARQ を出さない（R191 と同じ手）。gdprobe は上限 0x800 で 2,352 B を読む。どちらも純正の細かい動きは未測定で、実機の cdvar で確かめる（R224） | Fable |
+| 2026-12-05 | 先読み（`NETGD_B8_RD=v7` / `v7n`）は普通の読みだけ。CD_READ の変種（R224）は常に v6 の道（先読みなし、CRC は排出待ちの間、v7n なら 0）（R225） | 変種のチャンクの割り方・窓の末尾の生セクタ・埋めが先読みの窓の割り方と合わない。変種はまれなので速さは要らない | Opus |
+| 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |
