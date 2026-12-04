@@ -34,6 +34,7 @@ use psload::b7;
 use psload::b7rob as rob;
 #[cfg(feature = "resident")]
 use psload::b8ogf as b8;
+use psload::cdrd as x;
 use psload::run6h as h;
 use psload::PsSource;
 
@@ -1577,6 +1578,13 @@ pub fn audio_block(lba: u32, buf: &mut [u8; 512]) -> bool {
 /// stop.
 pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
     let c0 = super::dwt::now();
+    // R224: a read outside the 2048-byte form loads one raw sector.
+    if let Some(v) = var() {
+        tick()?;
+        let ok = var_load(&v, fad0);
+        SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
+        return Ok(ok);
+    }
     let w = win();
     let (f, n) = (WIN_FAD.load(Relaxed), WIN_N.load(Relaxed));
     let mut have = 0u32;
@@ -1613,6 +1621,94 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
     WIN_N.store(have, Relaxed);
     SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
     Ok(ok)
+}
+
+// ---- R224 (B7 §2.6): CD_READ's other forms -------------------------------------------------------
+//
+// While a `psload::cdrd::VRd` is set, the window is two parts: its first
+// `VCHUNK_WORDS` words the chunk a DMA read pushes, its last `VR_BYTES`
+// bytes one raw sector (`cdrd::canon`), which `win_load` (and so the SD
+// recovery of `win_load_rec`) fills for one FAD.
+
+static mut VAR: Option<x::VRd> = None;
+/// The FAD of the raw sector held (`u32::MAX`: none).
+static VAR_FAD: AtomicU32 = AtomicU32::new(u32::MAX);
+const VR_AT: usize = WIN_WORDS * 2 - x::VR_BYTES as usize;
+#[inline(always)]
+pub fn var() -> Option<x::VRd> {
+    unsafe { *core::ptr::addr_of!(VAR) }
+}
+/// The read being served (None: the 2048-byte form, the window as B7 uses
+/// it). `fresh`: the raw sector held is forgotten (the window was used
+/// otherwise since).
+pub fn var_set(v: Option<x::VRd>, fresh: bool) {
+    unsafe { *core::ptr::addr_of_mut!(VAR) = v };
+    if fresh {
+        VAR_FAD.store(u32::MAX, Relaxed);
+    }
+    WIN_N.store(0, Relaxed);
+}
+/// The raw sector of `fad` (zeros in the pregap part of `v`) at `VR_AT`.
+#[inline(never)]
+fn var_load(v: &x::VRd, fad: u32) -> bool {
+    if VAR_FAD.load(Relaxed) == fad {
+        return true;
+    }
+    VAR_FAD.store(u32::MAX, Relaxed);
+    let r = &mut win_bytes()[VR_AT..];
+    let t = &disc().t[v.ti as usize];
+    if fad < t.fad() {
+        r[..x::RAW as usize].fill(0);
+    } else {
+        // The stored sector to its place in the raw sector (`psload::b7::
+        // gather`: any offset in a block, any fragmentation; multi-block
+        // reads whatever the B7 guard said -- these reads are rare).
+        let (ss, at) = (t.ss as u32, x::canon_at(t.ss, t.tmode()) as usize);
+        let Some((ext, base)) = map_track(v.ti as usize) else { return false };
+        let Some(o) = ((fad - t.fad()).checked_mul(ss)).and_then(|o| o.checked_add(base)) else { return false };
+        if b7::gather(&mut Gc { ext }, o, &mut r[at..at + ss as usize], scr()).is_err() {
+            return false;
+        }
+        x::canon(r, t.ss, t.tmode(), fad);
+    }
+    VAR_FAD.store(fad, Relaxed);
+    true
+}
+/// `n` bytes from byte `so` of the sector of read `v` that is held (after
+/// `win_load_rec`): its words. `v.off + so + n` <= 2352 (`cdrd::act_ok_x`,
+/// `VRd::pio_block`), inside the window's tail.
+pub fn var_words(v: &x::VRd, so: u32, n: u32) -> &'static [u16] {
+    let a = ((VR_AT as u32 + v.off as u32 + so) / 2).min((WIN_WORDS as u32).saturating_sub(n / 2));
+    unsafe { core::slice::from_raw_parts(win().as_ptr().add(a as usize), n as usize / 2) }
+}
+/// The submode byte of the raw sector held says Form 2.
+pub fn var_form2() -> bool {
+    x::form2_of((win()[(VR_AT + 18) / 2] & 0xFF) as u8)
+}
+/// Words `done .. done + n` of read `v`'s stream at the window's start,
+/// then `pad` zero words. Ok(false): an SD read failed.
+pub fn var_chunk(v: &x::VRd, done: u32, n: u32, pad: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    let w = win_bytes().as_mut_ptr();
+    let r = x::pieces(v, done * 2, n * 2, |i, so, o, k| match win_load_rec(v.fad + i, 1, tick) {
+        Ok(true) => {
+            // Within the window: the raw sector's range into the chunk part.
+            unsafe { core::ptr::copy_nonoverlapping(w.add(VR_AT + v.off as usize + so as usize), w.add(o as usize), k as usize) };
+            Ok(())
+        }
+        Ok(false) => Err(None),
+        Err(ab) => Err(Some(ab)),
+    });
+    match r {
+        Ok(()) => {
+            // `n + pad` <= `VCHUNK_WORDS` (the caller's chunk).
+            for i in n..(n + pad).min(x::VCHUNK_WORDS) {
+                win()[i as usize] = 0;
+            }
+            Ok(true)
+        }
+        Err(None) => Ok(false),
+        Err(Some(ab)) => Err(ab),
+    }
 }
 
 // ---- b7v13 (B7 §2.8): the SD read recovery while serving ----------------------------------------

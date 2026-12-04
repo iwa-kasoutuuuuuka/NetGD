@@ -35,6 +35,7 @@ pub mod run6h;
 pub mod b1;
 pub mod b4;
 pub mod cdda;
+pub mod cdrd;
 pub mod b7;
 pub mod b7sw;
 pub mod b7ini;

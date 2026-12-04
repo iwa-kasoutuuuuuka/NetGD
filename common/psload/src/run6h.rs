@@ -474,6 +474,9 @@ pub enum HAct {
     E2(Act),
     /// The DMA data phase of `cnt` sectors from `fad`, from the card.
     Dma { fad: u32, cnt: u32 },
+    /// R224: a read outside `rd`'s form (`cdrd::rd_x`; never from
+    /// [`plan_h`]).
+    Var(crate::cdrd::VRd),
     /// ATA DEVICE RESET: the ATAPI signature, ERROR 0x01, STATUS 0x00, no
     /// INTRQ (`ide.rs` `CMD_DEVICE_RESET`, without its re-detect).
     DevReset,
@@ -755,6 +758,12 @@ fn rd(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) -> HAct 
 /// unknown ATA; GET_TOC, REQ_SES, REQ_STAT, CD_READ (0x30) from the GDI;
 /// 0x31 CHECK 5/20/00; everything else E2's table; then stage 1.
 pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc: u16, p: &[u8; 12], now: u32) -> HAct {
+    plan_with(d, hd, v, ndone, cmd, feat, bc, p, now, false)
+}
+/// [`plan_h`]; `x` (R224, `cdrd::plan_x`): CD_READ and CD_READ2 are
+/// `cdrd::rd_x`'s (a constant at each caller: a build links one reader).
+#[inline(always)]
+pub(crate) fn plan_with(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc: u16, p: &[u8; 12], now: u32, x: bool) -> HAct {
     let e = eff_variant_hd(v, hd);
     let stg = var_stage(e);
     let pkt = cmd == PACKET;
@@ -790,6 +799,7 @@ pub fn plan_h(d: &mut Drv, hd: &HDisc, v: u32, ndone: u32, cmd: u8, feat: u8, bc
                     HAct::E2(cut_fixed(GEN_SES, 6, p[4] as u16, bc))
                 }
             }
+            OP_CD_READ | OP_CD_READ2 if x => crate::cdrd::rd_x(d, hd, v, feat, bc, p),
             OP_CD_READ => rd(d, hd, v, feat, bc, p),
             OP_CD_READ2 => HAct::E2(check(d, SENSE_ILLEGAL, ASC_BAD_OP, 0)),
             OP_GDEMU if v & VH_GDEMU != 0 => gdemu(d, bc, p),
@@ -845,6 +855,7 @@ pub fn act_ok_h(a: &HAct) -> bool {
         HAct::E2(a) => act_ok(a),
         HAct::Dma { cnt, .. } => *cnt >= 1 && *cnt <= MAX_SECTORS_DMA,
         HAct::DevReset | HAct::Gdemu(_) => true,
+        HAct::Var(_) => false,
     }
 }
 

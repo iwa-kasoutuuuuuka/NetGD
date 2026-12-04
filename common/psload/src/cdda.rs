@@ -297,7 +297,7 @@ pub fn plan_au(pl: &mut Play, d: &mut Drv, hd: &HDisc, cmd: u8, p: &[u8; 12]) ->
 /// RESET): the firmware stops the stream ([`Ev::Stop`]) and the state goes
 /// to standby ([`stop`]).
 pub const fn stops(a: &HAct) -> bool {
-    matches!(a, HAct::Dma { .. } | HAct::E2(Act::Read { .. }) | HAct::DevReset | HAct::Gdemu(_))
+    matches!(a, HAct::Dma { .. } | HAct::Var(_) | HAct::E2(Act::Read { .. }) | HAct::DevReset | HAct::Gdemu(_))
 }
 /// The play ended by a read, a switch, a reset: standby; a drive left at
 /// PLAY pauses (a read that completes pauses at its end anyway,

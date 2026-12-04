@@ -439,3 +439,21 @@ pub const fn crc_in_push(rd: Rd, done: u32, n: u32, nw: u32) -> bool {
 pub const fn wait_net(dw: u32, pf: u32) -> u32 {
     dw.saturating_sub(pf)
 }
+
+/// R225: [`next_window`] for a read that may be a CD_READ variant
+/// (`crate::cdrd`, R224: raw / header / subheader / Form 2 / pregap; `var`).
+/// A variant never reads ahead, whatever the build's mode: its chunks are
+/// `cdrd::VCHUNK_WORDS` gathered into the window's head from one raw sector
+/// at the window's tail, its last chunk ends in pad words, so the 2048-byte
+/// window geometry here and a read-ahead into the window do not apply. Its
+/// CRC (if [`Rd::crc`]) then runs in the drain wait over the data words.
+pub const fn next_window_v(rd: Rd, var: bool, done: u32, n: u32, nw: u32) -> Option<(u32, u32)> {
+    if var {
+        return None;
+    }
+    next_window(rd, done, n, nw)
+}
+/// R225: [`crc_in_push`] for a read that may be a variant ([`next_window_v`]).
+pub const fn crc_in_push_v(rd: Rd, var: bool, done: u32, n: u32, nw: u32) -> bool {
+    rd.crc() && next_window_v(rd, var, done, n, nw).is_some()
+}

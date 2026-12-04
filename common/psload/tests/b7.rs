@@ -664,3 +664,96 @@ fn rd_pipeline_failed_read_ahead_is_read_again() {
         }
     }
 }
+
+// ---- R225: the read-ahead (R223) next to CD_READ's variants (R224) ------------------------------
+
+#[test]
+fn rd_variants_never_read_ahead_plain_reads_unchanged() {
+    let sw = h::SECTOR_WORDS;
+    for rd in [Rd::V6, Rd::V7, Rd::V7n] {
+        for nw in [sw, 4 * sw, 32 * sw, 99 * sw] {
+            let mut done = 0;
+            while done < nw {
+                let n = g6::chunk_words(nw - done);
+                assert_eq!(next_window_v(rd, false, done, n, nw), next_window(rd, done, n, nw));
+                assert_eq!(crc_in_push_v(rd, false, done, n, nw), crc_in_push(rd, done, n, nw));
+                assert_eq!(next_window_v(rd, true, done, n, nw), None);
+                assert!(!crc_in_push_v(rd, true, done, n, nw));
+                done += n;
+            }
+        }
+    }
+}
+
+/// `dma_inner`'s loop for a variant read (`card::var_chunk`): chunks of
+/// `VCHUNK_WORDS`, the last one padded to a burst. No chunk reads ahead
+/// (`next_window_v`), and the CRC (unless `v7n`) runs in the drain wait over
+/// the data words only (never the pad), whatever the build's mode.
+#[test]
+fn rd_variant_stream_never_reads_ahead() {
+    use psload::cdrd::{dma_pad_words, VCHUNK_WORDS};
+    // Sector sizes of the variants: raw 2352, Mode 2 2336, Form 2 2324,
+    // header + data 2052, subheader + data 2056, 12-byte sync 12 (odd
+    // counts too).
+    for len in [2352u32, 2336, 2324, 2052, 2056, 2340, 2328, 12, 16, 4, 8] {
+        for cnt in [1u32, 2, 3, 5, 7, 16, 31, 32, 33, 100] {
+            let nw = len * cnt / 2;
+            let stream: Vec<u16> = (0..nw).map(|i| img_word(cnt * 7 + len, i)).collect();
+            for build in [Rd::V6, Rd::V7, Rd::V7n] {
+                let mut done = 0u32;
+                let mut crc = 0xFFFF_FFFFu32;
+                let mut pushed = 0u32;
+                while done < nw {
+                    let n = (nw - done).min(VCHUNK_WORDS);
+                    let pad = if done + n == nw { dma_pad_words(n) } else { 0 };
+                    assert_eq!(next_window_v(build, true, done, n, nw), None, "{build:?} len {len} cnt {cnt} at {done}");
+                    assert!(!crc_in_push_v(build, true, done, n, nw));
+                    pushed += n + pad;
+                    // The drain wait's slices over the chunk's data words.
+                    let mut pos = 0;
+                    while pos < n {
+                        let (a, b) = crc_slice(pos, n);
+                        crc = crc_words(crc, &stream[(done + a) as usize..(done + b) as usize]);
+                        pos = b;
+                    }
+                    done += n;
+                }
+                // `v7n` computes none (0 in the lines), as for plain reads.
+                let got = if build.crc() { !crc } else { 0 };
+                let want = if build.crc() { !crc_words(0xFFFF_FFFF, &stream) } else { 0 };
+                assert_eq!(got, want, "{build:?} len {len} cnt {cnt}");
+                assert!(pushed >= nw && pushed - nw < 16 * 2);
+            }
+        }
+    }
+}
+
+/// A plain v7 read, a variant read that writes over the window's head and
+/// forgets it (`card::var_set`: `WIN_N` = 0), then plain reads again: the
+/// plain reads still push the image, the one after the variant reading
+/// every sector from the card (nothing read ahead survives a variant).
+#[test]
+fn rd_plain_after_variant_reads_the_card_again() {
+    let sw = h::SECTOR_WORDS;
+    for rd in [Rd::V7, Rd::V7n] {
+        let mut win = WinSim::new();
+        for (k, (fad, cnt)) in [(45_150u32, 32u32), (45_170, 20), (45_150, 32), (45_160, 5)].into_iter().enumerate() {
+            if k == 2 {
+                // The variant read: the window's head holds its chunk, the
+                // window is forgotten.
+                for w in win.w.iter_mut().take(psload::cdrd::VCHUNK_WORDS as usize) {
+                    *w = 0xDEAD;
+                }
+                win.n = 0;
+            }
+            let r0 = win.reads.len();
+            let want: Vec<u16> = (0..cnt * sw).map(|i| img_word(fad + i / sw, i % sw)).collect();
+            let (out, crc, _) = pipeline(rd, &mut win, fad, cnt);
+            assert!(out == want, "{rd:?} read {k}");
+            if rd.crc() {
+                assert_eq!(crc, !crc_words(0xFFFF_FFFF, &want));
+            }
+            assert_eq!(win.reads[r0..].to_vec(), (fad..fad + cnt).collect::<Vec<_>>(), "{rd:?} read {k}");
+        }
+    }
+}
