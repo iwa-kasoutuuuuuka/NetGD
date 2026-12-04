@@ -575,8 +575,10 @@ fn chainmap_agrees_with_the_chain_under_random_access() {
                 assert_eq!(ref_block(&list, b + k), lba + k);
             }
         }
-        // a miss walks from a mark: at most `stride` FAT lookups
-        assert!(worst <= m.stride() as usize, "worst {worst} > stride {}", m.stride());
+        // a miss walks from a mark: at most `stride` FAT lookups to the read,
+        // then 32 runs, at most REFILL_SPAN clusters further
+        let bound = (m.stride() + REFILL_SPAN.min(mean as u32 * 2 * 33)) as usize;
+        assert!(worst <= bound, "worst {worst} > {bound} (stride {})", m.stride());
         assert_eq!(cm_locate(&mut m, &fat, blocks_of(size) * 512), None);
     }
 }

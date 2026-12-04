@@ -329,6 +329,10 @@ impl<const N: usize> Window<N> {
     }
 }
 
+/// Clusters a [`ChainMap`] refill may walk past the mark spacing to fill its
+/// window (16 FAT sectors on FAT32 when the runs lie in card order).
+pub const REFILL_SPAN: u32 = 2048;
+
 /// A file's runs in bounded RAM, whatever its fragmentation (NetGD b4/B7).
 ///
 /// [`build`](Self::build) walks the whole chain once (as an eager map does)
@@ -342,11 +346,13 @@ impl<const N: usize> Window<N> {
 ///   its file offset is implied by its index.
 ///
 /// A read outside the window of a longer file refills the window from the
-/// mark at or before it, walking at most `stride` clusters (one FAT sector a
-/// 128 clusters on FAT32, about `stride / 128 + 1` card reads), and the
-/// window then covers the runs from that read on, up to the next mark. So
-/// the cost of a miss is bounded by the mark spacing, forward or backward,
-/// unlike [`Window`] (whose backward seek walks the chain from its start).
+/// mark at or before it: at most `stride` clusters walked to reach the read,
+/// then up to `W` runs from it on (at most [`REFILL_SPAN`] clusters further).
+/// On FAT32 that is a FAT sector a 128 clusters when the runs lie in card
+/// order (a PC filling a used card's gaps), at worst one a run when they lie
+/// in random order. So the cost of a miss is bounded by the mark spacing,
+/// forward or backward, unlike [`Window`] (whose backward seek walks the
+/// chain from its start).
 ///
 /// Every field is a plain integer, so a map in memory that is not zeroed at
 /// boot (a NOLOAD section) is valid; it is meaningful only after a
@@ -359,7 +365,7 @@ pub struct ChainMap<const W: usize, const C: usize> {
     size: u32,
     /// Runs in the whole file (saturating).
     runs: u32,
-    /// Clusters between two marks (>= 1).
+    /// Clusters between two marks (>= 1 once built).
     stride: u32,
     exts: [Extent; W],
     n: u32,
@@ -378,7 +384,7 @@ impl<const W: usize, const C: usize> ChainMap<W, C> {
             first: 0,
             size: 0,
             runs: 0,
-            stride: 1,
+            stride: 0,
             exts: [Extent::EMPTY; W],
             n: 0,
             base_off: 0,
@@ -471,6 +477,17 @@ impl<const W: usize, const C: usize> ChainMap<W, C> {
         true
     }
 
+    /// [`locate`](Self::locate) inside the window only: no FAT lookup, so a
+    /// caller can keep the lookup's buffer off its fast path. None: not in
+    /// the window (or nothing mapped).
+    #[inline]
+    pub fn hit(&self, byte_off: u32) -> Option<(u32, u32, u32)> {
+        if self.first == 0 {
+            return None;
+        }
+        locate(&self.exts[..(self.n as usize).min(W)], self.base_off, byte_off)
+    }
+
     /// `(sd_block, offset in block, contiguous blocks from there)` for byte
     /// `byte_off` of the mapped file, as [`locate`] over the eager map gives
     /// it (but the contiguous blocks may stop at the window's end). A read
@@ -484,8 +501,7 @@ impl<const W: usize, const C: usize> ChainMap<W, C> {
         if self.first == 0 || byte_off as u64 >= blocks_of(self.size) as u64 * 512 {
             return None;
         }
-        let n = (self.n as usize).min(W);
-        if let Some(hit) = locate(&self.exts[..n], self.base_off, byte_off) {
+        if let Some(hit) = self.hit(byte_off) {
             return Some(hit);
         }
         if self.is_whole() {
@@ -506,7 +522,10 @@ impl<const W: usize, const C: usize> ChainMap<W, C> {
             return;
         }
         let mblk = m * self.stride * bpc;
-        let left = (blocks_of(self.size) - mblk).min(self.stride * bpc);
+        // The walk ends at the W-th run kept, or REFILL_SPAN clusters past
+        // the mark spacing (a long last run is cut there), or the file's end.
+        let span = (self.stride as u64 + REFILL_SPAN as u64) * bpc as u64;
+        let left = ((blocks_of(self.size) - mblk) as u64).min(span) as u32;
         let cur = Cursor { cluster: self.marks[m as usize], file_off: mblk * 512, blocks_left: left };
         let (exts, n, base) = (&mut self.exts, &mut self.n, &mut self.base_off);
         let r = walk_dyn(&self.g, cur, next, &mut |off, e| {
@@ -521,7 +540,8 @@ impl<const W: usize, const C: usize> ChainMap<W, C> {
             }
             exts[*n as usize] = e;
             *n += 1;
-            true
+            // the W-th run kept: stop before walking the next one
+            (*n as usize) < W
         });
         if r == Walk::Broken {
             self.n = 0;
