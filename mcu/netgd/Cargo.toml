@@ -505,6 +505,16 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 
+# R225: the parsers that run only at a mount / boot (GDI / CUE / CDI text,
+# GDEMU.INI) at "z": cold code, never on a CD_READ / CDDA / DMA path (-240 B).
+# The hot crates (netgd, psload, embassy-atsam3, lzma, fatmap) stay at "s";
+# bootcore / embedded-sdmmc at "z" grew the image (+84 B), so not them.
+[profile.release.package.discimg]
+opt-level = "z"
+
+[profile.release.package.gamecfg]
+opt-level = "z"
+
 # Opt-in size profiles (docs/research/flash-budget-2e.md section 7). Nothing
 # selects them by default: `cargo build --release` is unchanged. Build with
 #   DEFMT_LOG=off cargo build --profile release-z --features sam3u2e,resident,sd-fast
