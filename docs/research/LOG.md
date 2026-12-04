@@ -3209,6 +3209,20 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 - **実機（2026-12-05）**：dcload から新しい netgd-mgr。`netgd ls --titles /` で IP.BIN の題名（01 GDMENU、02 DCLOAD-IP BBA 192.168.10.2、16 CRAZY TAXI、17 MARVEL VS. CAPCOM 2、テスト GDI 各種）。VMU の日付は「19fe」だったもの（KOS で書かれた自作のセーブ数件）が 1998-11-27 に。`netgd send netgd-mgr.cdi --slot 170` で小さな CDI（5.9 MiB）を 12.8 s で SD へ（照合 OK）。`NETGD-MGR.TAG` の PUT は設計どおり 403 tag。`netgd end` で画面全体が赤の「RESET THE DREAMCAST NOW」。リセット後 GDmenu からフォルダ 170 を起動 → `netgd-mgr 0.1.0 (standalone)`、net_init 4,149 ms、ARP 52 ms、PC から info・df（ARM）・end が動いた。TAG が無いので `guard.self` は既定の /01 のまま（170 は保護されない：TAG は PC で SD に置く必要がある）。
 
+### R221 netgd-mgr の仕上げ：PC から入れた自身のフォルダの目印（install-mgr）、書かなかったセッションの終わりの画面、画面の幅、VMU 書き込みの実機試験の手順（Fable）
+
+- 担当：Fable（`tools/netgd-mgr`・`tools/netgd`・`docs/design/netgd-manager.md`）。ファーム（`mcu/**`・`common/**`）には触れていない。実機では何も確かめていない（R220 の実機の指摘 4 点への対応）。
+- 問い：(1) `netgd send netgd-mgr.cdi --slot N` で入れたフォルダには `NETGD-MGR.TAG` が無く、単体起動しても守られない。目印は API で作れない決まり（R220）のまま、安全に付ける道は。(2) `ls`・`df` だけで終えたのに赤い「RESET」が出る。下の 2 行が画面の右で切れる。(3) VMU 書き込み（A ボタン）の実機試験の準備。
+- 結論：
+  - **目印**：`POST /api/sd/selftag?path=/NN[&remove=1]`（仕様 §9.3）と `netgd install-mgr [cdi] [--slot N]`／`--untag /NN`。DC が「ルート直下・ガードで変更できる・`.cdi` ちょうど 1 つと `name.txt`／`NETGD.MF` だけ・その CDI の IP.BIN の題名が `NETGD MANAGER`・目印つきフォルダが 32 未満」を確かめ、**DC の A**（「全部許可」でも省略しない）のあとで大きさ 0 の目印を作る。A の後にも同じ検査をもう一度（待つ間に中身が変わったら付けない）。単体起動ならその場で G5 に入る。`remove=1` も A。普通の PUT・名前変更・mkdir・イメージでの `tag` の拒否はそのまま。捨てた案：DC のパッドで「自分のフォルダ」に付ける（b4 は起動したフォルダを答えないので、題名でカード全体を探すことになり、複数あると選べない）、PUT + A（どのフォルダにも付けられる）。
+  - **終わりの画面**：赤い全画面は `reset_required`（この起動で 1 回でも書いた）のときだけ。書いていなければ普通の画面に `SD session closed (nothing written, no reset)`、`POST /api/session/end` の `message` も「no reset is needed」。書いた後に失ったときは今までどおり赤。
+  - **画面の幅**：実機で切れた行は 55 文字の状態の行を 50 文字で切っていたもの（描画は 50 文字 × 12 px、x = 16〜616）。全部の行を 50 文字以下に：決まった文を書き直し（赤い画面の 5 行、`ready:`、目印が多すぎるときの行、心拍の行は要求数と秒を下 4 桁）、長さが決まらない行は `mgr_ui_wrap`（空白で折る／`..` で切る）。許可の画面は残り秒を別の行にし、質問を 2 行に折る（`Overwrite on VMU a1 file ABCDEFGHIJKL (200 blocks)?` + 残り秒は 57 文字で、今までは単語の途中で折れていた）。ホスト版が 50 文字を超える描画を数え、テストが 0 を確かめる。
+  - **VMU**：許可の流れ（`mgr_vmu.c` → `mgr_approval_external` → A で `vmuplat_commit`、B／60 秒で `vmuapi_deny`）を読み直した。savemgr 側の時間切れも 60 秒で、ほぼ同時に切れる（59.9 秒の A は `403 expired` になるだけで書かれない）。直したのは画面だけ。`netgd vmu copy SRC DST [NAME...]` を CLI に足した（コピー禁止の拒否を実機で見るため。API は前からある）。手順は `tools/netgd/hwtest/vmu-write-test.ps1`（バックアップ → push を B／無回答／A → 一覧 → 重複の拒否 → 削除を B／A → push + 書き戻し → SHA-256 の比較 → コピー禁止の拒否）。疑似 DC で最後まで通した。
+- 根拠：`tools/netgd-mgr/src/mgr_sd.c`（`api_sd_selftag`）、`src/mgr_ui.c`（`mgr_ui_wrap`・`end_banner`）、`src/mgr_session.c`、`tools/netgd/netgd/{client,ops,cli,launch,msg}.py`、`tools/netgd/tests/fake_dc.py`（`r_selftag`）。テスト：`make -f Makefile.host test`（単体 422、ファザ 200,000 × 8、HTTP 25：本物の `netgd-mgr.cdi` での selftag と、書かなかったセッションの終わりを含む）、`tools/netgd` の unittest 242。KOS の ELF と CDI は `build.ps1 -Cdi` で警告なし。
+- 信頼度：ホストのテストで確認済み。実機は未確認。
+- 実機で見ること：(a) `netgd ls /`・`netgd df` → `netgd end`：赤くならず `SD session closed (nothing written, no reset)`、PC は「SD には書いていません」。(b) 何か書いて `end`：赤い画面の下の 5 行が切れずに読める。(c) `netgd install-mgr --slot N`：A の画面が 2 行で読める、B で目印なし、A で `NETGD-MGR.TAG`、リセット後に GDmenu から起動して `guard.self_folders` に `/N`、`rm -r /N` が `403 self`。ゲームのフォルダへの `selftag` は A を出さずに `not_mgr`。(d) `hwtest\vmu-write-test.ps1 -Slot a1`（捨ててよい VMU）。
+- 関連：`docs/design/netgd-manager.md` §3.4・§5.3・§7・§9.2・§9.3・§13・§14、`tools/netgd/README_ja.md`、`tools/netgd-mgr/README_ja.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3298,3 +3312,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
 | 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
 | 2026-12-05 | 単体起動の netgd-mgr 自身のフォルダは目印 `NETGD-MGR.TAG` で決める（ルートを 1 回読む探索、32 を超えたら変更を全部断る、目印は API では作らせない）。CDI の名前はファームの起動トラック（最後のセッションの最初のトラック）から | b4 には起動したフォルダを答えるコマンドが無い。目印を API で作れると消せないフォルダができる（R220、Sonnet のレビュー） | Opus（Sonnet の指摘） |
+| 2026-12-05 | 目印 `NETGD-MGR.TAG` を API から付けるのは `POST /api/sd/selftag` だけ：netgd-mgr の CDI（IP.BIN の題名）だけのフォルダに、DC の A（「全部許可」でも省略しない）のあとで。外すのも A。PC は `netgd install-mgr` | PC から入れた netgd-mgr のフォルダが守られなかった（R220 の実機）。PUT で作れるとどのフォルダも消せなくできる（R221） | Fable |
