@@ -358,6 +358,14 @@ void api_image_begin(mgr_req_t *rq, mgr_resp_t *rs)
         action = A_INPLACE;                 /* allocation cut, or an unreadable checkpoint */
     }
 
+    /* an in-place (re)write empties the folder first.  A folder with more than MGR_DELETE_CONFIRM files is not
+       emptied here: DELETE ...?recursive=1 does that, with the DC's A (G8) */
+    if (action == A_INPLACE && pr.nfiles > MGR_DELETE_CONFIRM) {
+        jw_t *j = rs_err(rs, 409, "exists", "the folder holds too many files to be emptied by an image write; delete it first");
+        jw_str(j, "path", im.folder);
+        jw_int(j, "files", pr.nfiles);
+        goto out;
+    }
     jb = mgr_job_new(JOB_IMAGE);
     if (!jb) { rs_err(rs, 409, "busy", "job table full"); goto out; }
     im.jb = jb;
@@ -524,7 +532,7 @@ static int pull_run(mgr_job_t *jb)
     while (im.next < im.m.nfiles && im.src[im.next] && !strcmp(jb->state, "pulling")) {
         int i = im.next, fd, e = 0;
         uint64_t pos = im.have[i], size = im.m.files[i].size;
-        if (mgr_session_state() != SES_ARMED) { fail("stopped", "stopped", "SD session lost"); goto out; }
+        if (!mgr_session_alive()) { fail("stopped", "stopped", "SD session lost"); goto out; }
         fd = mgr_pc_open(im.src[i]);
         if (fd < 0) { fail("stopped", "src_io", "cannot open the /pc/ source"); goto out; }
         /* dcload's lseek takes a signed 32-bit offset: past 2 GiB, read and discard (netgd-recv R218) */
@@ -593,7 +601,7 @@ static int commit_run(mgr_job_t *jb)
     char path[NG_PATH_BUF], r[200];
     ng_err_t e;
     lock_sd();
-    if (mgr_session_state() != SES_ARMED) { fail("stopped", "stopped", "SD session lost"); goto out; }
+    if (!mgr_session_alive()) { fail("stopped", "stopped", "SD session lost"); goto out; }
     if (im.verify) {
         uint64_t base = 0;
         uint32_t refused;

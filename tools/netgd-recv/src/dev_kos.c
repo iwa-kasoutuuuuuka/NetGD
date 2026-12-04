@@ -58,7 +58,7 @@ int ngdev_probe_slave(uint32_t ms)
     uint64_t t0;
     uint8_t st = 0xFF;
     int rc = -1;
-    if (inited) return 0;
+    /* also after ngdev_init: netgd-mgr asks again at every ARM (device 1 is closed between its sessions) */
     if (g1_ata_mutex_lock() != 0) return -1;
     *(volatile uint8_t *)0xA05F7098 = 0xF0;             /* DEVICE: the slave, LBA */
     t0 = timer_ms_gettime64();

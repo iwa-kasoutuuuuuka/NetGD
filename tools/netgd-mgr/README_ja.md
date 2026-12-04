@@ -94,3 +94,14 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 - 画面の表示とパッド（A／B／START）。
 - VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
 - `make cdi` の CDI は mkdcdisc の既定でデータトラックを詰め物で埋めるので約 740 MB（セーブマネージャと同じ）。`make cdi CDI_FLAGS=-N` で小さくなるが GDEMU では未確認。
+
+## 誰の要求を受けるか（仕様 §3.1）
+
+認証は無い（直結前提）。その代わり DC は次を必ず確かめ、外れた要求は `403 forbidden` にする。
+
+- `Host` は IP アドレスそのもの（DNS リバインディング対策）。ブラウザのページからの要求（`Origin`）は PC 上のもの（`localhost`・`127.0.0.1`）と DC 自身だけ（CSRF 対策）。CORS のヘッダもそのときだけ返す（`*` は返さない）。
+- 最初に要求した PC のアドレスだけを、netgd-mgr が終わるまで受ける。画面の `PC:` と `/api/info` の `client` に出る。
+- 黙った接続は 10 秒（ヘッダ）／15 秒（本体の 1 回の受信）で閉じる。
+- 8.3 の別名（`SONICA~1` のような名前）を通した変更は断る（`reason: "alias"`）。
+
+テスト：`make -f Makefile.host test`（単体テスト、パーサのファザ `test/test_fuzz.c`、HTTP テスト）。

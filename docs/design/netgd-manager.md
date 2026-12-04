@@ -48,7 +48,12 @@
 - DC は要求を 1 つずつ処理してよい。ただし **長い処理（イメージの引き取り・検証・確定）は作業スレッドで行い**、その間も `GET /api/info`・`GET /api/jobs/{id}`・`GET /api/events`・`GET /api/approvals/{id}` には答える（それ以外の SD 要求は `409 busy`）。
 - 要求の本体は `Content-Length` 必須（`Transfer-Encoding: chunked` は使わない。無ければ `411 length_required`）。
 - DC は本体を **16 KiB 以下の `recv()`** で読み、応答も 16 KiB 以下の `send()` で書く。PC も 16 KiB ずつ送る（`tools/netgd` の `client.py` は `CHUNK = 16384`）。
-- CORS：全応答に `Access-Control-Allow-Origin: *`、`Access-Control-Expose-Headers: ETag, X-CRC32, X-File-Size, X-Offset`。`OPTIONS` には `204`（`Access-Control-Allow-Methods: GET, PUT, POST, PATCH, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, If-Match, X-CRC32, X-File-CRC32`）。
+- **誰の要求を受けるか**（認証は無い：D1。その代わりに次を DC が必ず確かめ、外れた要求は本体を読まずに `403 forbidden`、`reason` = `host`／`origin`／`client`）：
+  - `Host` は IPv4 アドレスそのもの（か `localhost`）であること。ホスト名は断る（PC のブラウザを使った DNS リバインディング対策）。`Host` なし（HTTP/1.0）は可。
+  - `Origin` があるとき（＝ブラウザのページから）：`http(s)://localhost`・`127.0.0.1`・`[::1]`（PC 上の GUI）か DC 自身のアドレスだけ受ける。それ以外（よそのサイト、`null`）は断る。`Origin` が無くても `Sec-Fetch-Site: cross-site`／`same-site` は断る（PC でたまたま開いたページが DC を操作する CSRF 対策）。`tools/netgd` は `Origin` を送らないので影響なし。
+  - **最初に要求を出した PC のアドレスだけ**を、netgd-mgr が終わるまで受ける（LAN の別の機械は `403`、`owner` に持ち主のアドレス）。持ち主は DC の画面（`PC: ...`）と `/api/info` の `client` に出る。変えるには DC で netgd-mgr を起動し直す。
+- CORS：`Origin` が上の「受けるもの」のときだけ、その値を `Access-Control-Allow-Origin` に返す（`Vary: Origin`、`Access-Control-Expose-Headers: ETag, X-CRC32, X-File-Size, X-Offset`）。`*` は返さない。`OPTIONS` には `204`（`Access-Control-Allow-Methods: GET, PUT, POST, PATCH, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Content-Type, If-Match, X-CRC32, X-File-CRC32`）。
+- 時間切れ：要求のヘッダは 10 秒以内、本体は 1 回の受信 15 秒・全体 120 秒以内に届かなければ DC は何も実行せずに接続を閉じる（黙った接続が処理スレッドを塞がないように）。`GET /api/events` の待ちは同時に 2 つまで（3 つ目以降はすぐ返る）。
 
 ### 3.2 本体と応答の形
 
@@ -84,6 +89,7 @@
 | `denied` | 403 | DC で B（拒否）が押された | `approval` |
 | `expired` | 403 | 許可待ちが時間切れ（60 秒） | `approval` |
 | `copy_protected` | 403 | コピー禁止の VMU セーブを VMU → VMU にコピーしようとした | `names` |
+| `forbidden` | 403 | 受けない相手（§3.1：`Host` がホスト名、よそのサイトの `Origin`、持ち主でない PC） | `reason`（`host`／`origin`／`client`）、`owner` |
 | `not_found` | 404 | パス・ファイル・ジョブ・許可が無い | |
 | `no_vmu` | 404 | そのスロットに VMU が無い | `slot` |
 | `method_not_allowed` | 405 | | |
@@ -142,6 +148,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
   "app": "netgd-mgr", "version": "0.1.0", "api": 1,
   "mode": "standalone",                       // または "dcload"
   "ip": "192.168.10.2", "mac": "00:d0:f1:..",
+  "client": "192.168.10.1",                   // 受けている PC のアドレス（§3.1。最初の要求の前は null）
   "firmware": {"netgd": true, "proto": 1, "caps": 32, "fwstr": "NetGD b7v14", "sdw": true},
   "session": {...},                           // §5.1
   "sd": {"mounted": true, "fs": "FAT32", "free_bytes": 1234, "total_bytes": 5678,
@@ -318,6 +325,8 @@ DC は直近 64 件を持つ。`since` がそれより古ければ `"reset": tru
 
 G1〜G6 は `force` でも変えられない（`403 protected`）。`force=1` が意味を持つのは G7 だけ。
 
+**8.3 の別名**：FatFs は長い名前のエントリを自動生成の短い名前（`SONICA~1` など）でも見つける。ガードは名前の比較なので、別名で保護対象に届いてしまう。そこで、8.3 の形で `~` の後ろが 16 進数字だけの要素（`LONGNA~1`、`MYGAME~2.GDI`）を含むパスは**変更を全部断る**（`403 protected`、`reason: "alias"`）。読み取りはできる。本当にそういう名前のファイルは PC でカードを直接触って直す。`~NGTMP.$$$` は当たらない。
+
 ### 9.2 マウント中・自身のフォルダの決め方
 
 - `mounted.folder`：(1) ファームから読めればそれ（`how: "firmware"`）、(2) 無ければ `GDEMU.ini`／`GDEMU.CFG` の既定イメージ（netgd-recv の `ngfs_default_image`、`how: "default_cfg"`）。決まらなければ `null`（G4 なし）。
@@ -466,7 +475,7 @@ netgd-recv（`docs/design/bba-sd-write.md` 5.2）と同じ置き方。PC はマ�
 ```
 
 - `sources`：マニフェストの `file` 行と同じ数・同じ順。`"http"`（PC が `PUT .../data` で送る）か `"pc:" + dcload のパス`（`/pc/` で始まる。DC が開いて読む）。省略 = 全部 `http`。単体起動で `pc:` があれば `409 no_dcload`。
-- `mode`：`new`（フォルダが無いか空）／`resume`（既定：`NETGD.MF` が同じなら `NETGD.CKP` から続け、もう完成していれば何もしない。違うものがあれば `409 exists`）／`overwrite`（中身を消してから）。
+- `mode`：`new`（フォルダが無いか空）／`resume`（既定：`NETGD.MF` が同じなら `NETGD.CKP` から続け、もう完成していれば何もしない。違うものがあれば `409 exists`）／`overwrite`（中身を消してから。ただし消すファイルが 64 を超えるフォルダは `409 exists`（`files` に数）：先に `DELETE ...?recursive=1`（G8 の A が要る）で消す）。
 - 検査：マニフェスト（`422 bad_manifest`）、フォルダのガード（§9、`force` は無い）、空き（必要量 + 16 MiB、`507 no_space`）。
 - DC：フォルダ作成 → `NETGD.MF` → `NETGD.CKP`（確保中）→ 全ファイルを連続確保（`ngfs_alloc_file`。取れなければ `409 fragmented`、`allow_fragmented` なら断片化で続ける）、記述子は `.NGP` → `NETGD.CKP`（転送中）。確保は FAT を読むので数十秒かかることがある（PC の待ちは 180 秒）。
 - 応答：新規 `201`、再開・完成済み `200`。本体はジョブの状態（下）。同時に持つイメージのジョブは 1 つ（終わっていないジョブがあれば `409 busy`）。
@@ -574,6 +583,10 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 `on_approval(info)` は許可待ちになったときに 1 回呼ばれる（`info` は §7.1 の `202` の本体。GUI は「Dreamcast で A を押してください」を出す）。
 
 ## 15. 未確認・心配な点
+
+- 単体起動のとき netgd-mgr 自身のフォルダ（G5）は分からない：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
+- LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。起動し直す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
+- 応答の送信（KOS の `send()`）には時間切れが無い（送る前に書けるようになるのを 15 秒待つだけ）。読まない相手が処理スレッドを塞ぐ余地は残る。
 
 - KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（netgd-recv は `/pc/` だけで、HTTP の PUT は実機未確認）。不安定なら `max_range_bytes` を下げる（`/api/info` の `limits` を PC は見る）。
 - ファームから「いまマウント中のフォルダ」を読む手段（§9.2 の (1)）は b4 に無いかもしれない。無ければ `GDEMU.ini`／`GDEMU.CFG` の既定だけ。

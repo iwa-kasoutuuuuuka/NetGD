@@ -116,6 +116,38 @@ int mgr_path_under(const char *path, const char *base)
 
 /* ------------------------------------------------------------------ guard */
 
+/* Does a component look like a FAT short-name alias ("LONGFO~1", "MYGAME~2.GDI")?  FatFs (FF_USE_LFN) finds an
+   entry by its long name AND by its generated 8.3 name, so "/SONICA~1" can be the protected "/Sonic Adventure":
+   the guard compares names, it cannot see that.  No change goes through such a name (reads do). */
+static int alias_like(const char *s, size_t l)
+{
+    const char *dot = memchr(s, '.', l), *t;
+    size_t base = dot ? (size_t)(dot - s) : l, i;
+    if (base > 8 || l - base > 4) return 0;     /* not an 8.3 shape */
+    if (dot && memchr(dot + 1, '.', l - base - 1)) return 0;
+    t = memchr(s, '~', base);
+    while (t && memchr(t + 1, '~', (size_t)(s + base - t - 1))) t = memchr(t + 1, '~', (size_t)(s + base - t - 1));
+    if (!t || t + 1 == s + base) return 0;
+    for (i = (size_t)(t + 1 - s); i < base; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int has_alias(const char *norm)
+{
+    const char *p = norm;
+    while (*p) {
+        const char *s;
+        while (*p == '/') p++;
+        s = p;
+        while (*p && *p != '/') p++;
+        if (p > s && alias_like(s, (size_t)(p - s))) return 1;
+    }
+    return 0;
+}
+
 static const char *const system_files[] = { "/NETGD.BIT", "/NETGD.OGF" };
 static const char *const config_files[] = { "/GDEMU.INI", "/GDEMU.CFG" };
 
@@ -147,6 +179,7 @@ int mgr_guard_check(const char *norm, int op, const char **reason)
     (void)op;
     if (!strcmp(norm, "/")) { *reason = "root"; return GUARD_PROTECTED; }     /* G1 (nothing changes the root itself) */
     if ((r = kept(norm)) != NULL) { *reason = r; return GUARD_PROTECTED; }     /* G2..G5 */
+    if (has_alias(norm)) { *reason = "alias"; return GUARD_PROTECTED; }         /* G2..G6 through an 8.3 alias */
     if (op == GUARD_REMOVE) {                   /* G6: a folder that holds one of them */
         static const char *const fixed[] = { "/NETGD.BIT", "/NETGD.OGF", "/01" };
         for (unsigned i = 0; i < 3; i++)

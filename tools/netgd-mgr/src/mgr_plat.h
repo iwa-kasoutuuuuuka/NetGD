@@ -14,6 +14,9 @@ int mgr_sock_accept(int ls, char *peer, size_t n);
 int mgr_sock_recv(int fd, void *buf, int n);    /* <= 0: closed / error */
 int mgr_sock_send(int fd, const void *buf, int n);
 void mgr_sock_close(int fd);
+/* wait until fd can be read (wr = 0) or written (wr = 1): 1 ready (or closed / error: the recv / send tells),
+   0 after ms without it */
+int mgr_sock_wait(int fd, int wr, uint32_t ms);
 
 /* dcload's /pc/ (open / read, never stdio: one read = one dcload transfer, netgd-recv R217) */
 int mgr_pc_open(const char *pcpath);            /* "/pc/..." -> fd, -1 on failure */

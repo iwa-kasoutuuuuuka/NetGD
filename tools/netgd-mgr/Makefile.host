@@ -1,7 +1,8 @@
 # Host (gcc) build: the same route / guard / session / image code over FatFs on an image file, with netgd-recv's
 # test doubles (test/dev_file.c: the card, test/fwctl_sim.c: the NetGD b4 firmware model), compiled in place.
 #   make -f Makefile.host              build/netgd-mgr-host(.exe) and build/test_unit(.exe)
-#   make -f Makefile.host test         C unit tests + the Python HTTP test (test/test_http.py)
+#   make -f Makefile.host test         C unit tests + the parser fuzzer (test/test_fuzz.c) + the Python HTTP test
+#                                      (test/test_http.py)
 ifeq ($(origin CC),default)
   CC = gcc
 endif
@@ -28,8 +29,10 @@ HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h third_party
 
 SERVER = build/netgd-mgr-host$(EXE)
 UNIT   = build/test_unit$(EXE)
+FUZZ   = build/test_fuzz$(EXE)
+FUZZ_N ?= 200000
 
-all: $(SERVER) $(UNIT)
+all: $(SERVER) $(UNIT) $(FUZZ)
 
 $(SERVER): $(MGR) $(RECVS) host/host_main.c $(HDRS)
 	@mkdir -p build
@@ -39,8 +42,13 @@ $(UNIT): $(MGR) $(RECVS) test/test_unit.c $(HDRS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ $(MGR) $(RECVS) test/test_unit.c $(LIBS)
 
+$(FUZZ): $(MGR) $(RECVS) test/test_fuzz.c $(HDRS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ $(MGR) $(RECVS) test/test_fuzz.c $(LIBS)
+
 test: all
 	./$(UNIT)
+	./$(FUZZ) $(FUZZ_N)
 	$(PYTHON) test/test_http.py
 
 clean:

@@ -171,6 +171,7 @@ static int str_(rd_t *r, char *out, size_t n, size_t *outlen)
                 if (r->e - r->p < 4) return -1;
                 for (int i = 0; i < 4; i++) { int h = hexv(r->p[i]); if (h < 0) return -1; v = v * 16 + (unsigned)h; }
                 r->p += 4;
+                if (!v) return -1;              /* a NUL would cut the C string short of what the PC meant */
                 if (v < 0x80) ch[0] = (char)v;
                 else if (v < 0x800) { ch[0] = (char)(0xC0 | (v >> 6)); ch[1] = (char)(0x80 | (v & 0x3F)); cl = 2; }
                 else { ch[0] = (char)(0xE0 | (v >> 12)); ch[1] = (char)(0x80 | ((v >> 6) & 0x3F)); ch[2] = (char)(0x80 | (v & 0x3F)); cl = 3; }

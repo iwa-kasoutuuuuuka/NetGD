@@ -75,6 +75,16 @@ static void t_guard(void)
     CHECK(mgr_guard_check("/games", GUARD_WRITE, &r) == GUARD_OK);
     CHECK(mgr_guard_check("/games/06", GUARD_REMOVE, &r) == GUARD_OK);
     CHECK(mgr_guard_flag("/03") == NULL);
+    /* 8.3 aliases: FatFs would resolve them to a long-named (maybe protected) entry, so no change goes through one */
+    CHECK(mgr_guard_check("/SONICA~1", GUARD_REMOVE, &r) == GUARD_PROTECTED && !strcmp(r, "alias"));
+    CHECK(mgr_guard_check("/games/MYGAME~2.GDI", GUARD_WRITE, &r) == GUARD_PROTECTED);
+    CHECK(mgr_guard_check("/netgd~1.bit", GUARD_WRITE, &r) == GUARD_PROTECTED);
+    CHECK(mgr_guard_check("/LONGNA~A/x", GUARD_WRITE, &r) == GUARD_PROTECTED);         /* FatFs numbers them in hex */
+    CHECK(mgr_guard_check("/03/~NGTMP.$$$", GUARD_REMOVE, &r) == GUARD_OK);             /* the upload's own leftover */
+    CHECK(mgr_guard_check("/03/a~b.txt", GUARD_WRITE, &r) == GUARD_PROTECTED);
+    CHECK(mgr_guard_check("/03/Game ~ Disc 1.gdi", GUARD_WRITE, &r) == GUARD_OK);       /* not an 8.3 shape */
+    CHECK(mgr_guard_check("/03/track~.bin", GUARD_WRITE, &r) == GUARD_OK);
+    CHECK(mgr_guard_check("/03/verylongname~1.bin", GUARD_WRITE, &r) == GUARD_OK);
     CHECK(mgr_guard_flag("/GDEMU.INI") && !strcmp(mgr_guard_flag("/GDEMU.INI"), "readonly"));
     mgr_guard_set(NULL, NULL, NULL);
 }
@@ -113,6 +123,11 @@ static void t_json(void)
     CHECK(jr_bool(in, strlen(in), "t", &v) == 1 && v == 1);
     CHECK(jr_strs(in, strlen(in), "l", strs_cb, s) == 2 && !strcmp(s, "q"));
     CHECK(jr_str(in, strlen(in), "deep", s, sizeof s) == 0);       /* only top-level members */
+    {
+        /* "\u0000" would end the C string early: "/03\u0000/../01" must not become "/03" */
+        const char *nul = "{\"path\":\"/03\\u0000/x\"}";
+        CHECK(jr_str(nul, strlen(nul), "path", s, sizeof s) == -1);
+    }
 }
 
 static void t_head(void)
@@ -134,6 +149,81 @@ static void t_head(void)
     CHECK(mgr_parse_head(h, &rq) == 400);
     strcpy(h, "GARBAGE\r\n");
     CHECK(mgr_parse_head(h, &rq) != 0);
+}
+
+/* spec 3.1 "who may ask": Host, Origin, the owning client */
+static int access_of(const char *host, const char *origin, const char *site, const char *peer, char *cors, size_t cn)
+{
+    mgr_req_t rq;
+    mgr_resp_t rs;
+    int r;
+    memset(&rq, 0, sizeof rq);
+    snprintf(rq.host, sizeof rq.host, "%s", host ? host : "");
+    if (origin) { rq.has_origin = 1; snprintf(rq.origin, sizeof rq.origin, "%s", origin); }
+    snprintf(rq.fetch_site, sizeof rq.fetch_site, "%s", site ? site : "");
+    snprintf(rq.peer, sizeof rq.peer, "%s", peer ? peer : "");
+    rs_init(&rs);
+    r = mgr_access_check(&rq, &rs);
+    if (cors) snprintf(cors, cn, "%s", rs.cors);
+    if (r) { CHECK(rs.status == 403); CHECK(!rs.cors[0]); }
+    rs_free(&rs);
+    return r;
+}
+
+static void t_access(void)
+{
+    char c[128];
+    char h[256];
+    mgr_req_t rq;
+    snprintf(g_mgr.ip, sizeof g_mgr.ip, "192.168.10.2");
+    mgr_access_reset();
+    /* the PC tools: Host = the IP, no Origin */
+    CHECK(access_of("192.168.10.2", NULL, NULL, NULL, c, sizeof c) == 0 && !c[0]);
+    CHECK(access_of("192.168.10.2:80", NULL, NULL, NULL, NULL, 0) == 0);
+    CHECK(access_of("", NULL, NULL, NULL, NULL, 0) == 0);                       /* HTTP/1.0 */
+    CHECK(access_of("localhost:8080", NULL, NULL, NULL, NULL, 0) == 0);
+    /* DNS rebinding: the page's own host name */
+    CHECK(access_of("evil.example", NULL, NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2.evil.example", NULL, NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2:80:80", NULL, NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2:x", NULL, NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10", NULL, NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.256", NULL, NULL, NULL, NULL, 0) != 0);
+    /* CSRF: a page of another site (the browser names it), also when the header is cut or strange */
+    CHECK(access_of("192.168.10.2", "https://evil.example", "cross-site", NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", "null", NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", "", NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", "http://localhost.evil.example", NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", "http://localhost:80@evil.example", NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", "http://localhost\r\nX: y", NULL, NULL, NULL, 0) != 0);
+    CHECK(access_of("192.168.10.2", NULL, "cross-site", NULL, NULL, 0) != 0);   /* <img src=...>, a link */
+    CHECK(access_of("192.168.10.2", NULL, "same-origin", NULL, NULL, 0) == 0);
+    CHECK(access_of("192.168.10.2", NULL, "none", NULL, NULL, 0) == 0);         /* typed into the address bar */
+    /* a local page (a GUI on the PC, the DC's own page): accepted, and only it gets the CORS header */
+    CHECK(access_of("192.168.10.2", "http://localhost:5173", "cross-site", NULL, c, sizeof c) == 0 && !strcmp(c, "http://localhost:5173"));
+    CHECK(access_of("192.168.10.2", "http://127.0.0.1", NULL, NULL, c, sizeof c) == 0 && !strcmp(c, "http://127.0.0.1"));
+    CHECK(access_of("192.168.10.2", "http://[::1]:8000", NULL, NULL, NULL, 0) == 0);
+    CHECK(access_of("192.168.10.2:80", "http://192.168.10.2", NULL, NULL, NULL, 0) == 0);
+    /* the first client address owns the server */
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.1", NULL, 0) == 0);
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.1", NULL, 0) == 0);
+    CHECK(access_of("192.168.10.2", NULL, NULL, "192.168.10.77", NULL, 0) != 0);
+    mgr_access_owner(c, sizeof c);
+    CHECK(!strcmp(c, "192.168.10.1"));
+    /* a refused request never becomes the owner */
+    mgr_access_reset();
+    CHECK(access_of("evil.example", NULL, NULL, "192.168.10.77", NULL, 0) != 0);
+    mgr_access_owner(c, sizeof c);
+    CHECK(!c[0]);
+    mgr_access_reset();
+    /* the headers as the parser hands them over */
+    strcpy(h, "POST /api/sd/mkdir?path=/x HTTP/1.1\r\nHOST:  192.168.10.2:80 \r\norigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n");
+    CHECK(mgr_parse_head(h, &rq) == 0 && !strcmp(rq.host, "192.168.10.2:80") && rq.has_origin &&
+          !strcmp(rq.origin, "https://evil.example") && !strcmp(rq.fetch_site, "cross-site"));
+    snprintf(h, sizeof h, "GET / HTTP/1.1\r\nOrigin: http://%0150d\r\n", 1);                 /* too long to keep */
+    CHECK(mgr_parse_head(h, &rq) == 0 && rq.has_origin && !rq.origin[0]);
+    snprintf(h, sizeof h, "GET / HTTP/1.1\r\nHost: %0100d\r\n", 1);
+    CHECK(mgr_parse_head(h, &rq) == 400);
 }
 
 /* ------------------------------------------------------------------ routes on a card image */
@@ -270,6 +360,82 @@ static void t_routes(const char *img)
     for (int i = 0; i < 200 && call("GET", "/api/jobs/j1", NULL, 0, NULL) == 200 && has("running"); i++) mgr_sleep_ms(10);
     CHECK(has("\"state\":\"done\"") && has("\"ok\":true"));
 
+    /* a folder made at the upload's path between its ranges: the last range does not replace it */
+    CHECK(put("/api/sd/file?path=/late&offset=0&size=4", "ab") == 200);
+    CHECK(call("POST", "/api/sd/mkdir?path=/late", NULL, 0, NULL) == 201);
+    CHECK(put("/api/sd/file?path=/late&offset=2&size=4", "cd") == 409 && has("is_a_dir"));
+    CHECK(call("GET", "/api/sd/stat?path=/late", NULL, 0, NULL) == 200 && has("\"type\":\"dir\""));
+    CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && !has("~NGTMP.$$$"));
+    CHECK(call("DELETE", "/api/sd/file?path=/late", NULL, 0, NULL) == 200);
+
+    /* a long-named protected folder cannot be reached through its 8.3 alias (FatFs does resolve it) */
+    CHECK(call("POST", "/api/sd/mkdir?path=/Sonic%20Adventure", NULL, 0, NULL) == 201);
+    CHECK(put("/api/sd/file?path=/Sonic%20Adventure/disc.gdi&offset=0&size=1", "1") == 201);
+    mgr_guard_set("/Sonic Adventure", "default_cfg", NULL);
+    CHECK(call("GET", "/api/sd/stat?path=/SONICA~1", NULL, 0, NULL) == 200 && has("\"type\":\"dir\"") && has("\"protected\":true"));
+    CHECK(call("DELETE", "/api/sd/file?path=/Sonic%20Adventure&recursive=1", NULL, 0, NULL) == 403 && has("mounted"));
+    CHECK(call("DELETE", "/api/sd/file?path=/SONICA~1&recursive=1", NULL, 0, NULL) == 403 && has("alias"));
+    CHECK(call("DELETE", "/api/sd/file?path=/sonica~1/disc.gdi", NULL, 0, NULL) == 403 && has("alias"));
+    CHECK(put("/api/sd/file?path=/SONICA~1/disc.gdi&offset=0&size=1&overwrite=1", "2") == 403);
+    snprintf(t, sizeof t, "{\"from\":\"/SONICA~1\",\"to\":\"/gone\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("alias"));
+    snprintf(t, sizeof t, "{\"from\":\"/x.txt\",\"to\":\"/SONICA~1/disc.gdi\",\"overwrite\":true}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403);
+    CHECK(call("GET", "/api/sd/file?path=/Sonic%20Adventure/disc.gdi", NULL, 0, NULL) == 200 && R.binlen == 1 && R.body[0] == '1');
+    mgr_guard_set(NULL, NULL, NULL);
+
+    /* rename: protected things neither leave nor get replaced, whatever the spelling */
+    snprintf(t, sizeof t, "{\"from\":\"/x.txt\",\"to\":\"/netgd.BIT\",\"overwrite\":true,\"force\":true}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("system_file"));
+    snprintf(t, sizeof t, "{\"from\":\"/x.txt\",\"to\":\"//01//x.txt\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("menu"));
+    snprintf(t, sizeof t, "{\"from\":\"/x.txt\",\"to\":\"/GDEMU.ini\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("readonly"));
+    snprintf(t, sizeof t, "{\"from\":\"/x.txt\",\"to\":\"/y\\u0000/../01\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 400);
+    CHECK(call("POST", "/api/sd/mkdir?path=/NETGD.OGF", NULL, 0, NULL) == 403);
+    CHECK(call("POST", "/api/sd/mkdir?path=/01./x&parents=1", NULL, 0, NULL) == 400);
+    CHECK(call("POST", "/api/sd/mkdir?path=/01%20/x&parents=1", NULL, 0, NULL) == 400);
+    CHECK(call("POST", "/api/sd/mkdir?path=/01%5Cx", NULL, 0, NULL) == 400);
+    CHECK(call("POST", "/api/sd/mkdir?path=/0%C3%A91", NULL, 0, NULL) == 400);
+    CHECK(call("DELETE", "/api/sd/file?path=/%2e%2e/01&recursive=1", NULL, 0, NULL) == 400);
+
+    /* an image write does not empty a folder of more than MGR_DELETE_CONFIRM files (that is DELETE's, with the A) */
+    CHECK(call("POST", "/api/sd/mkdir?path=/77", NULL, 0, NULL) == 201);
+    for (int i = 0; i < MGR_DELETE_CONFIRM + 1; i++) {
+        snprintf(t, sizeof t, "/api/sd/file?path=/77/f%d&offset=0&size=1", i);
+        if (put(t, "z") != 201) { CHECK(0); break; }
+    }
+    {
+        char mf[256], body[512];
+        snprintf(mf, sizeof mf, "NETGD-MANIFEST 1\\nimage 77\\ntype gdi\\ndescriptor disc.gdi\\nfile 1 %08X disc.gdi\\nend\\n",
+                 (unsigned)ng_crc32(0, "1", 1));
+        snprintf(body, sizeof body, "{\"manifest\":\"%s\",\"mode\":\"overwrite\"}", mf);
+        CHECK(call("POST", "/api/sd/image", body, (uint32_t)strlen(body), NULL) == 409 && has("\"exists\"") && has("\"files\":65"));
+        CHECK(call("GET", "/api/sd/stat?path=/77/f0", NULL, 0, NULL) == 200);
+        CHECK(call("DELETE", "/api/sd/file?path=/77/f0", NULL, 0, NULL) == 200);
+        CHECK(call("POST", "/api/sd/image", body, (uint32_t)strlen(body), NULL) == 201);       /* 64 files: as before */
+        CHECK(call("GET", "/api/sd/stat?path=/77/f1", NULL, 0, NULL) == 404);
+        CHECK(call("DELETE", "/api/jobs/j2", NULL, 0, NULL) == 200 && has("stopped"));
+    }
+
+    /* B twice, B after the expiry: closed once */
+    CHECK(call("DELETE", "/api/sd/file?path=/GDEMU.INI&force=1", NULL, 0, NULL) == 202 && has("\"approval\":\"a3\""));
+    mgr_approval_answer(0);
+    mgr_approval_answer(0);
+    mgr_approval_answer(1);
+    wait_approval("a3");
+    CHECK(has("\"state\":\"denied\""));
+    CHECK(call("GET", "/api/sd/stat?path=/GDEMU.INI", NULL, 0, NULL) == 200);
+
+    /* NetGD ends the session by itself: the next SD request notices (INFO) before it touches device 1 */
+    sim_session = 0;
+    mgr_sleep_ms(1100);
+    CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 409 && has("rearm_needed"));
+    mgr_ui_render();
+    CHECK(strstr(host_screen[14], "RESET") != NULL);       /* lost after writes: the card changed all the same */
+    CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200 && has("\"state\":\"armed\""));
+
     /* ARM lost -> 409 rearm_needed -> re-ARM */
     sim_session = 0;
     mgr_keepalive_now();
@@ -294,6 +460,7 @@ int main(int argc, char **argv)
     t_guard();
     t_json();
     t_head();
+    t_access();
     t_routes(img);
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "OK", checks, fails);
     remove(img);

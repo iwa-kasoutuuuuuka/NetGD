@@ -30,6 +30,7 @@ void mgr_core_init(void)
 #define NEV 64
 static struct { uint32_t seq; char *json; } g_ev[NEV];
 static uint32_t g_seq;                  /* the last event's number */
+static int g_pollers;                   /* handler threads waiting in GET /api/events */
 
 void mgr_event(const char *type, const char *fields)
 {
@@ -69,13 +70,24 @@ void api_events(mgr_req_t *rq, mgr_resp_t *rs)
         unlock_st();
         return;
     }
-    for (;;) {
-        uint32_t cur;
+    /* a long poll holds its handler thread: one thread always stays free for the other requests (a poll that
+       would take the last one answers at once, as if its timeout were 0) */
+    lock_st();
+    if (g_pollers >= MGR_HTTP_THREADS - 1) tmo = 0;
+    else g_pollers++;
+    unlock_st();
+    if (tmo) {
+        for (;;) {
+            uint32_t cur;
+            lock_st();
+            cur = g_seq;
+            unlock_st();
+            if (cur > since || mgr_ms() - t0 >= (uint32_t)tmo * 1000u || g_mgr.quit) break;
+            mgr_sleep_ms(100);
+        }
         lock_st();
-        cur = g_seq;
+        g_pollers--;
         unlock_st();
-        if (cur > since || mgr_ms() - t0 >= (uint32_t)tmo * 1000u || g_mgr.quit) break;
-        mgr_sleep_ms(100);
     }
     lock_st();
     j = rs_json(rs, 200);
@@ -365,8 +377,10 @@ int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mg
     appr_t *a;
     lock_st();
     if (g_wait) {
+        char id[sizeof g_wait->id];
+        snprintf(id, sizeof id, "%s", g_wait->id);      /* g_wait may be gone once g_st is released */
         unlock_st();
-        jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", g_wait->id);
+        jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", id);
         return -1;
     }
     a = appr_slot();
@@ -397,8 +411,10 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     }
     lock_st();
     if (g_wait) {
+        char id[sizeof g_wait->id];
+        snprintf(id, sizeof id, "%s", g_wait->id);
         unlock_st();
-        jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", g_wait->id);
+        jw_str(rs_err(rs, 409, "busy", "another approval is waiting on the DC"), "approval", id);
         return 1;
     }
     a = appr_slot();
@@ -456,13 +472,22 @@ static void appr_close(appr_t *a, const char *state, const char *code, const cha
     jw_str(&j, "message", msg);
     jw_str(&j, "approval", a->id);
     jw_end(&j);
-    if (a->deny) a->deny(a->ext);
+    /* B (UI thread) and the expiry (worker) can both come here, and A can come in between: only the one that
+       finds it still waiting closes it */
     lock_st();
+    if (g_wait != a || strcmp(a->state, "waiting")) {
+        unlock_st();
+        buf_free(&b);
+        return;
+    }
     snprintf(a->state, sizeof a->state, "%s", state);
     a->status = 403;
     free(a->error);
     a->error = buf_steal(&b);
     appr_free_req(a);
+    unlock_st();
+    if (a->deny) a->deny(a->ext);
+    lock_st();
     if (g_wait == a) g_wait = NULL;
     unlock_st();
     appr_event(a);
@@ -593,6 +618,11 @@ void api_info(mgr_req_t *rq, mgr_resp_t *rs)
     jw_str(j, "mode", g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
     jw_str(j, "ip", g_mgr.ip);
     jw_str(j, "mac", g_mgr.mac);
+    {
+        char o[20];
+        mgr_access_owner(o, sizeof o);
+        jw_str(j, "client", o[0] ? o : NULL);
+    }
     mgr_session_fw_json(j);
     mgr_session_json(j, "session");
     mgr_sd_info_json(j, "sd");

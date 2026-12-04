@@ -407,5 +407,148 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(sim["session"], 0)
 
 
+    # ---- who may ask, and connections that misbehave (spec 3.1) ----
+
+    def raw(self, data, read=True, timeout=30, src=None):
+        """Send bytes on a new connection; the whole answer (b"" if the server just closed)."""
+        c = socket.socket()
+        c.settimeout(timeout)
+        if src:
+            c.bind((src, 0))
+        c.connect(("127.0.0.1", self.port))
+        try:
+            if data:
+                c.sendall(data)
+            if not read:
+                return b""
+            out = b""
+            while True:
+                try:
+                    d = c.recv(65536)
+                except (ConnectionResetError, ConnectionAbortedError):
+                    break
+                if not d:
+                    break
+                out += d
+            return out
+        finally:
+            c.close()
+
+    def test_12_origin_and_host(self):
+        # a page of another site in the PC's browser: refused, and no CORS header lets it read anything
+        for method, path in (("GET", "/api/info"), ("POST", "/api/sd/mkdir?path=/csrf"), ("OPTIONS", "/api/sd/file"),
+                             ("POST", "/api/session/arm")):
+            st, body, h = self.s.req(method, path, None, {"Origin": "https://evil.example"}, raw=True)
+            self.assertEqual(st, 403, (method, path))
+            self.assertEqual(json.loads(body)["reason"], "origin")
+            self.assertNotIn("access-control-allow-origin", h)
+        st, body, h = self.s.req("POST", "/api/sd/mkdir?path=/csrf", b"{}", {"Origin": "null", "Content-Type": "text/plain"}, raw=True)
+        self.assertEqual(st, 403)
+        st, body, h = self.s.req("GET", "/api/info", None, {"Sec-Fetch-Site": "cross-site"}, raw=True)
+        self.assertEqual(st, 403)
+        # DNS rebinding: the request names the page's host
+        st, b = self.s.req("GET", "/api/info", None, {"Host": "rebind.evil.example"})
+        self.assertEqual((st, b["error"], b["reason"]), (403, "forbidden", "host"))
+        st, b = self.s.req("GET", "/api/info", None, {"Host": "127.0.0.1.evil.example:%d" % self.port})
+        self.assertEqual(st, 403)
+        # the PC tools (no Origin) and a local page: served; only the local page gets CORS, and never "*"
+        st, body, h = self.s.req("GET", "/api/info", raw=True)
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", h)
+        self.assertEqual(json.loads(body)["client"], "127.0.0.1")
+        st, body, h = self.s.req("GET", "/api/info", None, {"Origin": "http://localhost:5173"}, raw=True)
+        self.assertEqual((st, h.get("access-control-allow-origin"), h.get("vary")), (200, "http://localhost:5173", "Origin"))
+        st, body, h = self.s.req("OPTIONS", "/api/sd/file", None, {"Origin": "http://127.0.0.1:8000",
+                                                                  "Access-Control-Request-Method": "PUT"}, raw=True)
+        self.assertEqual((st, h.get("access-control-allow-origin")), (204, "http://127.0.0.1:8000"))
+        self.assertIn("PUT", h["access-control-allow-methods"])
+
+    def test_13_second_client_refused(self):
+        try:
+            out = self.raw(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", src="127.0.0.2")
+        except OSError as e:
+            self.skipTest("cannot connect from 127.0.0.2: %s" % e)
+        self.assertTrue(out.startswith(b"HTTP/1.1 403 "), out[:200])
+        b = json.loads(out.split(b"\r\n\r\n", 1)[1])
+        self.assertEqual((b["error"], b["reason"], b["owner"]), ("forbidden", "client", "127.0.0.1"))
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertTrue(any("PC: 127.0.0.1" in l for l in scr["lines"]), scr)
+
+    def test_14_broken_requests(self):
+        for _ in range(30):
+            self.raw(b"", read=False)                                   # connect, say nothing, go away
+        for junk in (b"G", b"GET /api/info HTTP/1.1\r\nHost: x", b"\r\n", b"\x00" * 64, b"PUT /api/sd/file HTTP/1.1\r\nContent-Length: 100\r\n\r\nabc"):
+            self.raw(junk, read=False)
+        self.assertTrue(self.raw(b"GET /api/info\x00 HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 400 "))
+        self.assertTrue(self.raw(b"GET /" + b"a" * 5000 + b" HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 431 "))
+        self.assertTrue(self.raw(b"GET /api/info HTTP/1.1\r\nX: " + b"b" * 5000 + b"\r\n\r\n").startswith(b"HTTP/1.1 431 "))
+        self.assertTrue(self.raw(b"GET /api/info?" + b"q" * 2000 + b" HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 414 "))
+        self.assertTrue(self.raw(b"PUT /api/sd/file?path=/x&offset=0&size=1 HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 411 "))
+        self.assertTrue(self.raw(b"PUT /api/sd/file HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").startswith(b"HTTP/1.1 411 "))
+        for cl in (b"-1", b"1e3", b"0x10", b"99999999999999999999999999", b"4294967296", b""):
+            out = self.raw(b"PUT /api/sd/file HTTP/1.1\r\nContent-Length: " + cl + b"\r\n\r\n")
+            self.assertIn(out[:12], (b"HTTP/1.1 400", b"HTTP/1.1 413"), (cl, out[:100]))
+        # too large: answered at once (nothing is allocated), and the client that keeps sending still reads it
+        big = b"PUT /api/sd/file?path=/big&offset=0&size=3000000 HTTP/1.1\r\nContent-Length: 3000000\r\n\r\n" + b"z" * 3000000
+        out = self.raw(big)
+        self.assertTrue(out.startswith(b"HTTP/1.1 413 "), out[:100])
+        self.assertEqual(json.loads(out.split(b"\r\n\r\n", 1)[1])["max"], 1024 * 1024 + 128 * 1024)
+        out = self.raw(b"POST /api/sd/rename HTTP/1.1\r\nContent-Length: 4000000000\r\n\r\n")
+        self.assertTrue(out.startswith(b"HTTP/1.1 413 "))
+        # JSON bodies that are not what they say
+        for body in (b"", b"{", b"[]", b'{"from":1,"to":2}', b'{"from":"/a\\u0000b","to":"/c"}', b'{"from":"/a","to":"/' + b"x" * 600 + b'"}',
+                     b"{" + b'"a":{' * 100 + b"}" * 101, b'{"from":"/a","to":"/b"}\x00trailing'):
+            st, b = self.s.req("POST", "/api/sd/rename", body)
+            self.assertIn(st, (400, 409), (body[:40], b))               # 409: the session has ended (a valid body)
+        st, b = self.s.req("GET", "/api/info")
+        self.assertEqual(st, 200)
+
+    def test_15_long_polls_leave_a_thread(self):
+        import threading
+        st, e = self.s.req("GET", "/api/events")
+        seq = e["seq"]
+        done = []
+
+        def poll():
+            t0 = time.time()
+            self.s.req("GET", "/api/events?since=%d&timeout=4" % seq)
+            done.append(time.time() - t0)
+
+        th = [threading.Thread(target=poll) for _ in range(5)]
+        for t in th:
+            t.start()
+        time.sleep(0.5)
+        t0 = time.time()
+        for _ in range(5):
+            st, b = self.s.req("GET", "/api/info")
+            self.assertEqual(st, 200)
+        self.assertLess(time.time() - t0, 2.0)                           # not queued behind the polls
+        for t in th:
+            t.join()
+        self.assertEqual(len(done), 5)
+        self.assertGreaterEqual(sum(1 for d in done if d > 3.0), 2)      # two of them really waited
+
+    def test_16_silent_connections_time_out(self):
+        # more silent connections than handler threads: the server is back as soon as their head times out (10 s)
+        idle = []
+        for i in range(5):
+            c = socket.socket()
+            c.connect(("127.0.0.1", self.port))
+            if i % 2:
+                c.sendall(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n")     # a head that never ends
+            idle.append(c)
+        try:
+            time.sleep(0.3)
+            t0 = time.time()
+            st, b = self.s.req("GET", "/api/info")
+            self.assertEqual(st, 200)
+            self.assertLess(time.time() - t0, 25.0)
+        finally:
+            for c in idle:
+                c.close()
+        st, b = self.s.req("GET", "/api/info")
+        self.assertEqual(st, 200)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

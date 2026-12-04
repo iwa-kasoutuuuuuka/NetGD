@@ -534,6 +534,11 @@ static void up_finish(mgr_req_t *rq, mgr_resp_t *rs)
     f_close(&up.fp);
     if (r != FR_OK) { sd_io_error(rs, "sync failed", r); mgr_sd_drop(1); return; }
     existed = f_stat(up.fat, &fno) == FR_OK;
+    if (existed && (fno.fattrib & AM_DIR)) {    /* made after this upload's offset 0 */
+        jw_str(rs_err(rs, 409, "is_a_dir", "path is a folder"), "path", up.path);
+        mgr_sd_drop(1);
+        return;
+    }
     if (existed) {
         r = (FRESULT)sd_unlink_file(up.fat);
         if (r != FR_OK) { sd_io_error(rs, "cannot remove the old file", r); mgr_sd_drop(1); return; }
@@ -870,7 +875,7 @@ static int verify_run(mgr_job_t *jb)
     buf_init(&b);
     jw_init(&j, &b);
     lock_sd();
-    if (mgr_session_state() != SES_ARMED) { mgr_job_fail(jb, "failed", 409, "rearm_needed", "SD session not armed"); goto out; }
+    if (!mgr_session_alive()) { mgr_job_fail(jb, "failed", 409, "rearm_needed", "SD session not armed"); goto out; }
     k = sd_kind(v->path, &fno);
     mgr_path_fat(v->path, fat, sizeof fat);
     if (k == 0) { mgr_job_fail(jb, "failed", 404, "not_found", "no such file or folder"); goto out; }

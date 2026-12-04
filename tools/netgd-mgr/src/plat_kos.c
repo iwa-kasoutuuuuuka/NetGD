@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <dc/video.h>
 #include <dc/biosfont.h>
 #include <dc/maple.h>
@@ -62,6 +63,16 @@ int mgr_sock_accept(int ls, char *peer, size_t n)
 int mgr_sock_recv(int fd, void *buf, int n) { return (int)recv(fd, buf, (size_t)n, 0); }
 int mgr_sock_send(int fd, const void *buf, int n) { return (int)send(fd, buf, (size_t)n, 0); }
 void mgr_sock_close(int fd) { close(fd); }
+
+/* KOS TCP has no SO_RCVTIMEO / SO_SNDTIMEO; its poll() does wake on data, room in the send buffer and a hang-up */
+int mgr_sock_wait(int fd, int wr, uint32_t ms)
+{
+    struct pollfd p;
+    p.fd = fd;
+    p.events = wr ? POLLWRNORM : POLLRDNORM;
+    p.revents = 0;
+    return poll(&p, 1, (int)ms) != 0;           /* > 0 ready / hang-up, < 0 error: let recv / send report it */
+}
 
 /* ------------------------------------------------------------------ /pc/ */
 

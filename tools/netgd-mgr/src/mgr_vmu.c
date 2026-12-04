@@ -214,6 +214,12 @@ int mgr_vmu_route(mgr_req_t *rq, mgr_resp_t *rs)
     body = (char *)malloc(len + 1);
     if (body) { memcpy(body, r.body, len); body[len] = 0; }
     if (st == 202 && vmuapi_pending(&op)) { s_op = op; pending = 1; }
+    if (st == 202 && !pending) {            /* parked but already gone (its own timeout): nothing was written */
+        mx_unlock(&m_api);
+        free(body);
+        rs_err(rs, 409, "busy", "the VMU write could not be held for the DC's approval; send it again");
+        return 1;
+    }
     if (st < 400 && !pending) {
         if (!body) { mx_unlock(&m_api); rs_err(rs, 500, "internal", "out of memory"); return 1; }
         if (write) {

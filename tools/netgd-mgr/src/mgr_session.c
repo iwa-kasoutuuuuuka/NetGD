@@ -159,10 +159,11 @@ int mgr_session_arm(mgr_resp_t *rs)
         /* not armed: device 1 is never touched */
         return arm_fail(rs, armed, w, "NetGD refused ARM (or INFO does not say armed)");
     }
-    if (!s_dev_inited) {
-        if (ngdev_probe_slave(3000) != 0 || ngdev_init() != 0) return arm_fail(rs, 1, "device1", "device 1 (the SD card) does not answer although armed");
-        s_dev_inited = 1;
-    }
+    /* every ARM (the first, and again after an end or a loss): device 1 must answer before g1ata, which has no
+       timeouts, is let at it.  g1ata itself is set up once (the card cannot change without a Dreamcast reset). */
+    if (ngdev_probe_slave(3000) != 0 || (!s_dev_inited && ngdev_init() != 0))
+        return arm_fail(rs, 1, "device1", "device 1 (the SD card) does not answer although armed");
+    s_dev_inited = 1;
     ngblk_check_fnv = 0;                        /* b4: no per-write check value; VERIFY at the end instead */
     ngdev_use_dma = 0;                          /* device 1 is PIO only */
     e = ngfs_mount_fast(why, sizeof why, NULL, NULL);
@@ -181,8 +182,32 @@ int mgr_session_arm(mgr_resp_t *rs)
     return 0;
 }
 
+static void info_check(void)
+{
+    ng_sdwinfo_t in;
+    if (fw_sdw_info(&in) != 0) mgr_session_lost("io");
+    else if (!(in.flags & FW_SDW_INFO_ARMED)) mgr_session_lost(in.end == 2 ? "timeout" : "not_armed");
+    else if (in.refused != s_refused_base) mgr_session_lost("refused");
+    else {
+        lock_st();
+        s_info_at = mgr_ms();
+        s_info_left = in.left_s ? in.left_s : MGR_ARM_TIMEOUT_S;
+        unlock_st();
+    }
+}
+
+int mgr_session_alive(void)
+{
+    if (s_state != SES_ARMED) return 0;
+    if (mgr_ms() - s_info_at >= 1000u) info_check();
+    return s_state == SES_ARMED;
+}
+
 int mgr_session_ensure(mgr_resp_t *rs)
 {
+    /* armed as far as we know: NetGD may have ended the session by itself (timeout, a Dreamcast-side reset of the
+       drive); a command to the closed device 1 would hang in g1ata until dev_kos.c's 60 s watchdog aborts */
+    if (s_state == SES_ARMED) mgr_session_alive();
     switch (s_state) {
     case SES_ARMED: return 0;
     case SES_IDLE: return mgr_session_arm(rs);
@@ -193,21 +218,9 @@ int mgr_session_ensure(mgr_resp_t *rs)
 
 void mgr_session_keepalive(void)
 {
-    ng_sdwinfo_t in;
-    int r;
     if (s_state != SES_ARMED) return;
     if (!trylock_sd()) return;                  /* someone is using the card: that is traffic already */
-    if (s_state != SES_ARMED) { unlock_sd(); return; }
-    r = fw_sdw_info(&in);
-    if (r != 0) mgr_session_lost("io");
-    else if (!(in.flags & FW_SDW_INFO_ARMED)) mgr_session_lost(in.end == 2 ? "timeout" : "not_armed");
-    else if (in.refused != s_refused_base) mgr_session_lost("refused");
-    else {
-        lock_st();
-        s_info_at = mgr_ms();
-        s_info_left = in.left_s ? in.left_s : MGR_ARM_TIMEOUT_S;
-        unlock_st();
-    }
+    if (s_state == SES_ARMED) info_check();
     unlock_sd();
 }
 

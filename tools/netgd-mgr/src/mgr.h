@@ -36,6 +36,10 @@
 #define MGR_MAX_BODY           (MGR_MAX_RANGE + 128u * 1024u)
 #define MGR_APPROVAL_BODY_MAX  (128u * 1024u + 4096u)
 #define MGR_HTTP_THREADS       3
+/* a connection that says nothing must not keep one of the MGR_HTTP_THREADS handlers */
+#define MGR_HEAD_TIMEOUT_MS    10000u           /* the whole request head */
+#define MGR_IO_TIMEOUT_MS      15000u           /* one recv() / send() of the body */
+#define MGR_BODY_TIMEOUT_MS    120000u          /* the whole body (at most MGR_MAX_BODY) */
 #define MGR_TMP_NAME           "~NGTMP.$$$"
 
 /* ------------------------------------------------------------------ request / response */
@@ -55,6 +59,9 @@ typedef struct mgr_req {
     uint8_t *body;
     uint32_t blen;
     int approved;               /* replayed by the worker after the DC's A (spec 7.1) */
+    char host[64], origin[128], fetch_site[16]; /* Host / Origin / Sec-Fetch-Site (spec 3.1: who may ask) */
+    int has_origin;
+    char peer[20];              /* the client's IPv4 address ("" in the unit tests) */
 } mgr_req_t;
 
 typedef struct mgr_resp {
@@ -66,6 +73,7 @@ typedef struct mgr_resp {
     uint8_t *bin;               /* binary body (malloc'd, freed by the sender) instead of `body` */
     uint32_t binlen;
     int exit_after;             /* POST /api/session/end exit:true under dcload */
+    char cors[128];             /* the request's Origin when it is a trusted one (echoed), else "" */
 } mgr_resp_t;
 
 void rs_init(mgr_resp_t *rs);
@@ -90,7 +98,13 @@ void mgr_route(mgr_req_t *rq, mgr_resp_t *rs);
 int mgr_parse_head(char *head, mgr_req_t *rq);
 /* the accept loop (never returns) and one connection (tests) */
 void mgr_http_run(int port);
-void mgr_http_conn(int fd);
+void mgr_http_conn(int fd, const char *peer);
+/* Spec 3.1 "who may ask" (before routing): Host must be an IPv4 literal or localhost (DNS rebinding), a browser's
+   Origin must be a local one (CSRF), and the first client address owns the server until it exits.
+   0 = go on; else a 403 forbidden is in rs. */
+int mgr_access_check(const mgr_req_t *rq, mgr_resp_t *rs);
+void mgr_access_owner(char *out, size_t n);     /* "" until the first request */
+void mgr_access_reset(void);                    /* tests */
 
 /* ------------------------------------------------------------------ global state (mgr_core.c) */
 
@@ -162,6 +176,9 @@ void mgr_session_json(jw_t *j, const char *key);
 void mgr_session_keepalive(void);               /* worker: every keepalive_ms (takes g_sd with trylock) */
 void mgr_session_note_write(void);              /* an operation wrote to the card */
 void mgr_session_lost(const char *reason);      /* g_sd held */
+/* g_sd held: ask NetGD (INFO) whether the session is still armed, unless it said so less than a second ago;
+   1 = armed, 0 = not (the session is now lost).  Before anything touches device 1: KOS g1ata has no timeouts. */
+int mgr_session_alive(void);
 int mgr_session_refused_base(uint32_t *base);   /* INFO's refused count now (0 ok) */
 int mgr_session_fw_json(jw_t *j);               /* "firmware" object */
 int mgr_reset_required(void);

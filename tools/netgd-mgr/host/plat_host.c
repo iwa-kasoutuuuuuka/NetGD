@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <sys/select.h>
 #endif
 #include "mgr_plat.h"
 #include "mgr_thread.h"
@@ -102,6 +103,17 @@ int mgr_sock_accept(int ls, char *peer, size_t n)
 
 int mgr_sock_recv(int fd, void *buf, int n) { return (int)recv(fd, (char *)buf, n, 0); }
 int mgr_sock_send(int fd, const void *buf, int n) { return (int)send(fd, (const char *)buf, n, 0); }
+
+int mgr_sock_wait(int fd, int wr, uint32_t ms)
+{
+    fd_set s;
+    struct timeval tv;
+    FD_ZERO(&s);
+    FD_SET((unsigned)fd, &s);
+    tv.tv_sec = (long)(ms / 1000u);
+    tv.tv_usec = (long)(ms % 1000u) * 1000;
+    return select(fd + 1, wr ? NULL : &s, wr ? &s : NULL, NULL, &tv) != 0;
+}
 
 void mgr_sock_close(int fd)
 {

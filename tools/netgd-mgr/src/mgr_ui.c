@@ -53,6 +53,12 @@ void mgr_ui_render(void)
     mgr_plat_draw(0, l);
     snprintf(l, sizeof l, "http://%s/   %s", g_mgr.ip, g_mgr.mac);
     mgr_plat_draw(1, l);
+    {
+        char o[20];
+        mgr_access_owner(o, sizeof o);          /* the one client address that is served (spec 3.1) */
+        snprintf(l, sizeof l, "PC: %s", o[0] ? o : "(none yet)");
+        mgr_plat_draw(2, l);
+    }
     /* session line: the left_s from the JSON the API shows */
     buf_init(&b);
     jw_init(&j, &b);
@@ -85,7 +91,9 @@ void mgr_ui_render(void)
     }
     snprintf(l, sizeof l, "START: allow all this boot [%s]", g_mgr.allow_all ? "ON" : "off");
     mgr_plat_draw(12, l);
-    if (mgr_reset_required() && st == SES_ENDED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
+    /* after a write NetGD serves the old card contents until a reset: say so whenever no session is open
+       (ended, or lost: a lost session's writes are on the card too) */
+    if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
     else mgr_plat_draw(14, "");
 }
 
