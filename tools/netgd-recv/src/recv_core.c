@@ -159,6 +159,7 @@ ng_err_t ng_session_open(const ng_sink_t *sk)
             snprintf(why, sizeof why, "NetGD refused ARM (sense %u, why %u): device 1 stays off, nothing written",
                      (unsigned)sense, (unsigned)(armed ? 0 : 1));
             if (fw_sdw_info(&in) == 0) snprintf(why, sizeof why, "NetGD refused ARM (why=%u): nothing written", (unsigned)in.why);
+            if (armed) fw_sdw_disarm();         /* ARM took but INFO did not answer: do not leave device 1 open */
             ng_emit_error(sk, "session", NG_E_FW, 0, 0, why);
             return NG_E_FW;
         }
