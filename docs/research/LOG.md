@@ -3186,6 +3186,12 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 - **実機（2026-12-04、製品の確認）**：b7v14（`NETGD-b7v14.OGF` e352aad1…）を BBA 更新で入れた（0x4EB10601、末尾 0x1ba03f66）。**T2**：Crazy Taxi を数分・ゲーム中のリセット・CDDA テスト・ボタンでの切替、すべて問題なし。**T4**：`netgd-recv-pause100000.elf` で 96 MiB をフォルダ 162 へ、49,862,143 B で `NGD:PAUSE` → 電源断 → 普通に起動（GDmenu）。`prepare --mode resume` で r218 を走らせ `NGD:RESUME 0001 file=6 offset=41943040`（8 MiB の確認点まで戻る）→ `DONE ok`、`SDW end … refused=0 io_err=0`、`total_ms=101535`。リセット後フォルダ 162 がカラーバー。PC で 6 ファイルともバイト一致、`NETGD.CKP` は残らない、他のファイルは前と同じ、chkdsk 問題なし。T6（`-f` での再計測）は未実施。
 
+### R219 NetGD ツール一式（netgd-mgr・netgd CLI・GUI・MCP）の最初の実機試験
+
+- 2026-12-04、b7v14 の実機、dcload-ip から `netgd start`。直した点：(1) 001e0986 BBA の立ち上げを netgd-menu の nm_net（R175 の手順）に（savemgr 流の fs_dclsocket が PC の ARP を待ち続けて止まった）、(2) e9eaaac8 G1 のバス保護の解除を起動の最初に割り込み止めで（別スレッドの画面描画が BIOS フォントを読み、ROM の読み順が崩れて E0 03 が届かなかった）、(3) 57ed2ba4 KOS の poll() をやめ非ブロッキング＋1 ms 待ちに、HTTP keep-alive・PUT は 16 KiB、フォントを RAM に（poll とBBA 受信スレッドのロック順で全体が固まった疑い、5 KB/s は R175 の窓の更新なし）。
+- 結果：ARM・statfs（114.6 / 119.0 GiB）・ls・mkdir・mv・ファイルの PUT（2 MiB を 3.2 s、約 635 KiB/s）・イメージ送信（gd_b0hello → 163、照合 OK）・get（NETGD.BIT がバイト一致）・VMU の一覧とバックアップ（A1、13 ファイル、コピー禁止の印）。保護：/NETGD.BIT・/NETGD~1.BIT（alias）・/NETGD.OGF・/01/DISC.GDI・/01 の削除、/01 の改名、/NETGD.OGF への上書きはすべて拒否。X 長押しで PC を解除→次の接続が持ち主に。GUI（PySide6）が接続して SD 木・空き・鍵の印・VMU を表示。MCP（Claude Code のユーザー設定に netgd を登録、NETGD_MCP_ROOTS=H:/netgd-test）で netgd_status・sd_list・vmu_list が動き、sd_delete /NETGD.BIT は拒否。GUI のセッション終了→DC リセット→GDmenu からフォルダ 163 がカラーバー。固まりなし。
+- 残り：ゲーム名を IP.BIN から、VMU の年が「19fe」、MCP のエラーの日本語が化ける、終了後の画面の案内が目立たない、GUI が自動で接続しない、CLI の rm は標準入力の y を読まない（-y は可）、VMU への書き込み（A ボタン）は未試験、単体起動（CDI）は未。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
