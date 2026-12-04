@@ -200,6 +200,37 @@ pub(crate) const OGFW: bool = cfg!(feature = "resident")
         },
         None => true,
     };
+/// b7v13 (B7 §2.8): `NETGD_B7_STOP_AT=N` at build time (test builds only;
+/// unset / 0 = off): after N completed DMA reads the service stops with
+/// `AB_WRITE` (class "recover", `psload::b7rob`), on the power-on boot only,
+/// or with `NETGD_B7_STOP_ALL=1` on every boot (the cap then ends it in the
+/// old stop).
+pub(crate) const STOP_AT: u32 = match option_env!("NETGD_B7_STOP_AT") {
+    None => 0,
+    Some(v) => parse_u32(v.as_bytes()),
+};
+pub(crate) const STOP_ALL: bool = match option_env!("NETGD_B7_STOP_ALL") {
+    None => false,
+    Some(v) => match v.as_bytes() {
+        b"" | b"0" => false,
+        b"1" => true,
+        _ => panic!("NETGD_B7_STOP_ALL: 1 or 0"),
+    },
+};
+/// b7v13: this boot's recovery index (0 = a power-on, or any boot that did
+/// not find `t::rec_mark`; 1..=`t::REC_MAX`: the n-th recovery reset).
+static REC_N: AtomicU8 = AtomicU8::new(0);
+pub(crate) fn rec_n() -> u8 {
+    REC_N.load(Relaxed)
+}
+/// `SYS_GPBR0` (the resident's request word: read only here) and `RSTC_CR`
+/// / `RSTC_SR` (resident-app-contract X7: KEY | PROCRST | PERRST, never
+/// SYSRESETREQ).
+const GPBR0: u32 = 0x400E_1290;
+const RSTC_CR: u32 = 0x400E_1200;
+const RSTC_SR: u32 = 0x400E_1204;
+const RSTC_PROC_PERI_RESET: u32 = 0xA500_0005;
+
 /// b7v4: GDEMU.INI found | the reset switch armed << 1 | the boot folder is
 /// `reset_goto`'s << 2 | its folder failed (fallback) << 3, and the reset
 /// switches done (`b7ini::fr_ini`, the flash record's `FR_BTN` bits 24..31).
@@ -466,6 +497,8 @@ fn on_tick() {
     {
         fpga_off();
         flash_rec(t::FW_TRIP, t::ESC_NONE, TRIP_AB.load(Relaxed), &prev::current(), gpbr_read(t::GPBR_STATE), None);
+        // b7v13: a hung service (AB_HANG) is class "recover".
+        rec_try(t::AB_TRIP, true);
     }
 }
 /// From any context: tripped first (the code it interrupts sees it), then
@@ -826,6 +859,12 @@ pub async fn run() -> ! {
     dwt::on();
     let state = gpbr_read(t::GPBR_STATE);
     let host = gpbr_read(t::GPBR_HOST);
+    // b7v13: a recovery reset's boot (GPBR4 = `t::rec_mark`, a software
+    // reset): not an escape; the folder it served is served again.
+    let rec = t::rec_of(state, gpbr_read(RSTC_SR));
+    if let Some((n, _)) = rec {
+        REC_N.store(n, Relaxed);
+    }
     // The last run's summary first (it survives a reset without power loss).
     prev::boot(state, host);
     flash::log_boot();
@@ -850,6 +889,13 @@ pub async fn run() -> ! {
         "PF b4 b7 v5 rd={=str} sd_hz={=u32} (rd: v5 = table CRC in the drain wait, v4 = b7v4's serial bit-wise CRC; PF b4 rt / tp)",
         if srv::RD_V4 { "v4" } else { "v5" },
         card::SD_HZ
+    );
+    info!(
+        "PF b4 b7 v13 rec_n={=u8} rec_max={=u8} stop_at={=u32} stop_all={=bool} (B7 2.8: recovery resets)",
+        REC_N.load(Relaxed),
+        t::REC_MAX,
+        STOP_AT,
+        STOP_ALL
     );
     info!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
@@ -1006,7 +1052,13 @@ pub async fn run() -> ! {
     if let Err(why) = card::mount_card().await {
         end(why, 0, Some(t::MARK_STOP));
     }
-    let bplan = ini_boot(host, cfg.dir);
+    let mut bplan = ini_boot(host, cfg.dir);
+    if let Some((n, d)) = rec {
+        // The folder the stopped run served (a button / `52 82` switch
+        // included); if it no longer mounts, the power-on folder.
+        info!("PF b4 rec boot n={=u8} max={=u8} dir={=u16} (power-on folder {=u16})", n, t::REC_MAX, d, bplan.first);
+        bplan = b7ini::Boot { first: d, fallback: if d != bplan.first { Some(bplan.first) } else { None }, src: bplan.src };
+    }
     let mut tried = [0u16; 2];
     let mut ntry = 0usize;
     let mut why_first = 0u8;
@@ -1230,9 +1282,52 @@ fn stop(ab: u8) -> ! {
     HB_ON.store(false, Relaxed);
     let (mode, dphase) = (bus::mode(), srv::in_dphase());
     fpga_off();
+    // b7v13 (B7 §2.8): a class "recover" stop under the cap resets the MCU
+    // and serves again (does not return).
+    rec_try(ab, false);
     gpbr_write(t::GPBR_STATE, t::MARK_FAULT);
     prev::end(t::END_STOP, 0, ab, TRIP_AB.load(Relaxed));
     error!("PF b4 stop ab={=u8} trip={=u8} mode={=u8} dphase={=bool} t={=u32}", ab, TRIP_AB.load(Relaxed), mode, dphase, ms());
     srv::log_sum();
     end(t::ESC_NONE, ab, Some(t::MARK_FAULT))
+}
+
+/// b7v13 (B7 §2.8): the recovery reset, if `psload::b7rob::rec_next` allows
+/// it (class "recover", under `t::REC_MAX` this power-on, a folder, no
+/// resident request in GPBR0); else returns and the caller stops as before.
+/// R14, the bus and the FPGA are already off (`fpga_off`). The record (RAM
+/// and flash, `FW_REC`), the SD lines off, GPBR4 = the recovery word, then
+/// RSTC PROCRST | PERRST: the resident (GPBR0 untouched: no request) starts
+/// the application, which boots as from power-on into the same folder.
+/// `tick`: from the SysTick hook (a trip whose main code never got to its
+/// end; the flash record is written there already).
+fn rec_try(ab: u8, tick: bool) {
+    let trip = TRIP_AB.load(Relaxed);
+    let n = REC_N.load(Relaxed);
+    let dir = card::cur_dir();
+    let Some(mark) = psload::b7rob::rec_next(ab, trip, n, dir, gpbr_read(GPBR0)) else {
+        return;
+    };
+    ENDED.store(true, Relaxed);
+    prev::with(|w| t::prev_end_rec(w, ab, trip));
+    if !tick {
+        error!(
+            "PF b4 rec reset ab={=u8} trip={=u8} n={=u8} max={=u8} dir={=u16} t={=u32}: R14 / bus / FPGA released; MCU reset, serving again",
+            ab,
+            trip,
+            n + 1,
+            t::REC_MAX,
+            dir,
+            ms()
+        );
+        srv::log_sum();
+        flash_rec(t::FW_REC, t::ESC_NONE, ab, &prev::current(), mark, None);
+    }
+    card::sd_off();
+    cortex_m::interrupt::disable();
+    gpbr_write(t::GPBR_STATE, mark);
+    unsafe { core::ptr::write_volatile(RSTC_CR as *mut u32, RSTC_PROC_PERI_RESET) };
+    loop {
+        cortex_m::asm::wfi();
+    }
 }

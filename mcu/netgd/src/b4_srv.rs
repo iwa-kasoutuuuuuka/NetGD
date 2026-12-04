@@ -42,6 +42,7 @@ use defmt::{error, info};
 use psload::b4 as t;
 use psload::b7 as b7r;
 use psload::b7ini;
+use psload::b7rob as rob;
 use psload::b7sw as w7;
 use psload::cdda as c;
 use psload::run4 as r4;
@@ -587,6 +588,12 @@ fn run_inner() -> R<()> {
                     super::prog(t::PG_CMD1);
                 }
                 serve(k, &p)?;
+                // b7v13: `NETGD_B7_STOP_AT` (test builds only): a class
+                // "recover" stop after that many completed DMA reads.
+                if super::STOP_AT != 0 && rob::inj_stop_due(s().ndone, super::STOP_AT, super::rec_n(), super::STOP_ALL) {
+                    info!("PF b4 rec inject stop ab={=u8} done={=u32} rst_n={=u8}", t::AB_WRITE, s().ndone, super::rec_n());
+                    return Err(t::AB_WRITE);
+                }
             } else {
                 trace_event(t::TE_PKTDROP, ms(), dwt::now());
             }
