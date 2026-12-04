@@ -58,6 +58,9 @@ class MemBackend(object):
     def session_end(self, abort=False):
         return {"session": {"state": "ended"}, "reset_required": True}
 
+    def session_arm(self):
+        return {"session": {"state": "armed", "left_s": 600}}
+
     def guard(self):
         return self.guard_info
 

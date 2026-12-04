@@ -43,6 +43,9 @@ class Backend(Protocol):
     def session_end(self, abort: bool = False) -> Dict[str, Any]:
         """POST /api/session/end: flush, DISARM; the response says the Dreamcast must be reset."""
 
+    def session_arm(self) -> Dict[str, Any]:
+        """POST /api/session/arm: start the SD write session again after session_end / a lost ARM."""
+
     def guard(self) -> Dict[str, Any]:
         """The `guard` object of /api/info: {"protected": [...], "readonly": [...], "mounted", "self"}."""
 

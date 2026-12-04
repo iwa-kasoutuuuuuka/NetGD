@@ -93,6 +93,10 @@ class CoreBackend(object):
         return self.c.session_end(abort=abort)
 
     @_guarded
+    def session_arm(self):
+        return self.c.session_arm()
+
+    @_guarded
     def guard(self):
         return self.c.info().get("guard") or {}
 

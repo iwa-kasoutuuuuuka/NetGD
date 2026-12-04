@@ -4,6 +4,7 @@ Antigravity and other MCP clients.  The Dreamcast side is netgd-mgr (docs/design
 Run:  py -3 -m netgd.mcp            (cwd = tools/netgd, or PYTHONPATH=<repo>/tools/netgd)
 Env:  NETGD_MCP_ROOTS       PC folders the tools may read/write, separated by ';' on Windows (':' elsewhere)
       NETGD_HOST            the Dreamcast's IP (default 192.168.10.2)
+      NETGD_PORT            netgd-mgr's HTTP port (default 80; like the `netgd` command)
       NETGD_MCP_VMU_BACKUP  where VMU images are saved before every VMU write (default <first root>/netgd-vmu-backup)
       NETGD_MCP_HOSTS       more addresses / networks netgd_start(host=...) may use (default: only NETGD_HOST)
 Needs the official MCP Python SDK 2.x:  py -3 -m pip install "mcp>=2"   (1.x with FastMCP also works)
@@ -38,6 +39,7 @@ Rules:
 - PC paths must be absolute and inside NETGD_MCP_ROOTS.
 - Long transfers return a job_id with status=running: poll job_status(job_id, wait_s=30).
 - When the SD work is finished call session_end; the Dreamcast must then be reset so GDEMU re-reads the card.
+  If a tool answers rearm_needed or session_ended, call session_arm and repeat the call.
 (日本語: 破壊的な操作はプレビュー → ユーザーの了承 → confirm=true と expect で実行。VMU の書き込みは DC で A ボタン。
 SD の作業が終わったら session_end、その後 Dreamcast をリセット。)
 """
@@ -71,8 +73,14 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
     if tools is None:
         from netgd.mcp.backend import make_backend
         roots = PcRoots.from_env()
-        tools = NetgdTools(make_backend(host=os.environ.get("NETGD_HOST") or None,
-                                        dctool_cwd=roots.roots[0] if roots.roots else None), roots)
+        backend = make_backend(host=os.environ.get("NETGD_HOST") or None,
+                               dctool_cwd=roots.roots[0] if roots.roots else None)
+        port = os.environ.get("NETGD_PORT")
+        if port:
+            from netgd.client import NetgdClient
+            backend.port = int(port)
+            backend.c = NetgdClient(backend.host, backend.port)
+        tools = NetgdTools(backend, roots)
     t = tools
     server = Server(name, instructions=INSTRUCTIONS)
 
@@ -129,6 +137,9 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
 
     async def session_end(abort: Annotated[bool, Field(description="stop a running image job first (it can be resumed)")] = False) -> Dict[str, Any]:
         return await call(t.session_end, abort)
+
+    async def session_arm() -> Dict[str, Any]:
+        return await call(t.session_arm)
 
     async def job_status(job_id: str, wait_s: WaitS = 0.0, ctx: Context = None) -> Dict[str, Any]:
         return await call(t.job_status, job_id, wait_s, ctx=ctx)
@@ -217,6 +228,8 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
     reg(netgd_start, "Start netgd-mgr under dc-tool-ip if the Dreamcast does not answer yet, then connect. (起動)", **W)
     reg(session_end, "End the SD write session (flush, disarm). Call when the SD work is done; then the Dreamcast "
                      "must be reset so GDEMU re-reads the card. (終了 → DC をリセット)", **W)
+    reg(session_arm, "Start the SD write session again after session_end, or when a tool answers rearm_needed / "
+                     "session_ended. (SD セッションの再開)", **W)
     reg(job_status, "Progress / result of a long job (sd_send_image, sd_get, sd_put, sd_verify). (ジョブ状態)", **R)
     reg(vmu_event_status, "State of an operation waiting for the A button on the Dreamcast: pending_approval / done / "
                           "denied / expired / failed. (A ボタン待ちの確認)", **R)
@@ -247,7 +260,7 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
     return server
 
 
-TOOL_NAMES = ("netgd_status", "netgd_start", "session_end", "job_status", "vmu_event_status", "sd_list", "sd_stat",
+TOOL_NAMES = ("netgd_status", "netgd_start", "session_end", "session_arm", "job_status", "vmu_event_status", "sd_list", "sd_stat",
               "sd_statfs", "sd_mkdir", "sd_rename", "sd_delete", "sd_get", "sd_put", "sd_send_image", "sd_verify",
               "vmu_slots", "vmu_list", "vmu_backup", "vmu_pull_file", "vmu_restore", "vmu_push_file",
               "vmu_delete_file")

@@ -170,6 +170,107 @@ class TestStdio(unittest.TestCase):
         self.assertTrue(call["isError"])
         self.assertIn("not_found", json.dumps(call["content"]))
 
+    def test_tools_end_to_end_against_the_fake_dc(self):
+        """the real server process over stdio, the real client over HTTP (NETGD_PORT -> tests/fake_dc.py):
+        list, put with preview + confirm, get, send an image with progress, the refusals, session end"""
+        from fake_dc import FakeDC
+        dc = FakeDC().start()
+        tmp = tempfile.mkdtemp(prefix="netgd-mcp-e2e-")
+        env = dict(os.environ, PYTHONPATH=TOP, NETGD_MCP_ROOTS=tmp, NETGD_HOST="127.0.0.1", NETGD_PORT=str(dc.port),
+                   PYTHONIOENCODING="utf-8")
+        env.pop("NETGD_MCP_HOSTS", None)
+        p = subprocess.Popen([sys.executable, "-m", "netgd.mcp"], cwd=tmp, env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ids, notes = [0], []
+
+        def rpc(method, params=None, notify=False):
+            m = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                m["params"] = params
+            if not notify:
+                ids[0] += 1
+                m["id"] = ids[0]
+            p.stdin.write((json.dumps(m) + "\n").encode("utf-8"))
+            p.stdin.flush()
+            while not notify:
+                line = p.stdout.readline()
+                self.assertTrue(line, "the server closed its output")
+                r = json.loads(line)
+                if r.get("id") == ids[0]:
+                    return r
+                notes.append(r)
+
+        def call(name, args, token=None):
+            params = {"name": name, "arguments": args}
+            if token:
+                params["_meta"] = {"progressToken": token}
+            res = rpc("tools/call", params)["result"]
+            text = res["content"][0]["text"]
+            return ("error", text) if res.get("isError") else json.loads(text)
+
+        def write(rel, data):
+            path = os.path.join(tmp, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+            return path
+
+        try:
+            rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "netgd-test", "version": "0"}})
+            rpc("notifications/initialized", notify=True)
+            st = call("netgd_status", {})
+            self.assertTrue(st["connected"])
+            self.assertIn("untrusted data", st["data_note"])
+            self.assertIn("01", [e["name"] for e in call("sd_list", {"path": "/"})["entries"]])
+            self.assertEqual(call("sd_mkdir", {"path": "/E2E"})["path"], "/E2E")
+            data = os.urandom(200000)
+            src = write("blob.bin", data)
+            put = {"local_path": src, "path": "/E2E/blob.bin"}
+            r = call("sd_put", dict(put, confirm=True, expect=["/E2E/blob.bin"]))
+            self.assertIn("preview_required", r[1])
+            self.assertFalse(dc.exists("/E2E/blob.bin"))
+            pv = call("sd_put", put)
+            self.assertTrue(pv["dry_run"])
+            self.assertEqual(call("sd_put", dict(put, confirm=True, expect=pv["expect"]))["status"], "done")
+            self.assertEqual(dc.read("/E2E/blob.bin"), data)
+            back = os.path.join(tmp, "back.bin")
+            self.assertEqual(call("sd_get", {"path": "/E2E/blob.bin", "local_path": back})["status"], "done")
+            with open(back, "rb") as f:
+                self.assertEqual(f.read(), data)
+            self.assertIn("outside_roots", call("sd_get", {"path": "/E2E/blob.bin",
+                                                           "local_path": os.path.join(tmp, "..", "x.bin")})[1])
+            self.assertIn("unsafe_name", call("sd_get", {"path": "/E2E/blob.bin",
+                                                         "local_path": os.path.join(tmp, "x.bat")})[1])
+            self.assertIn("host_not_allowed", call("netgd_start", {"host": "10.1.2.3"})[1])
+            img = write("game/disc.gdi", b"1\r\n1 0 4 2352 track01.bin 0\r\n")
+            write("game/track01.bin", os.urandom(2352 * 300))
+            j = call("sd_send_image", {"image_path": img, "slot": 7, "name": "E2E Game", "wait_s": 0})
+            r = call("job_status", {"job_id": j["job_id"], "wait_s": 60}, token="t1")
+            self.assertEqual(r["status"], "done", r)
+            self.assertEqual(r["result"]["folder"], "/07")
+            self.assertEqual(dc.read("/07/name.txt"), b"E2E Game\n")
+            self.assertTrue(call("sd_verify", {"path": "/07"})["result"]["ok"])
+            evil = write("game/evil.gdi", b"1\r\n1 0 4 2352 ..\\..\\secret.bin 0\r\n")
+            self.assertIn("outside_roots", call("sd_send_image", {"image_path": evil})[1])
+            pv = call("sd_delete", {"path": "/E2E", "recursive": True})
+            self.assertEqual(pv["will_delete"], ["/E2E", "/E2E/blob.bin"])
+            r = call("sd_delete", {"path": "/E2E", "recursive": True, "confirm": True, "expect": pv["expect"]})
+            self.assertEqual(r["status"], "done")
+            self.assertFalse(dc.exists("/E2E"))
+            self.assertIn("protected", call("sd_delete", {"path": "/01", "recursive": True})[1])
+            self.assertTrue(call("session_end", {})["reset_required"])
+            p.stdin.close()
+            p.wait(timeout=20)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            for f in (p.stdin, p.stdout):
+                f.close()
+            dc.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

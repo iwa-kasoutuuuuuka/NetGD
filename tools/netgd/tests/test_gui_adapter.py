@@ -350,6 +350,48 @@ class FakeDcEndToEnd(unittest.TestCase):
         self.assertIn("リセット", self.view.infos[-1])
         self.assertEqual(self.dc.state, "ended")
 
+    def test_connect_after_end_rearms_and_fills_the_lists(self):
+        """connecting while the session is ended: the re-ARM question, then the tree is filled without a Refresh"""
+        self.ctl.end_session()
+        self.assertIsNone(self.ctl.tree)
+        self.view.confirms = [True]
+        self.ctl.connect(self.dc.host)
+        self.assertIsNotNone(self.ctl.tree)
+        self.assertIsNotNone(self.ctl.tree.find("01"))
+        self.assertTrue(self.view.conn.can_write)
+
+    def test_dropping_a_file_that_exists_warns_before_replacing(self):
+        src = os.path.join(self.tmp, "save.bin")
+        with open(src, "wb") as f:
+            f.write(b"new")
+        self.dc.add_file("/07/SAVE.BIN", b"old")
+        self.dc.add_file("/07/other.bin", b"x")
+        self.ctl.refresh_sd()
+        self.view.confirms = [False]
+        self.assertFalse(self.ctl.drop([src], self.ctl.tree.find("07")))
+        text = self.view.log[-1][2]
+        self.assertIn("上書き", text)
+        self.assertIn("save.bin", text)
+        self.assertEqual(self.dc.read("/07/SAVE.BIN"), b"old")
+        self.view.confirms = [True]
+        self.assertTrue(self.ctl.drop([src], self.ctl.tree.find("07/other.bin")))     # dropped on a file: its folder
+        self.assertEqual(self.dc.read("/07/SAVE.BIN"), b"new")
+        self.ctl.drop([src], None)                                                    # a new folder: nothing to warn
+        self.assertNotIn("上書き", self.view.log[-1][2])
+
+    def test_verify_text_follows_the_language(self):
+        from netgd.gui import i18n
+        self.dc.add_file("/07/a.bin", b"abc")
+        self.ctl.refresh_sd()
+        self.ctl.verify(self.ctl.tree.find("07/a.bin"))
+        self.assertIn("サイズ 3", self.view.infos[-1])
+        i18n.set_language("en")
+        try:
+            self.ctl.verify(self.ctl.tree.find("07/a.bin"))
+            self.assertIn("size 3, CRC-32", self.view.infos[-1])
+        finally:
+            i18n.set_language("ja")
+
 
 def _fast(c):
     c.poll_s = c.backoff_s = 0.01

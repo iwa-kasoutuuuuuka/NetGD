@@ -87,7 +87,7 @@ DC 側（`netgd-mgr`）が名前を見て必ず拒否する（PC も先に確か
 - **VMU に書く前に、PC が必ずその VMU を丸ごとバックアップ**する（`%LOCALAPPDATA%\netgd\vmu-backup\vmu_<識別名>\<日時>_<スロット>.bin`、`NETGD_BACKUP_DIR` で変更）。書くときはその内容の ETag を `If-Match` に付けるので、待っている間に VMU を差し替えられたら書かれない（412）。
 - コピー禁止の VMU セーブは VMU → VMU にコピーしない（PC へのバックアップと書き戻しはできる）。
 
-SD 書き込みセッション：最初の SD 操作で DC がファームを ARM する（600 秒、30 秒ごとに延長）。何かで切れたら `rearm_needed` になり、`send` は 1 回だけ自動で ARM し直して続ける。終わったら `netgd end` → Dreamcast をリセット。
+SD 書き込みセッション：最初の SD 操作で DC がファームを ARM する（600 秒、30 秒ごとに延長）。何かで切れたら `rearm_needed` になり、`send` は 1 回だけ自動で ARM し直して続ける。終わったら `netgd end` → Dreamcast をリセット。`end` の後に続けたいとき、`rearm_needed`／`session_ended` が出たときは `netgd arm` で始め直す。
 
 ## Python から使う（GUI・MCP・スクリプト）
 

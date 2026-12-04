@@ -210,6 +210,15 @@ def cmd_df(c):
     return EXIT_OK
 
 
+def cmd_arm(c):
+    r = c.client.session_arm()
+    if c.a.json:
+        c.j(r)
+    else:
+        c.p(t("armed", left=(r.get("session") or {}).get("left_s", "?")))
+    return EXIT_OK
+
+
 def cmd_end(c):
     r = c.client.session_end(abort=c.a.abort, exit=c.a.exit)
     if c.a.json:
@@ -367,6 +376,9 @@ def build_parser():
     p = sub.add_parser("df", help="free space")
     p.add_argument("--exact", action="store_true", help="count the FAT (slow on big cards)")
     p.set_defaults(func=cmd_df)
+
+    p = sub.add_parser("arm", help="start the SD write session again (after `end`, or when it was lost)")
+    p.set_defaults(func=cmd_arm)
 
     p = sub.add_parser("end", help="end the SD session (DISARM); then reset the Dreamcast")
     p.add_argument("--abort", action="store_true", help="stop a running transfer first")

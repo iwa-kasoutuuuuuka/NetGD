@@ -158,6 +158,10 @@ class TestStatusAndSd(Base):
         self.t.sd_list("/")
         r = self.t.session_end()
         self.assertEqual(r["session"]["state"], "ended")
+        e = self.assertCode("session_ended", self.t.sd_list, "/")
+        self.assertIn("session_arm", e.message)
+        self.assertEqual(self.t.session_arm()["session"]["state"], "armed")
+        self.assertIn("01", [x["name"] for x in self.t.sd_list("/")["entries"]])
 
     def test_send_image_title_goes_to_name_txt(self):
         """the MCP `name` argument is the menu title (name.txt), not a folder name"""

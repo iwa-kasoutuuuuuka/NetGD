@@ -63,7 +63,10 @@ def _wrap(e: Exception) -> ToolError:
         return ToolError(e.code, e.message)
     if isinstance(e, BackendError):
         info = clean({k: v for k, v in (e.info or {}).items() if k not in _RESERVED_KW})
-        return ToolError(clean_str(str(e.code), 64), clean_str(str(e.message)), **info)
+        message = clean_str(str(e.message))
+        if e.code in ("rearm_needed", "session_ended"):
+            message += " -- call session_arm to start the SD write session again (session_arm で再開)"
+        return ToolError(clean_str(str(e.code), 64), message, **info)
     return ToolError("internal", clean_str("%s: %s" % (type(e).__name__, e)))
 
 
@@ -324,6 +327,10 @@ class NetgdTools(object):
 
     def session_end(self, abort: bool = False) -> Dict[str, Any]:
         return self._call(self.b.session_end, abort) or {}
+
+    def session_arm(self) -> Dict[str, Any]:
+        """Start the SD write session again (after session_end, or on rearm_needed)."""
+        return self._call(self.b.session_arm) or {}
 
     def job_status(self, job_id: str, wait_s: float = 0.0, tick: Tick = None) -> Dict[str, Any]:
         try:

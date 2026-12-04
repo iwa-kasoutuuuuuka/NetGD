@@ -9,6 +9,7 @@ import os
 import socket
 
 from . import backend as b
+from .i18n import tr
 
 try:
     from netgd import client as cl
@@ -270,10 +271,11 @@ class CoreBackend(b.Backend):
     def verify(self, path, progress=None):
         r = self._c().verify(_abs(path), progress=_job_cb(progress, path))
         if "files" in r:
-            bad = [f.get("name") for f in r.get("files", []) if not f.get("ok")]
-            text = "%d files, %s" % (len(r["files"]), "all CRC OK" if not bad else "mismatch: " + ", ".join(bad))
-            return bool(r.get("ok")), text
-        return (r.get("ok") is not False), "size %s, CRC-32 %s" % (r.get("size"), r.get("crc32"))
+            bad = [str(f.get("name")) for f in r.get("files", []) if not f.get("ok")]
+            if bad:
+                return False, tr("sd.verify.files_bad", n=len(r["files"]), names=", ".join(bad))
+            return bool(r.get("ok")), tr("sd.verify.files_ok", n=len(r["files"]))
+        return (r.get("ok") is not False), tr("sd.verify.file", size=r.get("size"), crc=r.get("crc32"))
 
     @_guarded
     def next_free_folder(self):

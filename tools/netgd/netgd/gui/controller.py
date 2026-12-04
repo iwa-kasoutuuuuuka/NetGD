@@ -135,6 +135,8 @@ class Controller(object):
             self.state = st
             self._refresh_conn()
             self.view.info(tr("rearm.done"))
+            if self.tree is None:       # the lists were never filled (connected while the session was ended / lost)
+                self.runner.post(self.refresh_all)
         return self._run(self.backend.rearm, done)
 
     def _make_progress(self, tracker=None):
@@ -356,9 +358,22 @@ class Controller(object):
             return False
         if plan is None:
             return False
-        if ask and not self.view.confirm(tr("xfer.title"), plan.confirm_text()):
+        text = plan.confirm_text()
+        clash = self._would_replace(plan)
+        if clash:       # send_files replaces files of the same name: say so before the user agrees
+            lines = ["", tr("sd.drop.overwrite")] + ["  " + n for n in clash[:20]] + (["  ..."] if len(clash) > 20 else [])
+            text += "\n" + "\n".join(lines)
+        if ask and not self.view.confirm(tr("xfer.title"), text):
             return False
         return self.start_send(plan)
+
+    def _would_replace(self, plan):
+        """names of dropped plain files that already exist in the target folder (FAT names: case-insensitive)"""
+        if plan.kind != "files" or self.tree is None:
+            return []
+        folder = self.tree.find(plan.folder)
+        have = {c.name.lower() for c in folder.children if not c.is_dir} if folder is not None else set()
+        return [os.path.basename(p) for p in plan.paths if os.path.basename(p).lower() in have]
 
     def start_send(self, plan, resume=False):
         if plan.kind == "image":

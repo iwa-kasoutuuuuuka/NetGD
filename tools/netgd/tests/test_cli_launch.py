@@ -75,6 +75,15 @@ class CliTest(DcTest):
         self.assertEqual(self.run_cli("get", "/DOCS/f2.txt", dst)[0], 0)
         with open(dst, "rb") as f:
             self.assertEqual(f.read(), b"hello netgd")
+        code, out, _ = self.run_cli("rm", "-r", "/DOCS", inp="")        # no answer (stdin closed) is a no
+        self.assertEqual(code, 3)
+        self.assertEqual(self.run_cli("end")[0], 0)                      # after `end`, `arm` starts the session again
+        code, _out, err = self.run_cli("ls", "/DOCS")
+        self.assertEqual(code, 1)
+        self.assertIn("netgd arm", err)
+        code, out, _ = self.run_cli("arm")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.run_cli("ls", "/DOCS")[0], 0)
         code, out, _ = self.run_cli("rm", "-r", "/DOCS", inp="n\n")
         self.assertEqual(code, 3)
         self.assertTrue(self.dc.exists("/DOCS"))

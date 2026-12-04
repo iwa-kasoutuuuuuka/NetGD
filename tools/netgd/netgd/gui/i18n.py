@@ -54,6 +54,10 @@ JA = {
     "sd.drop.files": "{n} 個のファイル",
     "sd.verify.ok": "検証 OK: {path}\n{text}",
     "sd.verify.bad": "検証で不一致: {path}\n{text}",
+    "sd.verify.files_ok": "{n} 個のファイル、すべて CRC 一致",
+    "sd.verify.files_bad": "{n} 個のファイルのうち不一致: {names}",
+    "sd.verify.file": "サイズ {size}、CRC-32 {crc}",
+    "sd.drop.overwrite": "注意: 次のファイルは SD に既にあり、上書きされます:",
     "sd.invalid_name": "使えない名前です（ASCII の英数字と - _ . のみ、1〜64 文字）。",
 
     # transfers
@@ -176,6 +180,10 @@ EN = {
     "sd.drop.files": "{n} file(s)",
     "sd.verify.ok": "Verify OK: {path}\n{text}",
     "sd.verify.bad": "Verify mismatch: {path}\n{text}",
+    "sd.verify.files_ok": "{n} files, all CRCs match",
+    "sd.verify.files_bad": "mismatch in {n} files: {names}",
+    "sd.verify.file": "size {size}, CRC-32 {crc}",
+    "sd.drop.overwrite": "Note: these files are already on the SD card and will be replaced:",
     "sd.invalid_name": "Invalid name (ASCII letters, digits and - _ . only, 1 to 64 characters).",
 
     "xfer.title": "Transfer",
