@@ -282,14 +282,14 @@ class NetgdClient(object):
 
     # ---- info / session
 
-    def info(self):
-        return self.request("GET", "/api/info")
+    def info(self, timeout=None, retry=None):
+        return self.request("GET", "/api/info", timeout=timeout, retry=retry)
 
     def ping(self, timeout=2.0):
         try:
             self._once("GET", "/api/info", timeout=timeout)
             return True
-        except ConnectError:
+        except (NetgdError, OSError):
             return False
 
     def session_arm(self):
@@ -345,12 +345,16 @@ class NetgdClient(object):
 
     # ---- SD: reading
 
-    def ls(self, path="/", classify=False):
-        """All entries of a folder (pages joined)."""
+    def ls(self, path="/", classify=False, titles=False):
+        """All entries of a folder (pages joined).  titles=True adds the game title (IP.BIN / name.txt, or null) to
+        every folder: costly on the DC (a .gdi read + a sector per uncached folder, under the SD lock), so only for
+        an explicit request (`netgd ls --titles`); the GUI asks sd_title() folder by folder in the background."""
         out, start = [], 0
         while True:
-            j = self.request("GET", "/api/sd/ls", {"path": path, "start": start, "limit": 512,
-                                                    "classify": int(bool(classify))})
+            q = {"path": path, "start": start, "limit": 512, "classify": int(bool(classify))}
+            if titles:
+                q["titles"] = 1
+            j = self.request("GET", "/api/sd/ls", q)
             page = j.get("entries") or []
             for e in page:
                 check_entry_name(e.get("name") if isinstance(e, dict) else None, path)
@@ -363,6 +367,10 @@ class NetgdClient(object):
 
     def stat(self, path):
         return self.request("GET", "/api/sd/stat", {"path": path})
+
+    def sd_title(self, path, timeout=None, retry=None):
+        """GET /api/sd/title: {"path", "title", "source", "image", "kind", "ipbin", "name_txt"} of one folder"""
+        return self.request("GET", "/api/sd/title", {"path": path}, timeout=timeout, retry=retry)
 
     def exists(self, path):
         try:

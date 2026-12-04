@@ -149,8 +149,9 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
         return await call(t.vmu_event_status, event_id, wait_s, ctx=ctx)
 
     # --- SD
-    async def sd_list(path: SdPath = "/") -> Dict[str, Any]:
-        return await call(t.sd_list, path)
+    async def sd_list(path: SdPath = "/", titles: Annotated[bool, Field(
+            description="add each folder's game title (IP.BIN, else name.txt); slow on a full card")] = False) -> Dict[str, Any]:
+        return await call(t.sd_list, path, titles)
 
     async def sd_stat(path: SdPath) -> Dict[str, Any]:
         return await call(t.sd_stat, path)
@@ -233,7 +234,8 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
     reg(job_status, "Progress / result of a long job (sd_send_image, sd_get, sd_put, sd_verify). (ジョブ状態)", **R)
     reg(vmu_event_status, "State of an operation waiting for the A button on the Dreamcast: pending_approval / done / "
                           "denied / expired / failed. (A ボタン待ちの確認)", **R)
-    reg(sd_list, "List a folder on the NetGD SD card (with protected flag and image class). (SD の一覧)", **R)
+    reg(sd_list, "List a folder on the NetGD SD card (with protected flag and image class; titles=true adds the "
+                  "game titles of the folders). (SD の一覧)", **R)
     reg(sd_stat, "Type / size / protection of one SD path; exists=false if missing. (SD のファイル情報)", **R)
     reg(sd_statfs, "SD card capacity and free space. (空き容量)", **R)
     reg(sd_mkdir, "Create a folder on the SD card. (フォルダ作成)", **W)

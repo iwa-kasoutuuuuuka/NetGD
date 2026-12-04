@@ -471,6 +471,15 @@ class MainWindow(QMainWindow, View):
         for c in (0, 2):
             self.sd.resizeColumnToContents(c)
 
+    def show_title(self, path, title):
+        """a folder's game title arrived (fetched in the background after the listing)"""
+        for i in range(self.sd.topLevelItemCount()):
+            it = self.sd.topLevelItem(i)
+            e = it.data(0, ROLE_ENTRY)
+            if e is not None and e.path == path:
+                it.setText(1, title)
+                return
+
     def show_vmu(self, views):
         self.vmu_views = views
         for i, v in enumerate(views[:self.slots.count()]):

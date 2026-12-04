@@ -126,12 +126,14 @@ def cmd_send(c):
 
 
 def cmd_ls(c):
-    entries = c.client.ls(c.a.path, classify=c.a.long)
+    entries = c.client.ls(c.a.path, classify=c.a.long, titles=c.a.titles)
     if c.a.json:
         c.j(entries)
         return EXIT_OK
     for e in entries:
         name = e["name"] + ("/" if e.get("type") == "dir" else "")
+        if c.a.titles and e.get("type") == "dir" and e.get("title"):
+            name += "  " + e["title"]
         if c.a.long:
             c.p("%-4s %12s  %-19s %-8s %s" % ("dir" if e.get("type") == "dir" else "",
                                               "" if e.get("type") == "dir" else e.get("size", 0),
@@ -368,6 +370,8 @@ def build_parser():
     p = sub.add_parser("ls", help="list an SD folder")
     p.add_argument("path", nargs="?", default="/")
     p.add_argument("-l", "--long", action="store_true", help="sizes, dates, image state")
+    p.add_argument("--titles", action="store_true",
+                   help="game titles of the folders (IP.BIN / name.txt; slow on a full card: the DC reads each image)")
     p.set_defaults(func=cmd_ls)
 
     p = sub.add_parser("get", help="download an SD file")

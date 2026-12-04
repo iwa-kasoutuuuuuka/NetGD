@@ -51,8 +51,8 @@ GENERIC_STEMS = ("disc", "disk", "image", "gdrom", "gd-rom", "cd", "cdrom", "dc"
 
 
 def ip_bin_title(image):
-    """The game title from IP.BIN, read on the PC: sector 0 of the first data track of the high-density area
-    (track 3 and later) of a .gdi, offset 0x80.  None for a .cdi, when the track cannot be read or is not a
+    """The game title from IP.BIN, read on the PC: sector 0 of the data track at LBA 45000 (the start of the
+    high-density area; else track 3 or later, else the first data track) of a .gdi, offset 0x80.  None for a .cdi, when the track cannot be read or is not a
     Dreamcast IP.BIN."""
     if not image.lower().endswith(".gdi"):
         return None
@@ -60,8 +60,9 @@ def ip_bin_title(image):
         gdi = imgmod.check_gdi(image)
     except (ImageError, OSError):
         return None
-    data = [t for t in gdi.tracks if t.ctrl == 4]
-    data = [t for t in data if t.number >= 3] or data
+    data = [t for t in gdi.tracks if t.ctrl == 4]     # like netgd-mgr: the data track at LBA 45000 (the start
+    data = ([t for t in data if t.lba == 45000]        # of the high-density area), else track 3 or later,
+            or [t for t in data if t.number >= 3] or data)    # else the first data track
     if not data:
         return None
     t = data[0]

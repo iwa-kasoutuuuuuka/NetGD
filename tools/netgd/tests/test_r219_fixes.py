@@ -162,7 +162,7 @@ class GuiTest(unittest.TestCase):
         from netgd.gui.controller import Controller
         ctl = Controller(self.be, self.view, settings=s2)
         ctl.auto_connect()
-        self.assertEqual(self.be.calls[0], ("connect", "192.168.10.7"))
+        self.assertEqual(self.be.calls[:2], [("probe", "192.168.10.7"), ("connect", "192.168.10.7")])
         self.assertTrue(self.view.conn.connected)
         ctl.connect("192.168.10.8")
         self.assertEqual(self.m.Settings(self.settings.path).load()["host"], "192.168.10.8")
@@ -347,3 +347,245 @@ class VmuDateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------------------------------------ review: title API
+def add_titled_folders(dc):
+    """/07: name.txt only; /08: a .gdi whose track 3 (LBA 45000) starts with an IP.BIN"""
+    dc.add_dir("/07")
+    dc.add_file("/07/name.txt", b"From Name Txt\r\n")
+    dc.add_file("/07/disc.cdi", bytes(4096))
+    dc.add_dir("/08")
+    dc.add_file("/08/disc.gdi", b"3\r\n1 0 4 2352 track01.bin 0\r\n2 600 0 2352 track02.raw 0\r\n"
+                                b"3 45000 4 2048 track03.bin 0\r\n")
+    dc.add_file("/08/track01.bin", bytes(2352 * 2))
+    dc.add_file("/08/track02.raw", bytes(2352 * 2))
+    dc.add_file("/08/track03.bin", ip_bin("SOUL CALIBUR") + bytes(2048 * 2 - 256))
+
+
+class TitleApiTest(DcTest):
+    def setUp(self):
+        DcTest.setUp(self)
+        add_titled_folders(self.dc)
+
+    def test_client(self):
+        plain = {e["name"]: e for e in self.c.ls("/")}
+        self.assertNotIn("title", plain["08"])                  # no titles=1: no title (and no cost on the DC)
+        titled = {e["name"]: e for e in self.c.ls("/", titles=True)}
+        self.assertEqual(titled["08"]["title"], "SOUL CALIBUR")
+        self.assertEqual(titled["07"]["title"], "From Name Txt")
+        self.assertNotIn("title", titled["NETGD.BIT"])
+        t = self.c.sd_title("/08")
+        self.assertEqual((t["title"], t["source"], t["image"]), ("SOUL CALIBUR", "ip.bin", "disc.gdi"))
+        with self.assertRaises(cl.NotFound):
+            self.c.sd_title("/99")
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli.main(["--host", self.dc.host, "--port", str(self.dc.port), "-q"] + list(args), out=out, err=err,
+                        inp=io.StringIO(""))
+        msg.set_lang(None)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_ls_titles(self):
+        code, out, err = self.run_cli("ls", "--titles", "/")
+        self.assertEqual(code, 0, err)
+        self.assertIn("08/  SOUL CALIBUR", out)
+        self.assertIn("07/  From Name Txt", out)
+        self.assertNotIn("SOUL CALIBUR", self.run_cli("ls", "/")[1])
+
+    def test_mcp_sd_list_titles(self):
+        from netgd.mcp.core_adapter import CoreBackend as McpBackend
+        from netgd.mcp.paths import PcRoots
+        from netgd.mcp.tools import NetgdTools
+        t = NetgdTools(McpBackend(host=self.dc.host, port=self.dc.port, client=self.c), PcRoots([self.tmp]))
+        plain = {e["name"]: e for e in t.sd_list("/")["entries"]}
+        self.assertNotIn("title", plain["08"])
+        titled = {e["name"]: e for e in t.sd_list("/", titles=True)["entries"]}
+        self.assertEqual(titled["08"]["title"], "SOUL CALIBUR")
+
+
+class GuiTitleTest(unittest.TestCase):
+    """titles one folder at a time after the listing, through backend.folder_title"""
+
+    def setUp(self):
+        from netgd.gui import i18n
+        from netgd.gui import models as m
+        from netgd.gui.controller import Controller
+        from netgd.gui.fake_backend import FakeBackend
+        from test_gui_models import FakeView
+        i18n.set_language("ja")
+        self.tmp = tempfile.mkdtemp(prefix="netgd-r219-titles-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.be = FakeBackend()
+        self.be.api_titles = {}
+        self.view = FakeView()
+        self.shown = []
+        self.view.show_title = lambda path, title: self.shown.append((path, title))
+        s = m.Settings(os.path.join(self.tmp, "gui.json"))
+        s["history_dir"] = os.path.join(self.tmp, "h")
+        self.ctl = Controller(self.be, self.view, settings=s)
+
+    def test_fetched_in_order_once_and_again_when_a_folder_changes(self):
+        self.be.api_titles = {"02": "SONIC ADVENTURE 2"}
+        self.ctl.connect("192.168.10.2")
+        calls = list(self.be.title_calls)
+        self.assertIn("02", calls)
+        self.assertEqual(len(calls), len(set(calls)))           # one request per folder
+        self.assertIn(("02", "SONIC ADVENTURE 2"), self.shown)
+        self.assertEqual(self.ctl.tree.find("02").title, "SONIC ADVENTURE 2")
+        self.ctl.refresh_sd()                                   # nothing changed: no new requests
+        self.assertEqual(self.be.title_calls, calls)
+        self.assertEqual(self.ctl.tree.find("02").title, "SONIC ADVENTURE 2")   # kept from the cache
+        self.be._files["02/extra.bin"] = 10                     # folder 02 changed: asked again
+        self.ctl.refresh_sd()
+        self.assertEqual(self.be.title_calls[len(calls):], ["02"])
+
+    def test_paused_while_busy_and_on_dc_busy(self):
+        from netgd.gui import backend as b
+        self.be.api_titles = {"02": b.Busy("job running")}
+        self.ctl.connect("192.168.10.2")
+        n = len(self.be.title_calls)
+        self.assertEqual(self.be.title_calls[-1], "02")         # stopped at 02, the rest waits
+        self.assertTrue(self.ctl._title_queue)
+        self.ctl.busy = True
+        self.ctl._title_next()
+        self.assertEqual(len(self.be.title_calls), n)           # nothing while an operation runs
+        self.ctl.busy = False
+        self.be.api_titles = {"02": "LATER"}
+        self.ctl.refresh_vmu()                                  # an operation ends -> resumes
+        self.assertIn(("02", "LATER"), self.shown)
+        self.assertFalse(self.ctl._title_queue)
+        self.assertEqual(self.view.errors, [])
+
+    def test_a_new_listing_drops_the_old_queue(self):
+        from netgd.gui.controller import SyncRunner
+
+        class Held(SyncRunner):
+            def __init__(self):
+                self.held = []
+
+            def submit(self, fn, on_ok, on_err):
+                if getattr(fn, "__name__", "") == "<lambda>" and self.hold:
+                    self.held.append((fn, on_ok, on_err))
+                    return
+                SyncRunner.submit(self, fn, on_ok, on_err)
+        r = Held()
+        r.hold = False
+        self.ctl.runner = r
+        self.ctl.connect("192.168.10.2")
+        self.ctl._titles.clear()
+        self.be.api_titles = {"02": "OLD"}
+        r.hold = True
+        self.ctl.refresh_sd()       # the listing itself is a lambda too: run it, keep only the title request
+        r.hold = False
+        while r.held:
+            fn, ok, er = r.held.pop(0)
+            SyncRunner.submit(r, fn, ok, er)
+        self.ctl.end_session()      # a later start must not show titles of the ended session
+        self.assertEqual(self.ctl._title_queue, [])
+
+    def test_probe_first_and_connect_click_wins(self):
+        held = []
+
+        class Held(object):
+            def submit(self, fn, on_ok, on_err):
+                held.append((fn, on_ok, on_err))
+
+            def post(self, cb):
+                cb()
+        from netgd.gui.controller import SyncRunner
+        self.ctl.runner = Held()
+        self.assertTrue(self.ctl.auto_connect())
+        self.assertTrue(self.view.conn.can_start)               # 起動 / 接続 stay usable while probing
+        self.assertTrue(self.view.conn.can_connect)
+        self.ctl.runner = SyncRunner()
+        self.ctl.connect("192.168.10.5")                        # the user clicks 接続
+        self.assertEqual(self.view.errors, [])
+        fn, ok, _err = held.pop()
+        ok(fn())                                                # the probe answers late: ignored
+        self.assertEqual([c for c in self.be.calls if c[0] == "connect"], [("connect", "192.168.10.5")])
+
+    def test_probe_nothing_there_means_no_connect(self):
+        self.be.online = False
+        self.ctl.auto_connect()
+        self.assertEqual(self.be.calls, [("probe", "192.168.10.2")])
+        self.assertEqual(self.view.conn.hint, "offline")
+
+
+class AdapterProbeTitleTest(unittest.TestCase):
+    def test_probe_is_one_short_request(self):
+        from netgd.gui import adapter
+        seen = []
+
+        class C(object):
+            def ping(self, timeout=2.0):
+                seen.append(timeout)
+                return False
+        be = adapter.CoreBackend("10.0.0.1", client_factory=lambda h: C())
+        self.assertFalse(be.probe_host("10.0.0.1"))
+        self.assertLessEqual(seen[0], 3.0)
+        self.assertIsNone(be.client)                            # no state change
+
+    def test_ping_on_a_dead_address_is_quick(self):
+        import time
+        c = cl.NetgdClient("127.0.0.1", 9, timeout=30, retries=3)
+        t0 = time.monotonic()
+        self.assertFalse(c.ping(timeout=2.5))
+        self.assertLess(time.monotonic() - t0, 10)
+
+    def test_folder_title(self):
+        from netgd.gui import adapter
+        from netgd.gui import backend as b
+        from test_gui_adapter import StubClient, err
+        stub = StubClient()
+        answers = {"/02": {"path": "/02", "title": "CRAZY\nTAXI", "source": "ip.bin"},
+                   "/03": {"path": "/03", "title": None}}
+
+        def sd_title(path, timeout=None, retry=None):
+            self.assertFalse(retry)
+            if path == "/09":
+                raise err(cl.Busy, "busy", 409)
+            return answers[path]
+        stub.sd_title = sd_title
+        be = adapter.CoreBackend("10.0.0.1", client_factory=lambda h: stub)
+        be.connect("10.0.0.1")
+        self.assertEqual(be.folder_title("02"), "CRAZYTAXI")
+        self.assertIsNone(be.folder_title("03"))
+        with self.assertRaises(b.Busy):
+            be.folder_title("09")
+
+
+class GuiFakeDcTitleTest(DcTest):
+    def test_titles_arrive_from_the_dc(self):
+        from netgd.gui import adapter
+        from netgd.gui import i18n
+        from netgd.gui import models as m
+        from netgd.gui.controller import Controller
+        from test_gui_models import FakeView
+        add_titled_folders(self.dc)
+        i18n.set_language("ja")
+        view = FakeView()
+        shown = []
+        view.show_title = lambda path, title: shown.append((path, title))
+        ls_titles = []
+        c = self.client()
+        orig_ls = c.ls
+
+        def ls(path="/", classify=False, titles=False):
+            ls_titles.append(titles)
+            return orig_ls(path, classify, titles)
+        c.ls = ls
+        be = adapter.CoreBackend(history_dir=self.path("h"), client_factory=lambda h: c)
+        s = m.Settings(self.path("gui.json"))
+        ctl = Controller(be, view, settings=s)
+        ctl.connect(self.dc.host)
+        self.assertEqual(view.errors, [])
+        self.assertIn(("08", "SOUL CALIBUR"), shown)
+        self.assertIn(("07", "From Name Txt"), shown)
+        self.assertFalse(any(ls_titles))                       # never titles=1 on a listing page
+        n = len([1 for _m, p in self.dc.requests if p == "/api/sd/title"])
+        folders = [e for e in ctl.tree.rows if e.is_dir and e.children]
+        self.assertEqual(n, len(folders))                       # one request per folder with contents
+        ctl.refresh_sd()
+        self.assertEqual(len([1 for _m, p in self.dc.requests if p == "/api/sd/title"]), n)

@@ -184,6 +184,11 @@ class Backend(object):
         """-> ConnState; raises NetworkDown"""
         raise NotImplementedError
 
+    def probe_host(self, host):
+        """does anything answer at host?  One short request (about 2-3 s at most), no retries, no state change:
+        the auto-connect at start must not hang for minutes when the Dreamcast is off"""
+        return True
+
     def launch(self, host, progress=None):
         """start dc-tool-ip with the NetGD app and wait until it answers -> ConnState"""
         raise NotImplementedError
@@ -199,6 +204,10 @@ class Backend(object):
     # SD card
     def list_sd(self):
         """-> SdListing"""
+        raise NotImplementedError
+
+    def folder_title(self, path):
+        """the game title of one folder (IP.BIN, else name.txt) or None; raises Busy while the DC runs a job"""
         raise NotImplementedError
 
     def rename(self, path, new_name):

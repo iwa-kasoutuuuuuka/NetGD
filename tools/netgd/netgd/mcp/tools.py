@@ -354,9 +354,9 @@ class NetgdTools(object):
 
     # --- SD: read ---------------------------------------------------------------------------------------------
 
-    def sd_list(self, path: str = "/") -> Dict[str, Any]:
+    def sd_list(self, path: str = "/", titles: bool = False) -> Dict[str, Any]:
         p = self._sd(path)
-        entries = self._call(self.b.sd_list, p)
+        entries = self._call(self.b.sd_list, p, True) if titles else self._call(self.b.sd_list, p)
         return {"path": p, "count": len(entries), "entries": entries, "data_note": DATA_NOTE}
 
     def sd_stat(self, path: str) -> Dict[str, Any]:

@@ -112,11 +112,11 @@ class Settings(object):
 class ConnectionView(object):
     """status texts and which buttons are enabled"""
 
-    def __init__(self, state=None, busy=False, connecting=False, hint=None):
+    def __init__(self, state=None, busy=False, connecting=False, hint=None, probing=False):
         st = state or b.ConnState()
         self.connected = st.connected
-        self.hint = None if (connecting or st.connected) else hint
-        if connecting:
+        self.hint = None if (connecting or probing or st.connected) else hint
+        if connecting or (probing and not st.connected):
             self.status = tr("conn.state.connecting")
         elif st.connected:
             self.status = tr("conn.state.online", app=st.app or st.host)
