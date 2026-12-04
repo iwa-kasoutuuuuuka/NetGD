@@ -405,3 +405,33 @@ fn only_one_buffer_is_used() {
     assert!(std::mem::size_of::<FileReader>() <= 24);
     assert!(std::mem::size_of::<Volume>() <= 28);
 }
+
+/// R211 / Fable F4: b4 mounts MBR entry 0 whatever its type byte (or LBA 0
+/// itself when it is a BPB), so the resident must mount the same cards: a
+/// FAT32 volume behind any type byte (0x06, 0x07, 0x83, 0x00 with a start,
+/// 0xFF) is found, in entry 0 or in a later entry; an empty entry (type 0,
+/// start 0) is skipped.
+#[test]
+fn fat32_behind_any_partition_type_is_mounted() {
+    let f = good_fs();
+    for ty in [0x00u8, 0x01, 0x06, 0x07, 0x0B, 0x0C, 0x0E, 0x83, 0xFF] {
+        let img = with_mbr(&f.img, ty);
+        let mut card = Card::new(img);
+        let mut buf = [0u8; 512];
+        let v = Volume::mount(&mut card, &mut buf).unwrap_or_else(|e| panic!("type {ty:#x}: {e:?}"));
+        assert!(v.find(&mut card, &mut buf, &NAME).is_ok(), "type {ty:#x}");
+    }
+    // the volume in entry 2, entries 0 and 1 empty, entry 3 garbage
+    let mut img = with_mbr(&f.img, 0x0C);
+    let e0: Vec<u8> = img[0x1BE..0x1CE].to_vec();
+    img[0x1BE..0x1CE].fill(0);
+    img[0x1DE..0x1EE].copy_from_slice(&e0);
+    img[0x1EE + 4] = 0x83;
+    put32(&mut img, 0x1EE + 8, 7);
+    let mut card = Card::new(img);
+    let mut buf = [0u8; 512];
+    assert!(Volume::mount(&mut card, &mut buf).is_ok());
+    // superfloppy (LBA 0 is the BPB) as before
+    let mut card = Card::new(f.img.clone());
+    assert!(Volume::mount(&mut card, &mut buf).is_ok());
+}

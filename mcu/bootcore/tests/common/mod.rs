@@ -116,7 +116,12 @@ pub fn fix_header_crc(h: &mut [u8]) {
     put32(h, 32, c);
 }
 
-/// Header block for an image (format 3, layout 0x2000).
+/// Header block for an image (format 3, this build's layout).
+/// The longest application image of this build's layout.
+pub const MAXL: usize = bootcore::app::APP_MAX_LEN as usize;
+/// The resident region's length.
+pub const RES: usize = bootcore::app::LAYOUT as usize;
+
 pub fn header(kind: u32, part: Part, dest: u32, payload: &[u8]) -> Vec<u8> {
     let mut h = vec![0u8; 512];
     put32(&mut h, 0, 0x5746_474F);
@@ -127,7 +132,7 @@ pub fn header(kind: u32, part: Part, dest: u32, payload: &[u8]) -> Vec<u8> {
     put32(&mut h, 20, payload.len() as u32);
     put32(&mut h, 24, crc::crc32(payload));
     put32(&mut h, 28, 7);
-    put32(&mut h, 36, 0x2000);
+    put32(&mut h, 36, bootcore::app::LAYOUT);
     fix_header_crc(&mut h);
     h
 }
@@ -298,7 +303,7 @@ impl Model {
         let mut m = Model {
             mem: vec![0xFF; 2 * P1_OFF],
             has_p1: part.has_plane1(),
-            lock: [1, 0], // region 0 of plane 0 = the resident, locked
+            lock: [bootcore::boot::LOCK_RESIDENT_BIT, 0], // the resident's region(s) of plane 0, locked
             in_ewp: false,
             violations: 0,
             ops: 0,
@@ -321,8 +326,9 @@ impl Model {
             wdt: None,
         };
         // A resident that nobody may touch.
-        let r = lcg(99, 0x2000);
-        m.mem[..0x2000].copy_from_slice(&r);
+        let n = bootcore::app::LAYOUT as usize;
+        let r = lcg(99, n);
+        m.mem[..n].copy_from_slice(&r);
         m
     }
 
@@ -473,7 +479,12 @@ impl Flash for Model {
     }
 
     fn slb(&mut self, cmd: FcrCmd) -> Result<(), FlashError> {
-        assert_eq!(cmd.word(), 0x5A00_0008, "not SLB 0");
+        // SLB of a resident region: FARG = its first page (0, or 32 with
+        // layout-16k)
+        assert_eq!(cmd.word() & 0xFFFF_00FF, 0x5A00_0008, "not SLB");
+        let region = cmd.arg() / 32;
+        assert!(cmd.arg() % 32 == 0 && region < bootcore::fcr::RESIDENT_REGIONS, "SLB outside the resident");
+        let bit = 1u32 << region;
         assert_eq!(cmd.eefc_base(), EEFC0_BASE);
         if self.fws != Some(FWS_WRITE) {
             self.fws_violations += 1;
@@ -482,18 +493,18 @@ impl Flash for Model {
             return Err(FlashError::Failed);
         }
         self.slbs += 1;
-        if self.lock[0] & 1 != 0 {
+        if self.lock[0] & bit != 0 {
             self.slb_while_locked += 1;
         }
         match self.slb_fault.take() {
-            None => self.lock[0] |= 1,
-            Some(SlbFault::BecomesClb) => self.lock[0] &= !1,
+            None => self.lock[0] |= bit,
+            Some(SlbFault::BecomesClb) => self.lock[0] &= !bit,
             Some(SlbFault::Ignored) => {}
             Some(SlbFault::PowerCut { bit_set }) => {
                 if bit_set {
-                    self.lock[0] |= 1;
+                    self.lock[0] |= bit;
                 } else {
-                    self.lock[0] &= !1;
+                    self.lock[0] &= !bit;
                 }
                 self.dead = true;
                 return Err(FlashError::Failed);

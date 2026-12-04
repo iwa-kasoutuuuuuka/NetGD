@@ -122,11 +122,11 @@ fn fcr_exhaustive_over_every_command_and_argument() {
                         // no plane 1 on a part without it
                         assert!(plane == Plane::P0 || part.has_plane1());
                         match cmd {
-                            CMD_EWP if plane == Plane::P0 => assert!((32..512).contains(&arg)),
+                            CMD_EWP if plane == Plane::P0 => assert!((RESIDENT_PAGES..APP_END_PAGE).contains(&arg)),
                             CMD_EWP => assert!(arg < 512),
                             CMD_GLB => assert_eq!(arg, GLB_FARG),
                             CMD_SLB => {
-                                assert!(allow && plane == Plane::P0 && arg == 0);
+                                assert!(allow && plane == Plane::P0 && arg < RESIDENT_PAGES && arg % 32 == 0);
                             }
                             _ => unreachable!(),
                         }
@@ -135,22 +135,40 @@ fn fcr_exhaustive_over_every_command_and_argument() {
             }
         }
     }
-    // exactly the intended set: EWP 480 (P0) / 512 (P1), GLB 1, SLB 1 on P0
-    assert_eq!(counts[0][0], [480 + 1, 0]);
-    assert_eq!(counts[0][1], [480 + 1 + 1, 0]);
-    assert_eq!(counts[1][0], [480 + 1, 512 + 1]);
-    assert_eq!(counts[1][1], [480 + 1 + 1, 512 + 1]);
+    // exactly the intended set: EWP of the app pages (P0: 480 for the 8 KB
+    // layout, 446 for layout-16k) / 512 (P1), GLB 1, SLB one per resident
+    // lock region on P0
+    let ewp0 = (APP_END_PAGE - RESIDENT_PAGES) as usize;
+    let slb = RESIDENT_REGIONS as usize;
+    #[cfg(not(feature = "layout-16k"))]
+    assert_eq!((ewp0, slb), (480, 1));
+    #[cfg(feature = "layout-16k")]
+    assert_eq!((ewp0, slb), (446, 2));
+    assert_eq!(counts[0][0], [ewp0 + 1, 0]);
+    assert_eq!(counts[0][1], [ewp0 + 1 + slb, 0]);
+    assert_eq!(counts[1][0], [ewp0 + 1, 512 + 1]);
+    assert_eq!(counts[1][1], [ewp0 + 1 + slb, 512 + 1]);
 }
 
 #[test]
 fn fcr_public_entry_points() {
     let (e, f) = (Part::Sam3u2e, Part::Sam3u4e);
     let w = |c: Option<FcrCmd>| c.map(|c| c.word());
-    assert_eq!(w(FcrCmd::ewp(e, Plane::P0, 32)), Some(0x5A00_2003));
+    assert_eq!(w(FcrCmd::ewp(e, Plane::P0, RESIDENT_PAGES)), Some(0x5A00_0003 | RESIDENT_PAGES << 8));
+    assert_eq!(w(FcrCmd::ewp(e, Plane::P0, APP_END_PAGE - 1)), Some(0x5A00_0003 | (APP_END_PAGE - 1) << 8));
+    #[cfg(not(feature = "layout-16k"))]
     assert_eq!(w(FcrCmd::ewp(e, Plane::P0, 511)), Some(0x5A01_FF03));
+    #[cfg(feature = "layout-16k")]
+    {
+        // the spare page 510 and the b4 record page 511 are never written
+        assert!(FcrCmd::ewp(e, Plane::P0, 510).is_none());
+        assert!(FcrCmd::ewp(e, Plane::P0, 511).is_none());
+        assert_eq!(w(FcrCmd::slb(e, 1, true)), Some(0x5A00_2008));
+        assert!(FcrCmd::slb(e, 2, true).is_none());
+    }
     assert_eq!(w(FcrCmd::glb(e, Plane::P0)), Some(0x5A00_200A));
-    assert_eq!(w(FcrCmd::slb(e, true)), Some(0x5A00_0008));
-    for page in 0..32 {
+    assert_eq!(w(FcrCmd::slb(e, 0, true)), Some(0x5A00_0008));
+    for page in 0..RESIDENT_PAGES {
         assert!(FcrCmd::ewp(e, Plane::P0, page).is_none(), "EWP into the resident, page {page}");
         assert!(FcrCmd::ewp(f, Plane::P0, page).is_none());
     }
@@ -159,9 +177,11 @@ fn fcr_public_entry_points() {
     assert!(FcrCmd::new(e, Plane::P0, Cmd::Glb, 3, false).is_none());
     assert!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 1, true).is_none());
     assert!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 31, true).is_none());
-    assert!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 32, true).is_none());
-    assert!(FcrCmd::slb(e, false).is_none(), "an updater build may not lock");
-    assert!(FcrCmd::slb(f, false).is_none());
+    assert_eq!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 32, true).is_some(), RESIDENT_REGIONS == 2);
+    assert!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 33, true).is_none());
+    assert!(FcrCmd::new(e, Plane::P0, Cmd::Slb, 64, true).is_none());
+    assert!(FcrCmd::slb(e, 0, false).is_none(), "an updater build may not lock");
+    assert!(FcrCmd::slb(f, 0, false).is_none());
     // no plane 1 command at all on a 2E
     assert!(FcrCmd::ewp(e, Plane::P1, 0).is_none());
     assert!(FcrCmd::glb(e, Plane::P1).is_none());
@@ -170,16 +190,16 @@ fn fcr_public_entry_points() {
     assert_eq!(w(FcrCmd::ewp(f, Plane::P1, 0)), Some(0x5A00_0003));
     assert_eq!(w(FcrCmd::glb(f, Plane::P1)), Some(0x5A00_200A));
     // the register block travels with the word
-    let c0 = FcrCmd::ewp(f, Plane::P0, 40).unwrap();
-    let c1 = FcrCmd::ewp(f, Plane::P1, 40).unwrap();
+    let c0 = FcrCmd::ewp(f, Plane::P0, 80).unwrap();
+    let c1 = FcrCmd::ewp(f, Plane::P1, 80).unwrap();
     assert_eq!((c0.eefc_base(), c0.fcr_addr(), c0.fsr_addr()), (0x400E_0800, 0x400E_0804, 0x400E_0808));
     assert_eq!((c1.eefc_base(), c1.fcr_addr(), c1.fsr_addr()), (0x400E_0A00, 0x400E_0A04, 0x400E_0A08));
     assert_eq!(c0.word(), c1.word());
     assert_ne!(c0, c1);
-    assert_eq!((c0.page_addr(), c1.page_addr()), (0x0008_0000 + 40 * 256, 0x0010_0000 + 40 * 256));
-    assert_eq!((c0.plane(), c1.plane(), c0.code(), c0.arg()), (Plane::P0, Plane::P1, 3, 40));
+    assert_eq!((c0.page_addr(), c1.page_addr()), (0x0008_0000 + 80 * 256, 0x0010_0000 + 80 * 256));
+    assert_eq!((c0.plane(), c1.plane(), c0.code(), c0.arg()), (Plane::P0, Plane::P1, 3, 80));
     assert_eq!(FcrCmd::glb(e, Plane::P0).unwrap().eefc_base(), 0x400E_0800);
-    assert_eq!(FcrCmd::slb(e, true).unwrap().eefc_base(), 0x400E_0800);
+    assert_eq!(FcrCmd::slb(e, 0, true).unwrap().eefc_base(), 0x400E_0800);
 }
 
 fn dist(a: u32, b: u32) -> u32 {
@@ -207,7 +227,7 @@ fn produced_words_are_two_bits_from_dangerous_words() {
     let f = Part::Sam3u4e;
     // (plane, name, word) of everything producible
     let mut mine: Vec<(Plane, &str, u32)> = vec![];
-    for page in 32..512 {
+    for page in RESIDENT_PAGES..APP_END_PAGE {
         mine.push((Plane::P0, "EWP", FcrCmd::ewp(f, Plane::P0, page).unwrap().word()));
     }
     for page in 0..512 {
@@ -215,8 +235,10 @@ fn produced_words_are_two_bits_from_dangerous_words() {
     }
     mine.push((Plane::P0, "GLB", FcrCmd::glb(f, Plane::P0).unwrap().word()));
     mine.push((Plane::P1, "GLB", FcrCmd::glb(f, Plane::P1).unwrap().word()));
-    mine.push((Plane::P0, "SLB", FcrCmd::slb(f, true).unwrap().word()));
-    assert_eq!(mine.len(), 480 + 512 + 3);
+    for r in 0..RESIDENT_REGIONS {
+        mine.push((Plane::P0, "SLB", FcrCmd::slb(f, r, true).unwrap().word()));
+    }
+    assert_eq!(mine.len(), (APP_END_PAGE - RESIDENT_PAGES) as usize + 512 + 2 + RESIDENT_REGIONS as usize);
 
     let mut min_p0 = 32;
     let mut min_p1 = 32;
@@ -247,7 +269,11 @@ fn produced_words_are_two_bits_from_dangerous_words() {
                 // only one that means region 0 under both readings of FARG.
                 // It takes a one-bit error in the single FCR write of the
                 // lock step; the resident reads GLB afterwards.
-                (Plane::P0, "SLB", "CLB") => w == 0x5A00_0008 && d == 0x5A00_0009,
+                // layout-16k adds SLB 32 (region 1) vs CLB 32: the same
+                // reasoning (CLB 32 unlocks region 1 only).
+                (Plane::P0, "SLB", "CLB") => {
+                    (w == 0x5A00_0008 && d == 0x5A00_0009) || (RESIDENT_REGIONS == 2 && w == 0x5A00_2008 && d == 0x5A00_2009)
+                }
                 // EEFC1 has no GPNVM bits (datasheet 8.2.3.10): an SGPB or
                 // CGPB that reaches it changes nothing.
                 (Plane::P1, _, "SGPB" | "CGPB") => true,
@@ -270,7 +296,7 @@ fn produced_words_are_two_bits_from_dangerous_words() {
             continue;
         }
         for &(dn, d) in &danger {
-            if name == "EWP" && dn == "WP" || name == "SLB" && (d == 0x5A00_000C || d == 0x5A00_0009) {
+            if name == "EWP" && dn == "WP" || name == "SLB" && (d == 0x5A00_000C || d == 0x5A00_0009 || d == 0x5A00_2009) {
                 continue;
             }
             min_p0_strict = min_p0_strict.min(dist(w, d));
@@ -392,6 +418,9 @@ fn verdict(r: Result<(), Reject>) -> String {
 
 /// header3.txt: the format-3 reader, row by row, same expectations as the
 /// Python tool, the updater's logic.rs and the C sender.
+// The shared vectors (tools/fwimage/vectors) are written for the 8 KB
+// layout; the 16 KB one is checked by the tests in tests/layout16k.rs.
+#[cfg(not(feature = "layout-16k"))]
 #[test]
 fn header3_vectors_shared_with_fwimage_and_updater() {
     let mut n = 0;
@@ -426,6 +455,9 @@ fn format_2_header_rows_are_bad_headers_here() {
 }
 
 /// desc.txt: descriptor bytes, image length, expect.
+// The shared vectors (tools/fwimage/vectors) are written for the 8 KB
+// layout; the 16 KB one is checked by the tests in tests/layout16k.rs.
+#[cfg(not(feature = "layout-16k"))]
 #[test]
 fn descriptor_vectors_shared() {
     let mut n = 0;
@@ -457,6 +489,9 @@ fn trailer_vectors_shared() {
 /// image3.txt: a whole one-image file, checked end to end in the documented
 /// order (header, target, layout, dest, length, payload CRC, vectors,
 /// descriptor, trailer).
+// The shared vectors (tools/fwimage/vectors) are written for the 8 KB
+// layout; the 16 KB one is checked by the tests in tests/layout16k.rs.
+#[cfg(not(feature = "layout-16k"))]
 #[test]
 fn image3_vectors_shared() {
     let mut n = 0;
@@ -484,6 +519,7 @@ fn image3_vectors_shared() {
     assert!(n >= 10);
 }
 
+#[cfg(not(feature = "layout-16k"))]
 #[test]
 fn lock_masks_equal_the_updaters() {
     use bootcore::flash::{FLASH_BASE, PLANE1_BASE};
@@ -512,6 +548,7 @@ fn lock_masks_equal_the_updaters() {
     assert_eq!(lock_mask_at(0, 0), 0);
 }
 
+#[cfg(not(feature = "layout-16k"))]
 #[test]
 fn header_format_3_rules() {
     let part = Part::Sam3u2e;
@@ -691,7 +728,7 @@ fn boot_decision_explicit_rows() {
     assert_eq!(New.gpbr0_at_handoff(), Some(0));
     assert_eq!(Interrupted.gpbr0_at_handoff(), Some(0));
     assert!(!none.reported() && New.reported() && Interrupted.reported());
-    assert!(WDT_RESTART_TO_JUMP_US >= 100);
+    assert!(WDT_RESTART_TO_JUMP_US >= 1_000, "F1: >= 3 periods of a 20 kHz slow RC, with margin");
     assert_ne!(GPBR_RECOVER_MAGIC, 0);
     assert_ne!(GPBR_RECOVER_MAGIC, u32::MAX);
     assert!(button_held([true, true, true]));

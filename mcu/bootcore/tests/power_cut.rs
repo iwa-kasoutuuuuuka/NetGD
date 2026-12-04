@@ -18,7 +18,14 @@
 
 mod common;
 
-use bootcore::app::{verify_flash_app, APP_BASE};
+use bootcore::app::{verify_flash_app, APP_BASE, APP_END};
+
+/// Bytes of plane 0 past the application's end.
+const TAIL: usize = (0x000A_0000 - APP_END) as usize;
+
+fn tail_of(m: &Model) -> Vec<u8> {
+    if TAIL == 0 { vec![] } else { m.peek(APP_END, TAIL).to_vec() }
+}
 use bootcore::fat::NAME_APP;
 use bootcore::flash::PLANE1_BASE;
 use bootcore::part::Part;
@@ -50,7 +57,12 @@ impl Scenario {
     fn base(&self) -> Model {
         let mut m = Model::new(self.part);
         // junk everywhere the app or the bitstream may go
-        m.poke(APP_BASE, &lcg(77, 0x1E000));
+        m.poke(APP_BASE, &lcg(77, MAXL));
+        // what lies past the application's end (layout-16k: the spare page
+        // 0x9FE00 and the b4 record page 0x9FF00; nothing in the 8 KB layout)
+        if TAIL > 0 {
+            m.poke(APP_END, &lcg(79, TAIL));
+        }
         if self.part.has_plane1() {
             m.poke(PLANE1_BASE, &lcg(78, 0x2_0000));
         }
@@ -130,7 +142,8 @@ struct Stats {
 fn sweep(sc: &Scenario, full: bool) -> Stats {
     let mut st = Stats { cases: 0, old: 0, new: 0, invalid: 0, ops: 0 };
     let base = sc.base();
-    let resident = base.peek(0x0008_0000, 0x2000).to_vec();
+    let resident = base.peek(0x0008_0000, RES).to_vec();
+    let tail = tail_of(&base);
 
     // clean run: the number of EWPs and the final state
     let mut clean = base.clone();
@@ -140,6 +153,8 @@ fn sweep(sc: &Scenario, full: bool) -> Stats {
     let n = clean.ops;
     st.ops = n;
     assert!(clean.log.iter().all(|&a| a >= APP_BASE));
+    assert!(clean.log.iter().all(|&a| a < APP_END || a >= PLANE1_BASE), "EWP past the application's end");
+    assert_eq!(tail_of(&clean), tail, "record page modified");
 
     for op in 0..n {
         for o in outcomes(full) {
@@ -149,7 +164,8 @@ fn sweep(sc: &Scenario, full: bool) -> Stats {
             assert!(r.is_err(), "op {op} {o:?}: the cut must abort the recovery");
             assert!(m.dead);
             assert_eq!(m.violations, 0);
-            assert_eq!(m.peek(0x0008_0000, 0x2000), &resident[..], "resident modified");
+            assert_eq!(m.peek(0x0008_0000, RES), &resident[..], "resident modified");
+            assert_eq!(tail_of(&m), tail, "record page modified");
             assert!(m.log.iter().all(|&a| a >= APP_BASE));
 
             let b = sc.boot(&m);
@@ -259,15 +275,15 @@ fn sweep_2e_largest_app() {
     let part = Part::Sam3u2e;
     let sc = Scenario::new(
         part,
-        Some(app_image(part, 0x1E000, 5)),
+        Some(app_image(part, MAXL, 5)),
         None,
-        app_image(part, 0x1E000, 6),
+        app_image(part, MAXL, 6),
         None,
         Layout::Stride3,
     );
     let s = sweep(&sc, false);
     println!("2E 120 KB -> 120 KB: {} EWPs, {} cases (old {}, new {}, invalid {})", s.ops, s.cases, s.old, s.new, s.invalid);
-    assert_eq!(s.ops, 0x1E000 / 256 + 2);
+    assert_eq!(s.ops, MAXL / 256 + 2);
 }
 
 /// A second power cut during the recovery that follows the first one, at

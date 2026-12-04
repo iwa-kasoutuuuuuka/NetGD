@@ -32,16 +32,16 @@ fn valid(m: &Model, part: Part) -> Option<u32> {
 }
 
 fn junk_app_area(m: &mut Model) {
-    m.poke(APP_BASE, &lcg(5, 0x1E000));
+    m.poke(APP_BASE, &lcg(5, MAXL));
 }
 
 #[test]
 fn recovers_on_blank_flash_2e() {
-    for len in [512usize, 1024, 16384, 0x1E000] {
+    for len in [512usize, 1024, 16384, MAXL] {
         let part = Part::Sam3u2e;
         let app = app_image(part, len, len as u32);
         let mut m = Model::new(part);
-        let resident = m.peek(FLASH_START, 0x2000).to_vec();
+        let resident = m.peek(FLASH_START, RES).to_vec();
         let mut card = Card::new(sd_file(&image(0, part, &app), Layout::Contig));
         assert!(valid(&m, part).is_none());
         let r = recover(&mut m, part, &mut card);
@@ -50,7 +50,7 @@ fn recovers_on_blank_flash_2e() {
         assert_eq!(valid(&m, part), Some(len as u32));
         assert_eq!(m.violations, 0, "flash read while a command was busy");
         assert_eq!(m.flocke, 0);
-        assert_eq!(m.peek(FLASH_START, 0x2000), &resident[..], "resident touched");
+        assert_eq!(m.peek(FLASH_START, RES), &resident[..], "resident touched");
         // every EWP in the app area (plane 0) or plane 1, none in the resident
         assert!(m.log.iter().all(|&a| a >= APP_BASE));
         assert_eq!(m.ops, len / 256 + 2, "two extra for the early erase");
@@ -164,9 +164,9 @@ fn bad_files_are_refused_before_anything_is_erased() {
     let mut h = header(0, p2, 0x0008_0000, &app);
     h.extend(&app);
     refused(p2, h, RecoverError::Header(Reject::BadDest));
-    // layout
+    // layout: a file for the other layout (8 KB vs 16 KB) is refused
     let mut h = good.clone();
-    put32(&mut h, 36, 0x4000);
+    put32(&mut h, 36, bootcore::app::LAYOUT ^ 0x6000);
     fix_header_crc(&mut h);
     refused(p2, h, RecoverError::Header(Reject::BadDest));
     // layout flipped without redoing the header CRC
@@ -246,8 +246,8 @@ fn card_problems() {
 #[test]
 fn locked_target_regions_are_refused_without_erasing() {
     let part = Part::Sam3u2e;
-    let app = app_image(part, 0x1E000, 11);
-    for region in 1..16 {
+    let app = app_image(part, MAXL, 11);
+    for region in bootcore::fcr::RESIDENT_REGIONS..16 {
         let mut m = Model::new(part);
         junk_app_area(&mut m);
         m.lock[0] |= 1 << region;
@@ -258,7 +258,7 @@ fn locked_target_regions_are_refused_without_erasing() {
         assert_eq!(m.mem, before);
     }
     // a lock outside the image's regions does not matter
-    let small = app_image(part, 8192, 11); // regions 1 only (0x82000..0x84000)
+    let small = app_image(part, 8192, 11); // the first app region only
     let mut m = Model::new(part);
     m.lock[0] |= 1 << 9;
     let mut card = Card::new(sd_file(&image(0, part, &small), Layout::Contig));
@@ -274,10 +274,10 @@ fn locked_target_regions_are_refused_without_erasing() {
     assert_eq!(m.ops, 0);
     // the resident region stays locked and a lock in it does not stop an update
     let mut m = Model::new(part);
-    assert_eq!(m.lock[0] & 1, 1);
+    assert_eq!(m.lock[0] & bootcore::boot::LOCK_RESIDENT_BIT, bootcore::boot::LOCK_RESIDENT_BIT);
     let mut card = Card::new(sd_file(&image(0, part, &small), Layout::Contig));
     assert!(recover(&mut m, part, &mut card).is_ok());
-    assert_eq!(m.lock[0] & 1, 1);
+    assert_eq!(m.lock[0] & bootcore::boot::LOCK_RESIDENT_BIT, bootcore::boot::LOCK_RESIDENT_BIT);
 }
 
 /// A lock that appears after the check (not possible on the board, but the
@@ -654,4 +654,30 @@ fn a_file_whose_images_change_order_between_passes_is_refused() {
         }
     }
     assert!(changed > 0, "the swap between pass 1 and pass 2 was not noticed");
+}
+
+/// R211: b4's "is the card's NETGD.OGF a different application?" check.
+#[test]
+fn app_differs_compares_length_and_trailer_and_refuses_foreign_files() {
+    use bootcore::ogfw::{app_differs, Reject};
+    let p2 = Part::Sam3u2e;
+    let app = app_image(p2, 4096, 9);
+    let file = image(0, p2, &app);
+    let head: &[u8; 512] = file[..512].try_into().unwrap();
+    let tr = u32::from_le_bytes(app[4092..4096].try_into().unwrap());
+    assert_eq!(app_differs(head, tr, 4096, tr, p2), Ok(false), "the running app");
+    assert_eq!(app_differs(head, tr, 4096, tr ^ 1, p2), Ok(true), "other trailer");
+    assert_eq!(app_differs(head, tr, 8192, tr, p2), Ok(true), "other length");
+    assert_eq!(app_differs(head, tr, 0, tr, p2), Ok(true), "unsealed running app");
+    // another board, a damaged header, a bitstream image, another layout
+    assert_eq!(app_differs(head, tr, 4096, 0, Part::Sam3u4e), Err(Reject::BadTarget));
+    let mut bad = file.clone();
+    bad[20] ^= 1;
+    assert_eq!(app_differs(bad[..512].try_into().unwrap(), tr, 4096, 0, p2), Err(Reject::BadHeader));
+    let bs = image(1, Part::Sam3u4e, &bitstream(512, 1));
+    assert!(app_differs(bs[..512].try_into().unwrap(), 0, 4096, 0, Part::Sam3u4e).is_err());
+    let mut other = file.clone();
+    put32(&mut other, 36, bootcore::app::LAYOUT ^ 0x6000);
+    fix_header_crc(&mut other);
+    assert_eq!(app_differs(other[..512].try_into().unwrap(), tr, 4096, 0, p2), Err(Reject::BadDest));
 }

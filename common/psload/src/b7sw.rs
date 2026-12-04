@@ -339,6 +339,13 @@ impl Press {
     pub const fn new(idle_high: bool) -> Press {
         Press { idle_high, t_last: 0, down: false, run: 0, t_run0: 0, t_down: 0, long_sent: false }
     }
+    /// R211 (T6): the button is still held from before the service (held
+    /// through a resident update, `b4::still_held`). It starts as a press
+    /// already reported, so its release is neither a switch nor (held on) a
+    /// quiesce; the next press after it counts as usual.
+    pub const fn new_held(idle_high: bool) -> Press {
+        Press { idle_high, t_last: 0, down: true, run: 0, t_run0: 0, t_down: 0, long_sent: true }
+    }
     /// One look at the pad (`high` its level) at `now` ms.
     pub fn poll(&mut self, now: u32, high: bool) -> Ev {
         if now.wrapping_sub(self.t_last) < BTN_GAP_MS {

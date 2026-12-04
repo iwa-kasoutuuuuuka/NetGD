@@ -51,8 +51,11 @@ compile_error!("`ps-b1` reads the card with plain CMD17 at 12 / 24 MHz; build it
 mod b4;
 #[cfg(feature = "b4")]
 mod rtt;
-#[cfg(all(feature = "b4", any(feature = "pinfind", feature = "census", feature = "resident", feature = "ps-b1")))]
-compile_error!("`b4` is flashed on its own at 0x80000; build it without pinfind / census / resident / ps-b1");
+// `b4` builds either way: on its own at 0x80000 (no `resident`, today's
+// SWD-flashed image), or with `resident` at 0x84000 behind the 16 KB resident
+// (owner decision R211, link/sam3u2e_resident16.x).
+#[cfg(all(feature = "b4", any(feature = "pinfind", feature = "census", feature = "ps-b1")))]
+compile_error!("`b4` is its own firmware; build it without pinfind / census / ps-b1");
 #[cfg(all(feature = "b4", any(feature = "sd-highspeed", feature = "sd-multiblock", feature = "sd-fast")))]
 compile_error!("`b4` reads the card with plain CMD17 at 12 MHz (B1 / B3 on HW); build it without sd-highspeed / sd-multiblock / sd-fast");
 

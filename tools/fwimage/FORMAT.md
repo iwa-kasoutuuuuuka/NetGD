@@ -66,6 +66,31 @@ Lock region 0 (`0x00080000`, 8 KB, the *layout*) holds the resident code and
 is never written by an update. The app starts right behind it at `APP_BASE =
 0x00082000`.
 
+### Two layouts (`--layout`, LOG R211)
+
+Format 3 is the same for both; only the constants differ. The header's
+`layout` word (w9) tells them apart, so a file for one is refused (BadDest)
+by a resident of the other.
+
+| | `--layout 8k` (default, GDEMU v5.5) | `--layout 16k` (GDEMU 6.0, `bootcore/layout-16k`) |
+|---|---|---|
+| resident | 0x80000..0x81FFF, lock region 0 | 0x80000..0x83FFF, lock regions 0 and 1 |
+| information block | 0x81FF0 | 0x83FF0 |
+| `APP_BASE` | 0x82000 | 0x84000 |
+| app ends below | 0xA0000 (max 0x1E000) | 0x9FE00 (max 0x1BE00) |
+| never the app's | -- | 0x9FE00 (b4's memo of a refused `NETGD.OGF`), 0x9FF00 (b4 boot / fault record) |
+| EWP allowed (plane 0 pages) | 32..511 | 64..509 |
+| SLB arguments | 0 | 0, 32 |
+
+The shared vectors (`vectors/`) are written for the 8 KB layout; the 16 KB
+rules are tested in `mcu/bootcore/tests/layout16k.rs` and the `Layout16k`
+class of `test_fwimage.py`. `fwimage.py --layout 16k seal-resident ...
+--elf-out sealed.elf` also writes the resident ELF with the region CRC
+filled in (the 6.0 resident's linker script loads all 16 KB, so the ELF can
+be flashed as it is). `seal` fills every alignment gap inside the image with
+0xFF as an extra PT_LOAD (R211, Fable F5), so a sealed ELF loads exactly the
+bytes its trailer CRC covers.
+
 ### Differences from format 2
 
 | item | format 2 | format 3 |
