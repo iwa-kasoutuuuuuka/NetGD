@@ -29,7 +29,7 @@ mod fwupdate;
 mod gdi;
 mod ide;
 mod sdcard;
-#[cfg(feature = "stack-hw")]
+#[cfg(any(feature = "stack-hw", feature = "b4"))]
 mod stack;
 #[cfg(feature = "pinfind")]
 mod pinfind;
@@ -90,7 +90,8 @@ fn main() -> ! {
     // Paint the free stack for the high-water mark (stack.rs). After the
     // clock init so it runs at PLL speed; before anything is spawned. The
     // mark is logged whenever 0xE0 sub-command 9 reads it (ide.rs).
-    #[cfg(feature = "stack-hw")]
+    // b7v13: `b4` too (its `PF b4 rec stk_used=` and the boot record).
+    #[cfg(any(feature = "stack-hw", feature = "b4"))]
     stack::paint();
     // What the resident said about this boot (contract 6-1). Reads two words
     // of GPBR/flash; the logging is compiled out with DEFMT_LOG=off.

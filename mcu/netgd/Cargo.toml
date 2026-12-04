@@ -367,7 +367,9 @@ ps-b1 = ["board-v60", "embassy-atsam3/no-board-io"]
 #   DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4
 # With `resident` (R212): the BBA update in place of NETGD.OGF (`0xE0`
 # sub-commands, src/b4_ogf.rs, psload::b8ogf), on unless NETGD_B4_OGFW=0.
-b4 = ["board-v60", "embassy-atsam3/no-board-io"]
+# b7v13 (B7 §2.8): the stack is painted at boot and its high-water mark
+# logged in `PF b4 rec` and kept in the boot record (stack.rs, stackmark).
+b4 = ["board-v60", "embassy-atsam3/no-board-io", "dep:stackmark"]
 
 # Read a track file that is too fragmented for the shared extent pool
 # through a small on-demand window over its cluster chain (fat.rs, `lazy_*`),

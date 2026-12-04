@@ -130,6 +130,46 @@ pub const MARK_FAULT: u32 = u32::from_le_bytes(*b"B4FL");
 pub const MARK_STOP: u32 = u32::from_le_bytes(*b"B4SP");
 const _: () = assert!(MARK_RUN == 0x4E52_3442 && MARK_FAULT == 0x4C46_3442 && MARK_STOP == 0x5053_3442);
 
+/// B7 §2.8 (b7v13): GPBR4 of a recovery reset. A stop of class "recover"
+/// (`b7rob::ab_class`) releases R14, the bus and the FPGA as every stop,
+/// writes this word and resets the MCU (RSTC PROCRST | PERRST, GPBR0 left
+/// alone: the resident starts the application as after any reset). The
+/// boot that finds it (with RSTC_SR saying a software reset) is not an
+/// escape: it serves folder `dir` again from scratch. Bits 31:24
+/// `REC_TAG`, 23:20 the complement of 19:16, 19:16 `n` (this is the n-th
+/// recovery of the power-on, 1..=`REC_MAX`), 15:0 the folder (1..=9999).
+/// Top byte 0xC4 is none of the ASCII markers' ('N' / 'L' / 'P').
+pub const REC_TAG: u32 = 0xC4 << 24;
+pub const REC_TAG_MASK: u32 = 0xFF << 24;
+/// Recovery resets per power-on; the next class-"recover" stop is the old
+/// safe stop (`MARK_FAULT`, nothing driven until power-off).
+pub const REC_MAX: u8 = 3;
+/// RSTC_SR bits 10:8 after `RSTC_CR` PROCRST (a software reset).
+pub const RSTTYP_SOFT: u32 = 3;
+/// The GPBR4 word of the `n`-th recovery reset of folder `dir`.
+pub const fn rec_mark(n: u8, dir: u16) -> u32 {
+    let n = n as u32 & 0xF;
+    REC_TAG | (!n & 0xF) << 20 | n << 16 | dir as u32
+}
+/// The recovery (n, folder) a boot found: GPBR4 a well-formed `rec_mark`
+/// with n in 1..=`REC_MAX` and a folder B4 serves, and RSTC_SR a software
+/// reset (a power-on never counts, even if the backup domain kept the
+/// word). None: an ordinary boot.
+pub const fn rec_of(gpbr4: u32, rstc_sr: u32) -> Option<(u8, u16)> {
+    let n = (gpbr4 >> 16 & 0xF) as u8;
+    let dir = (gpbr4 & 0xFFFF) as u16;
+    if gpbr4 & REC_TAG_MASK != REC_TAG
+        || (gpbr4 >> 20 & 0xF) != (!(n as u32) & 0xF)
+        || n == 0
+        || n > REC_MAX
+        || !folder_ok(dir)
+        || (rstc_sr >> 8 & 7) != RSTTYP_SOFT
+    {
+        return None;
+    }
+    Some((n, dir))
+}
+
 /// GPBR5, the host's override (written over SWD before a reset; never
 /// written by the firmware): `0xB4` in bits 31:24, the folder in 6:0
 /// (1..127; 0 = the build's default; b7v6 and before: 1..99; folders past
@@ -553,7 +593,9 @@ pub const P_RSTC: usize = 3;
 /// GPBR4 / GPBR5 as found at this boot.
 pub const P_GPBR4: usize = 4;
 pub const P_GPBR5: usize = 5;
-/// Bits 7:0 the furthest phase (`PH_*`), bits 15:8 `PF_*` flags.
+/// Bits 7:0 the furthest phase (`PH_*`), bits 15:8 `PF_*` flags; b7v13:
+/// bits 31:16 the stack's high-water mark in bytes ([`prev_stack`]; 0 =
+/// not measured yet).
 pub const P_PHASE: usize = 6;
 /// The end: esc | ab << 8 | trip ab << 16 | `END_*` << 24 (0 = the run was
 /// still going when the record was last written: cut by a reset or a power
@@ -589,7 +631,9 @@ pub const P_BIG_RES: usize = 24;
 pub const P_LAST: usize = 25;
 /// CHECKs answered.
 pub const P_NCHECK: usize = 26;
-/// SD init attempts (`sdcard::init_recover`) | the boot's SD result << 8.
+/// SD init attempts (`sdcard::init_recover`) | the boot's SD result << 8;
+/// b7v13: SD re-inits while serving << 16 | SD read retries << 24 (each
+/// saturating at 255, [`prev_sd_rec`]).
 pub const P_SD: usize = 27;
 /// B5: the folder served ([`dir8`]) | `0x52` switches << 8 (12 bits) | refused << 20.
 pub const P_GD: usize = 28;
@@ -796,6 +840,9 @@ pub const END_STOP: u32 = 2;
 pub const END_PANIC: u32 = 3;
 pub const END_HARDFAULT: u32 = 4;
 pub const END_TRIP: u32 = 5;
+/// b7v13 (B7 §2.8): a stop of class "recover" that reset the MCU to serve
+/// again (GPBR4 = [`rec_mark`]); the ab as for `END_STOP`.
+pub const END_REC: u32 = 6;
 
 /// The CRC of a record.
 pub fn prev_crc(w: &[u32; P_NW]) -> u32 {
@@ -840,6 +887,28 @@ pub fn prev_end(w: &mut [u32; P_NW], how: u32, esc: u8, ab: u8, trip: u8) {
     if w[P_END] >> 24 == 0 {
         w[P_END] = esc as u32 | (ab as u32) << 8 | (trip as u32) << 16 | (how & 0xFF) << 24;
     }
+}
+/// b7v13: the end word of a recovery reset: `END_REC` with the stop's ab
+/// and trip ab; a trip's end word already there (the heartbeat writes
+/// `END_TRIP` first) keeps its codes and becomes `END_REC`.
+pub fn prev_end_rec(w: &mut [u32; P_NW], ab: u8, trip: u8) {
+    if w[P_END] >> 24 == 0 {
+        prev_end(w, END_REC, 0, ab, trip);
+    } else {
+        w[P_END] = (w[P_END] & 0x00FF_FFFF) | END_REC << 24;
+    }
+}
+/// b7v13: the stack's high-water mark (bytes) into `P_PHASE` bits 31:16
+/// (saturating; never lowers it: the mark only grows within a boot).
+pub fn prev_stack(w: &mut [u32; P_NW], used: u32) {
+    let v = used.min(0xFFFF).max(w[P_PHASE] >> 16);
+    w[P_PHASE] = (w[P_PHASE] & 0xFFFF) | v << 16;
+}
+/// b7v13: the serving SD recoveries into `P_SD` bits 31:16 (re-inits in
+/// 23:16, retries in 31:24, each saturating at 255; bits 15:0 the boot's
+/// mount as before).
+pub fn prev_sd_rec(w: &mut [u32; P_NW], reinits: u32, retries: u32) {
+    w[P_SD] = (w[P_SD] & 0xFFFF) | reinits.min(255) << 16 | retries.min(255) << 24;
 }
 /// Keep `old` (a boot's previous record) as the last run: valid and past
 /// the card mount.
@@ -996,6 +1065,10 @@ pub const TRIP_LATE_MS: u32 = 3_000;
 /// kept run the record is this boot's own.
 pub const FW_RSTRUN: u32 = 8;
 pub const FR_RSTRUN_TAG: u32 = u32::from_le_bytes(*b"RSTC");
+/// b7v13 (B7 §2.8): a stop of class "recover" that reset the MCU (the
+/// record is the stopped run's; the next boot serves again). At most
+/// `REC_MAX` a power-on, one a boot.
+pub const FW_REC: u32 = 9;
 /// The escapes that leave the flash page alone (it is being read back):
 /// the button held, `B4FL` (the run's own stop wrote its record). b6v3:
 /// not `B4RN` any more (`FW_RSTRUN`).

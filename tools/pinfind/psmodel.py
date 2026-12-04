@@ -6830,7 +6830,8 @@ def parse_log_b4(text):
 
 RSTTYP_B4 = {0: "general (power-on)", 1: "backup", 2: "watchdog", 3: "software", 4: "user (NRST)"}
 END_B4 = {0: "none (the run was still going: cut by a reset or a power loss)", 1: "escape", 2: "stop",
-          3: "panic", 4: "HardFault", 5: "trip (SysTick / fault path)"}
+          3: "panic", 4: "HardFault", 5: "trip (SysTick / fault path)",
+          6: "b7v13 recovery reset (class 'recover' stop: R14 / bus / FPGA released, MCU reset, the next boot serves again)"}
 PH_B4 = {0: "-", 1: "boot", 2: "card mounted", 3: "PS loaded", 4: "serving (R14 low, groups on)"}
 PF_B4 = {8: "big read ok", 9: "big read ended by the host (NOP abort)", 10: "GET_TOC answered",
          11: "IP.BIN read ok"}
@@ -6877,11 +6878,16 @@ def decode_b4_prev(t, w):
         for n in ("MARK_RUN", "MARK_FAULT", "MARK_STOP"):
             if t.get(n) == v:
                 return n
+        rec = decode_b4_rec_mark(v, rst)
+        if rec:
+            return rec
         return "0" if v == 0 else "?"
     r.append(("GPBR4 / GPBR5 at boot", f"0x{g('GPBR4'):08x} ({mark(g('GPBR4'))}) / 0x{g('GPBR5'):08x}"))
     ph = g("PHASE")
-    flags = [d for b, d in PF_B4.items() if ph >> b & 1]
+    flags = [d for b, d in PF_B4.items() if ph >> b & 1 and b < 16]
     r.append(("phase", f"{PH_B4.get(ph & 0xFF, ph & 0xFF)}; " + (", ".join(flags) if flags else "no flags")))
+    # b7v13: bits 31:16 the stack's high-water mark (bytes).
+    r.append(("stack high-water (b7v13)", "not measured" if ph >> 16 == 0 else f"{ph >> 16} bytes used"))
     e = g("END")
     how = e >> 24
     det = ""
@@ -6895,6 +6901,8 @@ def decode_b4_prev(t, w):
     r.append(("disc", f"folder {(d & 0xFF) | (d >> 9 & 0x3F) << 8:02d}, {'CDI' if d >> 8 & 1 else 'GDI'}, {d >> 16 & 0xFF} tracks"))
     sd = g("SD")
     r.append(("SD init", f"attempts {sd & 0xFF}, result {sd >> 8 & 0xFF} (0 ok)"))
+    # b7v13: the SD recoveries while serving (each saturating at 255).
+    r.append(("SD recovery (b7v13)", f"re-inits {sd >> 16 & 0xFF}, read retries {sd >> 24 & 0xFF}"))
     r.append(("commands", f"{g('NCMD')} (checks {g('NCHECK')}); last cmd 0x{g('LAST') & 0xFF:02x} "
                           f"op 0x{g('LAST') >> 8 & 0xFF:02x}, taken {g('LAST') >> 16}"))
     r.append(("DMA reads", f"{g('NREAD_OK')} of {g('NREAD')} completed, {g('NSEC')} sectors"))
@@ -6953,12 +6961,31 @@ def decode_b4_modeerr(me):
     return f"{MS_SITE_B4.get(site, site)} at {sl}, last value 0x{val:04x}"
 
 
+# b7v13 (psload::b4::rec_mark / rec_of): GPBR4 of a recovery reset.
+REC_TAG_B4 = 0xC4
+REC_MAX_B4 = 3
+RSTTYP_SOFT_B4 = 3
+
+
+def decode_b4_rec_mark(v, rstc=None):
+    """'recovery reset n of max, folder d' for a well-formed GPBR4 recovery word, else None. With `rstc`
+    (RSTC_SR at that boot) also whether the firmware took it (a software reset only)."""
+    n, dir_ = v >> 16 & 0xF, v & 0xFFFF
+    if v >> 24 != REC_TAG_B4 or (v >> 20 & 0xF) != (~n & 0xF) or not 1 <= n <= REC_MAX_B4 or not 1 <= dir_ <= 9999:
+        return None
+    txt = f"b7v13 recovery reset {n} of {REC_MAX_B4}, folder {dir_:02d}"
+    if rstc is not None and (rstc >> 8 & 7) != RSTTYP_SOFT_B4:
+        txt += "; NOT taken: not a software reset"
+    return txt
+
+
 FR_MAGIC_B4 = int.from_bytes(b"B4FS", "little")
 FW_B4 = {1: "escape (after the card checks)", 2: "stop", 3: "quiesce (button)", 4: "auto-quiesce",
          5: "b6v3 early record (up: groups 1 / 4 / 5 on, before the audio group; the run went on)",
          6: "b6v3 fault (panic / HardFault / unhandled exception)",
          7: "b6v3 trip that never reached its end (written from the tick)",
-         8: "b6v3 reset while a run was going (found B4RN at boot; the record is the cut run's)"}
+         8: "b6v3 reset while a run was going (found B4RN at boot; the record is the cut run's)",
+         9: "b7v13 recovery reset (class 'recover' stop; the next boot served again)"}
 PG_B4 = {0: "none", 1: "past the boot escapes", 2: "card mounted", 3: "v55p loaded", 4: "SMC bus set up",
          5: "up: g1gate_p alive", 6: "up: core ready, SECNR written", 7: "up: R14 low, healthy",
          8: "up: groups 1 / 4 / 5 on and checked (b6v1's bring-up)", 9: "up: early flash record written",
@@ -7066,7 +7093,8 @@ def decode_b4_flash(w):
                                       f"boot folder {'= reset_goto' if bt >> 26 & 1 else 'the build / GPBR5 one'}"
                                       f"{' (reset_goto did not mount: fallback)' if bt >> 27 & 1 else ''}, "
                                       f"reset switches {bt >> 28 & 0xF}{'+' if bt >> 28 & 0xF == 15 else ''}"))
-    r.append(("GPBR4 at the write", f"0x{w[42]:08x}"))
+    rec = decode_b4_rec_mark(w[42])
+    r.append(("GPBR4 at the write", f"0x{w[42]:08x}" + (f" ({rec})" if rec else "")))
     return r
 
 
@@ -7253,7 +7281,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
          f"NOP {'ABRT' if cfg.get('nop_abrt') else 'GOOD'}")
     g4 = cfg.get("gpbr4", 0)
     names = {t["MARK_RUN"]: "B4RN", t["MARK_FAULT"]: "B4FL", t["MARK_STOP"]: "B4SP", 0: "0"}
-    info("GPBR4 at boot", f"0x{g4:08x} ({names.get(g4, 'other')})")
+    info("GPBR4 at boot", f"0x{g4:08x} ({names.get(g4) or decode_b4_rec_mark(g4) or 'other'})")
     if rbf:
         with open(rbf, "rb") as f:
             d = f.read()

@@ -3802,6 +3802,44 @@ class B4Prev(unittest.TestCase):
         log = "PF b4 prev w=[" + ", ".join(str(x) for x in w) + "]"
         self.assertEqual(psmodel.prev_words_b4(log), w)
 
+    def test_b7v13_recovery_stack_and_sd(self):
+        """b7v13 (B7 §2.8): the recovery reset's GPBR4 word and end, the stack mark (P_PHASE 31:16), the SD
+        recoveries (P_SD 31:16). Words as psload tests/b7rob.rs builds them."""
+        import zlib
+        t = psmodel.parse_table_b4()
+        self.assertEqual((t["END_REC"], t["FW_REC"], t["REC_MAX"], t["RSTTYP_SOFT"]), (6, 9, 3, 3))
+        self.assertEqual(psmodel.REC_MAX_B4, t["REC_MAX"])
+        w = [0] * t["P_NW"]
+        w[0] = int.from_bytes(b"B4PV", "little")
+        w[1] = 1 | t["P_NW"] << 16
+        mark = 0xC4 << 24 | (~2 & 0xF) << 20 | 2 << 16 | 151  # rec_mark(2, 151)
+        w[t["P_BOOT"]], w[t["P_RSTC"]], w[t["P_GPBR4"]] = 3, 3 << 8, mark
+        w[t["P_PHASE"]] = 4 | 1 << 10 | 5512 << 16
+        w[t["P_SD"]] = 1 | 3 << 16 | 7 << 24
+        w[t["P_END"]] = 8 << 8 | 8 << 16 | 6 << 24
+        w[-1] = zlib.crc32(b"".join(x.to_bytes(4, "little") for x in w[:-1])) & 0xFFFFFFFF
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertTrue(r["crc"].startswith("ok"))
+        self.assertIn("recovery reset 2 of 3, folder 151", r["GPBR4 / GPBR5 at boot"])
+        self.assertNotIn("NOT taken", r["GPBR4 / GPBR5 at boot"])
+        self.assertEqual(r["stack high-water (b7v13)"], "5512 bytes used")
+        self.assertIn("serving (R14 low, groups on); GET_TOC answered", r["phase"])
+        self.assertEqual(r["SD recovery (b7v13)"], "re-inits 3, read retries 7")
+        self.assertIn("SD init", r)
+        self.assertTrue(r["end"].startswith("b7v13 recovery reset"))
+        self.assertIn("ab=8", r["end"])
+        # A power-on boot that found the word: not taken.
+        self.assertIn("NOT taken", psmodel.decode_b4_rec_mark(mark, 0))
+        # Malformed words are not recovery words.
+        for v in (0, 0xFFFFFFFF, mark ^ 1 << 20, mark ^ 1 << 16, 0xC4 << 24 | 0xF << 20, t["MARK_RUN"],
+                  0xC4 << 24 | (~4 & 0xF) << 20 | 4 << 16 | 5):
+            self.assertIsNone(psmodel.decode_b4_rec_mark(v))
+        # An older record (bits 31:16 zero) still reads as before.
+        w[t["P_PHASE"]], w[t["P_SD"]] = 4, 1
+        r = dict(psmodel.decode_b4_prev(t, w))
+        self.assertEqual(r["stack high-water (b7v13)"], "not measured")
+        self.assertEqual(r["SD recovery (b7v13)"], "re-inits 0, read retries 0")
+
     def test_flash_page(self):
         """b4v4's flash page (psload::b4::FR_*, indices pinned in tests/b4.rs flash_record)."""
         t = psmodel.parse_table_b4()

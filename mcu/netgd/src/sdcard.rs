@@ -28,7 +28,26 @@ pub(crate) async fn pause(d: Duration) {
         }
     }
     #[cfg(not(feature = "pinfind"))]
-    Timer::after(d).await;
+    {
+        // b7v13: `reinit_sync` (the service's SD re-init, plain code under
+        // `block_on`) busy-waits the same way.
+        #[cfg(feature = "b4")]
+        if SYNC_PAUSE.load(core::sync::atomic::Ordering::Relaxed) {
+            busy_ms(d.as_millis() as u32);
+            return;
+        }
+        Timer::after(d).await;
+    }
+}
+
+/// b7v13: `pause` busy-waits (set only inside [`reinit_sync`]).
+#[cfg(feature = "b4")]
+static SYNC_PAUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "b4")]
+fn busy_ms(ms: u32) {
+    for _ in 0..ms {
+        cortex_m::asm::delay(bootcore::part::MCK_HZ / 1000);
+    }
 }
 #[cfg(feature = "sd-bench")]
 use embassy_time::Instant;
@@ -157,6 +176,31 @@ pub async fn init_recover() -> (Result<CardInfo, InitError>, u8) {
         hostdiag::log_fail(n);
     }
     (r, n)
+}
+
+/// `b4` (b7v13, B7 §2.8): the card initialised again while serving, from
+/// plain code (the service loop is not async): one round of
+/// [`init_recover`]'s (the HSMCI hard-reset, CMD12 and CMD7 with RCA 0
+/// ignored, 20 ms, clocks, CMD0) then [`init`] (CMD0, CMD8, ACMD41, CMD2 / 3
+/// / 9 / 7 / 16, ACMD6 and the 4-bit bus at 24 MHz) under `block_on`, its
+/// delays busy (no `Timer`: a foreign waker). The caller sets the clock it
+/// serves at. Bounded by `init`'s own loops (ACMD41: 400 rounds of ~5 ms).
+#[cfg(feature = "b4")]
+pub fn reinit_sync() -> Result<CardInfo, InitError> {
+    use core::sync::atomic::Ordering::Relaxed;
+    SYNC_PAUSE.store(true, Relaxed);
+    unsafe { hostdiag::hard_reset() };
+    let _ = cmd(12, 0, Response::Short, false, true);
+    let _ = cmd(7, 0, Response::None, false, false);
+    busy_ms(20);
+    for _ in 0..4 {
+        unsafe { hsmci::send_init_clocks() };
+    }
+    let _ = cmd(0, 0, Response::None, true, false);
+    busy_ms(2);
+    let r = embassy_futures::block_on(init());
+    SYNC_PAUSE.store(false, Relaxed);
+    r
 }
 
 /// `b4` (B4 v3): what the host side looked like, for a warm-reset SD

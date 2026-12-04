@@ -3075,6 +3075,37 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 
 - **実機（2026-12-04）**：b7v12（`NETGD-b7v12.OGF` fef1827b…、99,328 B の本体）を SD の自動更新で入れた（0x4EB10601、0x84000〜 が一致）。カードに `fragcopy.py` で 150（gd_b0hello、32 KB ごと）、0151（Crazy Taxi、256 KB ごと）、0152（gd_b0hello、長い名前）を足した。GDmenu の一覧は 17〜19 行目に 150・0151・0152 を出した（3〜4 桁の番号が一覧と選択で通る）。0151：トラック 03（約 1.1 GB）は 4,524 回に分けて書いたが FAT 上は 144 か所（`map cl=3867193 runs=144 stride=566 (fragmented: windowed)`）。起動して遊べた。要約は `map builds=22 frag=2 miss=20 miss_fail=0 miss_us=193504`（たどり直し 1 回あたり約 10 ms）、`sdm fallback=0`、`sdt trips=0`、平均 1,692 KiB/s（普段のフォルダと同じ）。0152：`trk … file=NetGD fragmented long track name test (Track 01).iso` などで 5 トラックを見つけ、カラーバー。150：カラーバー。ボタンでの 99 → 150 の順は未確認。
 
+### R214 B7 項目 8：堅牢性（b7v13）。止まり方の区分、SD の読み直しと再初期化、止まりからの復帰リセット（電源投入ごとに 3 回）、スタックの最高水位（Opus）
+
+- 担当：Opus（調査・ファーム・ホストテスト・ビルド・文書）。ブランチ build/netgd-b4（35fa298b の上、push しない）。実機・probe-rs・SD カードには触れていない。
+- 問い：どの ab で止まったら止めたままにすべきか、どれは復帰してよいか。SD の読み誤りで応答中に立ち直れるか。止まったら電源を切るまで固まる（ゲームが固まって見える）のを、安全を崩さずに減らせるか。スタックの余裕。
+- 区分（`ag16k-b7-plan.md` §2.8 の表）：**止めたまま**＝ab 1〜4（g1gate_p の健康）、6（ガード）、11（DMACK / DMARQ）、13（理由が見張りでない trip、panic・HardFault）。**復帰**＝5・7・8・9・10・12・14・15・16（読み返し・語数・SRST・見張り）。**依頼**＝17・18。実機で起きた止まりは ab 5 の 1 回（b6v6 で原因を直した）と 17 / 18 だけ。応答中の SD の読み誤りの記録はない（R210 の 9,831 セクタで fallback=0）。
+- 実装（b7v13）：
+  - `psload::b7rob`：`ab_class`・`ab_eff`、`rec_next`（GPBR0 に常駐部の要求があればしない）、`SdRec` と `read_with_rec`（読み直し 2 回 → 再初期化 1 回 → もう 1 回、再初期化で救えない読みが 3 回続いたら再初期化を休む）、注入（`inj_due`・`inj_fails`・`inj_stop_due`）。`psload::b4`：`rec_mark` / `rec_of`（GPBR4、上位 0xC4・n と補数・フォルダ、RSTC_SR がソフトウェアのリセットのときだけ）、`REC_MAX` = 3、`END_REC` = 6、`FW_REC` = 9、ブートレコードの空きビット（`P_PHASE` 31:16 = スタックの最高水位、`P_SD` 31:16 = 再初期化 / 読み直し）。語の配置・版は変えていない。
+  - ファーム：`card::win_load_rec`（DMA・PIO の CD_READ の両方。最初の読み込みは今までの道のまま）、`sdcard::reinit_sync`（`init_recover` の 1 回分の前置き + `init` を `block_on` で、待ちは busy）、`b4.rs` `rec_try`（区分 b → `fpga_off` のあと記録、SD の線を放し、GPBR4 = `rec_mark`、RSTC PROCRST | PERRST。tick の遅い trip の道も）、復帰の起動は同じフォルダ（だめなら電源投入のフォルダ）、b4 でもスタックを塗る（`stack.rs`）、`walk_dir`・GDI の本文・トラックの検索のブロックをスクラッチに（`card::gdi` 2,032 → 1,176 B）。
+  - 行：`PF b4 b7 v13 rec_n= rec_max= sderr_n= stop_at= stop_all=`（起動時）、`PF b4 rec boot n= max= dir=`（復帰の起動）、`PF b4 rec sd fail|reinit|end ...`（最初の 24 件）、`PF b4 rec stk_used= stk_res= stk_free= sd_retry= sd_reinit= sd_reinit_ok= sd_saved= sd_lost= rst_n= rst_max= sderr_n=`（要約ごと、10 s）、`PF b4 rec reset ab= trip= n= max= dir=`（復帰のリセットの直前）、`PF b4 rec inject stop`（試験ビルド）。
+  - psmodel：`--b4-prev` とフラッシュのページで復帰の語（「recovery reset n of 3, folder NN」、ソフトウェアのリセットでなければ「NOT taken」）、end 6、理由 9、スタックの水位、SD の復帰の数。古い記録（そのビットが 0）は今までどおり読める。
+- 試験用のビルド時の注入（既定はなし）：`NETGD_B7_SDERR_N=N`（N 回目ごとの窓の読み込みを失敗させる。奇数回目は 1 回だけ＝読み直しで救う、偶数回目は 3 回＝**本物の再初期化**で救う、8 回目ごとは全部＝以前どおり完了なし）、`NETGD_B7_STOP_AT=N`（DMA の読みが N 回終わったところで ab 7 で止める。電源投入の起動だけ）、`NETGD_B7_STOP_ALL=1`（毎回の起動で止める＝上限の確認）。
+- 根拠：コミット eabdd4d7（psload）、50dcafb9（スタック）、08f6701d（復帰のリセット）、91f539e2（SD の復帰）、40c2287f（psmodel）。試験：psload 366（+12：`tests/b7rob.rs`）、tools/pinfind 211（+1、25 skip）。ビルド：製品 `b4,resident` と `b4` の両方。
+- 大きさ：製品のイメージ 99,328 → **102,400 B**（上限 114,176 B、残り 11,776 B）。.data 844 B（同じ）、.bss 3,164 → 3,204 B、スタックの確保 8,280 → 8,240 B。注入つき（`SDERR_N`）は 102,912 B。
+- ELF / OGF（コミットしない、`tools/pinfind/out/`）：`fwimage.py --layout 16k seal` → `build --target 2e --format 3`。
+  - `NETGD-b7v13.OGF`（製品、フォルダ 01、NOP auto、sha256 `000ec585fc4ce9d9…`）、`b7v13-app.elf`
+  - `NETGD-b7v13s.OGF`（`NETGD_B7_SDERR_N=50`、sha256 `74671bc08f399cef…`）
+  - `NETGD-b7v13r.OGF`（`NETGD_B7_STOP_AT=30`、sha256 `cefd4736bb891bd0…`）
+  - `NETGD-b7v13c.OGF`（`NETGD_B7_STOP_AT=30 NETGD_B7_STOP_ALL=1`、sha256 `855867c8dd914abe…`）
+  - 作り方（`mcu/netgd` で）：`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=b7v13s NETGD_B7_SDERR_N=50 cargo build --release --no-default-features --features b4,resident` → 上の 2 つの `fwimage.py`。
+- **実機の試験（ユーザー向け）**。入れ替えはどれも SD のルートの `NETGD.OGF` を置き換えて電源を入れる（自動更新、R211）。**SD の接点を触る・カードを抜く試験はしない**（誤りは注入で起こす）。毎回 RTT を見る（見られなければ `psmodel --b4-prev` でフラッシュ 0x9FF00 の記録）。
+  - **T1 製品 b7v13**：GDmenu → ゲーム（例：Crazy Taxi）を 20〜30 分、途中でゲーム中のリセットを数回、ボタンでの切替も 1 回。テレビは b7v12 と同じに動くこと。RTT：`PF b4 b7 v13 rec_n=0 ... sderr_n=0 stop_at=0`、要約ごとの `PF b4 rec stk_used=…`（**stk_free が 1,500 B 以上**を期待。最大はフォルダの切替の直後）、`sd_retry=0 sd_reinit=0 sd_lost=0 rst_n=0`。`PF b4 rec sd` の行は出ないこと。
+  - **T2 `b7v13s`（SD の注入、50 回ごと）**：同じくゲームを 10 分ほど。RTT：`PF b4 rec sd fail ... inj=true`、`PF b4 rec sd reinit ok=true hc=true bus4=true hz=24000000 ms=…`（ms は 200 未満を期待）、`PF b4 rec sd end ... ok=true`。8 回目ごとの注入は `ok=false`：テレビでは最大約 10 s 止まって続く（BIOS がリセットして読み直す）。要約の `sd_saved` が増え、`sd_lost` は注入の 1/8。**だめな形**：`PF b4 rec sd reinit ok=false`、ゲームが 30 s 以上止まる、`PF b4 stop`。
+  - **T3 `b7v13r`（30 回目の読みで ab 7、1 回だけ）**：GDmenu からゲームを起動（30 回目の DMA の読みはゲームのロード中のはず）。RTT：`PF b4 rec inject stop ab=7 done=30`、`PF b4 rec reset ab=7 trip=0 n=1 max=3 dir=NN`、MCU が起動し直して `PF b4 prev ... end=0x06000700`、`PF b4 b7 v13 rec_n=1`、`PF b4 rec boot n=1 max=3 dir=NN`、`PF b4 up`。**テレビで見ること**：止まっている時間（約 1.5 s の見込み）、そのあとゲームが続くか・BIOS の画面に戻るか・固まるか。これが b7v13 で一番分からないところ（ゲームの GD ドライバがドライブの消えた 1.5 s をどう扱うか）。LED は止まりの点滅にならないこと。
+  - **T4 `b7v13c`（毎回の起動で止める）**：T3 を 3 回くり返したあと 4 回目は以前の止まり：RTT `PF b4 stop ab=7`、`PF b4 end ... gpbr4=0x4c463442`、LED は止まりの点滅。電源を切って入れ直すと `rec_n=0` でふつうに起動すること（GPBR4 は電源で消える）。`psmodel --b4-prev` の記録は「stop: ab=7」、GPBR4 at boot は「recovery reset 3 of 3」。
+  - **T5**：製品 `NETGD-b7v13.OGF` に戻す（T1 と同じ確認を短く）。
+- 信頼度：区分と状態機械・上限・記録はホストの試験で確認。ファームはビルドだけ。**実機は未確認**：応答中の再初期化の時間と成否、復帰のリセットのあとゲームが続くか、スタックの実測値。
+- 関連：`common/psload/src/{b7rob,b4}.rs`、`common/psload/tests/b7rob.rs`、`mcu/netgd/src/{b4,b4_card,b4_srv,sdcard,main}.rs`、`mcu/netgd/Cargo.toml`、`tools/pinfind/psmodel.py`、`docs/research/ag16k-b7-plan.md` §2.8。
+
+- **Sonnet の書き込み前レビュー**：OK（必須なし。細目：`rec_of` が RSTC_SR を先に読むので URSTS が記録から落ちる、WDT・NRST をはさむと上限を数え直す抜け道、tick 経路の記録は FW_TRIP）。
+- **実機（2026-12-04）**：試験の版は詰めた OGF（`fwimage fill`）にして BBA（T1〜T3）と SD（T4・T5）で入れ替えた。**T1 製品 b7v13**（BBA、0x4EB10601、「Installed」）：Crazy Taxi を約 10 分、ゲーム中のリセット数回。止まり・再起動・SD の読み直しはすべて 0、平均 1,727 KiB/s、スタックの使用は最大 5,020 B（余り 3,216 B）。**T2 `b7v13s`**：注入 2 回とも救った（`sd fail … inj=true` → `sd reinit ok=true hc=true bus4=true hz=24000000 ms=118` → `sd end ok=true … ms=122`、`sd_lost=0`）。初期化のし直しを通る道でもスタックの使用は 4,996 B（余り 3,232 B）。ゲームは止まらない。8 回目ごとの「救わない」注入は試験の時間内に来なかった。注入のあとは CMD17 に落ちたまま（`fallback=2218`、設計どおり）。**T3 `b7v13r`**：フォルダ 151（細切れの Crazy Taxi）のロード中に ab=7 を注入 → 記録に「recovery reset 1 of 3, folder 151」、次の起動は 1,040 ms で最初の CD_READ に答え、**ゲームはそのまま続いた**（ドライブが約 1 s 消えても BIOS は読み直す）。**T4 `b7v13c`**（毎回止める）：GDmenu では DMA の読みが 5 回で注入まで届かず、ゲームで 2 回の回復（1 of 3、2 of 3）のあと Dreamcast がコマンドを出さなくなり止まった（本体は応答できる状態のまま、3 回目・上限の止まりまでは届かず）。短い間に続く回復には BIOS・ゲームがついて来ない、と分かった。上限の数え方はホスト試験で確認済み。**T5** 製品 b7v13 に戻した（0x84000〜 一致）、ゲームも問題なし。今の実機は常駐部 resident-dev3 ＋ b7v13。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3153,3 +3184,5 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-04 | 断片化は `ChainMap<32, 64>`（先頭 32 領域の窓＋64 個の目印、目印からの詰め直し）。32 領域以下は今までと同じ道 | 窓に当たる読みは変えず、後ろへのシークも上限つき。RAM はデータ・音声の 2 つで約 1.1 KB（SRAM1 と .bss に分けて SRAM0 の静的領域は +52 B）（R213） | Opus（要確認） |
 | 2026-12-04 | フォルダは 01〜9999（2〜4 桁、先頭ゼロ可、同じ番号はディレクトリ順で先）。`gd_target` はルートを 1 回読んで近い 16 個ずつ | 純正と同じ桁数。番号ごとに 9,999 回ルートを読むのは遅すぎる。01〜99 のカードでは答えが同じ（R213） | Opus（要確認） |
 | 2026-12-04 | 記録の語（`P_GD`・`TR_C52`・`FR_BTN`）のフォルダ番号は 255 / 127 で飽和、`P_DISC` だけ空きビットで 14 ビット | 語の配置を変えないため（psmodel と過去の記録）（R213） | Opus |
+| 2026-12-04 | 止まりの区分（b7v13）：g1gate_p の健康（ab 1〜4）・ガード（6）・DMACK（11）・理由が見張りでない trip（panic・HardFault）は止めたまま。読み返し・語数・SRST・見張り（5・7・8・9・10・12・14〜16）は MCU のリセットで同じフォルダを出し直す。電源投入ごとに 3 回まで、そのあとは以前の止まり | 実機で起きた止まりは ab 5 の 1 回と静止だけ。バスの競合を疑うものは繰り返さない（R214） | Opus（要確認） |
+| 2026-12-04 | 応答中の SD の読み誤りは読み直し 2 回、再初期化 1 回、もう 1 回。だめなら以前の「完了なし」。CMD18 の切り替え・CD-DA の読み誤りは変えない | BIOS は約 10 s 待つ。速い道は変えない（R214） | Opus（要確認） |

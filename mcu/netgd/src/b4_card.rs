@@ -31,6 +31,7 @@ use heapless::Vec;
 use psload::b1 as b1t;
 use psload::b4 as t;
 use psload::b7;
+use psload::b7rob as rob;
 #[cfg(feature = "resident")]
 use psload::b8ogf as b8;
 use psload::run6h as h;
@@ -626,9 +627,15 @@ fn bit(g: &fat::Geometry) -> Result<(), u8> {
 }
 
 /// Every 32-byte entry of the directory at `cluster` until `f` says stop.
+// b7v13 (B7 §2.8): its two blocks in the scratch (`scr`, free outside a
+// window read: the walks run at mount / remount / a switch's scan, between
+// commands, and `f` reads nothing). On the stack they sat in `gdi`'s frame
+// under the track lookups of the parse, the deepest chain (a `52 82` or
+// button remount while serving).
 fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -> bool {
-    let mut buf = [0u8; 512];
-    let mut fbuf = [0u8; 512];
+    let (b0, b1) = scr().split_at_mut(512);
+    let buf: &mut [u8; 512] = b0.try_into().unwrap();
+    let fbuf: &mut [u8; 512] = (&mut b1[..512]).try_into().unwrap();
     let mut cl = cluster;
     let mut cached = 0u32;
     let mut hops = 0;
@@ -639,7 +646,7 @@ fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -
         }
         let Some(base) = g.cluster_lba(cl) else { return false };
         for b in 0..g.blocks_per_cluster {
-            if !read_block(base + b, &mut buf) {
+            if !read_block(base + b, buf) {
                 return false;
             }
             for e in buf.chunks_exact(32) {
@@ -656,7 +663,7 @@ fn walk_dir(g: &fat::Geometry, cluster: u32, mut f: impl FnMut(&[u8]) -> bool) -
                 }
             }
         }
-        match fat::fat_next(g, cl, &mut cached, &mut fbuf) {
+        match fat::fat_next(g, cl, &mut cached, fbuf) {
             Ok(Some(n)) => cl = n,
             _ => return true,
         }
@@ -679,12 +686,14 @@ impl discimg::TrackSink for Sink {
         if self.r != h::GDI_OK {
             return Ok(());
         }
-        let mut buf = [0u8; 512];
+        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
+        // more of `gdi`'s frame.
+        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
         let name = d.filename.as_str();
         let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
         let e = short
-            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, &mut buf))
-            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), &mut buf))
+            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
+            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
             .filter(|e| !e.is_dir);
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
@@ -717,7 +726,6 @@ impl discimg::TrackSink for Sink {
 /// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
 /// file found and sized.
 fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
-    let mut buf = [0u8; 512];
     let Some(dcl) = find_folder(g, dir) else {
         LAST_R.store(1, Relaxed);
         info!("PF b4 gdi r=1 dir={=u16} (no folder)", dir);
@@ -760,9 +768,12 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     let mut ext: Vec<Extent, 16> = Vec::new();
     let mut ok = len <= text.len() && fat::map_extents(g, &ge, &mut ext).is_ok();
     let mut off = 0;
+    // b7v13: the scratch's first block (`walk_dir`'s note); done with it
+    // before the parse's lookups take it.
+    let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
     while ok && off < len {
         match fat::locate(&ext, off as u32) {
-            Some((lba, _, _)) if read_block(lba, &mut buf) => {
+            Some((lba, _, _)) if read_block(lba, buf) => {
                 let m = (len - off).min(512);
                 text[off..off + m].copy_from_slice(&buf[..m]);
                 off += m;
@@ -1395,4 +1406,133 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
     WIN_N.store(have, Relaxed);
     SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
     Ok(ok)
+}
+
+// ---- b7v13 (B7 §2.8): the SD read recovery while serving ----------------------------------------
+
+/// `NETGD_B7_SDERR_N` at build time (a test build only; unset / 0 = off):
+/// every N-th window load is made to fail (`psload::b7rob::inj_fails`:
+/// alternately once and `SD_RETRIES + 1` times -- the re-init then runs for
+/// real on the live card --, and every 8th injection every time -- the read
+/// is lost as before b7v13, the BIOS asks again after its ~10 s).
+pub const SDERR_N: u32 = match option_env!("NETGD_B7_SDERR_N") {
+    None => 0,
+    Some(v) => super::parse_u32(v.as_bytes()),
+};
+static NLOAD: AtomicU32 = AtomicU32::new(0);
+static NINJ: AtomicU32 = AtomicU32::new(0);
+/// The recovery's state and counts (main context only: the DMA / PIO
+/// reads of the service loop).
+static mut REC: rob::SdRec = rob::SdRec::new();
+/// Events logged one by one (then only the `PF b4 rec` sums).
+static NLOG: AtomicU32 = AtomicU32::new(0);
+const NLOG_MAX: u32 = 24;
+pub fn rec_stats() -> rob::SdRec {
+    unsafe { *core::ptr::addr_of!(REC) }
+}
+
+/// [`win_load`] with the recovery (`psload::b7rob::read_with_rec`): a failed
+/// load is read again, then the card is initialised again and read once
+/// more. Ok(false) only when that did not help (the caller ends the read
+/// without a completion, as before), or the sectors are not on the card
+/// at all (no track holds them: not an SD fault, nothing retried). The first
+/// load is the fast path, unchanged.
+#[inline(always)]
+pub fn win_load_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    let ok = win_load(fad0, ns, tick)?;
+    let inj = if SDERR_N != 0 {
+        let n = NLOAD.fetch_add(1, Relaxed).wrapping_add(1);
+        if rob::inj_due(n, SDERR_N) { rob::inj_fails(NINJ.fetch_add(1, Relaxed).wrapping_add(1)) } else { 0 }
+    } else {
+        0
+    };
+    if ok && inj == 0 {
+        return Ok(true);
+    }
+    win_rec(fad0, ns, tick, ok, inj)
+}
+
+/// Every sector of `fad0 .. fad0 + ns` is in a track (a failed load there
+/// is the card's).
+fn on_card(fad0: u32, ns: u32) -> bool {
+    (0..ns).all(|i| h::locate(disc(), fad0 + i).is_some())
+}
+
+#[inline(never)]
+fn win_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>, ok0: bool, inj: u32) -> Result<bool, u8> {
+    if !ok0 && !on_card(fad0, ns) {
+        return Ok(false);
+    }
+    if inj != 0 {
+        // As a real failure leaves it: the window empty.
+        win_reset();
+    }
+    let t0 = super::ms();
+    let rec = unsafe { &mut *core::ptr::addr_of_mut!(REC) };
+    let mut left = inj;
+    let r = rob::read_with_rec(
+        rec,
+        |i| {
+            let ok = if i == 0 {
+                ok0
+            } else {
+                let tg = super::ms();
+                while super::ms().wrapping_sub(tg) < rob::SD_RETRY_GAP_MS {
+                    tick()?;
+                }
+                win_load(fad0, ns, tick)?
+            };
+            let ok = if left != 0 {
+                left -= 1;
+                win_reset();
+                false
+            } else {
+                ok
+            };
+            if !ok && NLOG.fetch_add(1, Relaxed) < NLOG_MAX {
+                error!("PF b4 rec sd fail fad={=u32} ns={=u32} i={=u32} inj={=bool} t={=u32}", fad0, ns, i, inj != 0, super::ms());
+            }
+            Ok(ok)
+        },
+        // (No `tick` here: the load after it runs the checks first; the
+        // re-init is bounded well inside the heartbeat's HB_MS.)
+        || Ok(sd_reinit()),
+    );
+    let ok = matches!(r, Ok(true));
+    if NLOG.load(Relaxed) <= NLOG_MAX {
+        info!(
+            "PF b4 rec sd end fad={=u32} ns={=u32} ok={=bool} tries={=u8} reinits={=u8} ms={=u32} saved={=u32} lost={=u32}",
+            fad0,
+            ns,
+            ok,
+            rec.tries,
+            rec.reinits,
+            super::ms().wrapping_sub(t0),
+            rec.n_saved,
+            rec.n_lost
+        );
+    }
+    r
+}
+
+/// The card from CMD0 again (`sdcard::reinit_sync`), then the serving clock.
+/// The window and the multi-block guard are left as they are (the window
+/// is empty after a failed load; a CMD18 trip stays, as at any failure).
+fn sd_reinit() -> bool {
+    let t0 = super::ms();
+    let r = crate::sdcard::reinit_sync();
+    let bus4 = unsafe { (*pac::HSMCI::ptr()).sdcr.read().bits() } >> 6 & 3 == 2;
+    let hz = if r.is_ok() && bus4 { unsafe { hsmci::set_clock_hz(SD_HZ) } } else { 0 };
+    let hc = matches!(&r, Ok(c) if c.capacity == crate::sdcard::CardCapacity::HighCapacity);
+    let ok = hc && bus4;
+    error!(
+        "PF b4 rec sd reinit ok={=bool} hc={=bool} bus4={=bool} hz={=u32} ms={=u32} err={=bool}",
+        ok,
+        hc,
+        bus4,
+        hz,
+        super::ms().wrapping_sub(t0),
+        r.is_err()
+    );
+    ok
 }
