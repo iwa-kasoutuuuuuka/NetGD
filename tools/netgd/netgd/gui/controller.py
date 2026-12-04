@@ -1,0 +1,484 @@
+"""The presenter: user actions in, backend calls on a worker, results out to a passive view.  No Qt here.
+
+The view (window.MainWindow, or a fake in the tests) implements the methods listed in `View`.  The runner runs a
+callable off the UI thread and delivers callbacks on the UI thread (`QtRunner` in workers.py; `SyncRunner` here runs
+inline for the tests).  One operation at a time: the Dreamcast serves one request stream, and a second request while
+a send runs would only queue behind it.
+"""
+
+import os
+import threading
+import time
+
+from . import backend as b
+from . import models as m
+from .i18n import tr
+
+
+class View(object):
+    """what the controller calls; every method runs on the UI thread"""
+    def confirm(self, title, text): return False
+    def info(self, text): pass
+    def error(self, text): pass
+    def ask_text(self, prompt, default=""): return None
+    def show_connection(self, cv): pass
+    def show_sd(self, tree): pass
+    def show_vmu(self, views): pass
+    def busy(self, on, text=""): pass
+    def transfer_started(self, tracker): pass
+    def transfer_progress(self, tracker): pass
+    def transfer_finished(self, ok, text, resumable): pass
+    def approval_wait(self, text): pass
+    def approval_done(self): pass
+    def open_url(self, url): pass
+
+
+class SyncRunner(object):
+    """runs jobs inline (tests); `post` calls straight through"""
+
+    def submit(self, fn, on_ok, on_err):
+        try:
+            r = fn()
+        except Exception as e:      # noqa: BLE001 - every failure goes to the view as a message
+            on_err(e)
+        else:
+            on_ok(r)
+
+    def post(self, cb):
+        cb()
+
+
+class ThreadRunner(SyncRunner):
+    """plain threads; callbacks run on the worker thread (for scripts; the GUI uses workers.QtRunner)"""
+
+    def submit(self, fn, on_ok, on_err):
+        t = threading.Thread(target=SyncRunner.submit, args=(self, fn, on_ok, on_err), daemon=True)
+        t.start()
+        return t
+
+
+class Controller(object):
+    def __init__(self, backend, view, runner=None, settings=None, url_probe=None, starter=None):
+        self.backend = backend
+        self.view = view
+        self.runner = runner or SyncRunner()
+        self.settings = settings or m.Settings(path=os.devnull)
+        self.url_probe = url_probe or _probe_url
+        self.starter = starter or _start_workbench
+        self.state = b.ConnState()
+        self.tree = None
+        self.vmus = []
+        self.busy = False
+        self.connecting = False
+        self.progress = None            # Progress of the running operation
+        self.last_send = None           # (method, args) of a stopped send, for Resume
+        self.host = self.settings["host"]
+        self._end_after = False
+        self._polling = False
+
+    # ------------------------------------------------------------------------------------------------ plumbing
+    def _conn_view(self):
+        return m.ConnectionView(self.state, busy=self.busy, connecting=self.connecting)
+
+    def _refresh_conn(self):
+        self.view.show_connection(self._conn_view())
+
+    def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None):
+        """run fn() on the runner; False when another operation is running"""
+        if self.busy:
+            self.view.error(tr("err.busy"))
+            return False
+        self.busy = True
+        self.progress = progress
+        self.view.busy(True, busy_text)
+        self._refresh_conn()
+
+        def ok(r):
+            self._finish()
+            if on_ok:
+                on_ok(r)
+
+        def err(e):
+            self._finish()
+            self._handle_error(e)
+            if on_err:
+                on_err(e)
+
+        self.runner.submit(fn, ok, err)
+        return True
+
+    def _finish(self):
+        self.busy = False
+        self.progress = None
+        self.view.busy(False)
+        self.view.approval_done()
+        self._refresh_conn()
+        if self._end_after:
+            self.runner.post(self._end_now)
+
+    def _handle_error(self, e):
+        if isinstance(e, b.NetworkDown):
+            self.state = b.ConnState(False, False, self.host)
+        elif isinstance(e, b.RearmNeeded):
+            self.state = b.ConnState(self.state.connected, False, self.host, self.state.app)
+        self._refresh_conn()
+        if isinstance(e, b.Cancelled):
+            return
+        if isinstance(e, b.RearmNeeded) and self.state.connected:
+            if self.view.confirm(tr("conn.arm.off"), m.error_message(e, self.host) + "\n\n" + tr("rearm.ask")):
+                self.runner.post(self.rearm)
+            return
+        self.view.error(m.error_message(e, self.host))
+
+    def rearm(self):
+        def done(st):
+            self.state = st
+            self._refresh_conn()
+            self.view.info(tr("rearm.done"))
+        return self._run(self.backend.rearm, done)
+
+    def _make_progress(self, tracker=None):
+        p = b.Progress()
+        post = self.runner.post
+
+        last = [0.0]
+
+        def report(done, total, text):
+            now = time.monotonic()
+            if tracker is not None and (now - last[0] >= 0.1 or done >= total):
+                last[0] = now
+                def upd():
+                    tracker.update(done, total, text)
+                    self.view.transfer_progress(tracker)
+                post(upd)
+
+        def waiting(text):
+            post(lambda: self.view.approval_wait(tr("vmu.approve.text", what=text)))
+
+        p.on_report, p.on_waiting = report, waiting
+        return p
+
+    def cancel(self):
+        if self.progress is not None:
+            self.progress.cancel()
+
+    # ------------------------------------------------------------------------------------------------ session
+    def set_host(self, host):
+        self.host = host.strip() or self.settings["host"]
+        self.settings["host"] = self.host
+
+    def connect(self, host=None):
+        if host is not None:
+            self.set_host(host)
+        self.connecting = True
+
+        def done(st):
+            self.connecting = False
+            self.state = st
+            self._refresh_conn()
+            self.refresh_all()
+
+        def failed(_e):
+            self.connecting = False
+            self._refresh_conn()
+
+        return self._run(lambda: self.backend.connect(self.host), done, tr("conn.state.connecting"), on_err=failed)
+
+    def launch(self, host=None):
+        if host is not None:
+            self.set_host(host)
+        p = self._make_progress()
+
+        def done(st):
+            self.state = st
+            self._refresh_conn()
+            self.refresh_all()
+
+        return self._run(lambda: self.backend.launch(self.host, p), done, tr("conn.launching"), progress=p)
+
+    def end_session(self):
+        if not self.view.confirm(tr("conn.end"), tr("conn.end.confirm")):
+            return False
+        if self.busy:       # stop the running operation first; _finish() ends the session after it
+            self._end_after = True
+            self.cancel()
+            return True
+        return self._end_now()
+
+    def _end_now(self):
+        self._end_after = False
+
+        def done(_r):
+            self.state = b.ConnState(False, False, self.host)
+            self.tree = None
+            self._refresh_conn()
+            self.view.info(tr("conn.end.done"))
+
+        return self._run(self.backend.end_session, done)
+
+    def poll_state(self):
+        """status refresh for the timer, on the runner (never blocks the UI); skipped while an operation runs"""
+        if self.busy or self._polling or not self.state.connected:
+            return False
+        self._polling = True
+
+        def ok(st):
+            self._polling = False
+            if not self.busy:
+                self.state = st
+                self._refresh_conn()
+
+        def err(_e):
+            self._polling = False
+            if not self.busy:
+                self.state = b.ConnState(False, False, self.host)
+                self._refresh_conn()
+
+        self.runner.submit(self.backend.state, ok, err)
+        return True
+
+    def refresh_all(self):
+        def work():
+            return self.backend.list_sd(), self.backend.vmu_slots()
+
+        def done(r):
+            listing, slots = r
+            self._show_sd(listing)
+            self._show_vmu(slots)
+
+        return self._run(work, done)
+
+    # ------------------------------------------------------------------------------------------------ SD
+    def _show_sd(self, listing):
+        self.tree = m.SdTree(listing)
+        self.view.show_sd(self.tree)
+
+    def refresh_sd(self):
+        return self._run(self.backend.list_sd, self._show_sd)
+
+    def _then_refresh(self, fn, busy_text="", progress=None, after=None):
+        def work():
+            r = fn()
+            return r, self.backend.list_sd()
+
+        def done(rr):
+            r, listing = rr
+            self._show_sd(listing)
+            if after:
+                after(r)
+        return self._run(work, done, busy_text, progress)
+
+    def rename(self, entry):
+        if not m.can_modify(entry):
+            self.view.error(tr("err.protected", path=entry.path if entry else ""))
+            return False
+        new = self.view.ask_text(tr("sd.rename.prompt"), entry.name)
+        if not new or new == entry.name:
+            return False
+        if not m.valid_sd_name(new):
+            self.view.error(tr("sd.invalid_name"))
+            return False
+        return self._then_refresh(lambda: self.backend.rename(entry.path, new))
+
+    def mkdir(self, parent=None):
+        default = self.backend_next_free() if parent is None else ""
+        name = self.view.ask_text(tr("sd.mkdir.prompt"), default)
+        if not name:
+            return False
+        if not m.valid_sd_name(name):
+            self.view.error(tr("sd.invalid_name"))
+            return False
+        if parent is None:
+            base = ""
+        elif parent.is_dir:
+            base = parent.path
+        else:
+            base = parent.path.rsplit("/", 1)[0] if "/" in parent.path else ""
+        path = base + "/" + name if base else name
+        return self._then_refresh(lambda: self.backend.mkdir(path))
+
+    def backend_next_free(self):
+        try:
+            return self.backend.next_free_folder()
+        except Exception:       # noqa: BLE001
+            return ""
+
+    def delete(self, entries):
+        ok, locked = m.delete_plan(entries)
+        text = m.delete_confirm_text(ok, locked)
+        if not ok:
+            self.view.error(text)
+            return False
+        if not self.view.confirm(tr("sd.delete.title"), text):
+            return False
+        paths = [p for p, _s in ok]
+        p = self._make_progress()
+        return self._then_refresh(lambda: self.backend.delete(paths, p), progress=p)
+
+    def download(self, entry, dest_dir=None):
+        dest = dest_dir or self.settings["download_dir"]
+        os.makedirs(dest, exist_ok=True)
+        tr_ = m.TransferTracker(entry.path)
+        p = self._make_progress(tr_)
+        self.view.transfer_started(tr_)
+
+        def done(local):
+            self.view.transfer_finished(True, tr("xfer.done", what=local), False)
+
+        def failed(e):
+            self.view.transfer_finished(False, m.error_message(e, self.host), False)
+
+        return self._run(lambda: self.backend.download(entry.path, dest, p), done, progress=p, on_err=failed)
+
+    def verify(self, entry):
+        tr_ = m.TransferTracker(entry.path)
+        p = self._make_progress(tr_)
+        self.view.transfer_started(tr_)
+
+        def done(r):
+            good, text = r
+            self.view.transfer_finished(good, "", False)
+            (self.view.info if good else self.view.error)(
+                tr("sd.verify.ok" if good else "sd.verify.bad", path=entry.path, text=text))
+
+        def failed(e):
+            self.view.transfer_finished(False, m.error_message(e, self.host), False)
+
+        return self._run(lambda: self.backend.verify(entry.path, p), done, progress=p, on_err=failed)
+
+    # ------------------------------------------------------------------------------------------------ sends
+    def drop(self, local_paths, target=None, ask=True):
+        """files dropped from Explorer onto the tree (target = SdEntry under the cursor or None)"""
+        try:
+            plan = m.plan_drop(local_paths, target, self.backend.next_free_folder)
+        except Exception as e:      # noqa: BLE001
+            self.view.error(m.error_message(e, self.host))
+            return False
+        if plan is None:
+            return False
+        if ask and not self.view.confirm(tr("xfer.title"), plan.confirm_text()):
+            return False
+        return self.start_send(plan)
+
+    def start_send(self, plan, resume=False):
+        if plan.kind == "image":
+            call = ("send_image", plan.image)
+        else:
+            call = ("send_files", list(plan.paths))
+        self.last_send = (plan, call)
+        tracker = m.TransferTracker(plan.folder, model_eta=plan.eta)
+        p = self._make_progress(tracker)
+        self.view.transfer_started(tracker)
+        fn = getattr(self.backend, call[0])
+
+        def work():
+            fn(call[1], plan.folder, p, resume)
+            return self.backend.list_sd()
+
+        def done(listing):
+            self.last_send = None
+            self._show_sd(listing)
+            self.view.transfer_finished(True, tr("xfer.done", what=plan.folder), False)
+
+        def failed(e):
+            resumable = isinstance(e, (b.Cancelled, b.NetworkDown, b.OpTimeout, b.RearmNeeded))
+            if not resumable:
+                self.last_send = None
+            text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
+            self.view.transfer_finished(False, text, resumable)
+
+        return self._run(work, done, progress=p, on_err=failed)
+
+    def resume(self):
+        if self.last_send is None:
+            return False
+        return self.start_send(self.last_send[0], resume=True)
+
+    # ------------------------------------------------------------------------------------------------ VMU
+    def _show_vmu(self, slots):
+        self.vmus = [m.VmuView(s) for s in slots]
+        self.view.show_vmu(self.vmus)
+
+    def refresh_vmu(self):
+        return self._run(self.backend.vmu_slots, self._show_vmu)
+
+    def _vmu_op(self, fn, after_text=None):
+        p = self._make_progress()
+
+        def work():
+            r = fn(p)
+            return r, self.backend.vmu_slots()
+
+        def done(rr):
+            r, slots = rr
+            self._show_vmu(slots)
+            if after_text:
+                self.view.info(after_text(r))
+
+        return self._run(work, done, progress=p)
+
+    def vmu_backup(self, slot):
+        root = self.settings["history_dir"]
+        return self._vmu_op(lambda p: self.backend.vmu_backup(slot, root, p),
+                            lambda r: tr("vmu.backup.done", slot=slot, path=r))
+
+    def vmu_restore(self, slot, image_path):
+        if not image_path:
+            return False
+        if not self.view.confirm(tr("vmu.restore"), tr("vmu.restore.confirm", slot=slot, path=image_path)):
+            return False
+        return self._vmu_op(lambda p: self.backend.vmu_restore(slot, image_path, p))
+
+    def vmu_push(self, slot, file_path):
+        if not file_path:
+            return False
+        if not self.view.confirm(tr("vmu.push"), tr("vmu.push.confirm", slot=slot,
+                                                     name=os.path.basename(file_path))):
+            return False
+        return self._vmu_op(lambda p: self.backend.vmu_push(slot, file_path, p))
+
+    def vmu_delete(self, slot, vf):
+        if vf.copy_protect:
+            self.view.error(tr("err.protected", path=vf.name))
+            return False
+        if not self.view.confirm(tr("vmu.delete"), tr("vmu.delete.confirm", slot=slot, name=vf.name,
+                                                       blocks=vf.blocks)):
+            return False
+        return self._vmu_op(lambda p: self.backend.vmu_delete(slot, vf.name, p))
+
+    def open_workbench(self):
+        act = m.workbench_action(self.settings, self.url_probe)
+        if act[0] == "open":
+            self.view.open_url(act[1])
+        elif act[0] == "start":
+            def work():                 # off the UI thread: start node serve.js, wait until it answers
+                self.starter(act[1])
+                for _i in range(20):
+                    if self.url_probe(act[2]):
+                        break
+                    time.sleep(0.25)
+                return act[2]
+
+            self.runner.submit(work, self.view.open_url, lambda e: self.view.error(m.error_message(e)))
+        else:
+            self.view.error(tr("vmu.workbench.none"))
+            return False
+        return True
+
+
+def _probe_url(url):
+    if not url.startswith("http"):
+        return False
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=0.5) as r:
+            return r.status < 500
+    except Exception:       # noqa: BLE001
+        return False
+
+
+def _start_workbench(d):
+    import subprocess
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["node", "serve.js"], cwd=d, creationflags=flags,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

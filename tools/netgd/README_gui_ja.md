@@ -1,0 +1,118 @@
+# NetGD マネージャー（GUI）
+
+`tools/netgd` の PC 側 API（`docs/design/netgd-manager.md` §14）を使う Windows 向けのデスクトップアプリ。
+SD カードのゲームフォルダと VMU のセーブを、BBA で直結した Dreamcast（`netgd-mgr`）に対して操作する。
+画面は日本語が既定（メニューの「言語」で English に切り替え。次回起動から有効）。
+
+> 状態（2026-12-04）：GUI のロジックは疑似 Dreamcast（メモリ内）で単体テスト済み。**Qt の画面は PySide6 未導入のため
+> まだ一度も表示していない。実機では何も確かめていない。**
+
+![メイン画面（スクリーンショット予定）](docs/img/gui-main.png)
+
+## 必要なもの
+
+```
+py -3 -m pip install PySide6              # 画面を出すのに必要
+py -3 -m pip install pyinstaller          # netgd.exe を作るときだけ
+```
+
+Python 3.10 以上。PySide6 が無いと `python -m netgd.gui` は導入コマンドを表示して終了する（終了コード 2）。
+
+## 起動
+
+```
+cd tools\netgd
+py -3 -m netgd.gui                 # 実機（Dreamcast 192.168.10.2）
+py -3 -m netgd.gui --demo          # 疑似 Dreamcast（ネットワーク不要。画面の確認用）
+py -3 -m netgd.gui --lang en --host 192.168.10.2
+```
+
+設定は `%APPDATA%\netgd\gui.json`（IP、言語、dc-tool-ip のパス、VMU バックアップの保存先、ダウンロード先、
+VMU Workbench のフォルダと URL）。メニュー「ファイル → 設定...」で変更できる。
+
+## 画面
+
+### 接続バー（上）
+
+| 部品 | 内容 |
+|------|------|
+| Dreamcast の IP | 既定 `192.168.10.2` |
+| 接続 | `netgd-mgr` が既に動いているとき（GDmenu から CDI で起動した場合など） |
+| 起動 (dc-tool-ip) | `netgd.launch` で dc-tool-ip を起動し、`netgd-mgr.elf` を dcload-ip に送って立ち上げる |
+| 状態 / ARM | 接続先（アプリ・版・モード・ファーム）と SD 書き込みセッションの状態 |
+| セッション終了 / リセット | DISARM してセッションを閉じる。終わったら **Dreamcast のリセットボタン**を押す（b4 のファームはリセット後にカードを読み直す）。dc-tool-ip は強制終了しない |
+
+### SD カード（左）
+
+![SD カードのツリー（スクリーンショット予定）](docs/img/gui-sd.png)
+
+- 番号フォルダ（`01`〜`9999`）を数字の順に表示。ゲーム名はフォルダの `name.txt`（メニューに出る名前）、サイズ、空き容量。
+- 保護されている項目（`01` メニュー、`NETGD.BIT`/`NETGD.OGF`、マウント中のフォルダ、`GDEMU.ini` など）は**灰色＋錠前のアイコン**。
+  名前の変更・削除はメニューで選べない。DC 側のガードが拒否したときも「保護されています」と表示する。
+- 右クリック：名前の変更／削除／新しいフォルダ／PC にダウンロード／検証（CRC）。
+  削除は消すパスとサイズの一覧、保護されていて消さない項目を表示して確認する。
+- **ドラッグ＆ドロップ**：エクスプローラーから GDI / CDI をツリーに落とすと送信。フォルダの上に落とせばそのフォルダ、
+  空いている所なら次の空き番号のフォルダ。GDI はトラックファイルも一緒に送る。ファイル（イメージ以外）はそのフォルダにコピー。
+  送る前に大きさと予想時間（`netgd_send.estimate`）を確認する。
+
+### 転送バー（下）
+
+進捗バー、速度、残り時間。**キャンセル**で止め、**再開**で続きから送る（イメージは `NETGD.CKP` から。
+通信が切れた・ARM が切れたときも再開できる）。
+
+### VMU（右）
+
+![VMU（スクリーンショット予定）](docs/img/gui-vmu.png)
+
+- スロット A1〜D2 と、選んだ VMU のファイル（名前、ブロック数、コピー禁止）。
+- **PC にバックアップ**：128 KiB のイメージを `VMU バックアップの保存先\<スロット>\YYYYMMDD-HHMMSS.vmu` に保存（履歴）。
+- **バックアップから復元 / セーブを追加 / ファイルを削除**：確認のあと、Dreamcast の画面に許可が出る。
+  「**Dreamcast で A を押してください**」の表示中に A で実行、B で取り消し、60 秒で時間切れ（どちらも何も変わらない）。
+  書き込みの前に、その VMU の今のイメージを必ず履歴に保存する（設計 D10）。コピー禁止のセーブは削除できない。
+- **VMU Workbench で開く**：`http://localhost:8765/` が開いていればそれを、無ければ設定のフォルダ
+  （既定 `H:\DC\tools\vmu-workbench`）で `node serve.js` を起動してブラウザで開く。
+
+## エラーの表示
+
+| 状況 | 表示 |
+|------|------|
+| 通信できない | LAN ケーブル・IP・dc-tool-ip を確認するよう案内。転送は「再開」で続きから |
+| タイムアウト | もう一度。続くならセッション終了 → Dreamcast をリセット |
+| 保護されたファイル | 「〜は保護されています。変更・削除はできません」 |
+| ARM が切れた（`rearm_needed`） | 再 ARM するか確認 → 再 ARM 後にもう一度実行 |
+| Dreamcast で B ／ 時間切れ | 「取り消されました」／「時間内にありませんでした」。何も変更していない |
+| 空き不足・既にある | それぞれの理由を表示 |
+
+## 構成（開発者向け）
+
+```
+netgd/gui/
+  app.py           入口（python -m netgd.gui）。PySide6 が無ければ導入方法を表示
+  backend.py       GUI が使う操作のインターフェースと例外（Qt なし）
+  adapter.py       backend を netgd.client / ops / vmu / launch で実装（例外の対応づけ、VMU 書き込み前の退避）
+  fake_backend.py  メモリ内の疑似 Dreamcast（テストと --demo）
+  models.py        表示用のモデル（ツリー、削除の確認、ドロップの計画、ETA、VMU、設定、エラー文）
+  controller.py    画面の操作 → 作業スレッドで backend → 結果を画面へ（Qt なし、テスト対象）
+  workers.py       Qt の作業スレッド（QThreadPool、結果は UI スレッドへシグナルで）
+  window.py        Qt の画面（受け身の View）
+  i18n.py          日本語 / 英語の文字列
+packaging/
+  netgd.spec       PyInstaller（1 フォルダ、netgd.exe、コンソールなし）
+  build_exe.ps1    ビルド（未実行）
+```
+
+テスト（PySide6 不要。Qt の画面のテストだけ PySide6 があるときに動く）：
+
+```
+cd tools\netgd
+py -3 -m unittest discover -s tests -p "test_gui*.py"
+```
+
+## netgd.exe を作る
+
+```
+powershell -ExecutionPolicy Bypass -File tools\netgd\packaging\build_exe.ps1
+tools\netgd\packaging\dist\netgd\netgd.exe --demo
+```
+
+`dist\netgd\` フォルダごと配る（1 フォルダ形式）。`netgd-send`（イメージ検査・予想時間）も同梱される。
