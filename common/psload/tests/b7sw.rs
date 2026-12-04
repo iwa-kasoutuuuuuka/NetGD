@@ -301,3 +301,65 @@ fn held_secnr_follows_the_ticks() {
     assert!(sw.device_reset(10));
     assert_eq!(sw.secnr_held(), Some(0x00));
 }
+
+/// R211 T6 (HW 12-04): the button held through a resident update and kept
+/// down after the service starts is neither a quiesce nor a switch; the
+/// next press after its release counts as usual.
+#[test]
+fn held_through_update_is_not_a_press() {
+    use psload::b4::{still_held, BTN_GAP_MS};
+    assert!(still_held(true, true));
+    assert!(!still_held(true, false) && !still_held(false, true));
+    let mut p = Press::new_held(true);
+    let mut t = 0u32;
+    // still held (low) for 6 s: no long press
+    for _ in 0..(6_000 / BTN_GAP_MS) {
+        t += BTN_GAP_MS;
+        assert_eq!(p.poll(t, false), Ev::None);
+    }
+    // released: no switch
+    for _ in 0..20 {
+        t += BTN_GAP_MS;
+        assert_eq!(p.poll(t, true), Ev::None);
+    }
+    // a new short press: the switch on release
+    let mut evs = Vec::new();
+    for _ in 0..30 {
+        t += BTN_GAP_MS;
+        evs.push(p.poll(t, false));
+    }
+    for _ in 0..20 {
+        t += BTN_GAP_MS;
+        evs.push(p.poll(t, true));
+    }
+    assert!(evs.iter().any(|e| matches!(e, Ev::Short(_))));
+    assert!(!evs.iter().any(|e| matches!(e, Ev::Long(_))));
+    // a new long press: the quiesce
+    let mut long = false;
+    for _ in 0..(4_000 / BTN_GAP_MS) {
+        t += BTN_GAP_MS;
+        long |= matches!(p.poll(t, false), Ev::Long(_));
+    }
+    assert!(long);
+}
+
+/// The same for the non-switch tracker (`b4::Btn`, A-1's quiesce).
+#[test]
+fn btn_new_held_waits_for_the_release() {
+    use psload::b4::{Btn, BTN_GAP_MS};
+    let mut b = Btn::new_held(0);
+    assert!(b.idle_high);
+    let mut t = 0u32;
+    for _ in 0..100 {
+        t += BTN_GAP_MS;
+        assert!(!b.poll(t, false));
+    }
+    t += BTN_GAP_MS;
+    assert!(!b.poll(t, true));
+    let mut pressed = false;
+    for _ in 0..10 {
+        t += BTN_GAP_MS;
+        pressed |= b.poll(t, false);
+    }
+    assert!(pressed);
+}

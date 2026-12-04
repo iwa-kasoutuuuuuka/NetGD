@@ -854,12 +854,23 @@ pub struct Btn {
     pub idle_high: bool,
     pub t_last: u32,
     pub run: u32,
+    /// R211 (T6): a press already under way at boot (the button held
+    /// through a resident update, [`still_held`]) is not a press: no look
+    /// counts until one reads the idle level.
+    pub wait_up: bool,
 }
 impl Btn {
     /// From the boot's samples: idle is the level most of them read (the
     /// boot escapes when all 5 read low, so a run sees at most 4 lows).
     pub const fn new(boot_lows: u32) -> Btn {
-        Btn { idle_high: boot_lows * 2 < BTN_SAMPLES, t_last: 0, run: 0 }
+        Btn { idle_high: boot_lows * 2 < BTN_SAMPLES, t_last: 0, run: 0, wait_up: false }
+    }
+    /// As [`Btn::new`], but the button is taken as still held from before
+    /// the service: it must be let go once before a press counts.
+    pub const fn new_held(boot_lows: u32) -> Btn {
+        let mut b = Btn::new(boot_lows);
+        b.wait_up = true;
+        b
     }
     /// One look at the pad (`high` its level) at `now` ms: true once the
     /// press is debounced. Looks closer than `BTN_GAP_MS` are ignored.
@@ -868,6 +879,10 @@ impl Btn {
             return false;
         }
         self.t_last = now;
+        if self.wait_up {
+            self.wait_up = high != self.idle_high;
+            return false;
+        }
         if high != self.idle_high {
             self.run += 1;
         } else {
@@ -1347,6 +1362,16 @@ pub const fn late_irq(st_took: bool, intrq: bool, hostrd: u16, st0: u16, seq_sam
 ///   pull-up; `Btn::new(0)`), not the level read now: the user may still be
 ///   holding the button from the update, and calibrating on that would take
 ///   its release for a press (a long-press quiesce).
+/// R211 (T6, HW 12-04): a boot whose report has `BTN` and `WROTE` may
+/// still have the button held when the service starts (the user keeps it
+/// down until the update is over). That press began before b4 and is not
+/// the long-press quiesce or a disc switch: the service's button trackers
+/// start as "held, wait for the release" ([`Btn::new_held`],
+/// `b7sw::Press::new_held`).
+pub const fn still_held(btn: bool, wrote: bool) -> bool {
+    btn && wrote
+}
+
 pub const fn after_resident(held: bool, idle_lows: u32, btn: bool, wrote: bool) -> (bool, u32) {
     if !btn {
         (held, idle_lows)

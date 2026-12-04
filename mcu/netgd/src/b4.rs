@@ -909,6 +909,8 @@ pub async fn run() -> ! {
     // an escape, even if the button is still held, and its idle level is
     // taken as high. With no `BTN` in its report b4's own samples decide,
     // as before.
+    #[allow(unused_mut)]
+    let mut btn_still = false;
     #[cfg(feature = "resident")]
     if let Some(r) = crate::resident::boot_report() {
         info!(
@@ -923,10 +925,20 @@ pub async fn run() -> ! {
         // F2: with BTN and WROTE the idle level is high, not what the
         // (maybe still held) button reads now (`psload::b4::after_resident`).
         (held, idle_lows) = t::after_resident(held, idle_lows, r.trigger.button, r.wrote);
+        // T6 (HW 12-04): a button still held from the update is not a
+        // press; the trackers wait for its release.
+        btn_still = t::still_held(r.trigger.button, r.wrote);
     }
     BTN_LOWS.store(bl, Relaxed);
-    unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
-    unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new(t::Btn::new(idle_lows).idle_high) };
+    let idle_high = t::Btn::new(idle_lows).idle_high;
+    if btn_still {
+        info!("PF b4 btn held from the update: wait for the release");
+        unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new_held(idle_lows) };
+        unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new_held(idle_high) };
+    } else {
+        unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
+        unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new(idle_high) };
+    }
     let esc = t::escape_at_boot(state, held);
     info!(
         "PF b4 boot btn_lows={=u32} btn_idle={=str} pa20={=bool} esc={=u8}",
