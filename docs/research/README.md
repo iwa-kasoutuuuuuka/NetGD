@@ -29,6 +29,7 @@
 | [ag16k-b4-plan.md](ag16k-b4-plan.md) | 起動の段階 B4（feature `b4`、電源投入で走る製品の形のファーム）：ハーネスの応答の移植、v55p と SMC、逃げ道と GPBR4 / GPBR5、ログと psmodel `--b4`、手順、未確認の点（R199） |
 | [ag16k-b7-resident-plan.md](ag16k-b7-resident-plan.md) | B7 項目 7：16 KB の常駐部と SD の `NETGD.OGF` による更新（R211） |
 | [ag16k-b8-bba-update-plan.md](ag16k-b8-bba-update-plan.md) | B8：BBA 経由のファーム更新（`netgd-ogfput`、b4 の `0xE0`、詰めた `NETGD.OGF` のその場の上書き、実機試験 P4）（R212） |
+| [ag16k-b8-bba-sdwrite-plan.md](ag16k-b8-bba-sdwrite-plan.md) | B8：BBA 経由で SD にファイルを書く（ARM 中だけデバイス 1 を SD 全体の ATA ディスクに、`E0 10〜13`、許可リスト、最後の VERIFY、netgd-recv、実機試験 P4）（R215）。速さ・時間の内訳・速いマウント（R217、11 節） |
 | [../../fpga/v55q-ep2c5/README.md](../../fpga/v55q-ep2c5/README.md) | B6（CD-DA）の無音の調査：v55q の slot 33（シリアル形式・ボールの並び）、試験、ビルド、b6v4 との組み合わせ（R200） |
 | [../design/fw-bootloader.md](../design/fw-bootloader.md) | 自己更新の安全対策 B：ロックした常駐ブート領域（R54） |
 | [../design/resident-app-contract.md](../design/resident-app-contract.md) | 常駐部とアプリの引き渡しの取り決め（世代 1）（R79） |

@@ -11,7 +11,9 @@
 param(
     [switch]$Debug,
     [string]$BbaTools = $env:BBA_TOOLS,
-    [string]$JobDir = ''
+    [string]$JobDir = '',
+    # R215 power-cut test build: stop for ever after this many sectors written (netgd-recv-pause<N>.elf)
+    [int]$TestPauseAt = 0
 )
 
 if (-not $BbaTools -or -not (Test-Path (Join-Path $BbaTools 'scripts\_common.ps1'))) {
@@ -21,7 +23,9 @@ if (-not $BbaTools -or -not (Test-Path (Join-Path $BbaTools 'scripts\_common.ps1
 
 $dbg = if ($Debug) { 'DEBUG=1' } else { '' }
 $job = if ($JobDir) { "NG_JOBDIR=$JobDir" } else { '' }
+$pause = if ($TestPauseAt -gt 0) { "TEST_PAUSE_AT=$TestPauseAt" } else { '' }
 # Stop MSYS2 from rewriting "/pc/..." into "C:/DreamSDK/pc/..." when kos-cc (a Windows exe) is called.
 $env:MSYS2_ARG_CONV_EXCL = '-DNG_JOBDIR_RAW='
-Invoke-DreamSdkBash "make clean >/dev/null; make $dbg $job" $PSScriptRoot
-Write-Host "Built $(Join-Path $PSScriptRoot 'netgd-recv.elf')"
+Invoke-DreamSdkBash "make clean >/dev/null; make $dbg $job $pause" $PSScriptRoot
+$elf = if ($TestPauseAt -gt 0) { "netgd-recv-pause$TestPauseAt.elf" } else { 'netgd-recv.elf' }
+Write-Host "Built $(Join-Path $PSScriptRoot $elf)"

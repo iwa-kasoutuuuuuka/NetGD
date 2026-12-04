@@ -10,6 +10,7 @@
 #include <dc/fs_dcload.h>
 #include "xport_pc.h"
 #include "ng_plat.h"
+#include "recv_core.h"
 
 /* No INIT_NET, no INIT_NO_DCLOAD: dcload-ip keeps the BBA (design 3.3).  No INIT_CDROM:
    nothing may talk to the GD-ROM while the firmware has it ejected for the write session. */
@@ -65,11 +66,15 @@ static void ui_progress(const ng_ui_t *u)
     }
 }
 
+static uint32_t time_us(void) { return (uint32_t)timer_us_gettime64(); }
+
 int main(int argc, char **argv)
 {
     char jobdir[160];
     int rc;
     (void)argc; (void)argv;
+
+    ng_time_us = time_us;                       /* NGD:TIME phase lines (R217) */
 
     ui_init();
     if (dcload_type != DCLOAD_TYPE_IP) {
@@ -89,6 +94,11 @@ int main(int argc, char **argv)
     rc = ng_pc_run(jobdir, ui_progress);
     draw(9, rc == 0 ? "DONE: all operations succeeded" :
             rc == 2 ? "STOPPED: nothing lost, run again to resume" : "FAILED: see the console / result.ngr");
+    if (ng_session_sdw()) {
+        /* R215: NetGD b4 reads the card again only after a Dreamcast reset */
+        draw(11, "Now RESET the Dreamcast (or power it off/on):");
+        draw(12, "NetGD reads the SD card again then.");
+    }
     thd_sleep(3000);
     exit(0);                                    /* back to dcload so the PC can send the next thing */
 }

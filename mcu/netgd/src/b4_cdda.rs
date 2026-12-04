@@ -167,7 +167,7 @@ pub fn log_pads() {
     if s.n_pads == 0 {
         return;
     }
-    info!(
+    diag!(
         "PF b4 au pad n={=u8} cdclk={=u8} sck={=u8} sdat={=u8} lrck={=u8} emph={=u8} clk_ok={=bool} checks={=u32} sdat_moved={=u32}",
         c::PAD_READS,
         s.pads[0],
@@ -192,7 +192,7 @@ fn fmt_set(idx: u8, why: u8) -> R<()> {
     s.fmt_code = code;
     s.n_fmt = s.n_fmt.wrapping_add(1);
     prev::with(|w| t::prev_fmt(w, if super::FMT_FIXED { t::PROG_FMT_PIN } else { idx as u32 + 1 }));
-    info!(
+    diag!(
         "PF b4 au fmt step={=u8} code=0x{=u16:04x} rb=0x{=u16:04x} ok={=bool} pin={=bool} why={=u8} played_s={=u32} fad={=u32} t={=u32}",
         idx,
         code,

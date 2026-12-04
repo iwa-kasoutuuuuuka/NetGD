@@ -317,6 +317,28 @@ const fn core_read_ok(a: u8) -> bool {
         || a == r6::DEV1
         || a == r6::DEV1_ID
 }
+/// R215: device 1's slots (0x80..) may be read and written only while the
+/// SD write session is armed (`b4_sdw.rs`); outside it the guard refuses
+/// them as before (device 1 is never touched by the GD-ROM service).
+static DEV1_OPEN: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+pub fn dev1_open(on: bool) {
+    DEV1_OPEN.store(on, Relaxed);
+}
+/// Device 1's slots the session reads (HW, STATUS, DEVICE, ERROR, the task
+/// file 4..8, the FIFO levels, ID, INTRQ, XFER) and writes (HW, STATUS,
+/// ERROR, FIFO push, INTRQ, XFER).
+const fn dev1_read_ok(a: u8) -> bool {
+    matches!(a, 0x80..=0x88 | 0x8A..=0x8D | 0x93)
+}
+const fn dev1_write_ok(a: u8) -> bool {
+    matches!(a, 0x80 | 0x81 | 0x83 | 0x89 | 0x8D | 0x93)
+}
+#[inline(always)]
+fn dev1_ok(a: u8, write: bool) -> bool {
+    super::SDW && DEV1_OPEN.load(Relaxed) && if write { dev1_write_ok(a) } else { dev1_read_ok(a) }
+}
+
 /// Core slots B4 writes: HW (acks, RESET_SEEN clear), STATUS, ERROR, IRR,
 /// SECNR / byte count low, LBA_HIGH / byte count high, FIFO, INTRQ, XFER;
 /// B6: the CD-DA block's control 29 and sample push 31; b6v4: its serial
@@ -446,7 +468,7 @@ pub fn cmd(a: u8) -> Result<(), u8> {
 /// byte and slot 25 move with the host's polling and are not compared).
 pub fn crd(a: u8) -> Result<u16, u8> {
     live()?;
-    if MODE.load(Relaxed) != MODE_CORE || !core_read_ok(a) || a == r6::SL_FIFO {
+    if MODE.load(Relaxed) != MODE_CORE || !(core_read_ok(a) || dev1_ok(a, false)) || a == r6::SL_FIFO {
         return Err(t::AB_GUARD);
     }
     agree(a, t::crd_mask(a)).ok_or_else(|| mode_err(t::MS_CRD, a, smc_rd(a)))
@@ -491,10 +513,30 @@ pub fn cpop() -> Result<u16, u8> {
     }
     Ok(smc_rd(r6::SL_FIFO))
 }
+/// R215: a device-1 FIFO level (0x8A / 0x8B) while the host moves it: None
+/// if two reads in a row did not agree (read again; not a stop).
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+pub fn crd1_live(a: u8) -> Result<Option<u16>, u8> {
+    live()?;
+    if MODE.load(Relaxed) != MODE_CORE || !(a == 0x8A || a == 0x8B) || !dev1_ok(a, false) {
+        return Err(t::AB_GUARD);
+    }
+    Ok(agree(a, 0xFFFF))
+}
+/// R215: one pop of device 1's write FIFO (slot 0x89), never repeated.
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+#[inline(always)]
+pub fn cpop1() -> Result<u16, u8> {
+    live()?;
+    if MODE.load(Relaxed) != MODE_CORE || !super::SDW || !DEV1_OPEN.load(Relaxed) {
+        return Err(t::AB_GUARD);
+    }
+    Ok(smc_rd(0x89))
+}
 /// A core register write.
 pub fn cwr(a: u8, v: u16) -> Result<(), u8> {
     live()?;
-    if MODE.load(Relaxed) != MODE_CORE || !core_write_ok(a) {
+    if MODE.load(Relaxed) != MODE_CORE || !(core_write_ok(a) || dev1_ok(a, true)) {
         return Err(t::AB_GUARD);
     }
     smc_wr(a, v);
@@ -520,12 +562,25 @@ fn dma_idle() -> bool {
 /// `src` pushed to core slot 9 by the DMAC through the SMC (core mode, DMA
 /// off: the caller checks the level after). False: tripped, or a piece did
 /// not finish.
+#[inline(always)]
 pub fn push(src: &[u16]) -> Result<bool, u8> {
+    push_to(r6::SL_FIFO, src)
+}
+/// R215: the same into device 1's read FIFO (slot 0x89), session only.
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+pub fn push1(src: &[u16]) -> Result<bool, u8> {
+    if !dev1_ok(0x89, true) {
+        return Err(t::AB_GUARD);
+    }
+    push_to(0x89, src)
+}
+#[inline(always)]
+fn push_to(slot: u8, src: &[u16]) -> Result<bool, u8> {
     live()?;
     if MODE.load(Relaxed) != MODE_CORE || !DMA_ON.load(Relaxed) {
         return Err(t::AB_GUARD);
     }
-    let dst = unsafe { (embassy_atsam3::smc::FPGA_BASE as *mut u16).add(r6::SL_FIFO as usize) };
+    let dst = unsafe { (embassy_atsam3::smc::FPGA_BASE as *mut u16).add(slot as usize) };
     let mut i = 0usize;
     while i < src.len() {
         let n = (src.len() - i).min(psload::run6h::DMAC_PIECE as usize);

@@ -195,7 +195,7 @@ G3-4（R72・R75）、FAT の実イメージ試験（R67・R70）、GDI の名�
 - **G2-3 コンソール側アプリ** — 実装済み：`tools/netgd-recv/`（KOS + FatFs、R48。指摘 11 項目の修正は R62）。NGTP の受け手は `tools/netgd-t2`（R186）とメニューの `ngtp_srv.c`。2026-11-23 の実機で `netgd-t2`（`T2_NO_DRIVE=1`）は起動の 10〜20 秒後に終わり、ポート 20039 が開かなかった（調査中、open-issues OI-07）。`kos.yaml` で毎回ビルド（R87）。
   マウント時の FAT の読み取りは R68（まとめ読み）と R80（`f_expand` の空き領域の表）で対策済み。
 - **G2-4 PC 側送信ツール** — 実装済み：`tools/netgd-send`（T1、R30）。dc_auto 用プリセットは `integrations/dcdevtools/netgd.ps1`。
-- **G2-5 実機検証** — 未（NetGD への書き込みは OI-01〜OI-03 待ち）。転送だけは純正の GDEMU + BBA で計測した：g2x は最高 2,602 KB/s（2026-11-23）、素の KOS の TCP は 16 KiB で約 2 MB/s（R178）、直した TCP は p1・p2 まで通り p3（64 KiB）の途中で終了（調査中、OI-06）。方式（直した TCP か g2x か）は未決（OI-10）。送信 → 保存 → 起動はこれから。
+- **G2-5 実機検証** — 6.0（b4）では R215〜R217 で実機確認（試験ビルド b8sdw2、96 MiB をバイト一致・chkdsk 問題なし）。製品候補 b7v14（R218）の確認の試験が残る（`docs/research/ag16k-b8-bba-sdwrite-plan.md` §12.5）。以下は v5.5 の設計の記録：未（NetGD への書き込みは OI-01〜OI-03 待ち）。転送だけは純正の GDEMU + BBA で計測した：g2x は最高 2,602 KB/s（2026-11-23）、素の KOS の TCP は 16 KiB で約 2 MB/s（R178）、直した TCP は p1・p2 まで通り p3（64 KiB）の途中で終了（調査中、OI-06）。方式（直した TCP か g2x か）は未決（OI-10）。送信 → 保存 → 起動はこれから。
 
 ### G3：本家同等 + 高性能
 - **G3-1 機能差分表** — 済：`docs/research/gdemu6-and-parity.md`（Sonnet 調査、R7）。
@@ -272,6 +272,7 @@ G3-4（R72・R75）、FAT の実イメージ試験（R67・R70）、GDI の名�
 - **残る未決**：6.0 のボタンのピンと LED の表示（D6 で保留）。SWD なしで移行するイメージは作らない（D3）。
 - ホスト側のツールは揃っている：`tools/fwimage`（形式 2・3）、`tools/netgd-fwupd`（BBA 経由の送信。実機未検証）。
 - **6.0（b4）の BBA 更新（設計 A、R212、実装はホストまで）**：SD に置いた詰めた `NETGD.OGF`（`fwimage.py fill`、114,688 B）を `tools/netgd-ogfput`（dcload-ip）が b4 の `0xE0` 副命令でその場で上書きし、画面の確認で APPLY（R211 の要求＋リセット）。計画と実機試験 P4 は `docs/research/ag16k-b8-bba-update-plan.md`。
+- **6.0（b4）の BBA 経由の SD 書き込み（設計 A、R215。R217 で試験ビルド b8sdw2 が実機で 96 MiB を 2 分 19 秒・バイト一致・chkdsk 問題なし。R218 で製品に既定で入れた＝製品候補 b7v14、普段の遊びと電源断の実機確認待ち）**：鍵つきの `E0 10` ARM の間だけデバイス 1 を SD 全体の ATA ディスクにし、`tools/netgd-recv`（FatFs + KOS g1ata）がファイルを書き、最後にファームの VERIFY で確かめ、DISARM 後に Dreamcast をリセット。許可リストで MBR・VBR・`NETGD.BIT`・`NETGD.OGF`・マウント中のイメージを守る。計画と実機試験 P4 は `docs/research/ag16k-b8-bba-sdwrite-plan.md`。
 
 ## 将来の地雷メモ（レビューで判明）
 - slot 0・5・19 の3件は FPGA とファームの両方で対処した（`docs/design/mcu-fpga-handshake.md`、スロットの説明は `docs/AddressMapMCU.md`）。

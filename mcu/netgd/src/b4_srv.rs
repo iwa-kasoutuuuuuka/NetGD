@@ -57,6 +57,19 @@ type R<T> = Result<T, u8>;
 #[cfg(feature = "resident")]
 #[path = "b4_ogf.rs"]
 mod ogf;
+/// R215: the SD write session (`psload::sdw`); off in `NETGD_B4_SDW=0` builds.
+#[cfg(feature = "resident")]
+#[path = "b4_sdw.rs"]
+mod sdw;
+/// Device 1 is answered (an armed SD write session).
+#[inline(always)]
+fn sdw_armed() -> bool {
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        return sdw::armed();
+    }
+    false
+}
 
 /// One command taken: (time, token, CMD/IRR/SECNR/LBAH/DEVICE, packet).
 #[derive(Clone, Copy)]
@@ -192,7 +205,9 @@ fn check() -> R<()> {
     if tripped() {
         return Err(t::AB_TRIP);
     }
-    if au::active() {
+    // R215 review #2: no CD-DA card reads while the SD write session is
+    // armed (a CMD25 may be open)
+    if au::active() && !sdw_armed() {
         au_pump()?;
     }
     Ok(())
@@ -226,6 +241,15 @@ fn au_pump() -> R<()> {
 /// B6: what a command did to the stream (before its exchange: the host
 /// waits on BSY; a play's first samples go out while the completion is
 /// posted).
+/// R215: ARM ends a play (its pump would read the card between the
+/// session's commands).
+#[cfg(feature = "resident")]
+fn au_stop_for_sdw() -> R<()> {
+    if c::stop(au::play_mut(), &mut s().d) {
+        au_event(c::Ev::Stop)?;
+    }
+    Ok(())
+}
 fn au_event(ev: c::Ev) -> R<()> {
     match ev {
         c::Ev::None => return Ok(()),
@@ -239,7 +263,7 @@ fn au_event(ev: c::Ev) -> R<()> {
         c::Ev::Pause | c::Ev::Stop => au::halt()?,
     }
     let pl = *au::play();
-    info!(
+    diag!(
         "PF b4 au ev={=u8} au={=u8} start={=u32} end={=u32} rep={=u8} fad={=u32} t={=u32}",
         ev as u8,
         pl.au as u8,
@@ -297,7 +321,7 @@ fn audio_on() -> R<()> {
     au::set_grp();
     to_core()?;
     cwr(c::SL_CTRL, c::CTRL_CLEAR_UF | c::CTRL_FLUSH)?;
-    info!("PF b4 au grp lv2=0x{=u16:04x} t={=u32}", lv2, ms());
+    diag!("PF b4 au grp lv2=0x{=u16:04x} t={=u32}", lv2, ms());
     Ok(())
 }
 #[inline(never)]
@@ -495,10 +519,17 @@ fn wr_check(a: u8, v: u16, mask: u16) -> R<()> {
 
 /// Serve until power-off. Returns only a stop code.
 pub fn run() -> u8 {
-    match run_inner() {
+    let r = match run_inner() {
         Ok(()) => t::AB_NONE,
         Err(ab) => ab,
+    };
+    // R215: a stop ends the session (R14 and the bus go off next; a CMD25
+    // was closed when its command returned: MultiWrite's drop)
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        sdw::end(psload::sdw::End::Stop);
     }
+    r
 }
 
 /// ms of the last CD_READ taken (or of the service start): auto-quiesce.
@@ -546,7 +577,19 @@ fn run_inner() -> R<()> {
         check()?;
         let hw = crd(r6::SL_HW)?;
         let hw1 = crd(r6::DEV1)?;
-        if hw1 & r6::HW_CMD_PEND != 0 && r6::cmd_seq(hw1) != s().dev1_seq {
+        #[cfg(feature = "resident")]
+        if super::SDW {
+            // R215: armed, device 1 is an ATA disk over the card (between
+            // the GD-ROM's commands, never inside one); not armed, as below.
+            sdw::tick();
+            if sdw::armed() && hw1 & r6::HW_RESET_SEEN != 0 {
+                sdw::dev1_reset()?;
+            }
+            if hw1 & r6::HW_CMD_PEND != 0 && hw1 & r6::HW_IN_RESET == 0 {
+                sdw::dev1(hw1)?;
+            }
+        }
+        if !super::SDW && hw1 & r6::HW_CMD_PEND != 0 && r6::cmd_seq(hw1) != s().dev1_seq {
             // A command to device 1 (the BIOS never sends one): counted,
             // not answered (the host sees dev1 BSY and gives up on it).
             s().dev1_seq = r6::cmd_seq(hw1);
@@ -575,6 +618,11 @@ fn run_inner() -> R<()> {
             // b7v3: the button's switch only in the gap between commands
             // (never in a data phase: every exchange has ended here).
             if let Some(held) = s().btn_pend.take() {
+                // R215: no disc switch while the SD write session is armed
+                if sdw_armed() {
+                    info!("PF b4 btn switch blocked: sdw armed");
+                    continue;
+                }
                 btn_switch(held)?;
                 continue;
             }
@@ -644,7 +692,8 @@ fn srst() -> R<()> {
     // b7v4: with a `reset_goto` armed, look at the DC_RSTn counter now (a
     // Dreamcast reset shows here first as RESET_SEEN), so the switch comes
     // before the BIOS's first command rather than up to HEALTH_MS later.
-    if s().goto.is_some() {
+    // R215: and an armed SD write session ends at once on a Dreamcast reset
+    if s().goto.is_some() || sdw_armed() {
         health()?;
     }
     Ok(())
@@ -693,6 +742,12 @@ fn health() -> R<()> {
     if rst != sv.rst_n {
         count(t::C_NRSTN, rst.wrapping_sub(sv.rst_n) as u32);
         info!("PF b4 rstn n={=u16} t={=u32} st=0x{=u16:04x}", rst, now, st);
+        // R215: a Dreamcast reset ends the SD write session (and forgets
+        // every cached map)
+        #[cfg(feature = "resident")]
+        if super::SDW {
+            sdw::on_dc_reset();
+        }
         sv.rst_n = rst;
         sv.t_rst = now;
         // b7v3: no window survives a Dreamcast reset (`ide.rs`
@@ -837,6 +892,11 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // R212: NetGD's vendor packet (the BBA update in place), before every
     // table: no other path of the service answers it.
     #[cfg(feature = "resident")]
+    if super::SDW && cmd == e::PACKET && psload::sdw::is_ours(&pk) {
+        count(t::C_NCMD, 1);
+        return sdw::serve(k, p, &pk);
+    }
+    #[cfg(feature = "resident")]
     if super::OGFW && cmd == e::PACKET && pk[0] == psload::b8ogf::OP_IMAGE_CTL {
         count(t::C_NCMD, 1);
         return ogf::serve(k, p, &pk);
@@ -881,6 +941,14 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             }
         }
     };
+    // R215 review #2: no play while the SD write session is armed (its pump
+    // would read the card while a CMD25 is open): refused, as a 0x52 switch
+    if matches!(ev, c::Ev::Start | c::Ev::Resume) && sdw_armed() {
+        info!("PF b4 cd play refused: sdw armed");
+        c::stop(au::play_mut(), &mut sv.d);
+        ev = c::Ev::None;
+        ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+    }
     if c::stops(&ha) && c::stop(au::play_mut(), &mut sv.d) {
         ev = c::Ev::Stop;
     }
@@ -904,6 +972,11 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     // B5: a disc switch is done before the completion (the host waits on
     // BSY meanwhile, as the main firmware's `0x52`), then completed as E2's
     // GOOD / CHECK with the new disc's SECNR.
+    if matches!(ha, h::HAct::Gdemu(_)) && sdw_armed() {
+        // R215: no disc switch while the SD write session is armed
+        info!("PF b4 0x52 switch refused: sdw armed");
+        ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
+    }
     if let h::HAct::Gdemu(g) = ha {
         ha = h::HAct::E2(gdemu_switch(g));
         LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
@@ -1175,7 +1248,7 @@ fn sw_step() -> R<()> {
     match sv.sw.tick(now) {
         None => return Ok(()),
         Some(w7::Phase::Done) => sw_closed(now, 0),
-        Some(p) => info!(
+        Some(p) => diag!(
             "PF b4 btn win phase={=u8} t={=u32} dt={=u32} secnr=0x{=u8:02x}",
             p.code(),
             now,
@@ -1192,7 +1265,7 @@ fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
     let sv = s();
     let now = ms();
     if cmd == h::ATA_DEVICE_RESET && sv.sw.device_reset(now) {
-        info!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
+        diag!("PF b4 btn win redetect t={=u32} dt={=u32}", now, now.wrapping_sub(sv.sw_t0));
     }
     let was_on = sv.sw.on;
     let g = sv.sw.gate(now, cmd, pk);
@@ -1201,7 +1274,7 @@ fn sw_gate(cmd: u8, pk: &[u8; 12]) -> w7::Gate {
     }
     if sv.sw_log > 0 {
         sv.sw_log -= 1;
-        info!(
+        diag!(
             "PF b4 btn cmd dt={=u32} cmd=0x{=u8:02x} op=0x{=u8:02x} phase={=u8} gate=0x{=u32:06x} ua={=bool}",
             now.wrapping_sub(sv.sw_t0),
             cmd,
@@ -1893,7 +1966,7 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         sp.push = q[h::R_PUSH_US];
         // b7v5: a big read's split (`PF b4 rt`), the run's sums (`PF b4 tp`).
         if tp().add(cnt, &sp) {
-            info!(
+            diag!(
                 "PF b4 rt i={=u32} fad={=u32} cnt={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} nch={=u32}",
                 sv.nserved - 1,
                 fad,
@@ -1919,7 +1992,7 @@ fn dma_read(k: u32, tok: u16, fad: u32, cnt: u32, x: &mut X) -> R<bool> {
         h::RES_PUSH => count(t::C_NPUSHBAD, 1),
         _ => {}
     }
-    info!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
+    diag!("PF b4 r i={=u32} w={=[?]}", i, &q[..]);
     let boot = card::disc().boot_lba() + 150;
     let (rs, pushed, ok, now) = (q[h::R_RES], q[h::R_PUSHED] / h::SECTOR_WORDS, matches!(res, Ok(true)), ms());
     LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
@@ -2177,6 +2250,10 @@ fn sd_last(fad: u32, cnt: u32, pio: bool, end: u8, sd_us: u32, us: u32) {
 
 /// `PF b4 sum`: the counters (`psload::b4::C_*`).
 pub fn log_sum() {
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        sdw::log_sum();
+    }
     prev_sync();
     let sv = s();
     sv.c[t::C_T_MS] = ms();
@@ -2214,7 +2291,7 @@ pub fn log_sum() {
         // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,
         // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
         let ph = |i: usize| card::SD_PH_MAX[i].load(Relaxed);
-        info!(
+        diag!(
             "PF b4 sdt g={=u32} g_us={=u32} g_max={=u32} g_max_k={=u32} trips={=u32} ph_max=[{=u32},{=u32},{=u32},{=u32}] s17={=u32} s17_us={=u32} s17_max={=u32}",
             card::SD_G_N.load(Relaxed),
             card::SD_G_US.load(Relaxed),
@@ -2237,10 +2314,10 @@ pub fn log_sum() {
             let j = (l.1 as usize - n + i) % SDL_N;
             w[4 * i..4 * i + 4].copy_from_slice(&l.0[j]);
         }
-        info!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
+        diag!("PF b4 sdl n={=u32} w={=[?]} (per read: fad, cnt | pio << 15 | end << 16, sd_us, us)", l.1, &w[..4 * n]);
         // b7v5: completed DMA reads, the big ones' (>= 16 sectors) sums.
         let p = *tp();
-        info!(
+        diag!(
             "PF b4 tp rd={=str} sd_hz={=u32} n={=u32} big={=u32} bytes={=u32} us={=u32} kibps={=u32} sd={=u32} push={=u32} wait={=u32} crc={=u32} crc_out={=u32} other={=u32} best={=u32} worst={=u32}",
             if RD_V4 { "v4" } else { "v5" },
             card::SD_HZ,

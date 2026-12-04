@@ -3106,6 +3106,92 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - **Sonnet の書き込み前レビュー**：OK（必須なし。細目：`rec_of` が RSTC_SR を先に読むので URSTS が記録から落ちる、WDT・NRST をはさむと上限を数え直す抜け道、tick 経路の記録は FW_TRIP）。
 - **実機（2026-12-04）**：試験の版は詰めた OGF（`fwimage fill`）にして BBA（T1〜T3）と SD（T4・T5）で入れ替えた。**T1 製品 b7v13**（BBA、0x4EB10601、「Installed」）：Crazy Taxi を約 10 分、ゲーム中のリセット数回。止まり・再起動・SD の読み直しはすべて 0、平均 1,727 KiB/s、スタックの使用は最大 5,020 B（余り 3,216 B）。**T2 `b7v13s`**：注入 2 回とも救った（`sd fail … inj=true` → `sd reinit ok=true hc=true bus4=true hz=24000000 ms=118` → `sd end ok=true … ms=122`、`sd_lost=0`）。初期化のし直しを通る道でもスタックの使用は 4,996 B（余り 3,232 B）。ゲームは止まらない。8 回目ごとの「救わない」注入は試験の時間内に来なかった。注入のあとは CMD17 に落ちたまま（`fallback=2218`、設計どおり）。**T3 `b7v13r`**：フォルダ 151（細切れの Crazy Taxi）のロード中に ab=7 を注入 → 記録に「recovery reset 1 of 3, folder 151」、次の起動は 1,040 ms で最初の CD_READ に答え、**ゲームはそのまま続いた**（ドライブが約 1 s 消えても BIOS は読み直す）。**T4 `b7v13c`**（毎回止める）：GDmenu では DMA の読みが 5 回で注入まで届かず、ゲームで 2 回の回復（1 of 3、2 of 3）のあと Dreamcast がコマンドを出さなくなり止まった（本体は応答できる状態のまま、3 回目・上限の止まりまでは届かず）。短い間に続く回復には BIOS・ゲームがついて来ない、と分かった。上限の数え方はホスト試験で確認済み。**T5** 製品 b7v13 に戻した（0x84000〜 一致）、ゲームも問題なし。今の実機は常駐部 resident-dev3 ＋ b7v13。
 
+### R215 B8：BBA 経由で SD カードにファイルを書く（設計 A、`NETGD_B4_SDW=1` の試験ビルド）（Opus）
+
+- 担当：Opus（設計の詰め・ファーム・ホスト試験・FPGA シミュ・Dreamcast 側・文書）。ブランチ build/netgd-b4（push しない）。実機・probe-rs・SD カードには触れていない。設計と試験計画：`ag16k-b8-bba-sdwrite-plan.md`。
+- 問い：ユーザーの決定（2026-12-04、設計 A）どおり、v55r のデバイス 1 を鍵つきの ARM の間だけ SD カード全体の ATA ディスクにして、Dreamcast（netgd-recv、FatFs + KOS g1ata）が FAT32 にファイルを書けるようにする。製品は変えない。
+- 結論：
+  - 純粋部 `psload::sdw`：`E0 10` ARM（鍵 `NGSW`、無通信のタイムアウト）、`11` DISARM、`12` VERIFY（範囲の CRC-32、連鎖）、`13` INFO（48 B）、VERSION bit 5（0x20）。デバイス 1 の計画（LBA28/48、範囲、CHS は ABRT）、IDENTIFY の語（`NetGD SD`、DMA なし）、許可リスト（MBR と隙間、VBR と控え、ボリュームの外、`NETGD.BIT`・`NETGD.OGF`・マウント中のイメージの領域）、セッション（数、VERIFY の連鎖）。
+  - ファーム：`b4_sdw.rs`（副命令とデバイス 1）、`b4_card.rs`（容量、許可リストを FAT から作る：表は `NETGD.BIT` の CRC 表を再利用、CMD25 / CMD18、地図の破棄）、`b4_bus.rs`（デバイス 1 のスロットは ARM の間だけ）、`b4_srv.rs`（ループに組み込み：タイムアウト、DC_RSTn で終わり、デバイス 1 の SRST は消すだけ、ボタンと `52` の切替は断る、停止で終わり、要約）。書き込みはコマンドごとに CMD25 1 つ、ブロックが FIFO に揃ったら次の DRQ を先に上げる。どの出口でも CMD25 を閉じる。
+  - 行：`PF b4 sdw arm|end|w|r|verify|refused|cmd|sum`（`w` に kbps と card / host の us）。
+  - Dreamcast 側（netgd-recv）：`FW_CAP_SDW` のファームでは BEGIN の代わりに ARM、INFO で armed を確かめてからデバイス 1 に触る（KOS の `g1_ata_scan` は待ちの上限が無い）、スレーブの BSY を 3 s だけ見る、G1 バス保護の解除（netgd-ogfput と同じ）、`/pc/` は 16 KiB、各ファイルをファームの VERIFY で確かめる（連続でないものは G1 で読み戻し）、INFO の拒否数、どの出口でも DISARM と `NGD:RESET`・画面のリセットの指示。電源断用ビルド `TEST_PAUSE_AT`。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096）：製品（SDW なし）102,400 B のまま（コードは同じ、defmt の文字列番号 23 バイトだけ違う）。`NETGD_B4_SDW=1`：**112,640 B**（上限 114,176、残り 1,536 B）、.data 844 → 900、.bss 3,204 → 3,260、SRAM1 は同じ。スタックの確保は約 112 B 減（R214 の実測なら余り約 3.1 KB、SDW の道の水位は未測定）。
+- 根拠：コミット 0a08e484（psload::sdw）、e6f19caf（配線）、31e74e00（サービス）、083cc5f8（FPGA シミュ）、netgd-recv と文書のコミット（この項の後）。KOS g1ata：`C:\DreamSDK\opt\toolchains\dc\kos\kernel\arch\dreamcast\hardware\g1ata.c`（`g1_ata_scan` に SRST は無く IDENTIFY を無期限に待つ、`g1_ata_write_lba` は各セクタの前に BSY の解除だけを待ち誤りを返さない）。
+- 試験：psload `tests/sdw.rs` 12 件（psload 全体通過）、FPGA シミュ 45 件（既定・ag16k の両方、+1 `secondary_pio_write_pipelined`）、netgd-recv 59 件（+5：`TestSdw` 4、`TestSdwPowerLoss` 1）、netgd-menu・netgd-t2 のホスト試験（netgd-recv のソースを使う）。KOS ビルド：`netgd-recv.elf`（DreamSDK R4、警告なし）。
+- 信頼度：ホスト試験とシミュで確認。**実機は未確認**（KOS g1ata とデバイス 1 のフロー制御、速さ、CMD25 の実際、電源断）。
+- Opus による検証：自分の実装。Sonnet の書き込み前レビューは未実施（書き込み前に依頼すること）。
+- 未決：FAT・ディレクトリの書き込みは照合しない（G1 のビット化けは VERIFY で見えない）、tick 経路の復帰リセットが CMD25 の途中に来た場合、製品に入れると残り 1.5 KB。
+- 関連：`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`mcu/netgd/src/{b4_sdw,b4_srv,b4_card,b4_bus,b4_ogf,b4}.rs`、`mcu/netgd/Cargo.toml`、`fpga/amaranth/test.py`、`tools/netgd-recv/`（`src/{fwctl,recv_core,ngfs,ngblk,dev_kos,fwxfer_kos,main,plat_kos}.c`、`test/`、`README_ja.md`）、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
+
+### R216 R215 の書き込み前レビュー（Sonnet）の指摘の修正：取り出し中の FIFO の消去、ARM 中の CD-DA、細目（Opus）
+
+- 担当：レビュー Sonnet（書き込み前、結論「まだ OK ではない、必須 2 点」）、修正 Opus。ブランチ build/netgd-b4。実機には触れていない。SDW のビルド（`NETGD_B4_SDW=1`）だけの問題で、製品には無関係。
+- 必須 1：`b4_sdw.rs` `write1` で、FIFO の量を確かめた後、256 語を取り出している間に SRST・DC リセット・新しいデバイス 1 のコマンドが FIFO を消すと、空の FIFO を読んだ語がそのまま CMD25 で許可された LBA（FAT・ディレクトリ）に書かれうる。→ 取り出しの後、SD に送る前に `gone1`（コマンド番号と RESET_SEEN）を見て、変わっていればそのブロックは送らずに CMD25 を捨てる（how=1、完了なし）。コアは新しいコマンドとリセットのたびに FIFO を消し、番号か RESET_SEEN が必ず変わる **[コード]** `ide_device.py`（`fifo_clear`）。
+- 必須 2：ARM の後に CD_PLAY / 再開を受けると、`check()` の中の `au_pump` が CMD25 の開いている間に CMD18 を出しうる。→ (a) ARM 中は `Ev::Start` / `Ev::Resume` を断る（再生を止めて CHECK 5/24/00、`PF b4 cd play refused: sdw armed`）、(b) ARM 中は `au_pump` を呼ばない。
+- 細目：netgd-recv は ARM が通って INFO が答えないとき DISARM してから終わる。DC リセットは `srst` の中で（ARM 中は）すぐ `health` を見てセッションを終える（最大 `HEALTH_MS` 遅れていた）。LBA48 の 65536 セクタの書き込みは計画で ABRT（CMD25 のブロック数は 16 ビット、ホスト試験を追加）。
+- 大きさ：製品（SDW なし）102,400 B のまま（`run_inner` が 4 B 違うだけ、ほかのコードは同じ）。`NETGD_B4_SDW=1`：**113,152 B**（上限 114,176、残り 1,024 B）、.text 105,864、.data 900、.bss 3,260。
+- 成果物（コミットしない）：`tools/pinfind/out/NETGD-b8sdw2.OGF`（詰めた 114,688 B、sha256 `671a1aedaad4a36b…`、`NETGD_BUILD_TAG=b8sdw2`）、`b8sdw2-app.elf`。`tools/netgd-recv/netgd-recv.elf`（sha256 `6a4626c5a4207c18…`）。b8sdw1 は使わない。
+- 試験：psload 全体（`tests/sdw.rs` 12 件）、netgd-recv 59 件、FPGA シミュは変更なし。
+- 信頼度：コードとホスト試験。実機は未確認。Sonnet の再レビューが必要。
+- 関連：`mcu/netgd/src/{b4_sdw,b4_srv}.rs`、`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`tools/netgd-recv/src/recv_core.c`、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
+
+- **実機（2026-12-04、R215/R216 の T1）**：`NETGD-b8sdw2.OGF` を BBA 更新で入れた（「Installed」、末尾 0x4384aef7）。`netgd-send prepare gd_b0hello/disc.gdi --job H:
+etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ付きの道を扱えない）、dc_run で `netgd-recv.elf`。**デバイス 1 が実機で初めて動いた**：ARM → 6 ファイル（1,043,967 B）を `NGD:DONE 0001 ok`・`NGD:FINISH ok`、`PF b4 sdw end=1 wr_cmds=195 wr_sec=2166 rd_sec=62868 refused=0 io_err=0`、ファイルごとの VERIFY はすべて ok（2.2 MB/s）。ドライブのカード書き込みは `wr_kbps=1224`（card_us の大半）、全体は `rate≈37 KB/s`（`/pc/` 読みか KOS g1ata の PIO が律速、未切り分け）。リセット後 GDmenu にフォルダ 160 が出てカラーバー。PC で 6 ファイルとも元とバイト一致（`DISC.GDI` は大文字・`NETGD.MF` が増える、日付は 1998-12-02＝KOS の時計）、他のファイルの一覧・ハッシュは前と同じ、chkdsk 問題なし。残り：全体の速さ（1 GB で数時間）、T2〜T4。
+
+### R217 BBA → SD 書き込みの速さ：`/pc/` の stdio、マウントの FAT 全走査、時間の内訳（Opus）
+
+- 担当：Opus（分析・netgd-recv・netgd-send・文書）。ブランチ build/netgd-b4（push しない）。実機・probe-rs・SD カードには触れていない。ファームは変更なし（b8sdw2 のまま）。
+- 問い：R215/R216 の T1（1 MB で約 49 s：マウント 21 s + 37 KB/s）を速くする。
+- 結論（分析、`ag16k-b8-bba-sdwrite-plan.md` 11.1）：
+  - 書き込みの律速は **`/pc/` の読み**。KOS の dcload ファイルに fstat が無く newlib の FILE バッファが 1 KiB、`fread` 16 KiB が dcload の読み 16 回になり、dc-tool-ip の `send_data` は `-f` なしで転送ごとに 25 ms 待つ → 約 37 KB/s（T1 の値と一致）。b4 側の card / host 時間はわずかで、KOS g1ata の PIO も律速ではない。
+  - マウントの 21 s は `scan_fat`（FAT 約 30,500 セクタを 2 回読み、1.65 MB/s）。
+- 変更：
+  - `xport_pc.c`：ソースは `open`/`read`（stdio を通さない）。SD 書き込みセッションの読みは 256 KiB（`iobuf` 256 KiB）。
+  - `ngfs.c`：速いマウント `ngfs_mount_fast`（FSInfo の空き数を見積もりに、FAT は読まない。妥当でなければ全走査）、連続領域の表の遅延走査（「次の空き」から 256 セクタずつ、ランをつなぐ、1 周で完全、あふれたら stale）、`ngfs_exact_free`、claim は必要なセクタだけ読む、`ngfs_scan_sectors`。`recv_core.c`：SDW では既定で速いマウント（`ng_cfg.fast_mount=-1`、`fullscan.req` で 0）、見積もりが必要量 + 16 MiB + 1 GiB（`est_margin_mib`）未満・確保途中の CKP があれば数えてから判定、`NGD:TIME session …` と put ごとの `NGD:TIME <番号> …`（prep/alloc/open/src/crc/dev/ckp/ui/verify/commit、KOS は `timer_us_gettime64`）、MOUNT・HELLO に `free_src=`。`ngblk.c`：FNV 照合の無いセッションは 1 コマンド 256 セクタ。
+  - netgd-send：`estimate.py`（区間ごとの見積もり）、`prepare` が 2 行出す、`collect` が `NGD:TIME` を「time: …」で表示。`tools/netgd-recv/test/make_big_gdi.py`（試験用の大きい GDI、コミットしない）。
+- 見積もり（128 GB）：T1 の 1 MB 約 5 s（以前 49 s）、100 MB 約 3 分（以前 約 47 分）、1 GB 約 30 分（以前 約 8 時間）。律速はカードの CMD25 1.2 MB/s、`/pc/` 約 3.5 MB/s、VERIFY 2.2 MB/s。`-f` で約 1 割速い。
+- 試験：netgd-recv 64 件（+5 `TestFastMount`：大きな FAT で mount 0 セクタ・put の読みコマンド 316（全走査 690）、FSInfo が壊れていれば全走査、漏れたクラスタで ENOSPC、開始点をまたぐランをつなぐ（つながないと失敗することも確認）、確保中の電源断の再開で数え直す。`TestSdw` のビット化け試験は `--read 16384` でコマンド番号を保つ）、netgd-menu 105 件、netgd-t2 46 件、netgd-send 110 件（+2）。KOS ビルド：`netgd-recv.elf`（DreamSDK R4、警告なし、text 358,304 / bss 826,496）。
+- 成果物（コミットしない）：`tools/netgd-recv/netgd-recv.elf` = `tools/pinfind/out/netgd-recv-r217.elf`（sha256 `2dd4090e7c678139…`）。
+- 信頼度：分析はコード（dc-tool-ip・KOS・newlib の振る舞い）と T1 の数字の一致から。速さは**推測**（実機未測定。計画 11.4）。
+- 未決：`/pc/` と書き込みの重ね合わせ（残り約 2 割）、LBA48 の大きいコマンド、速いマウントを F6 / メニューにも使うか。R216 の実機記録の `--job H:\netgd\dc1` は改行に化けている（正しくは `H:\netgd\dc1`）。
+- 関連：`tools/netgd-recv/src/{xport_pc,ngfs,recv_core,ngblk,main}.c`、`src/{ng,ngfs,recv_core}.h`、`test/{run_tests.py,test_host.c,make_big_gdi.py}`、`README_ja.md`、`tools/netgd-send/netgd_send/{estimate,job,__main__}.py`、`tests/test_netgd_send.py`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` 11。
+
+- **実機（2026-12-04）**：b8sdw2 のまま、`netgd-recv-r217.elf`（2dd4090e…）で 96 MiB の合成 GDI（`make_big_gdi.py`、gd_b0hello のトラック 05 を伸ばしたもの）をフォルダ 161 へ。`NGD:MOUNT … fat_sectors=0 ms=6 free_src=fsinfo`、`NGD:TIME 0001 total_ms=139367 src_kibps=3594 dev_kibps=1731 dev_cmds=958 verify_kibps=2179 rate_kibps=705`（見積もり 2 分 51 秒に対し 2 分 19 秒、`-f` なし）、`NGD:SDW end … refused=0 io_err=0`。リセット後 GDmenu から起動してカラーバー。PC で 6 ファイルとも元とバイト一致、他のファイルの一覧は前と同じ、chkdsk 問題なし。T1 の 37 KB/s から書き込み部分は約 29 倍、1 GB は約 25 分の見込み。
+
+### R218 BBA の SD 書き込みを製品へ：SDW を既定でオン、詳しいログを `NETGD_B4_DIAG` の後ろへ、R217 のレビューの指摘（Opus）
+
+- 担当：Opus（ファーム・netgd-recv・ビルド・文書）。ブランチ build/netgd-b4（push しない）。実機・probe-rs・SD カードには触れていない。
+- 問い：R215〜R217 で実機確認した SD 書き込み（96 MiB を 2 分 19 秒、バイト一致、chkdsk 問題なし）を製品に既定で入れたい。SDW ありの 113,152 B は上限 114,176 B まで残り 1,024 B しかない。残り 4 KB 以上にできるか、診断を失わずに。
+- 結論：
+  - **ログの呼び出しを削るだけで 4,096 B 減った**。新しいビルド時の指定 `NETGD_B4_DIAG=1|0`（既定 0）と `diag!`（`src/b4.rs`）で、詳しい行（CD_READ ごとの `PF b4 r` / `rt`、要約の `sdl` / `sdt` / `tp`、`sd early` / `sd host` のレジスタ一覧、ボタンの窓の途中の行、音声の `au pad` / `fmt` / `ev` / `grp`、起動時の `b7 v4` / `b7 v5` / `b6 v6` / `wdt` / `boot port` / `c1` / `ini found` / `ini keys`、SDW の最初の 16 件の `sdw r` / `w` / `cmd`）を製品から外した。エラー・停止の行、起動の記録、`PF b4 x`、`sum` / `sdm` / `map` / `rec`、`sdw end` / `sum` / `arm` / `verify` / `refused`、`ogfw` は残す。版の行は 1 行（`PF b4 v5 … tag= rec_n= … sdw= diag=`）。defmt の文字列はフラッシュに無いので、効くのは呼び出しの場所と引数の準備のコード。
+  - **SDW を既定でオン**（`NETGD_B4_SDW` 未指定でオン、`=0` で外す）。デバイス 1 は今までどおり ARM の間だけ。
+  - プロファイル `release-z-hot-s` は 93,184 B まで減るが、CD_READ の道の関数にも opt-level z の取り出し（`OUTLINED_FUNCTION_*`）と別のインライン化が入る（逆アセンブルで確認）。安定版 Rust には関数ごとの `#[optimize]` が無いので道だけを s に残せない。実機で測るまで採らない。依存を z・本体を s にすると逆に 114,176 B（LTO で悪化）。`panic-probe` は b4 では使われていない。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、上限 114,176 B）：
+
+| ビルド | イメージ | 残り | .text | .data | .bss |
+|--------|----------|------|-------|-------|------|
+| 変更前 SDW なし（b7v13） | 102,400 | 11,776 | 95,176 | 844 | 3,204 |
+| 変更前 SDW あり（b8sdw2） | 113,152 | 1,024 | 105,864 | 900 | 3,260 |
+| **変更後 既定＝SDW あり（b7v14）** | **109,056** | **5,120** | 101,784 | 900 | 3,204 |
+| 変更後 `NETGD_B4_SDW=0` | 98,304 | 15,872 | 91,512 | 844 | 3,148 |
+| 変更後 `NETGD_B4_DIAG=1`（SDW あり / なし） | 113,152 / 102,400 | 1,024 / 11,776 | 105,856 / 95,176 | 900 / 844 | 3,260 / 3,204 |
+
+- netgd-recv（Sonnet の R217 レビューの should-fix 2 件）：`ngfs.c` `lazy_add` は広げた項目を触れる項目がなくなるまで合わせる（開始点の直前のかたまりが両側に触れる場合。新しいホスト試験は直す前に失敗することを確認）。`xport_pc.c` `src_open` は 2 GiB を超える再開位置で lseek の届くところ（64 KiB の倍数）まで進め、残りを 256 KiB ずつ読み捨てる（以前は 0 から 8 KiB ずつ）。範囲は `ng_pc_seek_max`（ホスト試験は `--seekmax`）。ホスト試験 66 件（+2）すべて通る。DreamSDK でビルド、警告なし。
+- 速さへの影響：製品のプロファイルは今までどおり `release`（s）。CD_READ の道から消えたのは読みごとの RTT の 2 行だけ。
+- 成果物（コミットしない、`tools/pinfind/out/`）：`NETGD-b7v14.OGF`（詰めた 114,688 B、イメージ 109,056 B、sha256 `e352aad1f5b5eeeb…`）、`b7v14-app.elf`（`b85570a781c604dc…`）、`netgd-recv-r218.elf`（`7bbece6ac4f2915e…`、`tools/netgd-recv/netgd-recv.elf` と同じ）、`netgd-recv-pause100000.elf`（`c0275ff03f84875f…`、書いたセクタ 100,000＝96 MiB のジョブのデータの約半分で `NGD:PAUSE`）。作り方は計画 §12.4。
+- 実機の確認の試験（ユーザー向け）：計画 §12.5（T2 普段の遊び・CD 音声・ボタンの切替、T4 書き込みの途中の電源断 → 普通に起動 → chkdsk → resume で完走、T6 96 MiB を `-f` でもう 1 回）。
+- 信頼度：大きさは測定、ホスト試験は確認済み。実機は未確認（b7v14 は未書き込み）。Sonnet の書き込み前レビューを推奨。
+- 根拠：コミット ab094b27（ファーム）、a8d70c5e（netgd-recv）。
+- 関連：`mcu/netgd/src/{b4,b4_srv,b4_card,b4_cdda,b4_sdw}.rs`、`mcu/netgd/Cargo.toml`、`tools/netgd-recv/src/{ngfs,xport_pc}.c`、`tools/netgd-recv/test/{run_tests.py,test_host.c}`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` §12、`README.md` §8。
+
+- **実機（2026-12-04、製品の確認）**：b7v14（`NETGD-b7v14.OGF` e352aad1…）を BBA 更新で入れた（0x4EB10601、末尾 0x1ba03f66）。**T2**：Crazy Taxi を数分・ゲーム中のリセット・CDDA テスト・ボタンでの切替、すべて問題なし。**T4**：`netgd-recv-pause100000.elf` で 96 MiB をフォルダ 162 へ、49,862,143 B で `NGD:PAUSE` → 電源断 → 普通に起動（GDmenu）。`prepare --mode resume` で r218 を走らせ `NGD:RESUME 0001 file=6 offset=41943040`（8 MiB の確認点まで戻る）→ `DONE ok`、`SDW end … refused=0 io_err=0`、`total_ms=101535`。リセット後フォルダ 162 がカラーバー。PC で 6 ファイルともバイト一致、`NETGD.CKP` は残らない、他のファイルは前と同じ、chkdsk 問題なし。T6（`-f` での再計測）は未実施。
+
+### R219 NetGD ツール一式（netgd-mgr・netgd CLI・GUI・MCP）の最初の実機試験
+
+- 2026-12-04、b7v14 の実機、dcload-ip から `netgd start`。直した点：(1) 001e0986 BBA の立ち上げを netgd-menu の nm_net（R175 の手順）に（savemgr 流の fs_dclsocket が PC の ARP を待ち続けて止まった）、(2) e9eaaac8 G1 のバス保護の解除を起動の最初に割り込み止めで（別スレッドの画面描画が BIOS フォントを読み、ROM の読み順が崩れて E0 03 が届かなかった）、(3) 57ed2ba4 KOS の poll() をやめ非ブロッキング＋1 ms 待ちに、HTTP keep-alive・PUT は 16 KiB、フォントを RAM に（poll とBBA 受信スレッドのロック順で全体が固まった疑い、5 KB/s は R175 の窓の更新なし）。
+- 結果：ARM・statfs（114.6 / 119.0 GiB）・ls・mkdir・mv・ファイルの PUT（2 MiB を 3.2 s、約 635 KiB/s）・イメージ送信（gd_b0hello → 163、照合 OK）・get（NETGD.BIT がバイト一致）・VMU の一覧とバックアップ（A1、13 ファイル、コピー禁止の印）。保護：/NETGD.BIT・/NETGD~1.BIT（alias）・/NETGD.OGF・/01/DISC.GDI・/01 の削除、/01 の改名、/NETGD.OGF への上書きはすべて拒否。X 長押しで PC を解除→次の接続が持ち主に。GUI（PySide6）が接続して SD 木・空き・鍵の印・VMU を表示。MCP（Claude Code のユーザー設定に netgd を登録、NETGD_MCP_ROOTS=H:/netgd-test）で netgd_status・sd_list・vmu_list が動き、sd_delete /NETGD.BIT は拒否。GUI のセッション終了→DC リセット→GDmenu からフォルダ 163 がカラーバー。固まりなし。
+- 残り：ゲーム名を IP.BIN から、VMU の年が「19fe」、MCP のエラーの日本語が化ける、終了後の画面の案内が目立たない、GUI が自動で接続しない、CLI の rm は標準入力の y を読まない（-y は可）、VMU への書き込み（A ボタン）は未試験、単体起動（CDI）は未。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3186,3 +3272,11 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-04 | 記録の語（`P_GD`・`TR_C52`・`FR_BTN`）のフォルダ番号は 255 / 127 で飽和、`P_DISC` だけ空きビットで 14 ビット | 語の配置を変えないため（psmodel と過去の記録）（R213） | Opus |
 | 2026-12-04 | 止まりの区分（b7v13）：g1gate_p の健康（ab 1〜4）・ガード（6）・DMACK（11）・理由が見張りでない trip（panic・HardFault）は止めたまま。読み返し・語数・SRST・見張り（5・7・8・9・10・12・14〜16）は MCU のリセットで同じフォルダを出し直す。電源投入ごとに 3 回まで、そのあとは以前の止まり | 実機で起きた止まりは ab 5 の 1 回と静止だけ。バスの競合を疑うものは繰り返さない（R214） | Opus（要確認） |
 | 2026-12-04 | 応答中の SD の読み誤りは読み直し 2 回、再初期化 1 回、もう 1 回。だめなら以前の「完了なし」。CMD18 の切り替え・CD-DA の読み誤りは変えない | BIOS は約 10 s 待つ。速い道は変えない（R214） | Opus（要確認） |
+| 2026-12-04 | SD 書き込みは設計 A：鍵つきの `E0 10` ARM の間だけ v55r のデバイス 1 を SD 全体の ATA ディスクにする。DISARM・DC リセット・無通信タイムアウトで終わる。ARM なしは今までどおり | BIOS・ゲームに影響を出さず、FAT は Dreamcast 側（FatFs）が書く（R215） | ユーザー |
+| 2026-12-04 | 副命令は `E0 10` ARM / `11` DISARM / `12` VERIFY / `13` INFO、鍵 `NGSW`、VERSION bit 5 | R212 の 03・0A〜0E、主ファームの 02・05〜09 と重ならない（R215） | Opus |
+| 2026-12-04 | 確認は最後の VERIFY（MCU がカードから読む CRC-32、16 MiB ずつ連鎖）だけ。書き込みごとの照合・読み戻しはしない | ユーザーの決定。FAT・ディレクトリは照合されない（実機では chkdsk）（R215） | ユーザー |
+| 2026-12-04 | 許可リスト：MBR と隙間、VBR と控え、ボリュームの外、`NETGD.BIT`・`NETGD.OGF`・マウント中のイメージ。表は `NETGD.BIT` の CRC 表を再利用（81 領域）、あふれたら ARM を断る | RAM を増やさない。細切れの保護ファイルを部分的に守るより断る方が安全（R215） | ユーザー（表の置き場所とあふれの扱いは Opus） |
+| 2026-12-04 | 書き込みはコマンドごとに CMD25 1 つ。FIFO にブロックが揃ったら次の DRQ を先に上げる。デバイス 1 は PIO のみ（IDENTIFY に DMA を出さない） | 1 本のループで CMD25 がコマンドの外に残らない。512 語の FIFO で 2 ブロックを重ねられる（シミュで確認）（R215） | Opus（要確認、実機未確認） |
+| 2026-12-04 | `NETGD_B4_SDW` は既定 0（製品は変えない）。1 のビルドは 112,640 B | 実機の OK まで（R215） | ユーザー |
+| 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
+| 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
