@@ -3209,6 +3209,29 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 - **実機（2026-12-05）**：dcload から新しい netgd-mgr。`netgd ls --titles /` で IP.BIN の題名（01 GDMENU、02 DCLOAD-IP BBA 192.168.10.2、16 CRAZY TAXI、17 MARVEL VS. CAPCOM 2、テスト GDI 各種）。VMU の日付は「19fe」だったもの（BLEEMMC・KOSVN00・EVENG_*）が 1998-11-27 に。`netgd send netgd-mgr.cdi --slot 170` で小さな CDI（5.9 MiB）を 12.8 s で SD へ（照合 OK）。`NETGD-MGR.TAG` の PUT は設計どおり 403 tag。`netgd end` で画面全体が赤の「RESET THE DREAMCAST NOW」。リセット後 GDmenu からフォルダ 170 を起動 → `netgd-mgr 0.1.0 (standalone)`、net_init 4,149 ms、ARP 52 ms、PC から info・df（ARM）・end が動いた。TAG が無いので `guard.self` は既定の /01 のまま（170 は保護されない：TAG は PC で SD に置く必要がある）。
 
+### R223 読みの速さ：1 セクタの時間の内訳、SD の先読み（`NETGD_B8_RD=v7` / `v7n`）、実機 A/B の準備（Fable）
+
+- 担当：Fable（ブランチ `feat/read-speed`、ワークツリー `H:\OpenGDEmu-wt-speed`、48a1e057 から）。Opus の検証：なし。番号はユーザーの指定（R221・R222 はこのブランチには無い）。
+- 問い：大きな読みの平均 1,630〜1,727 KiB/s（純正 約 2,279 KiB/s）を純正に近づける。SD と引き取りの重ね合わせ、チャンクごとの CRC、SD → FPGA の直接 DMA、48 MHz、CMD18 の大きさ、コマンドごとの固定費を評価する。
+- 詳しくは [read-speed-r223.md](read-speed-r223.md)（内訳の表、案ごとの判断、実装、見込み、大きさ、A/B の手順）。
+- 内訳（実機の記録 `tools/pinfind/out/r213-ct-rtt.txt`、b7v6、24 MHz、Crazy Taxi の 32 セクタの読み、`PF b4 rt`）：1 本 33.3 ms（1,920 KiB/s）＝ SD 16.4（49 %）+ 押し込み 5.56（17 %）+ 引き取り待ち 5.94（18 %、ほぼ全部が中の CRC）+ 待ちの外の CRC 5.25（16 %）+ その他 0.18。1 チャンク（8,160 B）3.70 ms、1 セクタ 1.04 ms。SD の 1.82 ms/チャンクのうち線の上は 0.68 ms で、約 1.1 ms は CMD18 1 本の固定費（どの段かは未測定）。
+- 分かったこと：
+  1. **窓の 2 面目は要らない**（§2.1 の「窓を 2 面に」は不要だった）。チャンクは arm の時点で全部 FPGA の FIFO にある（押し込みの後にレベル = n を確かめている）ので、arm の直後から窓は空いている。
+  2. **DMA 読みの CRC は何も守っていない**。行き先は RTT の `PF b4 x crc=` と `PF b4 r`（DIAG のビルド）だけで、`psmodel --b4 --gdi` の照合用。ホストにもフラッシュの記録にも行かない。
+- 実装（どれもビルド時の `NETGD_B8_RD`、**既定は `v6` = 今までどおり**）：
+  - `v7`：arm の直後に次のチャンクの窓を読む（`b4_card::win_prefetch` = 速い道の `win_load`。失敗したらループの頭で今までどおり `win_load_rec`、DMA off、R214 の復帰つき）。次があるチャンクの CRC は押し込みの片（510 語）ごとに DMAC が動いている間に計算（`b4_bus::push_with`）、最後のチャンクは v6 と同じ。CRC の値は同じ。
+  - `v7n`：`v7` で DMA 読みの CRC なし（ログは 0、`psmodel` は `rd=v7n` で照合を飛ばす）。
+  - 押し込みは DMA off の間だけ・レベルの確認・完了の出し方は変えていない。先読みの間 SMC には触らない。H_START / H_STALL は先読みの終わりから数える。PIO の読み・CD-DA・SD 書き込み（R215）・ChainMap（R213）は触っていない。
+  - 計測：DIAG のビルドの `PF b4 sdt` に `c18= blk= ph_sum=[NOTBUSY, データ, XFRDONE, CMD12]`（CMD18 の固定費がどの段か）。起動の行 `PF b4 v5` に `rd=`（`v5` と出ていた道は `v6` と出る）。
+- 見込み（実機未確認、上の実測から）：32 セクタの読み v6 33.3 ms → v7 約 27.7 ms（約 2,310 KiB/s）→ v7n 約 22.3 ms（約 2,870 KiB/s）。Crazy Taxi の 1ST_READ 717 セクタ 696 ms → 約 600 ms / 約 465 ms。v7 が伸びないのは CRC（170 µs/片）が DMAC（85 µs/片）の 2 倍かかるため。
+- 見送り：SD → SMC の直接 DMA（押し込みは 17 %、2352 B のヘッダ抜きができない）、FPGA の CRC（ビットストリームの変更）、48 MHz（線の上の 0.34 ms/チャンクだけ、b4 に入れると 2〜3 KB、6.0 の線は 24 MHz まで）。**次の候補**は CMD18 を開いたままチャンクをまたぐ読み（固定費の約 1 ms/チャンク）で、`ph_sum` の実測を見てから。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、上限 114,176）：製品 v6 109,056（変わらず、使用 108,740 → 108,868）、v7 109,568（残り 4,608）、v7n 109,056。RAM は同じ（.data 900、.bss 3,204、SRAM1 15,656）。読みの道の枠は 332 → 348 B（v7）/ 340 B（v7n）。DIAG + SDW + v7 は 114,176 ちょうど（空き 28 B）。
+- 根拠：`cargo test`（psload）382 件（+4：`tests/b7.rs` `rd_mode_parse`・`rd_next_window_cases`・`rd_pipeline_pushes_the_image_in_every_mode`・`rd_pipeline_failed_read_ahead_is_read_again`）、discimg 172 件、`tools/pinfind` unittest 211 件（skip 25）。ビルド：製品 3 通り、DIAG 3 通り（SDW あり / なし）、`NETGD_B7_SDERR_N=7` + v7、`--features b4` + v7、`NETGD_B7_RD=v4`、主ファームの `cargo check --release`。`NETGD_B7_RD=v4` + v7 と `NETGD_B8_RD=v8` はビルドエラー。FPGA 側の「arm のまま空」は `fpga/amaranth/hw/ide_device.py:528-547`（レベルが 1 バースト未満なら DMARQ を出さない）を読んだだけで、v55r の実機では未確認。
+- 成果物（コミットしない、`tools/pinfind/out/`、`NETGD_B4_DIAG=1 NETGD_B4_SDW=0`）：`NETGD-b8rd6.OGF`（v6、sha256 a4be0f5e…）、`NETGD-b8rd7.OGF`（v7、1337df70…）、`NETGD-b8rd7n.OGF`（v7n、f5020286…）と各 `-app.elf`。
+- 実機で見ること（[read-speed-r223.md](read-speed-r223.md) §7）：3 つを同じカード・同じ手順（GDmenu → Crazy Taxi、できれば MvC2 と CD-DA のあるゲーム）で。`PF b4 rt cnt=717` / `cnt=32`、`PF b4 tp`、`PF b4 sdt`（`trips=0`、`ph_sum`）、`sdm fallback=0`、`rec stk_used`、v6 と v7 は `psmodel --b4 --gdi` の CRC の照合が全部 PASS。
+- 信頼度：内訳は実機の記録（確認済み）。実装はホストテストとビルドまで。**速さの見込みと実機での動作は未確認**。
+- 関連：R205〜R210、R213〜R215、`ag16k-b7-plan.md` §2.1、`common/psload/src/b7.rs`、`mcu/netgd/src/b4_srv.rs`・`b4_card.rs`・`b4_bus.rs`・`b4.rs`、`tools/pinfind/psmodel.py`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3298,3 +3321,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
 | 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
 | 2026-12-05 | 単体起動の netgd-mgr 自身のフォルダは目印 `NETGD-MGR.TAG` で決める（ルートを 1 回読む探索、32 を超えたら変更を全部断る、目印は API では作らせない）。CDI の名前はファームの起動トラック（最後のセッションの最初のトラック）から | b4 には起動したフォルダを答えるコマンドが無い。目印を API で作れると消せないフォルダができる（R220、Sonnet のレビュー） | Opus（Sonnet の指摘） |
+| 2026-12-05 | 読みの先読みは `NETGD_B8_RD=v7` / `v7n` のスイッチだけで入れ、**既定は `v6`（今までどおり）のまま**。48 MHz・SD → SMC の直接 DMA・FPGA の CRC は見送り、次は CMD18 の固定費（`ph_sum` を測ってから） | 実機で確かめていない道を既定にしない。CRC は診断だけなので v7n で外せるが、先読みのデータの照合に v7 が要る（R223） | Fable（要確認、実機未確認） |
