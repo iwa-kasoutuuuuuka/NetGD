@@ -38,6 +38,7 @@ pub mod cdda;
 pub mod b7;
 pub mod b7sw;
 pub mod b7ini;
+pub mod b7rob;
 pub mod b8ogf;
 
 /// The five lines the loader drives or watches. Levels are logical: `true` is

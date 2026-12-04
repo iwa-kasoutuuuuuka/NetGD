@@ -42,6 +42,7 @@ use defmt::{error, info};
 use psload::b4 as t;
 use psload::b7 as b7r;
 use psload::b7ini;
+use psload::b7rob as rob;
 use psload::b7sw as w7;
 use psload::cdda as c;
 use psload::run4 as r4;
@@ -587,6 +588,12 @@ fn run_inner() -> R<()> {
                     super::prog(t::PG_CMD1);
                 }
                 serve(k, &p)?;
+                // b7v13: `NETGD_B7_STOP_AT` (test builds only): a class
+                // "recover" stop after that many completed DMA reads.
+                if super::STOP_AT != 0 && rob::inj_stop_due(s().ndone, super::STOP_AT, super::rec_n(), super::STOP_ALL) {
+                    info!("PF b4 rec inject stop ab={=u8} done={=u32} rst_n={=u8}", t::AB_WRITE, s().ndone, super::rec_n());
+                    return Err(t::AB_WRITE);
+                }
             } else {
                 trace_event(t::TE_PKTDROP, ms(), dwt::now());
             }
@@ -1654,7 +1661,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         let bw = (nw - w0).min(1024);
         if let Src::Sec(fad) = src {
             card::win_reset();
-            let ok = card::win_load(fad + w0 / 1024, 1, &mut || check())?;
+            let ok = card::win_load_rec(fad + w0 / 1024, 1, &mut || check())?;
             x.sd += card::take_sd_us();
             if !ok {
                 count(t::C_NSDERR, 1);
@@ -1945,6 +1952,9 @@ fn prev_sync() {
         w[t::P_ERR] = m(c[t::C_NSDERR]) | m(c[t::C_NHOST]) << 16;
         w[t::P_RST] = m(c[t::C_NRSTN]) | m(c[t::C_NSRST]) << 16;
         w[t::P_NCHECK] = c[t::C_NCHECK];
+        // b7v13: the SD recoveries (P_SD 31:16).
+        let r = card::rec_stats();
+        t::prev_sd_rec(w, r.n_reinit, r.n_retry);
     });
 }
 
@@ -2002,7 +2012,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_HOST);
         }
-        if !card::win_load(fad + s0, ns, &mut || check())? {
+        if !card::win_load_rec(fad + s0, ns, &mut || check())? {
             q[h::R_SD_US] += card::take_sd_us();
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_SD);
@@ -2250,6 +2260,25 @@ pub fn log_sum() {
         );
     }
     au::log_sum();
+    // b7v13 (B7 §2.8): the stack's high-water mark (painted at boot,
+    // `stack.rs`), the SD recoveries, the recovery resets of this power-on.
+    let k = crate::stack::report();
+    prev::with(|w| t::prev_stack(w, k.used));
+    let r = card::rec_stats();
+    info!(
+        "PF b4 rec stk_used={=u32} stk_res={=u32} stk_free={=u32} sd_retry={=u32} sd_reinit={=u32} sd_reinit_ok={=u32} sd_saved={=u32} sd_lost={=u32} rst_n={=u8} rst_max={=u8} sderr_n={=u32}",
+        k.used,
+        k.reserved,
+        k.free(),
+        r.n_retry,
+        r.n_reinit,
+        r.n_reinit_ok,
+        r.n_saved,
+        r.n_lost,
+        super::rec_n(),
+        t::REC_MAX,
+        card::SDERR_N
+    );
 }
 /// Which mode the bus was in, for the stop line.
 pub fn in_dphase() -> bool {
