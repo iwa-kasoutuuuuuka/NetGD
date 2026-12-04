@@ -10,7 +10,7 @@ const MAXF: u32 = 512 + 0x1BE00;
 fn vol() -> Vol {
     // MBR at 0, the volume at 8192, 2 reserved..FAT at 8224, data at 16384,
     // 8 sectors a cluster, root at cluster 2
-    Vol { part_lba: 8192, fat_lba: 8224, data_lba: 16384, spc: 8, clusters: 100_000, root_cluster: 2 }
+    Vol { part_lba: 8192, fat_lba: 8224, data_lba: 16384, spc: 8, clusters: 100_000, root_cluster: 2, vol_id: 0x1234_ABCD }
 }
 
 fn map_of(exts: &[(u32, u32)], size: u32) -> Map {
@@ -179,7 +179,9 @@ fn open_needs_the_boots_file() {
     // another card / volume, another file, another size
     let mut v2 = vol();
     v2.data_lba += 8;
-    for now in [None, Some((v2, 10, MAXF)), Some((vol(), 11, MAXF)), Some((vol(), 10, MAXF - 512))] {
+    let mut v3 = vol();
+    v3.vol_id ^= 1;
+    for now in [None, Some((v2, 10, MAXF)), Some((v3, 10, MAXF)), Some((vol(), 11, MAXF)), Some((vol(), 10, MAXF - 512))] {
         assert_eq!(s.open(now), Err(Why::CardChanged));
         assert_eq!(s.st, St::Idle);
         assert_eq!(s.write(0, &[0; 512], false, true), Err(Why::NotOpen));
@@ -469,4 +471,17 @@ fn a_sector_that_reads_back_wrong_stops_the_update() {
         let seen = boot_sees(&card, &m, &old, &new);
         assert_eq!(seen, None, "glitch at write {g}");
     }
+}
+
+#[test]
+fn streamed_data_out_pops() {
+    assert!(pop_stream_ok(1, 1, 256));
+    assert!(pop_stream_ok(32, 31, 256));
+    assert!(!pop_stream_ok(0, 3, 256), "a level that is not there yet");
+    assert!(!pop_stream_ok(33, 33, 256), "above the FIFO");
+    assert!(pop_stream_ok(4, 4, 4));
+    assert!(!pop_stream_ok(5, 4, 4), "the host wrote past the byte count");
+    assert!(!pop_stream_ok(1, 1, 0));
+    assert_eq!(XFER_PIO_WR & 0xFF, 0x04);
+    assert_eq!(XFER_PIO_WR >> 8, psload::run6::XFER_OFF >> 8);
 }

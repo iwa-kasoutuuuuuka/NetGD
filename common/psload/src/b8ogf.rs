@@ -93,6 +93,9 @@ pub struct Vol {
     /// Data clusters (valid cluster numbers 2 .. clusters + 2).
     pub clusters: u32,
     pub root_cluster: u32,
+    /// The boot sector's volume serial (FAT32 `BS_VolID`, offset 0x43): a
+    /// card formatted again, or another card, has another one.
+    pub vol_id: u32,
 }
 impl Vol {
     /// First sector of cluster `c` (None outside the data area).
@@ -125,7 +128,7 @@ pub struct Map {
 }
 impl Map {
     pub const EMPTY: Map = Map {
-        vol: Vol { part_lba: 0, fat_lba: 0, data_lba: 0, spc: 0, clusters: 0, root_cluster: 0 },
+        vol: Vol { part_lba: 0, fat_lba: 0, data_lba: 0, spc: 0, clusters: 0, root_cluster: 0, vol_id: 0 },
         first_cluster: 0,
         size: 0,
         ext: [Ext { lba: 0, blocks: 0 }; MAX_EXT],
@@ -600,4 +603,23 @@ pub fn version_reply(gen_flags: u16, fw: &[u8]) -> [u8; VERSION_LEN] {
     let n = fw.len().min(24);
     o[8..8 + n].copy_from_slice(&fw[..n]);
     o
+}
+
+/// The primary device's write FIFO (`fpga/amaranth/hw/ide_device.py`
+/// `WRITE_FIFO_DEPTH`): 32 words. A WRITE's 512 bytes come as one DRQ block
+/// of 256 words with PIO write flow control on (slot 19 bit 2: the host sees
+/// DRQ only while the FIFO has room, BSY after the 256th word), popped while
+/// the host writes.
+pub const FIFO_WORDS: u16 = 32;
+pub const SECTOR_WORDS: u16 = 256;
+/// Slot 19: PIO write flow control on, DMA and read flow control off (mask
+/// bits 0..3), and back off (`run6::XFER_OFF`).
+pub const XFER_PIO_WR: u16 = 0x0F04;
+
+/// One pop of the streamed data-out may go: the lower of two level reads
+/// has a word, the higher is within the FIFO and not more than the words
+/// still due (`left`; more would be a host writing past the byte count).
+pub const fn pop_stream_ok(l1: u16, l2: u16, left: u16) -> bool {
+    let (lo, hi) = if l1 < l2 { (l1, l2) } else { (l2, l1) };
+    lo >= 1 && hi <= FIFO_WORDS && hi <= left
 }
