@@ -25,6 +25,15 @@ def _core(name):
         return None
 
 
+PROBE_TIMEOUT_S = 2.5     # auto-connect at start: one GET /api/info, no retries
+TITLE_TIMEOUT_S = 20.0    # one folder's title: a .gdi read + one sector on the DC
+
+
+def _clean_title(t):
+    """a title from the DC for the tree: printable, one line, at most 128 characters; None when empty"""
+    return "".join(ch for ch in t if ch >= " " and ch != "\x7f").strip()[:128] or None
+
+
 def _abs(path):
     return "/" + path.strip("/")
 
@@ -144,6 +153,12 @@ class CoreBackend(b.Backend):
         self.client = self.client_factory(host)
         return self._state_from(self.client.info())
 
+    def probe_host(self, host):
+        try:
+            return bool(self.client_factory(host).ping(timeout=PROBE_TIMEOUT_S))
+        except Exception:       # noqa: BLE001 - anything but an answer is "nothing there"
+            return False
+
     @_guarded
     def launch(self, host, progress=None):
         launch = _core("launch")
@@ -203,13 +218,23 @@ class CoreBackend(b.Backend):
             ent = self._entry("", e)
             if ent.is_dir:
                 ent.children = [self._entry(ent.path, x) for x in c.ls(_abs(ent.path))]
-                if ent.name.isdigit():
+                api_title = e.get("title")     # the game title from IP.BIN, when netgd-mgr reports it
+                if isinstance(api_title, str) and api_title.strip():
+                    ent.title = _clean_title(api_title)
+                elif ent.name.isdigit():
                     ent.title = self._title(c, ent.path, ent.children)
                 if e.get("class") == "partial" and not ent.title:
                     ent.title = "(partial)"
             root.append(ent)
         fs = c.statfs()
         return b.SdListing(root, int(fs.get("free_bytes") or 0), int(fs.get("total_bytes") or 0))
+
+    @_guarded
+    def folder_title(self, path):
+        t = self._c().sd_title(_abs(path), timeout=TITLE_TIMEOUT_S, retry=False).get("title")
+        if not isinstance(t, str):
+            return None
+        return _clean_title(t)
 
     @_guarded
     def rename(self, path, new_name):

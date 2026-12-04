@@ -69,6 +69,7 @@ py -3 -m netgd start --pc-dir H:\games
 py -3 -m netgd send "H:\games\Crazy Taxi\Crazy Taxi.gdi"            # 空いている番号フォルダ（02 から）へ
 py -3 -m netgd send H:\games\skies.cdi --name SHMUP/SKIES --title "Skies"
 py -3 -m netgd ls / -l
+py -3 -m netgd ls / --titles      # フォルダのゲーム名（IP.BIN、無ければ name.txt。DC が各イメージを読むので遅い）
 py -3 -m netgd verify /02
 py -3 -m netgd put GDEMU.ini /GDEMU.INI --overwrite --force       # Dreamcast で A を押す
 py -3 -m netgd vmu backup

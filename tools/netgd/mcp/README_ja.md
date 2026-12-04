@@ -78,7 +78,7 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 | `session_arm` | SD 書き込みセッションを始め直す（`session_end` の後に続けるとき、ツールが `rearm_needed` / `session_ended` を返したとき） |
 | `job_status` | 長い処理（`sd_send_image`・`sd_get`・`sd_put`・`sd_verify`）の進み具合と結果。`wait_s` の間は進捗を通知 |
 | `vmu_event_status` | DC の A ボタン待ちの操作の状態：`pending_approval` / `done` / `denied` / `expired` / `failed` |
-| `sd_list` / `sd_stat` / `sd_statfs` | SD の一覧・1 つの情報（無ければ `exists: false`）・容量 |
+| `sd_list` / `sd_stat` / `sd_statfs` | SD の一覧（`titles=true` でフォルダのゲーム名も。遅い）・1 つの情報（無ければ `exists: false`）・容量 |
 | `sd_mkdir` | フォルダ作成 |
 | `sd_rename`* | 名前変更・移動 |
 | `sd_delete`* | 削除（フォルダは `recursive=true`）。プレビューに消える全パスが出る |

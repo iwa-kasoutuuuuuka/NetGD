@@ -7,6 +7,7 @@
 extern char host_pc_root[512];
 extern int host_quiet;
 extern char host_screen[20][64];
+extern int host_banner;                 /* mgr_plat_banner is up */
 extern uint32_t host_buttons;
 
 /* a FAT32 image of `mib` MiB (MBR + one partition at 2048), cluster `cluster` bytes; 0 ok */

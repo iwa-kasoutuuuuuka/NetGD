@@ -31,6 +31,8 @@ class View(object):
     def approval_wait(self, text): pass
     def approval_done(self): pass
     def open_url(self, url): pass
+    def reset_notice(self, text): self.info(text)
+    def show_title(self, path, title): pass
 
 
 class SyncRunner(object):
@@ -75,16 +77,24 @@ class Controller(object):
         self.host = self.settings["host"]
         self._end_after = False
         self._polling = False
+        self.hint = None                # "offline" (auto-connect found nothing) / "reset" (session ended)
+        self.probing = False            # the auto-connect probe at start is out (buttons stay usable)
+        self._probe_gen = 0
+        self._titles = {}               # folder -> (signature, title) from GET /api/sd/title
+        self._title_queue = []
+        self._title_gen = 0
+        self._title_inflight = False
 
     # ------------------------------------------------------------------------------------------------ plumbing
     def _conn_view(self):
-        return m.ConnectionView(self.state, busy=self.busy, connecting=self.connecting)
+        return m.ConnectionView(self.state, busy=self.busy, connecting=self.connecting, hint=self.hint,
+                                probing=self.probing)
 
     def _refresh_conn(self):
         self.view.show_connection(self._conn_view())
 
-    def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None):
-        """run fn() on the runner; False when another operation is running"""
+    def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None, quiet=False):
+        """run fn() on the runner; False when another operation is running.  quiet: no error dialog"""
         if self.busy:
             self.view.error(tr("err.busy"))
             return False
@@ -100,7 +110,8 @@ class Controller(object):
 
         def err(e):
             self._finish()
-            self._handle_error(e)
+            if not quiet:
+                self._handle_error(e)
             if on_err:
                 on_err(e)
 
@@ -115,6 +126,8 @@ class Controller(object):
         self._refresh_conn()
         if self._end_after:
             self.runner.post(self._end_now)
+        elif self._title_queue and not self._title_inflight:
+            self.runner.post(self._title_next)
 
     def _handle_error(self, e):
         if isinstance(e, b.NetworkDown):
@@ -169,30 +182,84 @@ class Controller(object):
         self.host = host.strip() or self.settings["host"]
         self.settings["host"] = self.host
 
-    def connect(self, host=None):
+    def _remember_host(self):
+        """the last address that answered is the one shown at the next start"""
+        self.settings["host"] = self.host
+        if getattr(self.settings, "path", os.devnull) == os.devnull:
+            return
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def connect(self, host=None, quiet=False):
+        """quiet (auto-connect at start): nothing answering is not an error, the status line says what to do"""
+        if self.busy and self.connecting:
+            return False                # a connect is already on its way: no "busy" dialog for a second click
         if host is not None:
             self.set_host(host)
+        if not quiet:
+            self._cancel_probe()
         self.connecting = True
 
         def done(st):
             self.connecting = False
+            self.hint = None
             self.state = st
+            self._remember_host()
             self._refresh_conn()
             self.refresh_all()
 
-        def failed(_e):
+        def failed(e):
             self.connecting = False
+            if quiet:
+                self.state = b.ConnState(False, False, self.host)
+                self.hint = "offline"
             self._refresh_conn()
 
-        return self._run(lambda: self.backend.connect(self.host), done, tr("conn.state.connecting"), on_err=failed)
+        return self._run(lambda: self.backend.connect(self.host), done, tr("conn.state.connecting"), on_err=failed,
+                         quiet=quiet)
+
+    def auto_connect(self):
+        """at start: one short GET /api/info (backend.probe_host, ~2.5 s, no retries) on the saved address in the
+        background; only when something answers, the normal connect.  Nothing is blocked meanwhile: 接続 and 起動
+        stay usable, and pressing one of them makes the probe's answer be ignored."""
+        if self.busy or self.state.connected:
+            return False
+        self._probe_gen += 1
+        gen, host = self._probe_gen, self.host
+        self.probing = True
+        self._refresh_conn()
+
+        def done(alive):
+            if gen != self._probe_gen:
+                return                  # the user connected / started meanwhile
+            self.probing = False
+            if alive and not self.busy and not self.state.connected:
+                self.connect(host, quiet=True)
+                return
+            if not self.state.connected:
+                self.state = b.ConnState(False, False, self.host)
+                self.hint = "offline"
+            self._refresh_conn()
+
+        self.runner.submit(lambda: self.backend.probe_host(host), done, lambda _e: done(False))
+        return True
+
+    def _cancel_probe(self):
+        self._probe_gen += 1
+        self.probing = False
 
     def launch(self, host=None):
         if host is not None:
             self.set_host(host)
+        self._cancel_probe()
         p = self._make_progress()
 
         def done(st):
+            self.hint = None
             self.state = st
+            self._remember_host()
             self._refresh_conn()
             self.refresh_all()
 
@@ -213,8 +280,10 @@ class Controller(object):
         def done(_r):
             self.state = b.ConnState(False, False, self.host)
             self.tree = None
+            self._stop_titles()
+            self.hint = "reset"
             self._refresh_conn()
-            self.view.info(tr("conn.end.done"))
+            self.view.reset_notice(tr("conn.end.done"))
 
         return self._run(self.backend.end_session, done)
 
@@ -252,8 +321,58 @@ class Controller(object):
 
     # ------------------------------------------------------------------------------------------------ SD
     def _show_sd(self, listing):
+        for e in listing.root:          # titles already fetched for an unchanged folder
+            got = self._titles.get(e.path)
+            if got is not None and got[0] == _folder_sig(e) and got[1]:
+                e.title = got[1]
         self.tree = m.SdTree(listing)
         self.view.show_sd(self.tree)
+        self._start_titles(listing)
+
+    # ------------------------------------------------------------------------------------------------ titles
+    # The game title of each folder (GET /api/sd/title: IP.BIN, else name.txt) costs the DC a .gdi read and a
+    # sector read under its SD lock when the folder is not in its cache.  So: one folder at a time, in the
+    # background after the listing, never while an operation runs (paused, resumed by _finish), dropped when a new
+    # listing comes, and a folder whose contents did not change is not asked again.
+    def _start_titles(self, listing):
+        self._title_gen += 1
+        self._title_queue = [e for e in listing.root if e.is_dir and e.children
+                             and self._titles.get(e.path, (None,))[0] != _folder_sig(e)]
+        if not self._title_inflight:
+            self._title_next()
+
+    def _stop_titles(self):
+        self._title_gen += 1
+        self._title_queue = []
+
+    def _title_next(self):
+        if self._title_inflight or not self._title_queue or self.busy or not self.state.connected:
+            return
+        entry = self._title_queue.pop(0)
+        gen, sig = self._title_gen, _folder_sig(entry)
+        self._title_inflight = True
+
+        def ok(title):
+            self._title_inflight = False
+            self._titles[entry.path] = (sig, title)
+            if gen == self._title_gen and title and self.tree is not None:
+                entry.title = title
+                self.view.show_title(entry.path, title)
+            self._title_next()
+
+        def err(e):
+            self._title_inflight = False
+            if isinstance(e, b.Busy):                   # a job on the DC: try this folder again after it
+                if gen == self._title_gen:
+                    self._title_queue.insert(0, entry)
+                return
+            if isinstance(e, NotImplementedError) or isinstance(e, b.NetworkDown):
+                self._title_queue = []                  # an older netgd-mgr without the API, or the DC is gone
+                return
+            self._titles[entry.path] = (sig, None)      # this folder has no readable title: go on
+            self._title_next()
+
+        self.runner.submit(lambda: self.backend.folder_title(entry.path), ok, err)
 
     def refresh_sd(self):
         return self._run(self.backend.list_sd, self._show_sd)
@@ -479,6 +598,11 @@ class Controller(object):
             self.view.error(tr("vmu.workbench.none"))
             return False
         return True
+
+
+def _folder_sig(entry):
+    """what changes when a folder's image changes: its file names and sizes"""
+    return tuple(sorted((c.name.lower(), c.size) for c in entry.children or ()))
 
 
 def _probe_url(url):

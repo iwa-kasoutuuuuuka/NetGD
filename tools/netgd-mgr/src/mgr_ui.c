@@ -92,6 +92,47 @@ void mgr_ui_hb_line(char *out, size_t n)
     if (l + 1 < n) snprintf(out + l, n - l, "r%u %uK", (unsigned)(g_net_requests % 100000u), (unsigned)((g_net_rx >> 10) % 100000u));
 }
 
+/* The end of the SD session (HW R219: the one "RESET" row went unnoticed): after POST /api/session/end, and when the
+   session was lost after something was written, the whole screen says so in big letters until the PC arms again (or
+   the Dreamcast is reset).  A waiting approval (a VMU write) still gets the normal screen.  1 = the notice is up. */
+static int end_banner(int st, const char *note, const char *diag)
+{
+    const char *small[5] = { NULL, NULL, NULL, NULL, NULL };
+    char l0[64], l3[64], why[24] = "", o[20];
+    mgr_buf_t b;
+    jw_t j;
+    if (!(st == SES_ENDED || (st == SES_LOST && mgr_reset_required()))) return 0;
+    if (st == SES_LOST) {
+        const char *p;
+        buf_init(&b);
+        jw_init(&j, &b);
+        jw_obj(&j, NULL);
+        mgr_session_json(&j, "s");
+        jw_end(&j);
+        p = b.p ? strstr(b.p, "\"lost_reason\":\"") : NULL;
+        if (p) {
+            size_t k = 0;
+            p += 15;
+            while (p[k] && p[k] != '"' && k + 1 < sizeof why) { why[k] = p[k]; k++; }
+            why[k] = 0;
+        }
+        buf_free(&b);
+        snprintf(l0, sizeof l0, "SD session LOST (%s) after writing.", why[0] ? why : "?");
+        small[0] = l0;
+    } else {
+        small[0] = mgr_reset_required() ? "SD session ended. NetGD shows the new files"
+                                        : "SD session ended. NetGD reads the card again";
+    }
+    small[1] = "only after a reset: press RESET (or power off/on),";
+    small[2] = "then pick the game in the menu.";
+    mgr_access_owner(o, sizeof o);
+    snprintf(l3, sizeof l3, "PC: %s  hold X 2 s: release the PC", o[0] ? o : "-");
+    small[3] = l3;
+    small[4] = diag[0] ? diag : note;           /* a failed re-ARM says why (row 11 of the normal screen) */
+    mgr_plat_banner(1, "RESET THE", "DREAMCAST NOW", small, 1);
+    return 1;
+}
+
 void mgr_ui_render(void)
 {
     char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52], diag[2][52];
@@ -104,6 +145,9 @@ void mgr_ui_render(void)
     memcpy(net, u_net, sizeof net);
     memcpy(diag, u_diag, sizeof diag);
     unlock_st();
+    have_prompt = mgr_approval_prompt(prompt, sizeof prompt);
+    if (!have_prompt && end_banner(st, note, diag[1])) return;
+    mgr_plat_banner(0, NULL, NULL, NULL, 0);
     snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
     mgr_plat_draw(0, l);
     snprintf(l, sizeof l, "http://%s/   %s", g_mgr.ip, g_mgr.mac);
@@ -132,7 +176,6 @@ void mgr_ui_render(void)
     mgr_plat_draw(4, l);
     mgr_plat_draw(5, note);
     mgr_plat_draw(6, diag[0]);
-    have_prompt = mgr_approval_prompt(prompt, sizeof prompt);
     if (have_prompt) {
         snprintf(l, sizeof l, "%.50s", prompt);
         mgr_plat_draw(7, "APPROVAL NEEDED:");

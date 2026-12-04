@@ -84,6 +84,8 @@ def main(argv=None):
     win.show()
     if args.demo:
         ctl.connect(settings["host"])
+    else:
+        ctl.auto_connect()      # GET /api/info on the saved address in the background; silent when nothing answers
     return app.exec()
 
 

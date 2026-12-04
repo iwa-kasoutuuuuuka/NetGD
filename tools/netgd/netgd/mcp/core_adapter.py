@@ -102,10 +102,10 @@ class CoreBackend(object):
 
     # --- SD
     @_guarded
-    def sd_list(self, path):
+    def sd_list(self, path, titles=False):
         from netgd import paths
         out = []
-        for e in self.c.ls(path, classify=True):
+        for e in self.c.ls(path, classify=True, titles=titles):
             e = dict(e)
             e.setdefault("path", paths.join(path, e["name"]))
             out.append(e)

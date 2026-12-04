@@ -16,6 +16,7 @@ from . import launch as launchmod
 from . import msg
 from . import ops
 from . import vmu as vmumod
+from . import vmufs
 from .msg import human, t
 
 EXIT_OK, EXIT_ERR, EXIT_INCOMPLETE, EXIT_CANCEL = 0, 1, 2, 3
@@ -125,12 +126,14 @@ def cmd_send(c):
 
 
 def cmd_ls(c):
-    entries = c.client.ls(c.a.path, classify=c.a.long)
+    entries = c.client.ls(c.a.path, classify=c.a.long, titles=c.a.titles)
     if c.a.json:
         c.j(entries)
         return EXIT_OK
     for e in entries:
         name = e["name"] + ("/" if e.get("type") == "dir" else "")
+        if c.a.titles and e.get("type") == "dir" and e.get("title"):
+            name += "  " + e["title"]
         if c.a.long:
             c.p("%-4s %12s  %-19s %-8s %s" % ("dir" if e.get("type") == "dir" else "",
                                               "" if e.get("type") == "dir" else e.get("size", 0),
@@ -159,8 +162,39 @@ def _confirm(c, text):
         return True
     print(text, end="", file=c.err)
     c.err.flush() if hasattr(c.err, "flush") else None
-    ans = (c.inp.readline() or "").strip().lower()
-    return ans in ("y", "yes")
+    return _is_yes(_read_answer(c.inp))
+
+
+def _read_answer(inp):
+    """one line of the answer.  Piped input (`echo y | netgd rm ...`, not a TTY) is read as bytes when possible:
+    PowerShell 5.1 can pipe a UTF-8 BOM or text in the console code page, which the text layer of sys.stdin
+    turns into junk in front of the "y"."""
+    try:
+        tty = inp.isatty()
+    except (AttributeError, ValueError, OSError):
+        tty = False
+    buf = getattr(inp, "buffer", None)
+    try:
+        if not tty and buf is not None:
+            raw = buf.readline()
+            for enc in ("utf-8-sig", "cp932", "latin-1"):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+        return inp.readline() or ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _is_yes(ans):
+    """y / yes / はい, case-insensitive; a BOM, quotes, spaces and control characters around it do not count"""
+    ans = ans.replace("\ufeff", "").strip().strip("'\"").strip().lower()
+    ans = "".join(ch for ch in ans if ch.isprintable()).strip()
+    if ans in ("y", "yes", "はい"):
+        return True
+    ascii_only = "".join(ch for ch in ans if "a" <= ch <= "z")     # junk from a mis-decoded BOM in front
+    return ascii_only in ("y", "yes") and len(ans) - len(ascii_only) <= 3
 
 
 def cmd_rm(c):
@@ -248,7 +282,8 @@ def cmd_vmu(c):
             c.j(j)
             return EXIT_OK
         for f in j.get("files", []):
-            c.p("%-12s %-4s %3d blk  %s %s %s" % (f["name"], f.get("type"), f.get("blocks", 0), f.get("date") or "",
+            c.p("%-12s %-4s %3d blk  %s %s %s" % (f["name"], f.get("type"), f.get("blocks", 0),
+                                                 vmufs.display_date(f.get("date")) or "----------",
                                                  "[protected]" if f.get("protected") else "", f.get("desc", "")))
         c.p("free %s blocks" % j.get("free", "-"))
         return EXIT_OK
@@ -323,7 +358,7 @@ def build_parser():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--slot", type=_slot_arg, help="numbered folder N, or auto (default when no --name)")
     g.add_argument("--name", help="ASCII folder name (up to 3 levels with /)")
-    p.add_argument("--title", help="title for name.txt (default: the image file name)")
+    p.add_argument("--title", help="title for name.txt (default: name.txt next to the image, the IP.BIN title, then the image name)")
     p.add_argument("--art", metavar="PICTURE", help="box art (PNG or NETGD.ART) sent as NETGD.ART")
     p.add_argument("--mode", choices=("new", "resume", "overwrite"), default="resume")
     p.add_argument("--via", choices=("auto", "http", "pc"), default="auto",
@@ -335,6 +370,8 @@ def build_parser():
     p = sub.add_parser("ls", help="list an SD folder")
     p.add_argument("path", nargs="?", default="/")
     p.add_argument("-l", "--long", action="store_true", help="sizes, dates, image state")
+    p.add_argument("--titles", action="store_true",
+                   help="game titles of the folders (IP.BIN / name.txt; slow on a full card: the DC reads each image)")
     p.set_defaults(func=cmd_ls)
 
     p = sub.add_parser("get", help="download an SD file")

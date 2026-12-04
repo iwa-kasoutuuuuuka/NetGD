@@ -117,6 +117,22 @@ class FakeBackend(b.Backend):
         self.connected, self.host = True, host
         return self.state()
 
+    def probe_host(self, host):
+        self.calls.append(("probe", host))
+        return self.online
+
+    def folder_title(self, path):
+        self.title_calls = getattr(self, "title_calls", [])     # not in `calls`: it runs after every listing
+        self.title_calls.append(path)
+        self._need_online()
+        over = getattr(self, "api_titles", None)
+        if over is not None and path in over:
+            v = over[path]
+            if isinstance(v, Exception):
+                raise v
+            return v
+        return self._titles.get(path)
+
     def launch(self, host, progress=None):
         self.calls.append(("launch", host))
         if not self.online:

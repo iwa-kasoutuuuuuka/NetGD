@@ -1,6 +1,6 @@
 Vendored from the VMU save manager (vmu-workbench, MIT License, Copyright (c) 2026 iwa-kasoutuuuuuka):
   repository: H:\DC\tools\vmu-workbench (branch feat/savemgr)
-  commit:     320275f "savemgr phase 4: VMU write API with DC A-press approval"
+  commit:     fd43d79 "savemgr / vmu.js: VMU timestamp year plausibility (binary 1998 is not 1362)"
   files:      dc/savemgr/vmucore.c, vmucore.h   (VMU file system core, KOS-free)
               dc/savemgr/vmuapi.c, vmuapi.h     (VMU HTTP API, KOS-free; hooks provided by netgd-mgr)
               dc/savemgr/store.c, store.h       (real VMUs over maple; KOS build only)
