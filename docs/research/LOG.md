@@ -3103,6 +3103,9 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：区分と状態機械・上限・記録はホストの試験で確認。ファームはビルドだけ。**実機は未確認**：応答中の再初期化の時間と成否、復帰のリセットのあとゲームが続くか、スタックの実測値。
 - 関連：`common/psload/src/{b7rob,b4}.rs`、`common/psload/tests/b7rob.rs`、`mcu/netgd/src/{b4,b4_card,b4_srv,sdcard,main}.rs`、`mcu/netgd/Cargo.toml`、`tools/pinfind/psmodel.py`、`docs/research/ag16k-b7-plan.md` §2.8。
 
+- **Sonnet の書き込み前レビュー**：OK（必須なし。細目：`rec_of` が RSTC_SR を先に読むので URSTS が記録から落ちる、WDT・NRST をはさむと上限を数え直す抜け道、tick 経路の記録は FW_TRIP）。
+- **実機（2026-12-04）**：試験の版は詰めた OGF（`fwimage fill`）にして BBA（T1〜T3）と SD（T4・T5）で入れ替えた。**T1 製品 b7v13**（BBA、0x4EB10601、「Installed」）：Crazy Taxi を約 10 分、ゲーム中のリセット数回。止まり・再起動・SD の読み直しはすべて 0、平均 1,727 KiB/s、スタックの使用は最大 5,020 B（余り 3,216 B）。**T2 `b7v13s`**：注入 2 回とも救った（`sd fail … inj=true` → `sd reinit ok=true hc=true bus4=true hz=24000000 ms=118` → `sd end ok=true … ms=122`、`sd_lost=0`）。初期化のし直しを通る道でもスタックの使用は 4,996 B（余り 3,232 B）。ゲームは止まらない。8 回目ごとの「救わない」注入は試験の時間内に来なかった。注入のあとは CMD17 に落ちたまま（`fallback=2218`、設計どおり）。**T3 `b7v13r`**：フォルダ 151（細切れの Crazy Taxi）のロード中に ab=7 を注入 → 記録に「recovery reset 1 of 3, folder 151」、次の起動は 1,040 ms で最初の CD_READ に答え、**ゲームはそのまま続いた**（ドライブが約 1 s 消えても BIOS は読み直す）。**T4 `b7v13c`**（毎回止める）：GDmenu では DMA の読みが 5 回で注入まで届かず、ゲームで 2 回の回復（1 of 3、2 of 3）のあと Dreamcast がコマンドを出さなくなり止まった（本体は応答できる状態のまま、3 回目・上限の止まりまでは届かず）。短い間に続く回復には BIOS・ゲームがついて来ない、と分かった。上限の数え方はホスト試験で確認済み。**T5** 製品 b7v13 に戻した（0x84000〜 一致）、ゲームも問題なし。今の実機は常駐部 resident-dev3 ＋ b7v13。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
