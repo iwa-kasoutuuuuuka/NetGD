@@ -159,6 +159,7 @@ if want tools; then
     else
         FWBACKUP_TEST_WRAPPER=1; export FWBACKUP_TEST_WRAPPER
         step tools-mksdcard tools/mksdcard "$PYPLAIN tests/test_mksdcard.py"
+        step tools-fragcopy tools/mksdcard "$PYPLAIN tests/test_fragcopy.py"
         step tools-netgd-send tools/netgd-send "$PYPLAIN -m unittest discover -s tests -v"
         step tools-fwbackup tools/fwbackup "$PYPLAIN -m unittest discover -s tests -p 'test_*.py'"
         step tools-fwimage . "$PYPLAIN -m unittest discover -s tools/fwimage -v"

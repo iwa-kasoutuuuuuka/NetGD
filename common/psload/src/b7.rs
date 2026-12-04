@@ -217,6 +217,14 @@ pub const GUARD_US_PER_SECTOR: u32 = 4_000;
 pub const fn gather_slow(us: u32, k: u32) -> bool {
     us > GUARD_US_BASE + GUARD_US_PER_SECTOR * k
 }
+/// R213: the card's share of a gather that took `us`, `map_us` of which went
+/// to refilling a fragmented file's map (FAT reads, `fatmap::extent::
+/// ChainMap`): the guard judges the multi-block reads, not the FAT walk
+/// (one refill of a 1 GB track is ~4 FAT sectors, more on 4 KB clusters,
+/// and must not turn gathers off for good).
+pub const fn gather_card_us(us: u32, map_us: u32) -> u32 {
+    us.saturating_sub(map_us)
+}
 
 // ---- b7v5: the read's CRC off the critical path -------------------------------------------------
 

@@ -6891,7 +6891,8 @@ def decode_b4_prev(t, w):
         det = f": ab={e >> 8 & 0xFF} {AB_B4.get(e >> 8 & 0xFF, '')}, trip ab={e >> 16 & 0xFF}"
     r.append(("end", END_B4.get(how, str(how)) + det))
     d = g("DISC")
-    r.append(("disc", f"folder {d & 0xFF:02d}, {'CDI' if d >> 8 & 1 else 'GDI'}, {d >> 16 & 0xFF} tracks"))
+    # B7 §2.5: a folder past 255 keeps its bits 8..13 in 9..14 (psload::b4::p_disc).
+    r.append(("disc", f"folder {(d & 0xFF) | (d >> 9 & 0x3F) << 8:02d}, {'CDI' if d >> 8 & 1 else 'GDI'}, {d >> 16 & 0xFF} tracks"))
     sd = g("SD")
     r.append(("SD init", f"attempts {sd & 0xFF}, result {sd >> 8 & 0xFF} (0 ok)"))
     r.append(("commands", f"{g('NCMD')} (checks {g('NCHECK')}); last cmd 0x{g('LAST') & 0xFF:02x} "
@@ -6908,7 +6909,7 @@ def decode_b4_prev(t, w):
     if "GD" in P:
         gd = g("GD")
         r.append(("B5 0x52 (menu)", "no switch" if gd == 0 else
-                  f"folder now {gd & 0xFF:02d}, switches {gd >> 8 & 0xFFF}, refused {gd >> 20}"))
+                  f"folder now {gd & 0xFF:02d}{'+' if gd & 0xFF == 255 else ''}, switches {gd >> 8 & 0xFFF}, refused {gd >> 20}"))
     if "MODEERR" in P:
         me = g("MODEERR")
         if how == 4:

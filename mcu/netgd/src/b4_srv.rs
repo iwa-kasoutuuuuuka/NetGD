@@ -135,7 +135,7 @@ struct Srv {
     sw_dirty: bool,
     /// b7v4: the folder a Dreamcast reset switches to (GDEMU.INI
     /// `reset_goto`, `b7ini::reset_target`), and a fall waiting for the gap.
-    goto: Option<u8>,
+    goto: Option<u16>,
     rst_pend: Option<u32>,
 }
 static mut SRV: Srv = Srv {
@@ -169,7 +169,7 @@ static mut SRV: Srv = Srv {
 };
 /// b7v4: the window's lengths and the reset's folder (`b4.rs` `ini_boot`,
 /// before `up`).
-pub fn ini_set(open_ms: u32, detect_ms: u32, goto: Option<u8>) {
+pub fn ini_set(open_ms: u32, detect_ms: u32, goto: Option<u16>) {
     let sv = s();
     sv.sw.open_ms = open_ms;
     sv.sw.detect_ms = detect_ms;
@@ -1060,18 +1060,21 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     let cur = card::cur_dir();
     let was_empty = card::is_empty();
     beat();
-    let tgt = h::gd_target(g, cur, sv.cfg.dir, |n| {
+    let tgt = h::gd_target(g, cur, sv.cfg.dir, |b| {
         beat();
-        card::has_image(n)
+        card::scan_folders(b)
+    }, |_, cl| {
+        beat();
+        card::folder_has_image(cl)
     });
     beat();
     let Some(n) = tgt else {
         sv.ngd_bad = sv.ngd_bad.saturating_add(1);
-        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=none", gd_code(g), cur);
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u16} r=none", gd_code(g), cur);
         return e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0);
     };
     if n == cur && !was_empty {
-        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u8} r=same", gd_code(g), cur);
+        info!("PF b4 gd cmd=0x{=u32:05x} cur={=u16} r=same", gd_code(g), cur);
         return e::GOOD;
     }
     let step = !matches!(g, h::Gd::Mount(_));
@@ -1093,7 +1096,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
             let back = card::remount(cur);
             beat();
             if back.is_err() {
-                error!("PF b4 gd remount {=u8} failed and {=u8} too: no disc", n, cur);
+                error!("PF b4 gd remount {=u16} failed and {=u16} too: no disc", n, cur);
                 card::set_empty(cur);
                 empty = true;
             }
@@ -1109,7 +1112,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
     sv.ngd = sv.ngd.saturating_add(1);
     tr().sw_ms = ms().wrapping_sub(t0);
     info!(
-        "PF b4 gd cmd=0x{=u32:05x} cur={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
+        "PF b4 gd cmd=0x{=u32:05x} cur={=u16} to={=u16} ok={=bool} empty={=bool} r={=u8} ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x}",
         gd_code(g),
         cur,
         n,
@@ -1122,7 +1125,7 @@ fn gdemu_switch(g: h::Gd) -> e::Act {
         sv.var,
         secnr()
     );
-    prev::with(|w| w[t::P_GD] = card::cur_dir() as u32 | (sv.ngd as u32) << 8 | (sv.ngd_bad as u32) << 20);
+    prev::with(|w| w[t::P_GD] = t::dir8(card::cur_dir()) as u32 | (sv.ngd as u32) << 8 | (sv.ngd_bad as u32) << 20);
     if ok || step {
         e::GOOD
     } else {
@@ -1219,24 +1222,27 @@ fn btn_switch(held: u32) -> R<()> {
     let cur = card::cur_dir();
     let was_empty = card::is_empty();
     beat();
-    let tgt = h::gd_target(h::Gd::Next, cur, sv.cfg.dir, |n| {
+    let tgt = h::gd_target(h::Gd::Next, cur, sv.cfg.dir, |b| {
         beat();
-        card::has_image(n)
+        card::scan_folders(b)
+    }, |_, cl| {
+        beat();
+        card::folder_has_image(cl)
     });
     beat();
     let Some(n) = tgt else {
-        info!("PF b4 btn sw from={=u8} to=none press_ms={=u32} ms={=u32}", cur, held, ms().wrapping_sub(t_in));
+        info!("PF b4 btn sw from={=u16} to=none press_ms={=u32} ms={=u32}", cur, held, ms().wrapping_sub(t_in));
         return Ok(());
     };
     if n == cur {
-        info!("PF b4 btn sw from={=u8} to={=u8} same press_ms={=u32} empty={=bool}", cur, n, held, was_empty);
+        info!("PF b4 btn sw from={=u16} to={=u16} same press_ms={=u32} empty={=bool}", cur, n, held, was_empty);
         return Ok(());
     }
     let w = match win_switch(cur, n, was_empty)? {
         Ok(w) => w,
         Err((r_code, ms_)) => {
             info!(
-                "PF b4 btn sw from={=u8} to={=u8} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
+                "PF b4 btn sw from={=u16} to={=u16} ok=false r={=u8} back=true press_ms={=u32} ms={=u32}",
                 cur,
                 n,
                 r_code,
@@ -1249,7 +1255,7 @@ fn btn_switch(held: u32) -> R<()> {
     super::btn_sw_note(n, w.empty);
     let (o, d) = sv.sw.lens();
     info!(
-        "PF b4 btn sw from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
+        "PF b4 btn sw from={=u16} to={=u16} ok={=bool} empty={=bool} r={=u8} press_ms={=u32} rm_ms={=u32} t0={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} var=0x{=u32:08x} secnr=0x{=u16:04x} final=0x{=u8:02x}",
         cur,
         n,
         w.ok,
@@ -1285,7 +1291,7 @@ struct SwDone {
 /// (Ok(Err((r, ms)))), or, if that is gone too (or there was none), the
 /// drive is empty (window, then no medium). Card reads only; the heartbeat
 /// beats around them.
-fn win_switch(cur: u8, n: u8, was_empty: bool) -> R<Result<SwDone, (u8, u32)>> {
+fn win_switch(cur: u16, n: u16, was_empty: bool) -> R<Result<SwDone, (u8, u32)>> {
     let sv = s();
     if c::stop(au::play_mut(), &mut sv.d) {
         au_event(c::Ev::Stop)?;
@@ -1318,7 +1324,7 @@ fn win_switch(cur: u8, n: u8, was_empty: bool) -> R<Result<SwDone, (u8, u32)>> {
     sv.sw_log = SW_LOG_N;
     secnr_now()?;
     LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
-    prev::with(|w| w[t::P_GD] = (w[t::P_GD] & !0xFF) | card::cur_dir() as u32);
+    prev::with(|w| w[t::P_GD] = (w[t::P_GD] & !0xFF) | t::dir8(card::cur_dir()) as u32);
     Ok(Ok(SwDone { ok, empty, r: r_code, rm_ms, now }))
 }
 
@@ -1333,7 +1339,7 @@ fn rst_goto(t_fall: u32) -> R<()> {
     let n = match b7ini::reset_act(sv.goto, cur, was_empty) {
         b7ini::RstAct::Off => return Ok(()),
         b7ini::RstAct::Same => {
-            info!("PF b4 rst goto to={=u8} same t={=u32} fall_t={=u32}", cur, ms(), t_fall);
+            info!("PF b4 rst goto to={=u16} same t={=u32} fall_t={=u32}", cur, ms(), t_fall);
             return Ok(());
         }
         b7ini::RstAct::Go(n) => n,
@@ -1343,7 +1349,7 @@ fn rst_goto(t_fall: u32) -> R<()> {
         Ok(w) => w,
         Err((r_code, ms_)) => {
             info!(
-                "PF b4 rst goto from={=u8} to={=u8} ok=false r={=u8} back=true ms={=u32} fall_t={=u32}",
+                "PF b4 rst goto from={=u16} to={=u16} ok=false r={=u8} back=true ms={=u32} fall_t={=u32}",
                 cur,
                 n,
                 r_code,
@@ -1355,7 +1361,7 @@ fn rst_goto(t_fall: u32) -> R<()> {
     };
     let (o, d) = sv.sw.lens();
     info!(
-        "PF b4 rst goto from={=u8} to={=u8} ok={=bool} empty={=bool} r={=u8} rm_ms={=u32} t0={=u32} fall_t={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} secnr=0x{=u16:04x}",
+        "PF b4 rst goto from={=u16} to={=u16} ok={=bool} empty={=bool} r={=u8} rm_ms={=u32} t0={=u32} fall_t={=u32} open_ms={=u32} detect_ms={=u32} cdi={=bool} nt={=u8} secnr=0x{=u16:04x}",
         cur,
         n,
         w.ok,
@@ -2183,6 +2189,16 @@ pub fn log_sum() {
             card::SD_NRD.load(Relaxed),
             card::SD_NSEC.load(Relaxed),
             card::SD_FALLBACK.load(Relaxed)
+        );
+        // B7 §2.5: file maps built, of them too fragmented to be held whole
+        // (windowed), and window refills (each a short FAT walk).
+        info!(
+            "PF b4 map builds={=u32} frag={=u32} miss={=u32} miss_fail={=u32} miss_us={=u32}",
+            card::MAP_BUILDS.load(Relaxed),
+            card::MAP_FRAG.load(Relaxed),
+            card::MAP_MISS.load(Relaxed),
+            card::MAP_MISS_FAIL.load(Relaxed),
+            card::MAP_MISS_US.load(Relaxed)
         );
         // b7v1: gathers (count, us sum / worst with its sectors, guard trips,
         // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,

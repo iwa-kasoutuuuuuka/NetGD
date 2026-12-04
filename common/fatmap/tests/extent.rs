@@ -451,3 +451,192 @@ fn chain_leaving_the_block_space_is_broken_not_wrapped() {
     let r = walk(&g, Cursor::start(2, 2 * CB).unwrap(), |c| Ok(Some(c + 1)), |_, _| true);
     assert_eq!(r, Walk::Broken);
 }
+
+// ---- ChainMap: bounded map of a file of any fragmentation (NetGD B7 §2.5) --
+
+/// A file of `clusters` clusters in runs of random length (mean `mean_run`),
+/// the runs laid on the card in a shuffled order (so the chain jumps both
+/// ways). Returns (fat, first cluster, cluster list in file order).
+fn fragmented_shuffled(rng: &mut Rng, clusters: usize, mean_run: u64) -> (Fat, u32, Vec<u32>) {
+    let mut lens = Vec::new();
+    let mut done = 0usize;
+    while done < clusters {
+        let len = ((1 + rng.below(mean_run * 2)) as usize).min(clusters - done);
+        lens.push(len);
+        done += len;
+    }
+    // place the runs in slot order, with gaps, then shuffle which file run
+    // goes to which slot
+    let mut order: Vec<usize> = (0..lens.len()).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    let mut start_of = vec![0u32; lens.len()];
+    let mut next_free = 2u32;
+    for &r in &order {
+        start_of[r] = next_free;
+        next_free += lens[r] as u32 + 1 + rng.below(3) as u32;
+    }
+    let mut fat = Fat::new(next_free as usize + 10);
+    let mut list = Vec::new();
+    for (r, &len) in lens.iter().enumerate() {
+        list.extend(start_of[r]..start_of[r] + len as u32);
+    }
+    fat.chain(&list);
+    (fat, list[0], list)
+}
+
+fn cm_build<const W: usize, const C: usize>(m: &mut ChainMap<W, C>, fat: &Fat, first: u32, size: u32) -> bool {
+    let mut f = fat.lookup();
+    m.build(&G, first, size, &mut f)
+}
+
+fn cm_locate<const W: usize, const C: usize>(m: &mut ChainMap<W, C>, fat: &Fat, off: u32) -> Option<(u32, u32, u32)> {
+    let mut f = fat.lookup();
+    m.locate(off, &mut f)
+}
+
+#[test]
+fn chainmap_whole_file_is_the_eager_map_and_reads_no_fat() {
+    let mut rng = Rng(31);
+    for runs_wanted in [1usize, 5, 31, 32] {
+        // exactly `runs_wanted` runs: lengths 1..=3 clusters each
+        let mut list = Vec::new();
+        let mut c = 2u32;
+        for _ in 0..runs_wanted {
+            let len = 1 + rng.below(3) as u32;
+            list.extend(c..c + len);
+            c += len + 2;
+        }
+        let mut fat = Fat::new(c as usize + 4);
+        fat.chain(&list);
+        let size = list.len() as u32 * CB - 700;
+        let mut m: ChainMap<32, 16> = ChainMap::new();
+        assert!(cm_build(&mut m, &fat, list[0], size));
+        assert_eq!(m.runs() as usize, runs_wanted);
+        assert!(m.is_whole());
+        let eager: Vec<Extent> = full_map(&fat, list[0], size).iter().map(|&(_, e)| e).collect();
+        assert_eq!(m.window(), &eager[..]);
+        let before = fat.reads.get();
+        for b in 0..blocks_of(size) {
+            assert_eq!(cm_locate(&mut m, &fat, b * 512 + 3), locate(&eager, 0, b * 512 + 3));
+        }
+        assert_eq!(fat.reads.get(), before, "a whole map never reads the FAT");
+        assert_eq!(m.refills, 0);
+        assert_eq!(cm_locate(&mut m, &fat, blocks_of(size) * 512), None);
+    }
+}
+
+#[test]
+fn chainmap_33_runs_is_not_whole_and_still_reads_everything() {
+    let mut list = Vec::new();
+    for r in 0..33u32 {
+        list.push(2 + r * 3);
+    }
+    let mut fat = Fat::new(200);
+    fat.chain(&list);
+    let size = 33 * CB;
+    let mut m: ChainMap<32, 8> = ChainMap::new();
+    assert!(cm_build(&mut m, &fat, list[0], size));
+    assert_eq!(m.runs(), 33);
+    assert!(!m.is_whole());
+    for b in (0..blocks_of(size)).rev() {
+        let (lba, o, contig) = cm_locate(&mut m, &fat, b * 512).unwrap();
+        assert_eq!((lba, o), (ref_block(&list, b), 0));
+        assert!(contig >= 1 && contig <= 64 - b % 64);
+    }
+}
+
+/// The NetGD case: a big track on a used card, hundreds or thousands of
+/// runs, read at random (seeks both ways) and streamed. Every answer agrees
+/// with the cluster list, every contiguous stretch is real, and a miss walks
+/// at most one mark spacing of the chain.
+#[test]
+fn chainmap_agrees_with_the_chain_under_random_access() {
+    let mut rng = Rng(0xB7_25);
+    for (clusters, mean) in [(100usize, 1u64), (3000, 2), (5000, 7), (20_000, 40), (777, 300)] {
+        let (fat, first, list) = fragmented_shuffled(&mut rng, clusters, mean);
+        let size = clusters as u32 * CB - rng.below(CB as u64) as u32;
+        let mut m: ChainMap<32, 64> = ChainMap::new();
+        assert!(cm_build(&mut m, &fat, first, size));
+        assert_eq!(m.runs() as usize, full_map(&fat, first, size).len());
+        assert!(m.stride() as usize >= clusters.div_ceil(64));
+        let mut worst = 0usize;
+        for i in 0..4000 {
+            let nb = blocks_of(size);
+            let b = if i % 3 == 0 { rng.below(nb as u64) as u32 } else { (i as u32 * 37) % nb };
+            let before = fat.reads.get();
+            let (lba, intra, contig) = cm_locate(&mut m, &fat, b * 512 + 17).unwrap();
+            worst = worst.max(fat.reads.get() - before);
+            assert_eq!(lba, ref_block(&list, b), "clusters={clusters} block={b}");
+            assert_eq!(intra, 17);
+            assert!(contig >= 1 && b + contig <= nb);
+            for k in 0..contig.min(130) {
+                assert_eq!(ref_block(&list, b + k), lba + k);
+            }
+        }
+        // a miss walks from a mark: at most `stride` FAT lookups to the read,
+        // then 32 runs, at most REFILL_SPAN clusters further
+        let bound = (m.stride() + REFILL_SPAN.min(mean as u32 * 2 * 33)) as usize;
+        assert!(worst <= bound, "worst {worst} > {bound} (stride {})", m.stride());
+        assert_eq!(cm_locate(&mut m, &fat, blocks_of(size) * 512), None);
+    }
+}
+
+#[test]
+fn chainmap_streaming_costs_about_one_chain_walk() {
+    let mut rng = Rng(5);
+    let n = 8000;
+    let (fat, first, list) = fragmented_shuffled(&mut rng, n, 3);
+    let size = n as u32 * CB;
+    let mut m: ChainMap<32, 64> = ChainMap::new();
+    assert!(cm_build(&mut m, &fat, first, size));
+    let after_build = fat.reads.get();
+    let mut off = 0u32;
+    while off < size {
+        // what the gather does: at most 64 blocks of one run
+        let (lba, _, contig) = cm_locate(&mut m, &fat, off).unwrap();
+        assert_eq!(lba, ref_block(&list, off / 512));
+        off += contig.min(64) * 512;
+    }
+    let reads = fat.reads.get() - after_build;
+    // each mark region is walked about once per window of 32 runs in it
+    assert!(reads < n * 3, "{reads} FAT lookups to stream {n} clusters");
+}
+
+#[test]
+fn chainmap_broken_chains_and_empty_files() {
+    let mut fat = Fat::new(100);
+    fat.chain(&[10, 11, 12]);
+    let mut m: ChainMap<4, 4> = ChainMap::new();
+    assert!(!cm_build(&mut m, &fat, 10, 5 * CB), "chain shorter than the size");
+    assert_eq!(m.first_cluster(), 0);
+    assert_eq!(cm_locate(&mut m, &fat, 0), None);
+    assert!(!cm_build(&mut m, &fat, 0, 100));
+    assert!(!cm_build(&mut m, &fat, 10, 0));
+    assert!(cm_build(&mut m, &fat, 10, 3 * CB));
+    assert_eq!(m.first_cluster(), 10);
+    m.reset();
+    assert_eq!(cm_locate(&mut m, &fat, 0), None);
+}
+
+#[test]
+fn chainmap_a_failed_refill_is_none_and_the_map_recovers() {
+    let mut list = Vec::new();
+    for r in 0..40u32 {
+        list.push(2 + r * 2);
+    }
+    let mut fat = Fat::new(200);
+    fat.chain(&list);
+    let size = 40 * CB;
+    let mut m: ChainMap<4, 8> = ChainMap::new();
+    assert!(cm_build(&mut m, &fat, list[0], size));
+    // the card fails every FAT read now
+    let mut bad = |_c: u32| -> Result<Option<u32>, ()> { Err(()) };
+    // inside the first window: still fine without the FAT
+    assert!(m.locate(0, &mut bad).is_some());
+    // a refill that needs the FAT: None, not a wrong block
+    assert_eq!(m.locate(30 * CB, &mut bad), None);
+    // the card is back
+    assert_eq!(cm_locate(&mut m, &fat, 30 * CB).unwrap().0, ref_block(&list, 30 * 64));
+}

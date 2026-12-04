@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use defmt::{error, info};
 use embassy_atsam3::{hsmci, pac};
 use embedded_sdmmc::ShortFileName;
-use fatmap::extent::Extent;
+use fatmap::extent::{ChainMap, Extent};
 use heapless::Vec;
 use psload::b1 as b1t;
 use psload::b4 as t;
@@ -91,7 +91,7 @@ pub fn is_empty() -> bool {
 /// B5v4: serve folder `dir` as an empty drive (its image did not mount):
 /// nothing mapped, no tracks, the position moved there (so the next `0x52`
 /// step goes on from it, as a GDEMU shows an empty folder).
-pub fn set_empty(dir: u8) {
+pub fn set_empty(dir: u16) {
     win_reset();
     audio_forget();
     EXT_CL.store(u32::MAX, Relaxed);
@@ -407,7 +407,7 @@ pub fn card_in() -> bool {
 
 /// The boot's disc: the GDI / CDI of folder `dir` (a clean disc first, so a
 /// second try after a failed one starts from nothing). Err: `gdi`'s escape.
-pub fn mount_dir(dir: u8) -> Result<(), u8> {
+pub fn mount_dir(dir: u16) -> Result<(), u8> {
     let Some(g) = card().geom else { return Err(t::ESC_SD) };
     unsafe {
         HD = h::HDISC0;
@@ -494,27 +494,57 @@ pub fn read_ini() -> Option<IniRead> {
 // ---- B5: the GDEMU-compatible menu's disc switch ---------------------------------------------
 
 /// The folder served now (set by `mount` / `remount`).
-static CUR_DIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-pub fn cur_dir() -> u8 {
+static CUR_DIR: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+pub fn cur_dir() -> u16 {
     CUR_DIR.load(Relaxed)
 }
 
-/// Folder `dir` (`NN` in the root) holds a `.GDI` or a `.CDI` (what `gdi`
-/// would serve; not parsed here). False when the card cannot be read.
-pub fn has_image(dir: u8) -> bool {
-    let Some(g) = card().geom else { return false };
-    if !(1..=h::GD_DIR_MAX).contains(&dir) {
-        return false;
+/// The folder number a root directory entry stands for: a directory whose
+/// 8.3 name is 2..4 digits with no extension (`discimg::slot::number_of`:
+/// `01`..`9999`, leading zeros allowed, B7 §2.5), and its first cluster.
+fn folder_no(e: &[u8]) -> Option<(u16, u32)> {
+    if e[11] & 0x10 == 0 || e[8..11] != *b"   " {
+        return None;
     }
-    let nm = [b'0' + dir / 10, b'0' + dir % 10];
-    let Ok(fname) = core::str::from_utf8(&nm[..]) else { return false };
-    let Ok(folder) = ShortFileName::create_from_str(fname) else { return false };
-    let mut buf = [0u8; 512];
-    let Some(d) = fat::find_in_dir(&g, g.root_cluster, &folder, &mut buf).filter(|e| e.is_dir) else {
-        return false;
-    };
+    let len = e[..8].iter().position(|&c| c == b' ').unwrap_or(8);
+    let n = discimg::slot::number_of(&e[..len])?;
+    let cl = (u16::from_le_bytes([e[0x14], e[0x15]]) as u32) << 16 | u16::from_le_bytes([e[0x1A], e[0x1B]]) as u32;
+    Some((n, cl))
+}
+
+/// B7 §2.5: one walk of the root offering every numbered folder to `b`
+/// (`run6h::gd_target`'s scan). Nothing offered when the card cannot be
+/// read.
+pub fn scan_folders(b: &mut h::GdNear) {
+    let Some(g) = card().geom else { return };
+    walk_dir(&g, g.root_cluster, |e| {
+        if let Some((n, cl)) = folder_no(e) {
+            b.offer(n, cl);
+        }
+        true
+    });
+}
+
+/// The numbered folder `dir` of the root (the first in directory order
+/// when two names stand for it, e.g. `01` and `001`).
+fn find_folder(g: &fat::Geometry, dir: u16) -> Option<u32> {
+    let mut cl = None;
+    walk_dir(g, g.root_cluster, |e| match folder_no(e) {
+        Some((n, c)) if n == dir => {
+            cl = Some(c);
+            false
+        }
+        _ => true,
+    });
+    cl
+}
+
+/// The folder whose first cluster is `cl` holds a `.GDI` or a `.CDI` (what
+/// `gdi` would serve; not parsed here). False when the card cannot be read.
+pub fn folder_has_image(cl: u32) -> bool {
+    let Some(g) = card().geom else { return false };
     let mut found = false;
-    walk_dir(&g, d.first_cluster, |e| {
+    walk_dir(&g, cl, |e| {
         if e[11] & 0x10 == 0 && (e[8..11].eq_ignore_ascii_case(b"GDI") || e[8..11].eq_ignore_ascii_case(b"CDI")) {
             found = true;
             return false;
@@ -528,7 +558,7 @@ pub fn has_image(dir: u8) -> bool {
 /// window and the mapped extents forgotten, the disc parsed again (`gdi`,
 /// read only). Err: `gdi`'s escape code; the disc is then whatever `gdi`
 /// left (the caller mounts the previous folder again).
-pub fn remount(dir: u8) -> Result<(), u8> {
+pub fn remount(dir: u16) -> Result<(), u8> {
     let Some(g) = card().geom else { return Err(t::ESC_SD) };
     win_reset();
     audio_forget();
@@ -686,19 +716,16 @@ impl discimg::TrackSink for Sink {
 
 /// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
 /// file found and sized.
-fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
-    let nm = [b'0' + dir / 10, b'0' + dir % 10];
-    let fname = core::str::from_utf8(&nm[..]).unwrap_or("01");
+fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     let mut buf = [0u8; 512];
-    let folder = ShortFileName::create_from_str(fname).unwrap();
-    let Some(d) = fat::find_in_dir(g, g.root_cluster, &folder, &mut buf).filter(|e| e.is_dir) else {
+    let Some(dcl) = find_folder(g, dir) else {
         LAST_R.store(1, Relaxed);
-        info!("PF b4 gdi r=1 dir={=u8} (no folder)", dir);
+        info!("PF b4 gdi r=1 dir={=u16} (no folder)", dir);
         return Err(t::ESC_DIR);
     };
     let mut ge: Option<fat::Entry> = None;
     let mut ce: Option<fat::Entry> = None;
-    walk_dir(g, d.first_cluster, |e| {
+    walk_dir(g, dcl, |e| {
         let ent = || {
             let rd16 = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]) as u32;
             let mut short = [0u8; 11];
@@ -722,7 +749,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
     let Some(ge) = ge else {
         let Some(ce) = ce else {
             LAST_R.store(2, Relaxed);
-            info!("PF b4 gdi r=2 dir={=u8} (no .GDI, no .CDI)", dir);
+            info!("PF b4 gdi r=2 dir={=u16} (no .GDI, no .CDI)", dir);
             return Err(t::ESC_GDI);
         };
         return cdi(g, dir, &ce);
@@ -743,7 +770,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
             _ => ok = false,
         }
     }
-    let mut sink = Sink { g: *g, dcl: d.first_cluster, r: h::GDI_OK, n: 0 };
+    let mut sink = Sink { g: *g, dcl, r: h::GDI_OK, n: 0 };
     let parsed = ok && discimg::gdi::parse(&text[..len], &mut sink).is_ok();
     let r = if !parsed {
         3
@@ -757,7 +784,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
     LAST_R.store(r, Relaxed);
     let hd = disc();
     info!(
-        "PF b4 gdi r={=u8} dir={=u8} size={=u32} ntrk={=u8} nt={=u8} boot={=u32} lead={=u32}",
+        "PF b4 gdi r={=u8} dir={=u16} size={=u32} ntrk={=u8} nt={=u8} boot={=u32} lead={=u32}",
         r,
         dir,
         ge.size,
@@ -766,7 +793,7 @@ fn gdi(g: &fat::Geometry, dir: u8) -> Result<(), u8> {
         hd.boot_lba(),
         hd.leadout_lba()
     );
-    super::prev::set(t::P_DISC, dir as u32 | (hd.nt as u32) << 16);
+    super::prev::set(t::P_DISC, t::p_disc(dir, false, hd.nt));
     if r != 0 {
         return Err(if sink.r == h::GDI_MISSING { t::ESC_TRK } else { t::ESC_GDI });
     }
@@ -830,11 +857,10 @@ impl discimg::TrackSink for CdiSink {
 /// The CDI `ce` of folder `dir`: mapped, its descriptor parsed, the disc
 /// checked (the boot track is data). Logged as `PF b4 gdi .. cdi=true` (the
 /// line psmodel reads) after the `PF b4 cdi` / `trk` lines.
-fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
-    let ext = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+fn cdi(g: &fat::Geometry, dir: u16, ce: &fat::Entry) -> Result<(), u8> {
+    let ext = tmap();
     EXT_CL.store(u32::MAX, Relaxed);
-    ext.clear();
-    let mapped = fat::map_extents(g, ce, ext).is_ok();
+    let mapped = map_build(ext, g, ce.first_cluster, ce.size);
     if mapped {
         EXT_CL.store(ce.first_cluster, Relaxed);
     }
@@ -847,7 +873,7 @@ fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
         let mut o = 0usize;
         while o < out.len() {
             let at = off + o as u32;
-            let (lba, _, _) = fat::locate(ext, at & !511).ok_or(())?;
+            let (lba, _, _) = map_at(ext, at & !511).ok_or(())?;
             if !read_block(lba, &mut buf) {
                 return Err(());
             }
@@ -881,11 +907,11 @@ fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
     };
     LAST_R.store(r, Relaxed);
     info!(
-        "PF b4 gdi r={=u8} dir={=u8} cdi=true size={=u32} ext={=u8} ntrk={=u8} nt={=u8} ses={=u8} boot_trk={=u8} boot={=u32} lead={=u32} fmt=0x{=u8:02x}",
+        "PF b4 gdi r={=u8} dir={=u16} cdi=true size={=u32} ext={=u32} ntrk={=u8} nt={=u8} ses={=u8} boot_trk={=u8} boot={=u32} lead={=u32} fmt=0x{=u8:02x}",
         r,
         dir,
         size,
-        ext.len() as u8,
+        ext.runs(),
         sink.n,
         hd.nt,
         ses,
@@ -894,7 +920,7 @@ fn cdi(g: &fat::Geometry, dir: u8, ce: &fat::Entry) -> Result<(), u8> {
         hd.leadout_lba(),
         hd.fmt()
     );
-    super::prev::set(t::P_DISC, dir as u32 | 1 << 8 | (hd.nt as u32) << 16);
+    super::prev::set(t::P_DISC, t::p_disc(dir, true, hd.nt));
     if r != 0 {
         if !parsed {
             // A bad descriptor must not leave a half-built disc behind.
@@ -970,7 +996,89 @@ static WIN_N: AtomicU32 = AtomicU32::new(0);
 /// The first cluster of the file whose extents are mapped (`u32::MAX`:
 /// none; a CDI's tracks share one).
 static EXT_CL: AtomicU32 = AtomicU32::new(u32::MAX);
-static mut TEXT: Vec<Extent, 32> = Vec::new();
+
+/// B7 §2.5: a file's map, whatever its fragmentation
+/// (`fatmap::extent::ChainMap`): up to `MAP_RUNS` runs held whole (the B4
+/// map, no FAT read after the build), a longer file through a window of
+/// `MAP_RUNS` runs refilled from one of `MAP_MARKS` marks (at most a mark
+/// spacing of FAT walk a refill: for a 1 GB track at 32 KB clusters, 512
+/// clusters = 4 FAT sectors). 552 bytes each.
+const MAP_RUNS: usize = 32;
+const MAP_MARKS: usize = 64;
+type Map = ChainMap<MAP_RUNS, MAP_MARKS>;
+/// The data reads' map (SRAM1, NOLOAD: used only after `map_build` succeeded
+/// for `EXT_CL`).
+#[link_section = ".sram1"]
+static mut TMAP: Map = Map::new();
+fn tmap() -> &'static mut Map {
+    unsafe { &mut *core::ptr::addr_of_mut!(TMAP) }
+}
+/// B7 §2.5: maps built, of them too fragmented to be held whole, and window
+/// refills (`PF b4 map`).
+pub static MAP_BUILDS: AtomicU32 = AtomicU32::new(0);
+pub static MAP_FRAG: AtomicU32 = AtomicU32::new(0);
+pub static MAP_MISS: AtomicU32 = AtomicU32::new(0);
+/// R213 review: refills that found no block (a FAT read failed, or past the
+/// file), and the us all refills took (`read_sectors` takes them out of a
+/// gather's time before the b7v1 guard; `PF b4 map`).
+pub static MAP_MISS_FAIL: AtomicU32 = AtomicU32::new(0);
+pub static MAP_MISS_US: AtomicU32 = AtomicU32::new(0);
+
+/// `m` built for the file at `cl` of `size` bytes (one walk of its chain).
+/// The FAT block buffer is this frame's (a build is rare). False: nothing
+/// mapped (an empty file, a damaged chain, a failed read).
+#[inline(never)]
+fn map_build(m: &mut Map, g: &fat::Geometry, cl: u32, size: u32) -> bool {
+    let mut buf = [0u8; 512];
+    let mut cached = 0u32;
+    // A long (or scrambled) chain is many FAT reads: the heartbeat beats
+    // through the walk (R213 review: HB_MS).
+    let ok = m.build(&g.cluster_geom(), cl, size, &mut |c| {
+        super::beat();
+        fat::fat_next(g, c, &mut cached, &mut buf)
+    });
+    MAP_BUILDS.fetch_add(1, Relaxed);
+    if ok && !m.is_whole() {
+        MAP_FRAG.fetch_add(1, Relaxed);
+        info!(
+            "PF b4 map cl={=u32} size={=u32} runs={=u32} stride={=u32} (fragmented: windowed)",
+            cl,
+            size,
+            m.runs(),
+            m.stride()
+        );
+    } else if !ok {
+        info!("PF b4 map cl={=u32} size={=u32} failed", cl, size);
+    }
+    ok
+}
+
+/// `(card block, offset in it, contiguous blocks)` of byte `off` of `m`'s
+/// file: the window (no FAT, the B4 path), else a refill ([`map_miss`]).
+#[inline(always)]
+fn map_at(m: &mut Map, off: u32) -> Option<(u32, u32, u32)> {
+    match m.hit(off) {
+        Some(h) => Some(h),
+        None => map_miss(m, off),
+    }
+}
+#[inline(never)]
+fn map_miss(m: &mut Map, off: u32) -> Option<(u32, u32, u32)> {
+    let g = card().geom?;
+    MAP_MISS.fetch_add(1, Relaxed);
+    let c0 = super::dwt::now();
+    let mut buf = [0u8; 512];
+    let mut cached = 0u32;
+    let r = m.locate(off, &mut |c| {
+        super::beat();
+        fat::fat_next(&g, c, &mut cached, &mut buf)
+    });
+    MAP_MISS_US.fetch_add(us_of(super::dwt::now().wrapping_sub(c0)), Relaxed);
+    if r.is_none() && MAP_MISS_FAIL.fetch_add(1, Relaxed) == 0 {
+        error!("PF b4 map miss failed cl={=u32} off={=u32} runs={=u32}", m.first_cluster(), off, m.runs());
+    }
+    r
+}
 /// SD read time (cycles) since the last `take_sd_us`.
 static SD_CYC: AtomicU32 = AtomicU32::new(0);
 /// B7: the scratch of a gather (`psload::b7::SCRATCH_BLOCKS` blocks, the
@@ -1005,22 +1113,20 @@ pub fn take_sd_us() -> u32 {
     SD_CYC.swap(0, Relaxed) / (MCK_HZ / 1_000_000)
 }
 
-/// Track `ti`'s file mapped into `TEXT` (once per file; a CDI's tracks
-/// share one): its extents and the track's byte offset in the file.
-fn map_track(ti: usize) -> Option<(&'static [Extent], u32)> {
-    let g = card().geom.as_ref()?;
-    let ext = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+/// Track `ti`'s file mapped into `TMAP` (once per file; a CDI's tracks
+/// share one): the map and the track's byte offset in the file.
+fn map_track(ti: usize) -> Option<(&'static mut Map, u32)> {
+    let g = card().geom?;
+    let ext = tmap();
     let (cl, size, base) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
     if EXT_CL.load(Relaxed) != cl {
         EXT_CL.store(u32::MAX, Relaxed);
-        let e = fat::Entry { first_cluster: cl, size, is_dir: false, short: [b' '; 11] };
-        ext.clear();
-        if fat::map_extents(g, &e, ext).is_err() {
+        if !map_build(ext, &g, cl, size) {
             return None;
         }
         EXT_CL.store(cl, Relaxed);
     }
-    Some((&ext[..], base))
+    Some((ext, base))
 }
 
 /// b7v5 / b7v6: `NETGD_B7_SD_HZ` at build time: the 4-bit bus clock after init.
@@ -1080,11 +1186,11 @@ fn us_of(cyc: u32) -> u32 {
 /// (`hsmci::read_blocks_dma_raw`, DMAC channel 1; the SMC pushes use
 /// channel 0 and never run at the same time) for more.
 struct Gc<'a> {
-    ext: &'a [Extent],
+    ext: &'a mut Map,
 }
 impl b7::Card for Gc<'_> {
     fn locate(&mut self, file_off: u32) -> Option<(u32, u32, u32)> {
-        fat::locate(self.ext, file_off)
+        map_at(self.ext, file_off)
     }
     fn read(&mut self, lba: u32, dst: &mut [u8]) -> bool {
         if !SD_ON.load(Relaxed) {
@@ -1118,8 +1224,12 @@ fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> Option<u32> {
     let n = dst.len() & !(h::SECTOR_WORDS as usize - 1);
     let bytes = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n * 2) };
     let c0 = super::dwt::now();
+    let m0 = MAP_MISS_US.load(Relaxed);
     let r = b7::gather_sectors(&mut Gc { ext }, at, ss, k, bytes, scr());
-    let us = us_of(super::dwt::now().wrapping_sub(c0));
+    // R213 review: a map refill inside the gather (FAT reads) is not the
+    // card's multi-block time the guard and the `PF b4 sdt` figures judge.
+    let map_us = MAP_MISS_US.load(Relaxed).wrapping_sub(m0);
+    let us = b7::gather_card_us(us_of(super::dwt::now().wrapping_sub(c0)), map_us);
     match r {
         Ok((nrd, got)) => {
             SD_NRD.fetch_add(nrd, Relaxed);
@@ -1183,7 +1293,7 @@ fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
     let mut o = 0usize;
     while o < 2048 {
         let at = off + o as u32;
-        let Some((lba, _, _)) = fat::locate(ext, at & !511) else { return false };
+        let Some((lba, _, _)) = map_at(ext, at & !511) else { return false };
         let a = (at % 512) as usize;
         let m = (512 - a).min(2048 - o);
         if a == 0 && m == 512 {
@@ -1204,10 +1314,10 @@ fn read_sector(fad: u32, dst: &mut [u16]) -> bool {
 
 // ---- B6: the audio track's blocks ---------------------------------------------------------------
 
-/// The extents of the file CD-DA streams from (its own map: a data read's
-/// `TEXT` is never remapped by the audio, nor the other way round), and its
-/// first cluster (`u32::MAX`: none).
-static mut AEXT: Vec<Extent, 32> = Vec::new();
+/// The map of the file CD-DA streams from (its own: a data read's `TMAP`
+/// is never remapped by the audio, nor the other way round; B7 §2.5: any
+/// fragmentation), and its first cluster (`u32::MAX`: none).
+static mut AMAP: Map = Map::new();
 static A_CL: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Forget the audio map (a remount: the files change).
 pub fn audio_forget() {
@@ -1215,20 +1325,18 @@ pub fn audio_forget() {
 }
 /// The card block holding byte `foff` of track `ti`'s stored sectors (a
 /// CDI's `file_offset` added) and the byte's offset in it. None: the track
-/// or its file is not mapped (fragmented past 32 runs), or past the file.
+/// or its file is not mapped (a damaged chain), or past the file.
 pub fn audio_at(ti: usize, foff: u32) -> Option<(u32, u32)> {
     let hd = disc();
     if ti >= hd.nt as usize {
         return None;
     }
-    let g = card().geom.as_ref()?;
-    let ext = unsafe { &mut *core::ptr::addr_of_mut!(AEXT) };
+    let g = card().geom?;
+    let ext = unsafe { &mut *core::ptr::addr_of_mut!(AMAP) };
     let (cl, size, base) = unsafe { (*core::ptr::addr_of!(FILES))[ti] };
     if A_CL.load(Relaxed) != cl {
         A_CL.store(u32::MAX, Relaxed);
-        let e = fat::Entry { first_cluster: cl, size, is_dir: false, short: [b' '; 11] };
-        ext.clear();
-        if fat::map_extents(g, &e, ext).is_err() {
+        if !map_build(ext, &g, cl, size) {
             return None;
         }
         A_CL.store(cl, Relaxed);
@@ -1237,7 +1345,7 @@ pub fn audio_at(ti: usize, foff: u32) -> Option<(u32, u32)> {
     if at >= size {
         return None;
     }
-    fat::locate(ext, at).map(|(lba, o, _)| (lba, o))
+    map_at(ext, at).map(|(lba, o, _)| (lba, o))
 }
 /// One card block for the audio (CMD17, read only).
 pub fn audio_block(lba: u32, buf: &mut [u8; 512]) -> bool {

@@ -289,42 +289,65 @@ fn gdemu_menu_command() {
     assert_eq!(eff_variant(VH_GDEMU), eff_variant(0));
 }
 
+/// B5..b7v6's `gd_target` over a card whose folders 01..99 exist exactly
+/// when `has(n)` (the old search asked `has` number by number): the root
+/// walk offers them in a scrambled directory order.
+fn tg(g: Gd, cur: u16, dir0: u16, has: impl Fn(u16) -> bool) -> Option<u16> {
+    let order: Vec<u16> = (1..=99u16).map(|k| (k * 37) % 99 + 1).collect();
+    gd_target(
+        g,
+        cur,
+        dir0,
+        |b| {
+            for &n in &order {
+                if has(n) {
+                    b.offer(n, 1000 + n as u32);
+                }
+            }
+        },
+        |n, cl| {
+            assert_eq!(cl, 1000 + n as u32, "has() gets the folder's cluster");
+            has(n)
+        },
+    )
+}
+
 #[test]
 fn gdemu_targets() {
-    let set = [1u8, 2, 5, 12];
-    let has = |n: u8| set.contains(&n);
+    let set = [1u16, 2, 5, 12];
+    let has = |n: u16| set.contains(&n);
     // B5v5: 52 82 n = the n-th image (1-based, ascending), 0 = the boot folder.
-    assert_eq!(gd_target(Gd::Mount(1), 5, 1, has), Some(1));
-    assert_eq!(gd_target(Gd::Mount(3), 1, 1, has), Some(5));
-    assert_eq!(gd_target(Gd::Mount(4), 1, 1, has), Some(12));
-    assert_eq!(gd_target(Gd::Mount(5), 1, 1, has), None);
-    assert_eq!(gd_target(Gd::Mount(0), 5, 1, has), Some(1));
-    assert_eq!(gd_target(Gd::Mount(0), 5, 3, has), None);
-    assert_eq!(gd_target(Gd::Mount(99), 1, 1, |_| true), Some(99));
-    assert_eq!(gd_target(Gd::Mount(100), 1, 1, |_| true), None);
+    assert_eq!(tg(Gd::Mount(1), 5, 1, has), Some(1));
+    assert_eq!(tg(Gd::Mount(3), 1, 1, has), Some(5));
+    assert_eq!(tg(Gd::Mount(4), 1, 1, has), Some(12));
+    assert_eq!(tg(Gd::Mount(5), 1, 1, has), None);
+    assert_eq!(tg(Gd::Mount(0), 5, 1, has), Some(1));
+    assert_eq!(tg(Gd::Mount(0), 5, 3, has), None);
+    assert_eq!(tg(Gd::Mount(99), 1, 1, |_| true), Some(99));
+    assert_eq!(tg(Gd::Mount(100), 1, 1, |_| true), None);
     // b5-7's card: 01..06, 08..12 (07 empty): list row 11 is folder 12, and
     // stepping visits the rows in the same order.
-    let card = |n: u8| (1..=12).contains(&n) && n != 7;
-    assert_eq!(gd_target(Gd::Mount(11), 1, 1, card), Some(12));
-    assert_eq!(gd_target(Gd::Mount(7), 1, 1, card), Some(8));
-    let mut cur = 1u8;
+    let card = |n: u16| (1..=12).contains(&n) && n != 7;
+    assert_eq!(tg(Gd::Mount(11), 1, 1, card), Some(12));
+    assert_eq!(tg(Gd::Mount(7), 1, 1, card), Some(8));
+    let mut cur = 1u16;
     for row in 2..=11u16 {
-        cur = gd_target(Gd::Next, cur, 1, card).unwrap();
-        assert_eq!(gd_target(Gd::Mount(row), 1, 1, card), Some(cur));
+        cur = tg(Gd::Next, cur, 1, card).unwrap();
+        assert_eq!(tg(Gd::Mount(row), 1, 1, card), Some(cur));
     }
-    assert_eq!(gd_target(Gd::Next, cur, 1, card), Some(1));
-    assert_eq!(gd_target(Gd::Next, 1, 1, has), Some(2));
-    assert_eq!(gd_target(Gd::Next, 2, 1, has), Some(5));
-    assert_eq!(gd_target(Gd::Next, 12, 1, has), Some(1));
-    assert_eq!(gd_target(Gd::Prev, 1, 1, has), Some(12));
-    assert_eq!(gd_target(Gd::Prev, 5, 1, has), Some(2));
-    assert_eq!(gd_target(Gd::Next, 7, 1, |n| n == 7), Some(7));
-    assert_eq!(gd_target(Gd::Next, 7, 1, |_| false), None);
+    assert_eq!(tg(Gd::Next, cur, 1, card), Some(1));
+    assert_eq!(tg(Gd::Next, 1, 1, has), Some(2));
+    assert_eq!(tg(Gd::Next, 2, 1, has), Some(5));
+    assert_eq!(tg(Gd::Next, 12, 1, has), Some(1));
+    assert_eq!(tg(Gd::Prev, 1, 1, has), Some(12));
+    assert_eq!(tg(Gd::Prev, 5, 1, has), Some(2));
+    assert_eq!(tg(Gd::Next, 7, 1, |n| n == 7), Some(7));
+    assert_eq!(tg(Gd::Next, 7, 1, |_| false), None);
     // GDmenu's scan from the menu (01): 02, 05, 12, then back to 01.
     let mut cur = 1;
     let mut seen = vec![];
     loop {
-        cur = gd_target(Gd::Next, cur, 1, has).unwrap();
+        cur = tg(Gd::Next, cur, 1, has).unwrap();
         if cur == 1 {
             break;
         }
@@ -368,4 +391,114 @@ fn empty_folder_drive() {
     assert_eq!(plan_h(&mut d, &hd, v, 0, PACKET, 0, 0, &pkt(&[0x52, 0x82, 0x01]), 0), HAct::Gdemu(Gd::Mount(1)));
     // ATA commands as before.
     assert!(matches!(plan_h(&mut d, &hd, v, 0, 0xEF, 0, 0, &[0; 12], 0), HAct::E2(Act::Done { ata: true, .. })));
+}
+
+/// B7 §2.5: a card's root as `(name, has an image)`, walked in this order;
+/// folder numbers by `discimg::slot::number_of` (2..4 digits), as the
+/// firmware's root walk does. The cluster is the entry's index.
+fn tg_card(root: &[(&str, bool)], g: Gd, cur: u16, dir0: u16, walks: &mut u32) -> Option<u16> {
+    gd_target(
+        g,
+        cur,
+        dir0,
+        |b| {
+            *walks += 1;
+            for (i, &(name, _)) in root.iter().enumerate() {
+                if let Some(n) = discimg::slot::number_of(name.as_bytes()) {
+                    b.offer(n, i as u32);
+                }
+            }
+        },
+        |_, cl| root[cl as usize].1,
+    )
+}
+
+#[test]
+fn gdemu_targets_three_and_four_digit_folders() {
+    let root = [
+        ("0100", true),
+        ("01", true),
+        ("GAMES", true),
+        ("150", false), // no image: skipped
+        ("02", true),
+        ("9999", true),
+        ("1", true),     // one digit: not a numbered folder
+        ("12345", true), // five digits: neither
+        ("099", true),
+        ("001", false), // a second folder 1: the first one (`01`) counts
+        ("200", true),
+        ("0000", true), // 0: not a slot
+    ];
+    let mut w = 0;
+    let mut t = |g, cur, dir0| tg_card(&root, g, cur, dir0, &mut w);
+    // the list: 1, 2, 99, 100, 200, 9999
+    let list: Vec<u16> = (1..=7).filter_map(|r| t(Gd::Mount(r), 1, 1)).collect();
+    assert_eq!(list, [1, 2, 99, 100, 200, 9999]);
+    assert_eq!(t(Gd::Mount(0), 5, 100), Some(100));
+    assert_eq!(t(Gd::Mount(0), 5, 150), None, "no image in 150");
+    assert_eq!(t(Gd::Mount(0), 5, 3), None);
+    assert_eq!(t(Gd::Mount(10_000), 1, 1), None);
+    // steps visit the list in order and wrap both ways
+    let mut cur = 1u16;
+    let mut seen = vec![];
+    for _ in 0..6 {
+        cur = t(Gd::Next, cur, 1).unwrap();
+        seen.push(cur);
+    }
+    assert_eq!(seen, [2, 99, 100, 200, 9999, 1]);
+    let mut seen = vec![];
+    for _ in 0..6 {
+        cur = t(Gd::Prev, cur, 1).unwrap();
+        seen.push(cur);
+    }
+    assert_eq!(seen, [9999, 200, 100, 99, 2, 1]);
+    // from a folder with no image (an empty drive on 150)
+    assert_eq!(t(Gd::Next, 150, 1), Some(200));
+    assert_eq!(t(Gd::Prev, 150, 1), Some(100));
+}
+
+#[test]
+fn gdemu_targets_many_folders_batch_by_batch() {
+    // 300 folders 001..300 (three digits), every third without an image,
+    // in a scrambled directory order.
+    let names: Vec<(String, bool)> = (1..=300u16).map(|k| (k * 7) % 300 + 1).map(|n| (format!("{n:03}"), n % 3 != 0)).collect();
+    let root: Vec<(&str, bool)> = names.iter().map(|(s, b)| (s.as_str(), *b)).collect();
+    let with: Vec<u16> = (1..=300).filter(|n| n % 3 != 0).collect();
+    let mut w = 0;
+    for (row, &f) in with.iter().enumerate() {
+        assert_eq!(tg_card(&root, Gd::Mount(row as u16 + 1), 1, 1, &mut w), Some(f));
+    }
+    assert_eq!(tg_card(&root, Gd::Mount(with.len() as u16 + 1), 1, 1, &mut w), None);
+    // the last row costs one root walk a batch of 16 folders
+    w = 0;
+    tg_card(&root, Gd::Mount(with.len() as u16), 1, 1, &mut w);
+    assert_eq!(w, (300u32).div_ceil(GD_BATCH as u32));
+    // a step costs one walk here (the next folder with an image is near)
+    w = 0;
+    assert_eq!(tg_card(&root, Gd::Next, 299, 1, &mut w), Some(1));
+    assert_eq!(w, 2, "300 has no image: one walk past 299, one from the start");
+    w = 0;
+    assert_eq!(tg_card(&root, Gd::Prev, 4, 1, &mut w), Some(2));
+    assert_eq!(w, 1);
+    assert_eq!(tg_card(&root, Gd::Prev, 1, 1, &mut w), Some(299));
+}
+
+#[test]
+fn gd_near_keeps_the_nearest_in_step_order() {
+    let mut b = GdNear::above(10);
+    for n in [50u16, 11, 10, 9, 0, 10_000, 30, 11, 12] {
+        b.offer(n, n as u32);
+    }
+    assert_eq!(b.items(), &[(11, 11), (12, 12), (30, 30), (50, 50)]);
+    let mut b = GdNear::below(GD_DIR_MAX as u32 + 1);
+    for n in 1..=100u16 {
+        b.offer(n, 0);
+    }
+    let got: Vec<u16> = b.items().iter().map(|x| x.0).collect();
+    assert_eq!(got, (85..=100).rev().collect::<Vec<u16>>());
+    // a duplicate number keeps the first offered
+    let mut b = GdNear::above(0);
+    b.offer(1, 5);
+    b.offer(1, 6);
+    assert_eq!(b.items(), &[(1, 5)]);
 }

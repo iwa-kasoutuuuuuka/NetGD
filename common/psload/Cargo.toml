@@ -21,3 +21,6 @@ discimg = { path = "../discimg" }
 heapless = "0.8"
 # b7v4: GDEMU.INI text through the parser the firmware uses, into b7ini.
 gamecfg = { path = "../gamecfg" }
+# B7 §2.5: fragmented track files through the b4 map (`fatmap::extent::
+# ChainMap`) and the gather, over a synthetic FAT32 volume.
+fatmap = { path = "../fatmap" }

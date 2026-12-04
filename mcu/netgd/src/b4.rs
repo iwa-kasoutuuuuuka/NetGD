@@ -65,19 +65,19 @@ const NSTATUS_BIT: u32 = 1 << 2; // PB2
 const BTN_BIT: u32 = 1 << 20; // PA20, the board button (low = pressed)
 
 /// The folder when GPBR5 holds no override: `NETGD_B4_DIR` at build time
-/// (1..99; unset or empty: 01).
-const DEFAULT_DIR: u8 = match option_env!("NETGD_B4_DIR") {
+/// (1..9999, B7 §2.5; unset or empty: 01).
+const DEFAULT_DIR: u16 = match option_env!("NETGD_B4_DIR") {
     Some(s) => parse_dir(s.as_bytes()),
     None => 1,
 };
-const fn parse_dir(b: &[u8]) -> u8 {
+const fn parse_dir(b: &[u8]) -> u16 {
     let mut v = 0u32;
     let mut i = 0;
     if b.is_empty() {
         return 1;
     }
-    if b.len() > 2 {
-        panic!("NETGD_B4_DIR: 1 or 2 digits (1..99)");
+    if b.len() > 4 {
+        panic!("NETGD_B4_DIR: 1 to 4 digits (1..9999)");
     }
     while i < b.len() {
         let c = b[i];
@@ -87,10 +87,10 @@ const fn parse_dir(b: &[u8]) -> u8 {
         v = v * 10 + (c - b'0') as u32;
         i += 1;
     }
-    if v < 1 || v > 99 {
-        panic!("NETGD_B4_DIR: 1..99");
+    if v < 1 || v > 9999 {
+        panic!("NETGD_B4_DIR: 1..9999");
     }
-    v as u8
+    v as u16
 }
 const _: () = assert!(t::folder_ok(DEFAULT_DIR));
 /// `NETGD_B4_SMC=t2` at build time: B1's T2 timing by default (the GPBR5
@@ -429,9 +429,9 @@ pub(crate) fn btn_ev(now: u32) -> b7sw::Ev {
 /// b7v3: button switches this boot | the last one's folder << 8 | it ended
 /// empty << 16 (the flash record's `FR_BTN` bits 10..23).
 static BTN_SW: AtomicU32 = AtomicU32::new(0);
-pub(crate) fn btn_sw_note(to: u8, empty: bool) {
+pub(crate) fn btn_sw_note(to: u16, empty: bool) {
     let n = (BTN_SW.load(Relaxed) & 0xFF).saturating_add(1).min(0xFF);
-    BTN_SW.store(n | (to as u32) << 8 | (empty as u32) << 16, Relaxed);
+    BTN_SW.store(n | (t::dir8(to) as u32) << 8 | (empty as u32) << 16, Relaxed);
 }
 
 // ---- C-1: the warm boot's FPGA, unconfigured before the card ---------------------------------
@@ -704,7 +704,7 @@ fn flash_rec(fw: u32, why: u8, ab: u8, rec: &[u32; t::P_NW], gpbr4: u32, c1: Opt
         (t::FR_BTN, bl | (idle_high as u32) << 8 | ((ab == t::AB_QUIESCE) as u32) << 9 | {
             let w = BTN_SW.load(Relaxed);
             let f = INI_FLAGS.load(Relaxed);
-            b7sw::fr_btn_sw(w & 0xFF, (w >> 8) as u8, w >> 16 & 1 != 0)
+            b7sw::fr_btn_sw(w & 0xFF, (w >> 8 & 0xFF) as u16, w >> 16 & 1 != 0)
                 | b7ini::fr_ini(f & 1 != 0, f & 2 != 0, f & 4 != 0, f & 8 != 0, RST_GOTO_N.load(Relaxed))
         }),
         (t::FR_GPBR4, gpbr4),
@@ -857,7 +857,7 @@ pub async fn run() -> ! {
         EARLY_REC
     );
     info!(
-        "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u8} def={=u8} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
+        "PF b4 cfg len={=u32} ck={=u32} crc=0x{=u32:08x} done={=u32} dir={=u16} def={=u16} host={=bool} t2={=bool} nop_abrt={=bool} gpbr4=0x{=u32:08x} gpbr5=0x{=u32:08x}",
         t::IMAGE.len as u32,
         t::IMAGE.cksum,
         t::IMAGE_CRC32,
@@ -1007,7 +1007,7 @@ pub async fn run() -> ! {
         end(why, 0, Some(t::MARK_STOP));
     }
     let bplan = ini_boot(host, cfg.dir);
-    let mut tried = [0u8; 2];
+    let mut tried = [0u16; 2];
     let mut ntry = 0usize;
     let mut why_first = 0u8;
     let mut why_last = t::ESC_GDI;
@@ -1029,7 +1029,7 @@ pub async fn run() -> ! {
         Some((d, fell)) => {
             if fell {
                 info!(
-                    "PF b4 ini boot dir={=u8} failed (gdi r={=u8} esc={=u8}) -> fallback dir={=u8}",
+                    "PF b4 ini boot dir={=u16} failed (gdi r={=u8} esc={=u8}) -> fallback dir={=u16}",
                     tried[0],
                     card::last_r(),
                     why_first,
@@ -1120,7 +1120,7 @@ pub async fn run() -> ! {
 /// power-on folder plan returned (`psload::b7ini`). No file: b7v3's
 /// behaviour exactly (the build's folder, 500 / 250 or the build's
 /// lengths, no reset switch).
-fn ini_boot(host_word: u32, build_dir: u8) -> b7ini::Boot {
+fn ini_boot(host_word: u32, build_dir: u16) -> b7ini::Boot {
     let t0 = ms();
     let r = card::read_ini();
     let inn = match &r {
@@ -1174,7 +1174,7 @@ fn ini_boot(host_word: u32, build_dir: u8) -> b7ini::Boot {
     let plan = b7ini::boot(hd, inn.reset_goto, build_dir);
     let goto = b7ini::reset_target(RESET_GOTO, inn.reset_goto, plan.src);
     if inn.reset_goto != 0 && b7ini::goto_dir(inn.reset_goto).is_none() {
-        info!("PF b4 ini note: reset_goto={=u16} is not a folder B4 serves (01..99): ignored", inn.reset_goto);
+        info!("PF b4 ini note: reset_goto={=u16} is not a folder B4 serves (01..9999): ignored", inn.reset_goto);
     }
     let src_name = |s: b7ini::Src| match s {
         b7ini::Src::Stock => "stock",
@@ -1182,7 +1182,7 @@ fn ini_boot(host_word: u32, build_dir: u8) -> b7ini::Boot {
         b7ini::Src::Build => "build",
     };
     info!(
-        "PF b4 ini eff open_ms={=u32} ({=str}) detect_ms={=u32} ({=str}) boot={=u8} src={=str} fallback={=?} rst_goto={=?} build_dir={=u8} gpbr5_dir={=?}",
+        "PF b4 ini eff open_ms={=u32} ({=str}) detect_ms={=u32} ({=str}) boot={=u16} src={=str} fallback={=?} rst_goto={=?} build_dir={=u16} gpbr5_dir={=?}",
         o,
         src_name(os),
         d,
