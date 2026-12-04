@@ -44,10 +44,37 @@ def bcd_time(t=None):
 
 
 def iso_date(b):
+    """the 8-byte BCD time stamp of a VMU entry as YYYY-MM-DDTHH:MM:SS; None when it is not a valid date
+    (a nibble above 9 or a field out of range, e.g. a blank or garbled entry -- never "19fe")"""
     try:
-        return "%02d%02d-%02d-%02dT%02d:%02d:%02d" % tuple(_unbcd(x) for x in b[:7])
+        if len(b) < 7 or any((x >> 4) > 9 or (x & 15) > 9 for x in b[:7]):
+            return None
+        return valid_date("%02d%02d-%02d-%02dT%02d:%02d:%02d" % tuple(_unbcd(x) for x in b[:7]))
     except Exception:
         return None
+
+
+_DATE_RE = None
+
+
+def valid_date(text):
+    """text when it is a sane YYYY-MM-DDTHH:MM:SS (or YYYY-MM-DD HH:MM:SS) date, else None"""
+    global _DATE_RE
+    if _DATE_RE is None:
+        import re
+        _DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})")
+    m = _DATE_RE.fullmatch(text) if isinstance(text, str) else None
+    if not m:
+        return None
+    y, mo, d, h, mi, sec = (int(x) for x in m.groups())
+    if not (1980 <= y <= 2099 and 1 <= mo <= 12 and 1 <= d <= 31 and h <= 23 and mi <= 59 and sec <= 59):
+        return None
+    return text
+
+
+def display_date(text):
+    """a VMU date from the Dreamcast for people / tools: the date, or "" when it is missing or invalid"""
+    return valid_date(text) or ""
 
 
 def _fat_get(img, blk):

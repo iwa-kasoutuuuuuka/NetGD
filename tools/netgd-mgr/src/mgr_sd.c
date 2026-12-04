@@ -12,6 +12,7 @@
 #include "fwctl.h"
 #include "crc32.h"
 #include "manifest.h"
+#include "mgr_title.h"
 
 /* ------------------------------------------------------------------ volume state */
 
@@ -40,6 +41,7 @@ void mgr_sd_set_mounted(int m)
 {
     s_mounted = m;
     s_need_remount = 0;
+    mgr_title_flush();                  /* the card may have changed while it was not mounted */
     if (m) sd_cache();
 }
 
@@ -52,6 +54,7 @@ int mgr_sd_remount_if_needed(void)
     mgr_sd_drop(0);                     /* its FIL would not survive the remount */
     if (ngfs_mount_fast(why, sizeof why, NULL, NULL) != NG_OK) { s_mounted = 0; return -1; }
     s_need_remount = 0;
+    mgr_title_flush();
     sd_cache();
     return 0;
 }
@@ -256,7 +259,8 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
 {
     char norm[NG_PATH_BUF], fat[NG_PATH_BUF], child[NG_PATH_BUF];
     uint64_t start = 0, limit = MGR_LS_PAGE;
-    int classify = rq_flag(rq, "classify"), all = rq_flag(rq, "all"), k;
+    int classify = rq_flag(rq, "classify"), all = rq_flag(rq, "all"), titles = rq_flag(rq, "titles"), k;
+    mgr_title_t *tt = NULL;
     FILINFO fno;
     DIR d;
     FRESULT r;
@@ -266,7 +270,8 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
     if (rq_query_u64(rq, "start", &start) < 0) { jw_str(rs_err(rs, 400, "bad_param", "start"), "param", "start"); return; }
     if (rq_query_u64(rq, "limit", &limit) < 0) { jw_str(rs_err(rs, 400, "bad_param", "limit"), "param", "limit"); return; }
     if (limit > MGR_LS_PAGE) limit = MGR_LS_PAGE;
-    if (sd_begin(rs)) return;
+    if (titles && !(tt = (mgr_title_t *)malloc(sizeof *tt))) { rs_err(rs, 500, "internal", "out of memory"); return; }
+    if (sd_begin(rs)) { free(tt); return; }
     k = sd_kind(norm, &fno);
     if (k == 0) { jw_str(rs_err(rs, 404, "not_found", "no such folder"), "path", norm); goto out; }
     if (k == 2) { jw_str(rs_err(rs, 409, "not_a_dir", "path is a file"), "path", norm); goto out; }
@@ -303,6 +308,8 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
                 mgr_path_fat(child, cf, sizeof cf);
                 jw_str(j, "class", ngfs_classify(cf));
             }
+            /* titles=1: the game's title (IP.BIN, else name.txt; mgr_title.c, cached) */
+            if (tt && isdir) jw_str(j, "title", mgr_title_get(child, tt) == 0 ? mgr_title_text(tt) : NULL);
             jw_end(j);
         }
         total++;
@@ -313,6 +320,7 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs)
     if (r != FR_OK) sd_io_error(rs, "readdir failed", r);
 out:
     unlock_sd();
+    free(tt);
 }
 
 void api_sd_stat(mgr_req_t *rq, mgr_resp_t *rs)

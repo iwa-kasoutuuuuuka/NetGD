@@ -3192,6 +3192,23 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 結果：ARM・statfs（114.6 / 119.0 GiB）・ls・mkdir・mv・ファイルの PUT（2 MiB を 3.2 s、約 635 KiB/s）・イメージ送信（gd_b0hello → 163、照合 OK）・get（NETGD.BIT がバイト一致）・VMU の一覧とバックアップ（A1、13 ファイル、コピー禁止の印）。保護：/NETGD.BIT・/NETGD~1.BIT（alias）・/NETGD.OGF・/01/DISC.GDI・/01 の削除、/01 の改名、/NETGD.OGF への上書きはすべて拒否。X 長押しで PC を解除→次の接続が持ち主に。GUI（PySide6）が接続して SD 木・空き・鍵の印・VMU を表示。MCP（Claude Code のユーザー設定に netgd を登録、NETGD_MCP_ROOTS=H:/netgd-test）で netgd_status・sd_list・vmu_list が動き、sd_delete /NETGD.BIT は拒否。GUI のセッション終了→DC リセット→GDmenu からフォルダ 163 がカラーバー。固まりなし。
 - 残り：ゲーム名を IP.BIN から、VMU の年が「19fe」、MCP のエラーの日本語が化ける、終了後の画面の案内が目立たない、GUI が自動で接続しない、CLI の rm は標準入力の y を読まない（-y は可）、VMU への書き込み（A ボタン）は未試験、単体起動（CDI）は未。
 
+### R220 R219 の残り（DC 側）：ゲーム名、VMU の年、終わりの画面、単体起動の CDI と自分のフォルダ、Sonnet のレビュー（Opus）
+
+- 担当：Opus（netgd-mgr・vmu-workbench の savemgr・疑似 DC・文書）。レビュー：Sonnet（8529ddef・463c5480・f0ae20d、「実機に出してよい、6 点を直す」）。PC 側（`tools/netgd`）は別の担当（3b533135）。実機では何も確かめていない。
+- 問い：R219 の実機で残った DC 側の点を直す。(1) GDmenu の一覧と同じゲーム名を PC に見せたい、(2) VMU の年が「19fe」、(3) セッション終了後の案内に気づかない、(4) 単体起動（CDI）と自分のフォルダの保護。
+- 結論：
+  - **ゲーム名**：`GET /api/sd/title?path=` と `GET /api/sd/ls?titles=1` を追加（`src/mgr_title.c`）。IP.BIN（GDI は LBA 45000 のデータトラック、無ければデータのトラック 3。CDI は最後のセッションの最初のトラック＝ファームの `cdi.rs` の `boot_track`）の題名・品番・版・日付・地域、無ければ `name.txt`。フォルダの中身の CRC で変化を見る 256 フォルダのキャッシュ（マウントのたびに捨てる）。壊れた `.gdi`／CDI は名前なしで 200。8 KiB を超える `.gdi` は切れた最後の行を使わない。トラック 3 だけを見る netgd-menu の `nm_gdi_track3` では mksdcard の 06（低密度に音声 3 本で高密度が track 5）が取れなかったので、LBA 45000 を優先する解析を別に書いた。
+  - **VMU の年**：KOS の `vmufs_dir_fill_time`（`kernel/arch/dreamcast/fs/vmufs.c:70-71`）は世紀を `dec_to_bcd(tm_year/100)+0x19`（2000 年代は 0x1a）、年を `dec_to_bcd(tm_year-100)`（2000 年より前は負の数：1998 年 = 0xfe）で書く。RTC が未設定の 1998 年なら「19fe」。savemgr の `vc_decode_timestamp`／vmu.js の `decodeTimestampParts` がこれと 2 進数の日時を直して読み、読めなければ `null`（vmu-workbench f0ae20d）。レビューの指摘で、BCD の年が 1980〜2099 の外で 2 進数なら範囲に入るときは 2 進数（2 進数の 1998 = `13 62` が BCD で 1362 になる）（fd43d79）。netgd-mgr の写しも同じ版に。
+  - **終わりの画面**：`POST /api/session/end` の後と、書いた後にセッションを失ったとき、画面全体を赤にして「RESET THE / DREAMCAST NOW」（BIOS フォント 3 倍）と「Dreamcast をリセットしてください」（BIOS フォントのかな・カナ 2 倍、JIS 0x2472 などを起動時に RAM へ）、理由・手順・持ち主の PC・最後の E0 の失敗。PC がまた ARM するまで出し続け、VMU の許可待ちのときだけ普通の画面。
+  - **単体起動**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION・`fwctl.h` を確認）。そこで目印 `NETGD-MGR.TAG` のあるルート直下のフォルダをガード G5 で守る（`guard.self_folders`、`self` はその先頭）。`make cdi` は `mkdcdisc -N`（約 6 MB、IP.BIN の題名 `NETGD MANAGER` は CDI の offset 1,413,512 = 最後のセッションの最初のトラック + 8 で確認）と、SD に写すフォルダ `build/sd/netgd-mgr/`（CDI・`name.txt`・目印）を作る。
+  - **レビューの指摘への対応**：目印の探索がフォルダごとの `f_stat`（毎回ルートを先頭から探す）で O(n²) → ルートを 1 回読み、各フォルダは `f_readdir` 直後の FatFs の窓にある SFN エントリの開始クラスタから開く（FatFs 0.15 の内部：`dir_next` はクラスタの境目でしか窓を動かさない。動いたら `winsect` の不一致で分かり、その 1 個だけ `f_stat`）。ホストのテスト（1 KiB クラスタ、43 フォルダ）で 42 個がクラスタから、1 個が `f_stat`。目印が 32 を超えたら `self_overflow` で変更を全部断る（`self_unknown`）。目印は API では作らせない（`reason: "tag"`：PUT・名前変更の先・mkdir・イメージのファイル。一度置くと消せなくなるため）。
+- 根拠：`tools/netgd-mgr/src/mgr_title.c`、`src/mgr_guard.c`（`mgr_guard_find_tagged`）、`src/mgr_ui.c`（`end_banner`）、`src/plat_kos.c`（`mgr_plat_banner`）、vmu-workbench `dc/savemgr/vmucore.c`（`vc_decode_timestamp`）。テスト：`make -f Makefile.host test`（単体 339、ファザ 200,000 × 8 対象、HTTP 22）、`tools/netgd` の unittest 230、vmu-workbench `npm test` 120（`savemgr-http.test.js` の後始末の EPERM は Windows のファイルの掴み：小テストは 11 件とも通る）。KOS の ELF と CDI は `build.ps1 -Cdi` で警告なし。
+- 信頼度：ホストのテストで確認済み。実機は未確認。
+- 実機で見ること：終わりの赤い画面とかなの行、6 MB の CDI が GDmenu から起動するか、単体起動での `guard.self_folders` と `403 self`、`ls?titles=1` の実際のゲームの名前と大きな CDI の初回の時間、KOS 製のセーブの日時、ARM のログの `NETGD-MGR.TAG: n folder(s); x opened at their cluster, y by path`。
+- 関連：`docs/design/netgd-manager.md` §4・§9.2・§11.1・§13・§15、`tools/netgd-mgr/README_ja.md`、`tools/netgd/tests/fake_dc.py`。
+
+- **実機（2026-12-05）**：dcload から新しい netgd-mgr。`netgd ls --titles /` で IP.BIN の題名（01 GDMENU、02 DCLOAD-IP BBA 192.168.10.2、16 CRAZY TAXI、17 MARVEL VS. CAPCOM 2、テスト GDI 各種）。VMU の日付は「19fe」だったもの（KOS で書かれた自作のセーブ数件）が 1998-11-27 に。`netgd send netgd-mgr.cdi --slot 170` で小さな CDI（5.9 MiB）を 12.8 s で SD へ（照合 OK）。`NETGD-MGR.TAG` の PUT は設計どおり 403 tag。`netgd end` で画面全体が赤の「RESET THE DREAMCAST NOW」。リセット後 GDmenu からフォルダ 170 を起動 → `netgd-mgr 0.1.0 (standalone)`、net_init 4,149 ms、ARP 52 ms、PC から info・df（ARM）・end が動いた。TAG が無いので `guard.self` は既定の /01 のまま（170 は保護されない：TAG は PC で SD に置く必要がある）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3280,3 +3297,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | `NETGD_B4_SDW` は既定 0（製品は変えない）。1 のビルドは 112,640 B | 実機の OK まで（R215） | ユーザー |
 | 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
 | 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
+| 2026-12-05 | 単体起動の netgd-mgr 自身のフォルダは目印 `NETGD-MGR.TAG` で決める（ルートを 1 回読む探索、32 を超えたら変更を全部断る、目印は API では作らせない）。CDI の名前はファームの起動トラック（最後のセッションの最初のトラック）から | b4 には起動したフォルダを答えるコマンドが無い。目印を API で作れると消せないフォルダができる（R220、Sonnet のレビュー） | Opus（Sonnet の指摘） |

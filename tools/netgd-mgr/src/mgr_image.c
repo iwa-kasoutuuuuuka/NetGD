@@ -296,6 +296,17 @@ void api_image_begin(mgr_req_t *rq, mgr_resp_t *rs)
     snprintf(im.folder, sizeof im.folder, "/%s", im.m.image);
     mgr_path_fat(im.folder, im.dir, sizeof im.dir);
     if (sd_guard(rs, im.folder, GUARD_WRITE, 0, NULL)) goto out;
+    for (int i = 0; i < im.m.nfiles; i++) {     /* nor through an image: the tag would protect the folder for good */
+        char fp[NG_PATH_BUF];
+        const char *r = NULL;
+        snprintf(fp, sizeof fp, "/%s", im.m.files[i].name);
+        if (mgr_guard_check(fp, GUARD_WRITE, &r) == GUARD_PROTECTED && r && !strcmp(r, "tag")) {
+            jw_t *j = rs_err(rs, 403, "protected", "NETGD-MGR.TAG is not written through the API");
+            jw_str(j, "path", im.folder);
+            jw_str(j, "reason", "tag");
+            goto out;
+        }
+    }
     if (ngfs_protected(im.m.image)) {
         jw_t *j = rs_err(rs, 403, "protected", "protected folder (GDEMU.CFG default or 01)");
         jw_str(j, "path", im.folder);

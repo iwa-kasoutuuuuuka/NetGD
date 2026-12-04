@@ -3,12 +3,15 @@
 #include <stdio.h>
 #include <string.h>
 #include "mgr.h"
+#include "mgr_plat.h"
 #include "ngfs.h"
 #include "ff.h"
 
 static char g_mounted[NG_PATH_BUF];     /* "/02" or "" */
 static char g_mounted_how[16];
-static char g_self[NG_PATH_BUF];
+static char g_self[MGR_SELF_MAX][NG_PATH_BUF];   /* G5: netgd-mgr's own folders (standalone), g_nself of them */
+static int g_nself;
+static int g_self_overflow;                     /* more tagged folders than MGR_SELF_MAX: nothing may change */
 static char g_busy_folder[NG_PATH_BUF];
 
 /* ------------------------------------------------------------------ paths */
@@ -155,7 +158,32 @@ void mgr_guard_set(const char *mounted, const char *how, const char *self)
 {
     snprintf(g_mounted, sizeof g_mounted, "%s", mounted ? mounted : "");
     snprintf(g_mounted_how, sizeof g_mounted_how, "%s", how ? how : "");
-    snprintf(g_self, sizeof g_self, "%s", self ? self : "");
+    g_nself = 0;
+    g_self_overflow = 0;
+    if (self && self[0]) mgr_guard_add_self(self);
+}
+
+void mgr_guard_self_overflow(void) { g_self_overflow = 1; }
+
+void mgr_guard_add_self(const char *norm)
+{
+    for (int i = 0; i < g_nself; i++)
+        if (ieq(g_self[i], norm)) return;
+    if (g_nself < MGR_SELF_MAX) snprintf(g_self[g_nself++], sizeof g_self[0], "%s", norm);
+}
+
+static int under_self(const char *p)
+{
+    for (int i = 0; i < g_nself; i++)
+        if (mgr_path_under(p, g_self[i])) return 1;
+    return 0;
+}
+
+static int self_under(const char *p)          /* one of them is p or inside it */
+{
+    for (int i = 0; i < g_nself; i++)
+        if (mgr_path_under(g_self[i], p)) return 1;
+    return 0;
 }
 
 void mgr_guard_set_busy_folder(const char *norm) { snprintf(g_busy_folder, sizeof g_busy_folder, "%s", norm ? norm : ""); }
@@ -168,7 +196,7 @@ static const char *kept(const char *p)
         if (ieq(p, system_files[i])) return "system_file";
     if (mgr_path_under(p, "/01")) return "menu";
     if (g_mounted[0] && mgr_path_under(p, g_mounted)) return "mounted";
-    if (g_self[0] && mgr_path_under(p, g_self)) return "self";
+    if (under_self(p)) return "self";
     return NULL;
 }
 
@@ -178,13 +206,17 @@ int mgr_guard_check(const char *norm, int op, const char **reason)
     *reason = NULL;
     (void)op;
     if (!strcmp(norm, "/")) { *reason = "root"; return GUARD_PROTECTED; }     /* G1 (nothing changes the root itself) */
+    /* G5 cannot be told: more folders hold NETGD-MGR.TAG than are remembered (the extra tags go with a card reader) */
+    if (g_self_overflow) { *reason = "self_unknown"; return GUARD_PROTECTED; }
+    /* the tag protects its folder for good (standalone): the API never makes one (a card reader / make cdi does) */
+    if (op == GUARD_WRITE && ieq(mgr_path_last(norm), MGR_SELF_TAG)) { *reason = "tag"; return GUARD_PROTECTED; }
     if ((r = kept(norm)) != NULL) { *reason = r; return GUARD_PROTECTED; }     /* G2..G5 */
     if (has_alias(norm)) { *reason = "alias"; return GUARD_PROTECTED; }         /* G2..G6 through an 8.3 alias */
     if (op == GUARD_REMOVE) {                   /* G6: a folder that holds one of them */
         static const char *const fixed[] = { "/NETGD.BIT", "/NETGD.OGF", "/01" };
         for (unsigned i = 0; i < 3; i++)
             if (mgr_path_under(fixed[i], norm)) { *reason = "ancestor"; return GUARD_PROTECTED; }
-        if ((g_mounted[0] && mgr_path_under(g_mounted, norm)) || (g_self[0] && mgr_path_under(g_self, norm))) {
+        if ((g_mounted[0] && mgr_path_under(g_mounted, norm)) || self_under(norm)) {
             *reason = "ancestor";
             return GUARD_PROTECTED;
         }
@@ -212,15 +244,20 @@ void mgr_guard_json(jw_t *j)
     jw_str(j, NULL, "/NETGD.OGF");
     jw_str(j, NULL, "/01");
     if (g_mounted[0] && !mgr_path_under(g_mounted, "/01")) jw_str(j, NULL, g_mounted);
-    if (g_self[0] && !mgr_path_under(g_self, "/01") && (!g_mounted[0] || !mgr_path_under(g_self, g_mounted)))
-        jw_str(j, NULL, g_self);
+    for (int i = 0; i < g_nself; i++)
+        if (!mgr_path_under(g_self[i], "/01") && (!g_mounted[0] || !mgr_path_under(g_self[i], g_mounted)))
+            jw_str(j, NULL, g_self[i]);
     jw_end(j);
     jw_arr(j, "readonly");
     jw_str(j, NULL, "/GDEMU.INI");
     jw_str(j, NULL, "/GDEMU.CFG");
     jw_end(j);
     jw_str(j, "mounted", g_mounted[0] ? g_mounted : NULL);
-    jw_str(j, "self", g_self[0] ? g_self : NULL);
+    jw_str(j, "self", g_nself ? g_self[0] : NULL);
+    jw_bool(j, "self_overflow", g_self_overflow);
+    jw_arr(j, "self_folders");                  /* all of them (spec 9.2); "self" is the first, for older clients */
+    for (int i = 0; i < g_nself; i++) jw_str(j, NULL, g_self[i]);
+    jw_end(j);
     jw_end(j);
 }
 
@@ -285,4 +322,84 @@ void mgr_guard_detect_mounted(char *out, size_t n, const char **how)
             *how = "default_cfg";
         }
     }
+}
+
+/* Standalone (spec 9.2, 15): NetGD b4 has no command that names the folder GDmenu started, so netgd-mgr's own folder
+   is the one that holds the marker file MGR_SELF_TAG (put there when it is installed; `make cdi` stages such a
+   folder).  Looked for once per ARM, in ONE pass over the root: an f_stat("0:/X/NETGD-MGR.TAG") per folder would
+   search the root again for every folder (quadratic: minutes on a card with thousands of folders).  Instead each
+   subfolder is opened at the start cluster of the entry f_readdir just returned, read from FatFs's sector window
+   (FatFs 0.15: dir_read leaves fs->win on the entry's sector, dir_next only moves dptr / sect, except at a cluster
+   boundary or the end, where get_fat may move the window: those few fall back to f_stat).
+   Fills out[] with "/NAME" paths (at most max); returns how many folders hold the tag (it may be more than max). */
+#if FF_MAX_SS != 512 || FF_FS_EXFAT
+#error "mgr_guard_find_tagged reads FatFs's FAT32 directory window with 512-byte sectors"
+#endif
+
+/* the start cluster of the directory entry f_readdir(d) just returned, or 0 when the window cannot be trusted */
+static DWORD entry_cluster(DIR *d)
+{
+    FATFS *fs = d->obj.fs;
+    LBA_t sect;
+    const BYTE *e;
+    if (!d->sect) return 0;                             /* the end: dptr was not advanced */
+    if (d->dptr % 512u) sect = d->sect;                 /* still in the entry's sector */
+    else sect = d->sect - 1;                            /* the entry was the last of its sector */
+    if (fs->winsect != sect) return 0;                  /* a cluster boundary: the window moved (get_fat) */
+    e = fs->win + (d->dptr - 32u) % 512u;
+    if (e[0] == 0 || e[0] == 0xE5 || !(e[11] & AM_DIR) || (e[11] & 0x0F) == 0x0F) return 0;
+    return (DWORD)e[26] | (DWORD)e[27] << 8 | (DWORD)e[20] << 16 | (DWORD)e[21] << 24;
+}
+
+static unsigned s_scan_fast, s_scan_slow;      /* folders opened at their cluster / found by path (the log line) */
+
+static int holds_tag(DWORD cl, const char *name)
+{
+    DIR s;
+    FILINFO t;
+    int found = 0;
+    if (cl < 2) {                                       /* no cluster from the window: one path lookup */
+        char p[NG_PATH_BUF + 16];
+        snprintf(p, sizeof p, "0:/%s/%s", name, MGR_SELF_TAG);
+        s_scan_slow++;
+        return f_stat(p, &t) == FR_OK && !(t.fattrib & AM_DIR);
+    }
+    if (f_opendir(&s, "0:/") != FR_OK) return 0;
+    s_scan_fast++;
+    s.obj.sclust = cl;                                  /* re-aim it at the subfolder; f_readdir(NULL) rewinds there */
+    if (f_readdir(&s, NULL) == FR_OK) {
+        for (int n = 0; n < 65536; n++) {
+            t.fname[0] = 0;
+            if (f_readdir(&s, &t) != FR_OK || !t.fname[0]) break;
+            if (!(t.fattrib & AM_DIR) && ieq(t.fname, MGR_SELF_TAG)) { found = 1; break; }
+        }
+    }
+    f_closedir(&s);
+    return found;
+}
+
+int mgr_guard_find_tagged(char out[][MGR_SELF_PATH], int max)
+{
+    DIR d;
+    FILINFO fno;
+    int n = 0, seen = 0;
+    uint32_t t0 = mgr_ms();
+    s_scan_fast = s_scan_slow = 0;
+    if (f_opendir(&d, "0:/") != FR_OK) return 0;
+    for (;;) {
+        DWORD cl;
+        fno.fname[0] = 0;
+        if (f_readdir(&d, &fno) != FR_OK || !fno.fname[0]) break;
+        if (!(fno.fattrib & AM_DIR) || strlen(fno.fname) > MGR_MAX_NAME) continue;
+        cl = entry_cluster(&d);                         /* before anything else moves the window */
+        if (++seen > 65536) break;
+        if (holds_tag(cl, fno.fname)) {
+            if (n < max) snprintf(out[n], MGR_SELF_PATH, "/%s", fno.fname);
+            n++;
+        }
+    }
+    f_closedir(&d);
+    mgr_log("NETGD-MGR.TAG: %d folder(s); %u opened at their cluster, %u by path, %u ms", n, s_scan_fast, s_scan_slow,
+            (unsigned)(mgr_ms() - t0));
+    return n;
 }

@@ -50,8 +50,9 @@ class Backend(Protocol):
         """The `guard` object of /api/info: {"protected": [...], "readonly": [...], "mounted", "self"}."""
 
     # --- SD ---------------------------------------------------------------------------------------------------
-    def sd_list(self, path: str) -> List[Dict[str, Any]]:
-        """All entries (pages joined): {"name", "path", "type": "dir"|"file", "size", "mtime", "protected", "class"}."""
+    def sd_list(self, path: str, titles: bool = False) -> List[Dict[str, Any]]:
+        """All entries (pages joined): {"name", "path", "type": "dir"|"file", "size", "mtime", "protected", "class"};
+        titles=True adds "title" (IP.BIN / name.txt, or None) to folders."""
 
     def sd_stat(self, path: str) -> Optional[Dict[str, Any]]:
         """{"path", "name", "type", "size", "mtime", "protected", "reason"}, or None when it does not exist."""

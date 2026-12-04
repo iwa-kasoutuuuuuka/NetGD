@@ -27,4 +27,7 @@ if ($NetIp) { $opts += "NET_IP=$NetIp" }
 $goal = if ($Cdi) { 'cdi' } else { 'all' }
 Invoke-DreamSdkBash "make clean >/dev/null; make $goal $($opts -join ' ')" $PSScriptRoot
 Write-Host "Built $(Join-Path $PSScriptRoot 'netgd-mgr.elf')"
-if ($Cdi) { Write-Host "Built $(Join-Path $PSScriptRoot 'netgd-mgr.cdi')" }
+if ($Cdi) {
+    Write-Host "Built $(Join-Path $PSScriptRoot 'netgd-mgr.cdi')"
+    Write-Host "SD folder: $(Join-Path $PSScriptRoot 'build\sd\netgd-mgr') (copy its files into a new folder on the card)"
+}

@@ -300,7 +300,8 @@ class FakeDC(object):
 
     def _guard_info(self):
         prot = ["/"] + [p for p, _r in paths.protected_roots(self.mounted, self.self_folder)]
-        return {"protected": prot, "readonly": list(paths.READONLY_FILES), "mounted": self.mounted, "self": self.self_folder}
+        return {"protected": prot, "readonly": list(paths.READONLY_FILES), "mounted": self.mounted, "self": self.self_folder,
+                "self_folders": [self.self_folder] if self.self_folder else [], "self_overflow": False}
 
     def _arm(self):
         if not self.fw_sdw:
@@ -336,6 +337,8 @@ class FakeDC(object):
 
     def _guard(self, path, action, force=False):
         """None: allowed; "approve": readonly + force (always the A button)"""
+        if action in ("write", "mkdir") and path.rsplit("/", 1)[-1].upper() == SELF_TAG:
+            raise ApiError(403, "protected", "%s is not written through the API" % SELF_TAG, path=path, reason="tag")
         hit = paths.guard(path, action, self.mounted, self.self_folder)
         if hit is None:
             return None
@@ -501,11 +504,13 @@ class FakeDC(object):
 
     # ------------------------------------------------------------ SD: reading
 
-    def _entry(self, path, n, classify):
+    def _entry(self, path, n, classify, titles=False):
         e = {"name": n.name, "type": "dir" if n.dir else "file", "size": 0 if n.dir else len(n.data),
              "mtime": iso(n.mtime), "protected": paths.guard(path, "delete", self.mounted, self.self_folder) is not None}
         if classify and n.dir:
             e["class"] = self._classify(n)
+        if titles and n.dir:
+            e["title"] = folder_title(n)["title"]
         return e
 
     @staticmethod
@@ -528,8 +533,22 @@ class FakeDC(object):
         start, limit = int(q.get("start", 0)), max(1, min(512, int(q.get("limit", 512))))
         kids = list(n.kids.values())
         cls = q.get("classify") in ("1", "true")
+        titles = q.get("titles") in ("1", "true", "yes")
         return 200, {"path": path, "start": start, "total": len(kids),
-                     "entries": [self._entry(paths.join(path, k.name), k, cls) for k in kids[start:start + limit]]}
+                     "entries": [self._entry(paths.join(path, k.name), k, cls, titles) for k in kids[start:start + limit]]}
+
+    def r_title(self, q, h, b):
+        self._sd_gate()
+        self._busy()
+        path = self._path(q)
+        n = self.node(path)
+        if n is None:
+            raise ApiError(404, "not_found", "%s not found" % path, path=path)
+        if not n.dir:
+            raise ApiError(409, "not_a_dir", "%s is a file" % path, path=path)
+        out = {"path": path}
+        out.update(folder_title(n))
+        return 200, out
 
     def r_stat(self, q, h, b):
         self._sd_gate()
@@ -829,6 +848,8 @@ class FakeDC(object):
         except paths.PathError as e:
             raise ApiError(400, "bad_path", str(e))
         self._guard(folder, "write")
+        if any(f.name.upper() == SELF_TAG for f in m.files):
+            raise ApiError(403, "protected", "%s is not written through the API" % SELF_TAG, path=folder, reason="tag")
         j = self._new_job(ImageJob, folder, m, text, sources)
         try:
             return self._image_setup(j, folder, m, text, mode, o)
@@ -1214,6 +1235,126 @@ def _json(b):
         raise ApiError(400, "bad_request", "the body must be a JSON object")
     return o
 
+SELF_TAG = "NETGD-MGR.TAG"      # the marker of netgd-mgr's own folder (spec 9.2): never written through the API
+
+
+# ---------------------------------------------------------------- game titles (spec 11.1 GET /api/sd/title)
+
+def _clean(b):
+    """printable ASCII, runs of blanks folded, trimmed (netgd-menu's nm_text_clean)"""
+    t = "".join(chr(c) if 0x20 <= c < 0x7F else ("?" if c >= 0x80 else " ") for c in b)
+    return " ".join(t.split())
+
+
+def ipbin_parse(sec):
+    """the IP.BIN fields of a data sector as stored (user data at 0, 8, 16 or 24), or None"""
+    for off in (0, 16, 24, 8):
+        p = sec[off:off + 0x100]
+        if len(p) == 0x100 and p[:16] == b"SEGA SEGAKATANA ":
+            return {"title": _clean(p[0x80:0x100]), "product": _clean(p[0x40:0x4A]), "version": _clean(p[0x4A:0x50]),
+                    "date": _clean(p[0x50:0x58]), "region": _clean(p[0x30:0x38])}
+    return None
+
+
+def gdi_boot_track(text):
+    """(file name, sector size) of the data track at LBA 45000, else data track 3, else the first data track"""
+    best, rank_best = None, 0
+    for i, line in enumerate(text.splitlines()):
+        if i == 0:
+            continue
+        m = re.match(r'\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+("([^"]*)"?|\S+)', line)
+        if not m:
+            continue
+        track, lba, typ, size = (int(m.group(k)) for k in range(1, 5))
+        name = m.group(6) if m.group(6) is not None else m.group(5)
+        if typ != 4 or size not in (2048, 2352) or not name:
+            continue
+        rank = 3 if lba == 45000 else 2 if track == 3 else 1
+        if rank > rank_best:
+            best, rank_best = (name, size), rank
+    return best
+
+
+def cdi_boot(data):
+    """(offset, sector size) of the first track of the last session (the boot track) of a DiscJuggler v3 / v3.5 CDI,
+    or None"""
+    n = len(data)
+    try:
+        if n < 16:
+            return None
+        ver, o = struct.unpack_from("<II", data, n - 8)
+        if ver == 0x80000006:
+            if o < 16 or o > n:
+                return None
+            cur = n - o
+        elif ver == 0x80000005:
+            if o == 0 or o > n or n - o < 16:
+                return None
+            cur = o
+        else:
+            return None
+        sessions = data[cur]
+        cur += 1
+        base, pick, tracks = 0, None, 0
+        for _s in range(sessions):
+            tc = struct.unpack_from("<H", data, cur + 1)[0]
+            cur += 7
+            for ti in range(tc):
+                tracks += 1
+                if tracks > 99:
+                    return None
+                td = cur + 25 + data[cur + 24] + 31
+                if td + 188 > n:
+                    return None
+                pregap, total, rmode = (struct.unpack_from("<I", data, td + k)[0] for k in (2, 36, 56))
+                ss = {0: 2048, 1: 2336, 2: 2352}.get(rmode)
+                if ss is None:
+                    return None
+                foff = base + pregap * ss
+                if ti == 0:
+                    pick = (foff, ss) if foff + ss <= n else None
+                base += total * ss
+                cur = td + (188 if ti + 1 == tc else 180)
+        return pick
+    except (IndexError, struct.error):
+        return None
+
+
+def folder_title(n):
+    """the GET /api/sd/title fields of a folder node (IP.BIN, else name.txt)"""
+    kids = list(n.kids.values())
+    files = [k for k in kids if not k.dir]
+    gdi = next((k for k in files if k.name.lower().endswith(".gdi")), None)
+    cdi = next((k for k in files if k.name.lower().endswith(".cdi")), None)
+    ntxt = next((k for k in files if k.name.lower() == "name.txt"), None)
+    img, kind, ip = (gdi, "gdi", None) if gdi else (cdi, "cdi", None) if cdi else (None, None, None)
+    if gdi:
+        text = bytes(gdi.data[:8192])
+        if len(gdi.data) > 8192:                # only whole lines
+            text = text[:max(text.rfind(b"\n"), text.rfind(b"\r")) + 1]
+        bt = gdi_boot_track(text.decode("latin-1"))
+        tr = n.child(bt[0]) if bt and not re.search(r'[/\\:]', bt[0]) else None
+        if tr is not None and not tr.dir and len(tr.data) >= bt[1]:
+            ip = ipbin_parse(bytes(tr.data[:bt[1]]))
+    elif cdi:
+        bt = cdi_boot(bytes(cdi.data))
+        if bt:
+            ip = ipbin_parse(bytes(cdi.data[bt[0]:bt[0] + bt[1]]))
+    name_txt = None
+    if ntxt is not None:
+        d = bytes(ntxt.data[:512])
+        if d.startswith(b"\xef\xbb\xbf"):
+            d = d[3:]
+        name_txt = _clean(re.split(rb"[\r\n]", d)[0]) or None
+    if ip and ip["title"]:
+        title, source = ip["title"], "ip.bin"
+    elif name_txt:
+        title, source = name_txt, "name.txt"
+    else:
+        title, source = None, None
+    return {"title": title, "source": source, "image": img.name if img else None, "kind": kind, "ipbin": ip,
+            "name_txt": name_txt}
+
 
 ROUTES = [
     ("GET", r"/api/info", FakeDC.r_info),
@@ -1226,6 +1367,7 @@ ROUTES = [
     ("GET", r"/api/sd/stat", FakeDC.r_stat),
     ("GET", r"/api/sd/statfs", FakeDC.r_statfs),
     ("GET", r"/api/sd/probe", FakeDC.r_probe),
+    ("GET", r"/api/sd/title", FakeDC.r_title),
     ("GET", r"/api/sd/file", FakeDC.r_file_get),
     ("PUT", r"/api/sd/file", FakeDC.r_file_put),
     ("DELETE", r"/api/sd/file", FakeDC.r_delete),

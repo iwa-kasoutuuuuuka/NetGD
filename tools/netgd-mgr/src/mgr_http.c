@@ -293,6 +293,7 @@ static const route_t routes[] = {
     { "GET",    "api/sd/stat",              api_sd_stat },
     { "GET",    "api/sd/statfs",            api_sd_statfs },
     { "GET",    "api/sd/probe",             api_sd_probe },
+    { "GET",    "api/sd/title",             api_sd_title },
     { "GET",    "api/sd/file",              api_sd_file_get },
     { "PUT",    "api/sd/file",              api_sd_file_put },
     { "DELETE", "api/sd/file",              api_sd_file_delete },

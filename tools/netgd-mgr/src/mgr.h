@@ -221,8 +221,16 @@ enum { GUARD_OK = 0, GUARD_PROTECTED = 1, GUARD_READONLY = 2 };
 int mgr_guard_check(const char *norm, int op, const char **reason);
 /* ls / stat: can it be changed at all?  0 no restriction; else the reason or "readonly" */
 const char *mgr_guard_flag(const char *norm);
-/* set at ARM (spec 9.2); NULL = none */
+/* set at ARM (spec 9.2); NULL = none.  self: the first G5 folder; mgr_guard_add_self adds more (g_st held) */
 void mgr_guard_set(const char *mounted, const char *mounted_how, const char *self);
+#define MGR_SELF_MAX 32
+#define MGR_SELF_PATH (MGR_MAX_PATH + 16)
+#define MGR_SELF_TAG "NETGD-MGR.TAG"            /* the marker of netgd-mgr's own folder (standalone, spec 9.2) */
+void mgr_guard_add_self(const char *norm);
+void mgr_guard_self_overflow(void);             /* more tagged folders than MGR_SELF_MAX: refuse every change */
+/* g_sd held, FatFs mounted: the top-level folders that hold MGR_SELF_TAG -> out ("/NAME", at most max); the count
+   (more than max: not all of them are in out) */
+int mgr_guard_find_tagged(char out[][MGR_SELF_PATH], int max);
 void mgr_guard_json(jw_t *j);
 void mgr_mounted_json(jw_t *j);
 /* read GDEMU.INI reset_goto / GDEMU.CFG image= with FatFs (mounted volume) -> "/NN" or "" */
@@ -237,6 +245,7 @@ void api_sd_ls(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_stat(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_statfs(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_probe(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_title(mgr_req_t *rq, mgr_resp_t *rs);  /* mgr_title.c */
 void api_sd_file_get(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_file_delete(mgr_req_t *rq, mgr_resp_t *rs);

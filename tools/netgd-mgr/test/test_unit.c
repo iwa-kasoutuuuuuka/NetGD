@@ -9,6 +9,8 @@
 #include "host.h"
 #include "simdisk.h"
 #include "crc32.h"
+#include "ff.h"
+#include "vmucore.h"
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -299,6 +301,160 @@ static void wait_approval(const char *id)
     }
 }
 
+/* ------------------------------------------------------------------ game titles (mgr_title.c) */
+
+static int put_bin(const char *path, const void *data, uint32_t n, int overwrite)
+{
+    char t[300], c[16];
+    snprintf(t, sizeof t, "/api/sd/file?path=%s&offset=0&size=%u%s", path, (unsigned)n, overwrite ? "&overwrite=1" : "");
+    snprintf(c, sizeof c, "%08X", (unsigned)ng_crc32(0, data, n));
+    return call("PUT", t, data, n, c);
+}
+
+static void ipbin(uint8_t *p, const char *product, const char *title)
+{
+    memset(p, ' ', 256);
+    memcpy(p, "SEGA SEGAKATANA SEGA ENTERPRISES", 32);
+    memcpy(p + 0x30, "JUE", 3);
+    memcpy(p + 0x40, product, strlen(product));
+    memcpy(p + 0x4A, "V1.005", 6);
+    memcpy(p + 0x50, "19990909", 8);
+    memcpy(p + 0x80, title, strlen(title));
+}
+
+static void w32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
+
+/* a DiscJuggler v3.5 CDI as mkdcdisc lays out a selfboot disc: session 1 one audio track (2352), session 2 one data
+   track (Mode 2, 2336 stored bytes: IP.BIN after the 8-byte subheader).  Returns the length. */
+static uint32_t mk_cdi(uint8_t *f, const uint8_t *ip)
+{
+    uint32_t pos = 0, desc;
+    static const uint32_t rmode[2] = { 2, 1 }, ssz[2] = { 2352, 2336 }, ctrl[2] = { 0, 4 };
+    memset(f, 0, 2 * 2352 + 2 * 2336 + 1024);
+    pos = 2 * 2352;
+    memcpy(f + pos + 8, ip, 256);
+    pos += 2 * 2336;
+    desc = pos;
+    f[pos++] = 2;                               /* sessions */
+    for (int s = 0; s < 2; s++) {
+        uint8_t *td;
+        f[pos + 1] = 1;                         /* one track */
+        pos += 7;
+        f[pos + 24] = 4;                        /* name length */
+        memcpy(f + pos + 25, "x.ab", 4);
+        pos += 25 + 4 + 31;
+        td = f + pos;
+        w32(td + 2, 0);                         /* pregap */
+        w32(td + 6, 2);                         /* sectors */
+        w32(td + 16, s);                        /* mode */
+        w32(td + 32, s ? 6000 : 0);
+        w32(td + 36, 2);                        /* total length */
+        w32(td + 56, rmode[s]);
+        w32(td + 60, ctrl[s]);
+        (void)ssz;
+        pos += 188;
+    }
+    w32(f + pos, 0x80000006u);
+    w32(f + pos + 4, pos + 8 - desc);
+    return pos + 8;
+}
+
+static void t_titles(void)
+{
+    static uint8_t sec[2352], cdi[16384];
+    uint8_t ip[256];
+    uint32_t n;
+    const char *gdi = "3\r\n1 0 4 2352 track01.raw 0\r\n2 600 0 2352 track02.raw 0\r\n3 45000 4 2048 \"track 03.iso\" 0\r\n";
+    CHECK(call("POST", "/api/sd/mkdir?path=/70", NULL, 0, NULL) == 201);
+    CHECK(put_bin("/70/disc.gdi", gdi, (uint32_t)strlen(gdi), 0) == 201);
+    memset(sec, 0, sizeof sec);
+    ipbin(sec, "HDR-0001", "SONIC ADVENTURE");
+    CHECK(put_bin("/70/track%2003.iso", sec, 2048, 0) == 201);
+    CHECK(put_bin("/70/name.txt", "Other name\n", 11, 0) == 201);
+    CHECK(call("GET", "/api/sd/title?path=/70", NULL, 0, NULL) == 200 && has("\"title\":\"SONIC ADVENTURE\"") &&
+          has("\"source\":\"ip.bin\"") && has("\"product\":\"HDR-0001\"") && has("\"region\":\"JUE\"") &&
+          has("\"version\":\"V1.005\"") && has("\"date\":\"19990909\"") && has("\"kind\":\"gdi\"") &&
+          has("\"image\":\"disc.gdi\"") && has("\"name_txt\":\"Other name\""));
+
+    /* CDI: the first data track of the last session; a raw-sector GDI track (2352: the data at 16) */
+    CHECK(call("POST", "/api/sd/mkdir?path=/71", NULL, 0, NULL) == 201);
+    ipbin(ip, "T-0000", "NETGD MANAGER");
+    n = mk_cdi(cdi, ip);
+    CHECK(put_bin("/71/netgd-mgr.cdi", cdi, n, 0) == 201);
+    CHECK(call("GET", "/api/sd/title?path=/71", NULL, 0, NULL) == 200 && has("\"title\":\"NETGD MANAGER\"") &&
+          has("\"kind\":\"cdi\"") && has("\"product\":\"T-0000\""));
+
+    /* name.txt only; nothing at all; broken images: no title, never an error */
+    CHECK(call("POST", "/api/sd/mkdir?path=/72", NULL, 0, NULL) == 201);
+    CHECK(put_bin("/72/NAME.TXT", "\xEF\xBB\xBFMy  Game\r\nline 2", 20, 0) == 201);
+    CHECK(call("GET", "/api/sd/title?path=/72", NULL, 0, NULL) == 200 && has("\"title\":\"My Game\"") &&
+          has("\"source\":\"name.txt\"") && has("\"ipbin\":null") && has("\"kind\":null"));
+    CHECK(call("POST", "/api/sd/mkdir?path=/73", NULL, 0, NULL) == 201);
+    CHECK(call("GET", "/api/sd/title?path=/73", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"source\":null"));
+    {
+        const char *bad = "3\n3 45000 4 2048 ../../NETGD.BIT 0\n";
+        CHECK(put_bin("/73/bad.gdi", bad, (uint32_t)strlen(bad), 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/73", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"gdi\""));
+        CHECK(call("POST", "/api/sd/mkdir?path=/74", NULL, 0, NULL) == 201);
+        memset(cdi + n - 8, 0xFF, 8);           /* a CDI with a broken trailer */
+        CHECK(put_bin("/74/x.cdi", cdi, n, 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/74", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"cdi\""));
+        w32(cdi + n - 8, 0x80000006u);          /* the descriptor offset beyond the file */
+        w32(cdi + n - 4, n + 100);
+        CHECK(put_bin("/74/x.cdi", cdi, n, 1) == 200);
+        CHECK(call("GET", "/api/sd/title?path=/74", NULL, 0, NULL) == 200 && has("\"title\":null"));
+        w32(cdi + n - 4, 300);                  /* inside the file but not a descriptor */
+        CHECK(put_bin("/74/x.cdi", cdi, n, 1) == 200);
+        CHECK(call("GET", "/api/sd/title?path=/74", NULL, 0, NULL) == 200 && has("\"title\":null"));
+    }
+    {
+        /* a .gdi longer than the 8 KiB looked at: the line cut at 8192 is not used (its name would be another file) */
+        static char big[8300];
+        size_t l = 0;
+        CHECK(call("POST", "/api/sd/mkdir?path=/75", NULL, 0, NULL) == 201);
+        l += (size_t)snprintf(big + l, sizeof big - l, "3%c", 10);
+        while (l < 8192 - 22) big[l++] = ' ';      /* the track line starts at 8171 */
+        big[l++] = 10;
+        l += (size_t)snprintf(big + l, sizeof big - l, "3 45000 4 2048 track03.iso 0%c", 10);   /* cut after "track0" */
+        CHECK(put_bin("/75/disc.gdi", big, (uint32_t)l, 0) == 201);
+        CHECK(put_bin("/75/track0", sec, 2048, 0) == 201);
+        CHECK(call("GET", "/api/sd/title?path=/75", NULL, 0, NULL) == 200 && has("\"title\":null") && has("\"kind\":\"gdi\""));
+        CHECK(call("DELETE", "/api/sd/file?path=/75&recursive=1", NULL, 0, NULL) == 200);
+    }
+    CHECK(call("GET", "/api/sd/title?path=/70/disc.gdi", NULL, 0, NULL) == 409);
+    CHECK(call("GET", "/api/sd/title?path=/79", NULL, 0, NULL) == 404);
+
+    /* ls titles=1: a title (or null) for every folder, none for files; cached, but a changed folder is read again */
+    CHECK(call("GET", "/api/sd/ls?path=/&titles=1", NULL, 0, NULL) == 200 && has("\"title\":\"SONIC ADVENTURE\"") &&
+          has("\"title\":\"NETGD MANAGER\"") && has("\"title\":\"My Game\"") && has("\"title\":null"));
+    CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200 && !has("\"title\""));
+    CHECK(put_bin("/72/NAME.TXT", "Renamed\n", 8, 1) == 200);
+    CHECK(call("GET", "/api/sd/ls?path=/&titles=1", NULL, 0, NULL) == 200 && has("\"title\":\"Renamed\"") && !has("My Game"));
+    CHECK(call("DELETE", "/api/sd/file?path=/72&recursive=1", NULL, 0, NULL) == 200);
+    CHECK(call("DELETE", "/api/sd/file?path=/73&recursive=1", NULL, 0, NULL) == 200);
+    CHECK(call("DELETE", "/api/sd/file?path=/74&recursive=1", NULL, 0, NULL) == 200);
+}
+
+/* a file written straight with FatFs (a card reader, as far as netgd-mgr knows) */
+static int fat_put(const char *fat, const char *text)
+{
+    FIL fp;
+    UINT w = 0;
+    FRESULT r;
+    lock_sd();
+    r = f_open(&fp, fat, FA_CREATE_ALWAYS | FA_WRITE);
+    if (r == FR_OK) {
+        r = f_write(&fp, text, (UINT)strlen(text), &w);
+        if (f_close(&fp) != FR_OK) r = FR_DISK_ERR;
+    }
+    unlock_sd();
+    return r == FR_OK ? 0 : -1;
+}
+
+static volatile unsigned appr_denied;
+static void appr_exec(unsigned ext, int *status, char **result, char **error) { (void)ext; *status = 200; *result = NULL; *error = NULL; }
+static void appr_deny(unsigned ext) { appr_denied = ext; }
+
 static void t_routes(const char *img)
 {
     char t[256];
@@ -342,6 +498,76 @@ static void t_routes(const char *img)
     CHECK(call("GET", "/api/sd/stat?path=/a.txt", NULL, 0, NULL) == 200 && has("\"size\":2") && has("\"protected\":false"));
     CHECK(call("GET", "/api/sd/stat?path=/", NULL, 0, NULL) == 200 && has("\"type\":\"dir\""));
     CHECK(call("GET", "/api/sd/statfs", NULL, 0, NULL) == 200 && has("free_bytes"));
+    t_titles();
+
+    /* standalone: netgd-mgr's own folder is the one marked NETGD-MGR.TAG (b4 cannot name the folder GDmenu started).
+       The API never writes a tag (it would protect its folder for good): it is put there with a card reader. */
+    CHECK(g_mgr.mode == MODE_STANDALONE);
+    CHECK(call("POST", "/api/sd/mkdir?path=/66", NULL, 0, NULL) == 201);
+    CHECK(put("/api/sd/file?path=/66/netgd-mgr.cdi&offset=0&size=3", "cdi") == 201);
+    CHECK(put("/api/sd/file?path=/66/NETGD-MGR.TAG&offset=0&size=0", "") == 403 && has("\"reason\":\"tag\""));
+    CHECK(put("/api/sd/file?path=/66/netgd-mgr.tag&offset=0&size=0", "") == 403 && has("\"reason\":\"tag\""));
+    snprintf(t, sizeof t, "{\"from\":\"/66/netgd-mgr.cdi\",\"to\":\"/66/Netgd-Mgr.Tag\"}");
+    CHECK(call("POST", "/api/sd/rename", t, (uint32_t)strlen(t), NULL) == 403 && has("\"reason\":\"tag\""));
+    {
+        const char *mf = "NETGD-MANIFEST 1\\nimage 67\\ntype cdi\\ndescriptor x.cdi\\nfile 1 00000000 x.cdi\\nfile 0 00000000 NETGD-MGR.TAG\\nend\\n";
+        snprintf(t, sizeof t, "{\"manifest\":\"%s\"}", mf);
+        CHECK(call("POST", "/api/sd/image", t, (uint32_t)strlen(t), NULL) == 403 && has("\"reason\":\"tag\""));
+    }
+    CHECK(fat_put("0:/66/NETGD-MGR.TAG", "card reader") == 0);
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200);
+    CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self\":\"/66\"") && has("\"self_folders\":[\"/66\"]") &&
+          has("\"self_overflow\":false"));
+    CHECK(call("DELETE", "/api/sd/file?path=/66/netgd-mgr.cdi", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/66&recursive=1", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
+    CHECK(put("/api/sd/file?path=/66/new&offset=0&size=1", "z") == 403);
+    CHECK(call("GET", "/api/sd/ls?path=/66", NULL, 0, NULL) == 200);    /* reading is always allowed */
+    /* the scan is one pass over the root (the subfolders opened at their clusters; 1 KiB clusters here, so the window
+       crosses many cluster boundaries and the f_stat fallback runs too): every tag is found, the others are not */
+    {
+        char f[64];
+        int ok = 1;
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "/api/sd/mkdir?path=/many%%20folder%%20number%%20%02d", i);
+            ok &= call("POST", f, NULL, 0, NULL) == 201;
+            if (i % 3 == 0) {
+                snprintf(f, sizeof f, "0:/many folder number %02d/NETGD-MGR.TAG", i);
+                ok &= fat_put(f, "") == 0;
+            }
+        }
+        CHECK(ok);
+        CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"/many folder number 39\"") &&
+              has("\"/many folder number 00\"") && !has("\"/many folder number 01\"") && !has("\"/many folder number 38\"") &&
+              has("\"self_overflow\":false"));
+        /* more tags than MGR_SELF_MAX: nothing may change until the extra tags are gone */
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "0:/many folder number %02d/NETGD-MGR.TAG", i);
+            ok &= fat_put(f, "") == 0;
+        }
+        CHECK(ok);
+        CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self_overflow\":true"));
+        CHECK(call("POST", "/api/sd/mkdir?path=/zz", NULL, 0, NULL) == 403 && has("self_unknown"));
+        CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 200);
+    }
+    g_mgr.mode = MODE_DCLOAD;                   /* under dcload it is not running from the card: no G5 */
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200);
+    CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self\":null") && has("\"self_folders\":[]"));
+    CHECK(call("DELETE", "/api/sd/file?path=/66&recursive=1", NULL, 0, NULL) == 200);
+    {
+        char f[64];
+        int ok = 1;
+        for (int i = 0; i < 40; i++) {
+            snprintf(f, sizeof f, "/api/sd/file?path=/many%%20folder%%20number%%20%02d&recursive=1", i);
+            ok &= call("DELETE", f, NULL, 0, NULL) == 200;
+        }
+        CHECK(ok);
+    }
+    g_mgr.mode = MODE_STANDALONE;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
 
     /* folders */
     CHECK(call("POST", "/api/sd/mkdir?path=/d", NULL, 0, NULL) == 201);
@@ -485,8 +711,12 @@ static void t_routes(const char *img)
     mgr_sleep_ms(1100);
     CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 409 && has("rearm_needed"));
     mgr_ui_render();
-    CHECK(strstr(host_screen[14], "RESET") != NULL);       /* lost after writes: the card changed all the same */
+    /* lost after writes: the card changed all the same -> the big notice (HW R219) */
+    CHECK(host_banner && strstr(host_screen[0], "RESET") && strstr(host_screen[1], "DREAMCAST NOW") &&
+          strstr(host_screen[2], "LOST (not_armed)"));
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200 && has("\"state\":\"armed\""));
+    mgr_ui_render();
+    CHECK(!host_banner && strstr(host_screen[13], "hold X"));
 
     /* ARM lost -> 409 rearm_needed -> re-ARM */
     sim_session = 0;
@@ -498,11 +728,45 @@ static void t_routes(const char *img)
     /* end */
     CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && has("\"reset_required\":true") && has("\"state\":\"ended\""));
     CHECK(sim_session == 0);
+    mgr_ui_render();
+    CHECK(host_banner && strstr(host_screen[0], "RESET THE") && strstr(host_screen[2], "ended"));
+    /* a VMU approval still gets the normal screen (its A / B prompt) */
+    {
+        mgr_resp_t rs;
+        rs_init(&rs);
+        CHECK(mgr_approval_external(&rs, "vmu_delete", "delete TEST on A1", appr_exec, appr_deny, 7) == 0);
+        rs_free(&rs);
+        mgr_ui_render();
+        CHECK(!host_banner && strstr(host_screen[7], "APPROVAL NEEDED"));
+        mgr_approval_answer(0);
+        for (int i = 0; i < 200 && !appr_denied; i++) mgr_sleep_ms(10);
+        CHECK(appr_denied == 7);
+        mgr_ui_render();
+        CHECK(host_banner);
+    }
     CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 409 && has("session_ended"));
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
     CHECK(call("GET", "/api/sd/stat?path=/x.txt", NULL, 0, NULL) == 200);
     CHECK(sim_violations == 0);
     host_close_card();
+}
+
+/* VMU dates written by homebrew (HW R219: "19fe" years): the vendored savemgr decoder repairs them */
+static void t_vmu_date(void)
+{
+    static const uint8_t kos98[8] = { 0x19, 0xFE, 0x11, 0x27, 0x12, 0x34, 0x56, 0x04 }, kos26[8] = { 0x1A, 0x26, 0x12, 0x04, 0, 0, 0, 0 },
+                         bcd[8] = { 0x20, 0x26, 0x12, 0x04, 0x09, 0x08, 0x07, 0x03 }, bad[8] = { 0xAB, 0xCD, 1, 1, 0, 0, 0, 0 },
+                         zero[8] = { 0 };
+    int v[6];
+    CHECK(vc_decode_timestamp(kos98, v) == 2 && v[0] == 1998 && v[1] == 11 && v[2] == 27 && v[3] == 12 && v[5] == 56);
+    CHECK(vc_decode_timestamp(kos26, v) == 2 && v[0] == 2026);
+    CHECK(vc_decode_timestamp(bcd, v) == 1 && v[0] == 2026 && v[1] == 12 && v[4] == 8);
+    CHECK(vc_decode_timestamp(bad, v) == -1);
+    {
+        static const uint8_t bin98[8] = { 19, 98, 11, 27, 11, 59, 58, 0 };     /* binary: BCD would say 1362 */
+        CHECK(vc_decode_timestamp(bin98, v) == 2 && v[0] == 1998 && v[3] == 11);
+    }
+    CHECK(vc_decode_timestamp(zero, v) == 0);
 }
 
 int main(int argc, char **argv)
@@ -512,6 +776,7 @@ int main(int argc, char **argv)
     t_guard();
     t_json();
     t_head();
+    t_vmu_date();
     mgr_core_init();
     t_access();
     t_routes(img);

@@ -159,7 +159,8 @@ SD に触らない（ARM しない）。いつでも速く答える。
          "cluster_bytes": 32768, "free_is_estimate": true},   // ARM していなければ null
   "mounted": {"folder": "/02", "how": "default_cfg"},          // §9.2。分からなければ null
   "guard": {"protected": ["/", "/NETGD.BIT", "/NETGD.OGF", "/01", "/02"],
-            "readonly": ["/GDEMU.INI", "/GDEMU.CFG"], "mounted": "/02", "self": null},
+            "readonly": ["/GDEMU.INI", "/GDEMU.CFG"], "mounted": "/02", "self": null,
+            "self_folders": [], "self_overflow": false},       // §9.2（2026-12-05 追加。self はその先頭）
   "approval": {"allow_all": false, "waiting": null},          // waiting: 今 DC が出している許可の id
   "busy": null,                                               // 長い処理中ならそのジョブの id
   "limits": {...},                                            // §3.5
@@ -336,7 +337,7 @@ G1〜G6 は `force` でも変えられない（`403 protected`）。`force=1` �
 ### 9.2 マウント中・自身のフォルダの決め方
 
 - `mounted.folder`：(1) ファームから読めればそれ（`how: "firmware"`）、(2) 無ければ `GDEMU.ini`／`GDEMU.CFG` の既定イメージ（netgd-recv の `ngfs_default_image`、`how: "default_cfg"`）。決まらなければ `null`（G4 なし）。
-- `guard.self`：単体起動のとき、起動したイメージのフォルダ（たいていマウント中と同じ）。dcload の下では `null`。
+- `guard.self`／`guard.self_folders`：単体起動のとき、netgd-mgr 自身のフォルダ。b4 には GDmenu が起動したフォルダを答えるコマンドが無い（E0 13 INFO・52 00 VERSION にも無い。§15）ので、**目印のファイル `NETGD-MGR.TAG` があるルート直下のフォルダ**を ARM のたびに探す（ルートを 1 回読み、各フォルダはそのエントリの開始クラスタから開いて目印を探す：フォルダ数に比例。最大 32 個）。目印のあるフォルダが 32 を超えたら `guard.self_overflow: true`、画面に出し、そのセッションでは**変更を全部断る**（`403 protected`、`reason: "self_unknown"`。余分な目印をカードリーダーで消してから ARM し直す）。**目印は API では作れない**：最後の要素が `NETGD-MGR.TAG`（大文字・小文字を問わない）の書き込み・名前変更の先・フォルダ作成・イメージのファイルは `403 protected`（`reason: "tag"`。一度置くとそのフォルダが消せなくなるため）。`self_folders` が全部、`self` はその先頭（古いクライアント用）。目印が 1 つも無ければ以前どおり既定のイメージのフォルダ（`mounted`）を `self` にする。dcload の下では `null`／`[]`（カードから動いていない）。`make cdi` が目印入りのフォルダ `build/sd/netgd-mgr/` を作る（`tools/netgd-mgr/README_ja.md`）。
 - 両方とも ARM のときに決め、`/api/info` の `guard` に出す。PC はこれで事前に確かめてよいが、**正は DC の判定**。
 
 ## 10. VMU（セーブマネージャ §6 と互換）
@@ -416,6 +417,22 @@ ARM していなければ最初の要求で ARM する（§5.2）。どの要求
 - `protected`：§9 の G1〜G7 のどれかで変更できないか（`readonly` を含む）。
 - `classify=1` のとき、フォルダに `class`：`complete`（`.GDI`/`.CDI` がある）、`partial`（`.NGP` か `NETGD.CKP`）、`other`（netgd-recv の `ngfs_classify`）。
 - `mtime` は FAT の日時（秒は偶数）。`path` がファイル → `409 not_a_dir`。
+- `titles=1`（2026-12-05 追加）のとき、フォルダに `title`：下の `GET /api/sd/title` の `title`（文字列か `null`）。ファイルには付かない。`titles` なしの応答は今までどおり（`title` を出さない）。
+
+**`GET /api/sd/title?path=/02`**（2026-12-05 追加。ゲームの名前）
+
+```json
+{"path": "/02", "title": "SONIC ADVENTURE", "source": "ip.bin", "image": "disc.gdi", "kind": "gdi",
+ "ipbin": {"title": "SONIC ADVENTURE", "product": "HDR-0001", "version": "V1.005", "date": "19990909", "region": "JUE"},
+ "name_txt": "Sonic Adventure"}
+```
+
+- 名前はイメージの IP.BIN（`source: "ip.bin"`）、無ければ `name.txt` の 1 行目（`"name.txt"`）、どちらも無ければ `title`・`source` が `null`。
+- IP.BIN の場所：GDI は LBA 45000 のデータトラック（高密度領域の始め。無ければデータのトラック 3、それも無ければ最初のデータトラック）の最初のセクタ、CDI は最後のセッションの最初のトラック（ファームが起動するトラック、`common/discimg` の `cdi.rs` の `boot_track`。DiscJuggler v3／v3.5 の記述子）の最初のセクタ。そこが音声なら IP.BIN は無い。セクタの中の位置は 0・8・16・24 バイト目（2048・2336・2352 の形）で `"SEGA SEGAKATANA "` を探す。題名は 0x80 の 128 バイト、`product` 0x40（10）、`version` 0x4A（6）、`date` 0x50（8）、`region` 0x30（8）。表示できる ASCII に直し、空白はまとめる。
+- `image`／`kind`：見たイメージ（フォルダで最初の `.gdi`、無ければ最初の `.cdi`）。無ければ `null`。`ipbin`：IP.BIN が読めなければ `null`。`name_txt`：無ければ `null`。
+- 壊れた `.gdi`・CDI（トラックのファイル名に `/` `\` `:`、ファイルの外を指す記述子など）は名前なしで `200`。エラーにしない。
+- 費用：毎回フォルダを 1 回読み（ディレクトリの中身の CRC で変化を見る）、前と同じなら RAM のキャッシュ（256 フォルダ、マウントのたびに捨てる）。変わっていれば `.gdi`（最大 8 KiB。それより長いときは途中で切れた最後の行を使わない）と 1 セクタ、または CDI の記述子（ファイルの終わりの数百バイト）と 1 セクタ。長い処理の途中は他の SD 要求と同じく `409 busy`。
+- `path` がファイル → `409 not_a_dir`、無い → `404 not_found`。
 
 **`GET /api/sd/stat?path=...`**：`{"path","name","type","size","mtime","protected","reason"}`（`reason` は `protected` の理由か `readonly`、無ければ `null`）。ルートは `type: "dir"`。
 
@@ -552,6 +569,7 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 - 作業スレッド：引き取り・検証・確定・INFO の keepalive。HTTP スレッドとは状態を鍵で分ける。作業中の SD の変更要求は `409 busy`。
 - `/pc/` の読み：netgd-recv R217 と同じ `open`/`read` で 256 KiB。dc-tool-ip の `-x` で起動され、`pc_sources: true` のときだけ。KOS 版は KOS の網が BBA を持つので **使わない**（dcload のシステムコールが同じ BBA に触る。`fs_dclsocket` の `/pc/` は未試験）。PC 側のテスト用サーバ（`netgd-mgr-host --mode dcload`）だけが `true`（`--no-pc-sources` で `false`）。
 - 画面：IP、モード、セッションの状態（ARM の残り秒）、最後の要求、許可の確認（A／B）、「Dreamcast をリセットしてください」。START で「この起動中は全部許可」。
+- 終わりの画面（2026-12-05、R219 の実機で 1 行の案内に気づかなかった）：`POST /api/session/end` の後と、書いた後にセッションを失ったとき、画面全体を赤にして大きな文字（BIOS フォントの 3 倍）で「RESET THE / DREAMCAST NOW」、2 倍の「Dreamcast をリセットしてください」（BIOS フォントのかな・カナ、起動時に RAM へ写す）、下に理由・手順・持ち主の PC・最後の E0 の失敗。PC がまた ARM するまで（またはリセットまで）出し続ける。許可待ち（VMU の書き込み）があるときだけ普通の画面に戻して A／B を出す。心拍の行（15 行目）はそのまま。
 - テスト：PC 上で `tools/netgd/tests/fake_dc.py` と同じ応答になるか、`tools/netgd` のテストを実機に向けて確かめる（`NETGD_HOST`）。
 
 ## 14. PC 側（`tools/netgd`）
@@ -595,7 +613,7 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 
 ## 15. 未確認・心配な点
 
-- 単体起動のとき netgd-mgr 自身のフォルダ（G5）は分からない：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
+- 単体起動のとき netgd-mgr 自身のフォルダ（G5）はファームからは分からない（2026-12-05：目印 `NETGD-MGR.TAG` で守るようにした。§9.2。目印を置き忘れると以下のとおり）：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
 - LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。X を 2 秒押して外す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
 - 応答の送信（KOS の `send()`）には時間切れが無い（送る前に書けるようになるのを 15 秒待つだけ）。読まない相手が処理スレッドを塞ぐ余地は残る。
 
