@@ -5,10 +5,11 @@ Run:  py -3 -m netgd.mcp            (cwd = tools/netgd, or PYTHONPATH=<repo>/too
 Env:  NETGD_MCP_ROOTS       PC folders the tools may read/write, separated by ';' on Windows (':' elsewhere)
       NETGD_HOST            the Dreamcast's IP (default 192.168.10.2)
       NETGD_MCP_VMU_BACKUP  where VMU images are saved before every VMU write (default <first root>/netgd-vmu-backup)
-Needs the official MCP Python SDK:  py -3 -m pip install "mcp>=1.10"
+Needs the official MCP Python SDK 2.x:  py -3 -m pip install "mcp>=2"   (1.x with FastMCP also works)
 
 The tool logic lives in netgd/mcp/tools.py (plain functions, tested without the SDK); this file only registers it
-with FastMCP, runs the blocking calls on worker threads and turns job progress into MCP progress notifications.
+with MCPServer (FastMCP on mcp 1.x), runs the blocking calls on worker threads and turns job progress into MCP
+progress notifications.
 """
 
 
@@ -37,16 +38,30 @@ SD の作業が終わったら session_end、その後 Dreamcast をリセット
 """
 
 
-def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
-    import anyio
-    from mcp.server.fastmcp import Context, FastMCP
-    from mcp.server.fastmcp.exceptions import ToolError as McpToolError
-    from pydantic import Field
-
+def load_sdk():
+    """(server class, Context, ToolError, ToolAnnotations or None, major) of the installed MCP SDK.
+    mcp 2.x: mcp.server.mcpserver.MCPServer; mcp 1.x: mcp.server.fastmcp.FastMCP.  Raises ImportError.
+    (Importing `mcp.server...` also keeps the examples folder tools/netgd/mcp/, a namespace dir, from counting.)"""
+    try:
+        from mcp.server.mcpserver import Context, MCPServer as Server
+        from mcp.server.mcpserver.exceptions import ToolError as McpToolError
+        major = 2
+    except ImportError:
+        from mcp.server.fastmcp import Context, FastMCP as Server
+        from mcp.server.fastmcp.exceptions import ToolError as McpToolError
+        major = 1
     try:
         from mcp.types import ToolAnnotations
-    except ImportError:  # older SDK
+    except ImportError:
         ToolAnnotations = None
+    return Server, Context, McpToolError, ToolAnnotations, major
+
+
+def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
+    import anyio
+    from pydantic import Field
+
+    Server, Context, McpToolError, ToolAnnotations, _major = load_sdk()
 
     if tools is None:
         from netgd.mcp.backend import make_backend
@@ -54,7 +69,7 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
         tools = NetgdTools(make_backend(host=os.environ.get("NETGD_HOST") or None,
                                         dctool_cwd=roots.roots[0] if roots.roots else None), roots)
     t = tools
-    server = FastMCP(name, instructions=INSTRUCTIONS)
+    server = Server(name, instructions=INSTRUCTIONS)
 
     def reg(fn, description, read_only=False, destructive=False):
         kw: Dict[str, Any] = {"name": fn.__name__, "description": description}
@@ -235,10 +250,10 @@ TOOL_NAMES = ("netgd_status", "netgd_start", "session_end", "job_status", "vmu_e
 
 def main(argv=None) -> int:
     try:
-        from mcp.server.fastmcp import FastMCP  # noqa: F401
+        load_sdk()
     except ImportError:
         sys.stderr.write("netgd.mcp: the MCP Python SDK is not installed:\n"
-                         "  py -3 -m pip install \"mcp>=1.10\"\n")
+                         "  py -3 -m pip install \"mcp>=2\"\n")
         return 2
     if not PcRoots.from_env().roots:
         sys.stderr.write("netgd.mcp: %s is not set; tools that read or write PC files will refuse every path.\n"

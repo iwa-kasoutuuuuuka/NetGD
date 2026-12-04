@@ -5,7 +5,7 @@ AI エージェント（Claude Code / Antigravity など MCP に対応したも�
 （設計：`docs/design/netgd-manager.md`）、PC 側は `tools/netgd` のコア（`netgd.client` / `ops` / `launch`）を使います。
 
 - 通信：標準入出力（stdio）。起動は `py -3 -m netgd.mcp`
-- 本体：`tools/netgd/netgd/mcp_server.py`（FastMCP への登録）、`tools/netgd/netgd/mcp/`（ツールの中身・安全確認・ジョブ）
+- 本体：`tools/netgd/netgd/mcp_server.py`（MCP SDK への登録。mcp 2.x の `MCPServer`、1.x の `FastMCP` のどちらでも動く）、`tools/netgd/netgd/mcp/`（ツールの中身・安全確認・ジョブ）
 - 設定の例：このフォルダの `claude-code.mcp.json`、`antigravity.mcp.json`
 
 ## 必要なもの
@@ -13,7 +13,7 @@ AI エージェント（Claude Code / Antigravity など MCP に対応したも�
 | もの | 内容 |
 |------|------|
 | Python 3.10 以上 | `py -3`（確認：3.12.10） |
-| MCP Python SDK | **別途インストールが必要**：`py -3 -m pip install "mcp>=1.10"`（コアの `tools/netgd` は標準ライブラリだけ） |
+| MCP Python SDK | **別途インストールが必要**：`py -3 -m pip install "mcp>=2"`（確認：mcp 2.3.0。1.x でも動く作り。コアの `tools/netgd` は標準ライブラリだけ） |
 | Dreamcast | `netgd-mgr` が動いていること（GDmenu から起動、または `netgd_start` で dc-tool-ip から起動） |
 
 SDK が無いまま起動すると、インストールのコマンドを表示して終了コード 2 で終わります。
@@ -115,4 +115,6 @@ py -3 -m unittest discover -s tests -p "test_mcp*.py" -v
 
 - `test_mcp_tools.py`：メモリ上の偽バックエンドで、プレビュー・`expect`・PC フォルダの制限（ジャンクションで外に出る場合を含む）・ガード・ジョブと進捗・A ボタン待ち（`pending_approval` → `done`、`denied`）を確かめる。SDK もネットワークも要らない
 - `test_mcp_fake_dc.py`：`tests/fake_dc.py`（偽の netgd-mgr、HTTP）に対して、実際のアダプタ（`core_adapter.py` → `netgd.client`）経由で同じ流れを確かめる
-- `test_mcp_server.py`：FastMCP への登録（全ツールとスキーマ）。**SDK が入っているときだけ**動く（無ければ skip）
+- `test_mcp_server.py`：SDK への登録（全ツール・スキーマ・破壊的操作の注釈）、ツールの呼び出しとエラー、進捗通知（`report_progress`）、
+  そして `python -m netgd.mcp` を子プロセスで起動し、標準入出力で `initialize` → `tools/list` → `tools/call` が返ることを確かめる。
+  SDK が入っていないときは、この一部が skip になる
