@@ -46,7 +46,7 @@ R212 の 03・0A〜0E、主ファームの 02・05〜09 の隣の空き番号 **
 
 - 答えるコマンド：IDENTIFY（`NetGD SD`、シリアル `NETGD-SD`、ファーム `b4-sdw`、容量 = カードのセクタ数、LBA28 は 2^28−1 まで、LBA48、**DMA なし**、ワード 255 の整合性）、READ SECTORS(/EXT)、WRITE SECTORS(/EXT)、SET FEATURES・FLUSH CACHE(/EXT)・INITIALIZE DEVICE PARAMETERS は GOOD、それ以外は ABRT。CHS は ABRT、範囲外は IDNF。
 - 読み：4 セクタずつ CMD18 で窓に読み、DMAC でデバイス 1 の読み出し FIFO（1024 語）に全部入れてから DRQ（読み出しフロー制御、バッチの間は BSY）。
-- 書き：コマンド 1 つ = CMD25 1 つ（`hsmci::write_multi_begin` / `feed` / `end`）。書き込みフロー制御をかけ、最初の DRQ は INTRQ なし。コアは各ブロックの 256 語目で BSY を上げる。FIFO にブロックが揃ったら**次のブロックの DRQ を先に上げて**から 256 語を取り出して SD に送る（FIFO 512 語に 2 ブロック。ホストが k+1 を書く間に k を SD へ）。最後に CMD12 とカードの busy を待ってから GOOD（INTRQ）。
+- 書き：コマンド 1 つ = CMD25 1 つ（16 ビットのブロック数なので 65536 セクタの書き込みは ABRT）（`hsmci::write_multi_begin` / `feed` / `end`）。書き込みフロー制御をかけ、最初の DRQ は INTRQ なし。コアは各ブロックの 256 語目で BSY を上げる。FIFO にブロックが揃ったら**次のブロックの DRQ を先に上げて**から 256 語を取り出して SD に送る（FIFO 512 語に 2 ブロック。ホストが k+1 を書く間に k を SD へ）。最後に CMD12 とカードの busy を待ってから GOOD（INTRQ）。
 - どの出口でも CMD25 は閉じる：成功は `end`、それ以外（新しいコマンド、リセット、ホストの 2 秒待ち、カードの誤り、停止）は `MultiWrite` の drop が HSMCI をリセットして CMD12 を送る。1 本のループなので、CMD25 が開いている間に GD-ROM の読み・R214 の SD 再初期化・CD-DA の読みは走らない。
 - 許可リストに触れる書き込みはデータ相の前に ABRT（何も書かない）。KOS の g1ata は PIO の書き込みの誤りを返さないので、ツールは INFO の拒否数で見る。
 - 状態の読み書きは番号つき（`status_word`、ack）。デバイス 1 では INTRQ の下がりを待たない（KOS は Alt Status を見る。次のコマンドの書き込みで INTRQ は下がる）。
@@ -66,7 +66,8 @@ R212 の 03・0A〜0E、主ファームの 02・05〜09 の隣の空き番号 **
 - DC_RSTn（`health` の数の変化）で終わる（end=3）。KOS g1ata の SRST などデバイス 1 の RESET_SEEN は消すだけ（セッションは続く）。
 - 終わるとき：スロット 19 を戻し、デバイス 1 を閉じ、窓・音声の地図・トラックの地図を捨てる。b4 のマウント中のイメージは保護しているので書き換わらない。
 - 停止（`run` が ab を返す）でも終える。R214 の tick 経路の復帰リセット（本体が固まった場合）は CMD25 が開いたままのことがありうる：次の起動の CMD0 でカードは戻る。書きかけのデータは電源断と同じ扱い（ツールの再開・VERIFY で分かる）**[推測]**。
-- ARM で CD-DA の再生は止める（ポンプがカードを読むため）。
+- ARM で CD-DA の再生は止める（ポンプがカードを読むため）。ARM 中の CD_PLAY / 再開は CHECK で断り、ポンプも呼ばない（R216）。
+- 取り出した 256 語は、コマンド番号とリセットを見直してから SD に送る（取り出し中に FIFO が消された場合は送らない、R216）。DC リセットは `srst` の中ですぐ見る。
 
 ## 6. Dreamcast 側（`tools/netgd-recv`）**[コード][試験]**
 
@@ -82,7 +83,7 @@ R212 の 03・0A〜0E、主ファームの 02・05〜09 の隣の空き番号 **
 |--------|----------|-------|-------|------|
 | 製品（SDW なし、変更前） | 102,400 B | 95,184 | 844 | 3,204 |
 | 製品（SDW なし、変更後） | 102,400 B（コードは同じ。defmt の文字列番号の 23 バイトだけ違う） | 95,176 | 844 | 3,204 |
-| `NETGD_B4_SDW=1` | **112,640 B**（上限 114,176、残り 1,536 B） | 105,332 | 900 | 3,260 |
+| `NETGD_B4_SDW=1`（R216 の修正後） | **113,152 B**（上限 114,176、残り 1,024 B） | 105,864 | 900 | 3,260 |
 
 SRAM1 は変わらない（15,656 B）。SRAM0 の静的領域 +112 B（スタックの確保が 8,240 → 約 8,128 B）。R214 の実測（使用 最大 5,020 B）なら余りは約 3.1 KB。SDW の道で大きいフレームは作っていない（FAT の 512 B はスクラッチ、データは窓）。**実機のスタックの水位は未測定**（`PF b4 rec stk_used`）。
 
@@ -96,7 +97,7 @@ SRAM1 は変わらない（15,656 B）。SRAM0 の静的領域 +112 B（スタ�
 
 準備（どれもコミットしない）：
 
-- ファーム：`tools/pinfind/out/NETGD-b8sdw1.OGF`（`NETGD_B4_SDW=1`、詰めた 114,688 B、sha256 `b62ca6efa0fa2253…`）。作り方（`mcu/netgd` で）：`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=b8sdw1 NETGD_B4_SDW=1 cargo build --release --no-default-features --features b4,resident` → `python tools/fwimage/fwimage.py --layout 16k seal <elf> -o <elf>` → `python tools/fwimage/fwimage.py --layout 16k build --elf <elf> --target 2e --format 3 --fill -o NETGD-b8sdw1.OGF`。入れ方は R212 の BBA 更新（`netgd-ogfput`）か、SD のルートの `NETGD.OGF` の置き換え（自動更新）。
+- ファーム：`tools/pinfind/out/NETGD-b8sdw2.OGF`（`NETGD_B4_SDW=1`、R216 のレビュー修正込み、詰めた 114,688 B、sha256 `671a1aedaad4a36b…`。b8sdw1 は使わない）。作り方（`mcu/netgd` で）：`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=b8sdw2 NETGD_B4_SDW=1 cargo build --release --no-default-features --features b4,resident` → `python tools/fwimage/fwimage.py --layout 16k seal <elf> -o <elf>` → `python tools/fwimage/fwimage.py --layout 16k build --elf <elf> --target 2e --format 3 --fill -o NETGD-b8sdw2.OGF`。入れ方は R212 の BBA 更新（`netgd-ogfput`）か、SD のルートの `NETGD.OGF` の置き換え（自動更新）。
 - Dreamcast 側：`tools\netgd-recv\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools` → `netgd-recv.elf`。電源断用：`-TestPauseAt N` → `netgd-recv-pause<N>.elf`。
 - PC：`python tools\netgd-send\netgd-send.py prepare <image.gdi> --job <ドライブ>:\netgd\dc1 --name <フォルダ名>`、`dc-tool-ip -t 192.168.10.2 -c <ドライブ>:\ -x tools\netgd-recv\netgd-recv.elf`（dc-tool-ip はジョブフォルダと同じドライブで）、終わったら `netgd-send.py collect --job <ジョブフォルダ>`。
 
@@ -115,4 +116,4 @@ SRAM1 は変わらない（15,656 B）。SRAM0 の静的領域 +112 B（スタ�
 - KOS g1ata の PIO の速さとデバイス 1 のフロー制御の実際の動き（シミュは通る）。`/pc/` の 16 KiB 読みの速さ。
 - R214 の tick 経路の復帰リセットが CMD25 の途中に来たときのカードの振る舞い（CMD0 で戻る見込み）。
 - FAT・ディレクトリの書き込みの照合（いまは無し）。必要なら VERIFY を 1 セクタずつ使う。
-- SDW の 10 KB を製品に入れると残りは 1.5 KB。既定にする前にログを減らすか決める。
+- SDW の約 10.5 KB を製品に入れると残りは 1 KB。既定にする前にログを減らすか決める。

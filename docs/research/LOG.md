@@ -3123,6 +3123,18 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 未決：FAT・ディレクトリの書き込みは照合しない（G1 のビット化けは VERIFY で見えない）、tick 経路の復帰リセットが CMD25 の途中に来た場合、製品に入れると残り 1.5 KB。
 - 関連：`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`mcu/netgd/src/{b4_sdw,b4_srv,b4_card,b4_bus,b4_ogf,b4}.rs`、`mcu/netgd/Cargo.toml`、`fpga/amaranth/test.py`、`tools/netgd-recv/`（`src/{fwctl,recv_core,ngfs,ngblk,dev_kos,fwxfer_kos,main,plat_kos}.c`、`test/`、`README_ja.md`）、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
 
+### R216 R215 の書き込み前レビュー（Sonnet）の指摘の修正：取り出し中の FIFO の消去、ARM 中の CD-DA、細目（Opus）
+
+- 担当：レビュー Sonnet（書き込み前、結論「まだ OK ではない、必須 2 点」）、修正 Opus。ブランチ build/netgd-b4。実機には触れていない。SDW のビルド（`NETGD_B4_SDW=1`）だけの問題で、製品には無関係。
+- 必須 1：`b4_sdw.rs` `write1` で、FIFO の量を確かめた後、256 語を取り出している間に SRST・DC リセット・新しいデバイス 1 のコマンドが FIFO を消すと、空の FIFO を読んだ語がそのまま CMD25 で許可された LBA（FAT・ディレクトリ）に書かれうる。→ 取り出しの後、SD に送る前に `gone1`（コマンド番号と RESET_SEEN）を見て、変わっていればそのブロックは送らずに CMD25 を捨てる（how=1、完了なし）。コアは新しいコマンドとリセットのたびに FIFO を消し、番号か RESET_SEEN が必ず変わる **[コード]** `ide_device.py`（`fifo_clear`）。
+- 必須 2：ARM の後に CD_PLAY / 再開を受けると、`check()` の中の `au_pump` が CMD25 の開いている間に CMD18 を出しうる。→ (a) ARM 中は `Ev::Start` / `Ev::Resume` を断る（再生を止めて CHECK 5/24/00、`PF b4 cd play refused: sdw armed`）、(b) ARM 中は `au_pump` を呼ばない。
+- 細目：netgd-recv は ARM が通って INFO が答えないとき DISARM してから終わる。DC リセットは `srst` の中で（ARM 中は）すぐ `health` を見てセッションを終える（最大 `HEALTH_MS` 遅れていた）。LBA48 の 65536 セクタの書き込みは計画で ABRT（CMD25 のブロック数は 16 ビット、ホスト試験を追加）。
+- 大きさ：製品（SDW なし）102,400 B のまま（`run_inner` が 4 B 違うだけ、ほかのコードは同じ）。`NETGD_B4_SDW=1`：**113,152 B**（上限 114,176、残り 1,024 B）、.text 105,864、.data 900、.bss 3,260。
+- 成果物（コミットしない）：`tools/pinfind/out/NETGD-b8sdw2.OGF`（詰めた 114,688 B、sha256 `671a1aedaad4a36b…`、`NETGD_BUILD_TAG=b8sdw2`）、`b8sdw2-app.elf`。`tools/netgd-recv/netgd-recv.elf`（sha256 `6a4626c5a4207c18…`）。b8sdw1 は使わない。
+- 試験：psload 全体（`tests/sdw.rs` 12 件）、netgd-recv 59 件、FPGA シミュは変更なし。
+- 信頼度：コードとホスト試験。実機は未確認。Sonnet の再レビューが必要。
+- 関連：`mcu/netgd/src/{b4_sdw,b4_srv}.rs`、`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`tools/netgd-recv/src/recv_core.c`、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3209,3 +3221,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-04 | 許可リスト：MBR と隙間、VBR と控え、ボリュームの外、`NETGD.BIT`・`NETGD.OGF`・マウント中のイメージ。表は `NETGD.BIT` の CRC 表を再利用（81 領域）、あふれたら ARM を断る | RAM を増やさない。細切れの保護ファイルを部分的に守るより断る方が安全（R215） | ユーザー（表の置き場所とあふれの扱いは Opus） |
 | 2026-12-04 | 書き込みはコマンドごとに CMD25 1 つ。FIFO にブロックが揃ったら次の DRQ を先に上げる。デバイス 1 は PIO のみ（IDENTIFY に DMA を出さない） | 1 本のループで CMD25 がコマンドの外に残らない。512 語の FIFO で 2 ブロックを重ねられる（シミュで確認）（R215） | Opus（要確認、実機未確認） |
 | 2026-12-04 | `NETGD_B4_SDW` は既定 0（製品は変えない）。1 のビルドは 112,640 B | 実機の OK まで（R215） | ユーザー |
+| 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
