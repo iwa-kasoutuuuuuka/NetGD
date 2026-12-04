@@ -3158,6 +3158,32 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 - **実機（2026-12-04）**：b8sdw2 のまま、`netgd-recv-r217.elf`（2dd4090e…）で 96 MiB の合成 GDI（`make_big_gdi.py`、gd_b0hello のトラック 05 を伸ばしたもの）をフォルダ 161 へ。`NGD:MOUNT … fat_sectors=0 ms=6 free_src=fsinfo`、`NGD:TIME 0001 total_ms=139367 src_kibps=3594 dev_kibps=1731 dev_cmds=958 verify_kibps=2179 rate_kibps=705`（見積もり 2 分 51 秒に対し 2 分 19 秒、`-f` なし）、`NGD:SDW end … refused=0 io_err=0`。リセット後 GDmenu から起動してカラーバー。PC で 6 ファイルとも元とバイト一致、他のファイルの一覧は前と同じ、chkdsk 問題なし。T1 の 37 KB/s から書き込み部分は約 29 倍、1 GB は約 25 分の見込み。
 
+### R218 BBA の SD 書き込みを製品へ：SDW を既定でオン、詳しいログを `NETGD_B4_DIAG` の後ろへ、R217 のレビューの指摘（Opus）
+
+- 担当：Opus（ファーム・netgd-recv・ビルド・文書）。ブランチ build/netgd-b4（push しない）。実機・probe-rs・SD カードには触れていない。
+- 問い：R215〜R217 で実機確認した SD 書き込み（96 MiB を 2 分 19 秒、バイト一致、chkdsk 問題なし）を製品に既定で入れたい。SDW ありの 113,152 B は上限 114,176 B まで残り 1,024 B しかない。残り 4 KB 以上にできるか、診断を失わずに。
+- 結論：
+  - **ログの呼び出しを削るだけで 4,096 B 減った**。新しいビルド時の指定 `NETGD_B4_DIAG=1|0`（既定 0）と `diag!`（`src/b4.rs`）で、詳しい行（CD_READ ごとの `PF b4 r` / `rt`、要約の `sdl` / `sdt` / `tp`、`sd early` / `sd host` のレジスタ一覧、ボタンの窓の途中の行、音声の `au pad` / `fmt` / `ev` / `grp`、起動時の `b7 v4` / `b7 v5` / `b6 v6` / `wdt` / `boot port` / `c1` / `ini found` / `ini keys`、SDW の最初の 16 件の `sdw r` / `w` / `cmd`）を製品から外した。エラー・停止の行、起動の記録、`PF b4 x`、`sum` / `sdm` / `map` / `rec`、`sdw end` / `sum` / `arm` / `verify` / `refused`、`ogfw` は残す。版の行は 1 行（`PF b4 v5 … tag= rec_n= … sdw= diag=`）。defmt の文字列はフラッシュに無いので、効くのは呼び出しの場所と引数の準備のコード。
+  - **SDW を既定でオン**（`NETGD_B4_SDW` 未指定でオン、`=0` で外す）。デバイス 1 は今までどおり ARM の間だけ。
+  - プロファイル `release-z-hot-s` は 93,184 B まで減るが、CD_READ の道の関数にも opt-level z の取り出し（`OUTLINED_FUNCTION_*`）と別のインライン化が入る（逆アセンブルで確認）。安定版 Rust には関数ごとの `#[optimize]` が無いので道だけを s に残せない。実機で測るまで採らない。依存を z・本体を s にすると逆に 114,176 B（LTO で悪化）。`panic-probe` は b4 では使われていない。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、上限 114,176 B）：
+
+| ビルド | イメージ | 残り | .text | .data | .bss |
+|--------|----------|------|-------|-------|------|
+| 変更前 SDW なし（b7v13） | 102,400 | 11,776 | 95,176 | 844 | 3,204 |
+| 変更前 SDW あり（b8sdw2） | 113,152 | 1,024 | 105,864 | 900 | 3,260 |
+| **変更後 既定＝SDW あり（b7v14）** | **109,056** | **5,120** | 101,784 | 900 | 3,204 |
+| 変更後 `NETGD_B4_SDW=0` | 98,304 | 15,872 | 91,512 | 844 | 3,148 |
+| 変更後 `NETGD_B4_DIAG=1`（SDW あり / なし） | 113,152 / 102,400 | 1,024 / 11,776 | 105,856 / 95,176 | 900 / 844 | 3,260 / 3,204 |
+
+- netgd-recv（Sonnet の R217 レビューの should-fix 2 件）：`ngfs.c` `lazy_add` は広げた項目を触れる項目がなくなるまで合わせる（開始点の直前のかたまりが両側に触れる場合。新しいホスト試験は直す前に失敗することを確認）。`xport_pc.c` `src_open` は 2 GiB を超える再開位置で lseek の届くところ（64 KiB の倍数）まで進め、残りを 256 KiB ずつ読み捨てる（以前は 0 から 8 KiB ずつ）。範囲は `ng_pc_seek_max`（ホスト試験は `--seekmax`）。ホスト試験 66 件（+2）すべて通る。DreamSDK でビルド、警告なし。
+- 速さへの影響：製品のプロファイルは今までどおり `release`（s）。CD_READ の道から消えたのは読みごとの RTT の 2 行だけ。
+- 成果物（コミットしない、`tools/pinfind/out/`）：`NETGD-b7v14.OGF`（詰めた 114,688 B、イメージ 109,056 B、sha256 `e352aad1f5b5eeeb…`）、`b7v14-app.elf`（`b85570a781c604dc…`）、`netgd-recv-r218.elf`（`7bbece6ac4f2915e…`、`tools/netgd-recv/netgd-recv.elf` と同じ）、`netgd-recv-pause100000.elf`（`c0275ff03f84875f…`、書いたセクタ 100,000＝96 MiB のジョブのデータの約半分で `NGD:PAUSE`）。作り方は計画 §12.4。
+- 実機の確認の試験（ユーザー向け）：計画 §12.5（T2 普段の遊び・CD 音声・ボタンの切替、T4 書き込みの途中の電源断 → 普通に起動 → chkdsk → resume で完走、T6 96 MiB を `-f` でもう 1 回）。
+- 信頼度：大きさは測定、ホスト試験は確認済み。実機は未確認（b7v14 は未書き込み）。Sonnet の書き込み前レビューを推奨。
+- 根拠：コミット ab094b27（ファーム）、a8d70c5e（netgd-recv）。
+- 関連：`mcu/netgd/src/{b4,b4_srv,b4_card,b4_cdda,b4_sdw}.rs`、`mcu/netgd/Cargo.toml`、`tools/netgd-recv/src/{ngfs,xport_pc}.c`、`tools/netgd-recv/test/{run_tests.py,test_host.c}`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` §12、`README.md` §8。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3245,3 +3271,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | 書き込みはコマンドごとに CMD25 1 つ。FIFO にブロックが揃ったら次の DRQ を先に上げる。デバイス 1 は PIO のみ（IDENTIFY に DMA を出さない） | 1 本のループで CMD25 がコマンドの外に残らない。512 語の FIFO で 2 ブロックを重ねられる（シミュで確認）（R215） | Opus（要確認、実機未確認） |
 | 2026-12-04 | `NETGD_B4_SDW` は既定 0（製品は変えない）。1 のビルドは 112,640 B | 実機の OK まで（R215） | ユーザー |
 | 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
+| 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |

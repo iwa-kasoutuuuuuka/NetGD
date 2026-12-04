@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v13**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v13）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R214 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v13**（feature `b4,resident`、SD と BBA から更新できる形）+ FPGA ビットストリーム **v55r**。**製品候補 b7v14** は b7v13 に BBA 経由の SD 書き込み（§8）を既定で足したもの（実機の確認待ち、R218）。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v13）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R214 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v13** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v13) in LOG entries R205–R214, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v13** (features `b4,resident`, updatable from the SD card and over the BBA) with FPGA bitstream **v55r**; the **product candidate b7v14** adds SD writes over the BBA (§8) by default (hardware sign-off pending, R218); **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v13) in LOG entries R205–R214, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -44,7 +44,7 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmwar
 | 複数枚組の入れ替え / Multi-disc swap | 一部 / Partial | ボタンで次の番号のフォルダに入れ替えられる。複数枚組のゲームでは未確認 / The button swaps to the next numbered folder; not yet tried with a multi-disc game |
 | ファーム更新 / Firmware update | SD と BBA から動く / Works from SD and over the BBA | 16 KB の常駐部（`0x80000`〜`0x83FFF`）が本体（`0x84000`〜）を書き換える。SD のルートに今と違う `NETGD.OGF` を置いて電源を入れるだけで自動で更新（b7v9〜b7v10、R211）。壊れたファイルは書かずに断り、二度と頼まない。書き込み中の電源断は次の電源投入で自動で書き直す。ボタンを押したまま電源を入れると、本体を通さずに常駐部が `NETGD.OGF` を書く（予備）。BBA からは §7 のツール（dcload-ip で走らせる）で更新できる（b7v11、R212）。常駐部そのものは SWD でしか書き換えられない / A 16 KB resident (`0x80000`–`0x83FFF`) rewrites the application (`0x84000`–). Put a different `NETGD.OGF` in the card root and power on: the update runs by itself (b7v9–b7v10, R211). A broken file is refused, never written, and not asked for again; a power cut while writing is repaired at the next power-on. Holding the button at power-on makes the resident write `NETGD.OGF` without going through the application (fallback). Updates over the BBA use the tool in §7, run from dcload-ip (b7v11, R212). The resident itself can only be rewritten over SWD |
 | 堅牢性 / Robustness | 一部 / Partial | b7v13（R214、実機確認）：応答中の SD の読み誤りは読み直しとカードの再初期化で救う（再初期化は約 0.1 s、ゲームは止まらない）。直せる種類の止まりは MCU をリセットして同じフォルダを出し直し、約 1 s の中断のあとゲームが続いた（電源投入ごとに 3 回まで）。短い間に 2 回続くと Dreamcast の側が読み込みをやめる / b7v13 (R214, verified on hardware): SD read errors while serving are retried and the card re-initialised (about 0.1 s, the game keeps going). Recoverable stops reset the MCU and serve the same folder again; after a ~1 s gap the game carried on (at most 3 per power-on). Two such resets in quick succession make the Dreamcast give up |
-| BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
+| BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 動く（製品候補 b7v14）/ Works (product candidate b7v14) | PC のゲームイメージを BBA で SD カードのフォルダに書く（§8）。試験ビルド b8sdw2 + `netgd-recv` で 96 MiB の GDI を 2 分 19 秒（照合込み 705 KiB/s）、PC で元とバイト一致、chkdsk 問題なし（R217）。b7v14 は同じ機能を製品に既定で入れたもの（R218）。普段の遊び・電源断の試験は確認待ち / Writes a PC game image to a folder on the SD card over the BBA (§8). With the test build b8sdw2 and `netgd-recv`, a 96 MiB GDI took 2 min 19 s (705 KiB/s including verify), byte-identical on the PC, chkdsk clean (R217). b7v14 has the same feature on by default in the product (R218); normal play and the power-cut test are still to be checked |
 
 
 ### 読み込みの速さ / Read speed
@@ -255,6 +255,32 @@ dc-tool-ip -t <Dreamcast IP> -x netgd-ogfput.elf
 - **書き方：** ドライブはカードの `NETGD.OGF` が占める場所の中だけに書き、FAT・ディレクトリ・MBR には書きません。先頭を無効にしてから中身を書き、ドライブがカードから読み直して照合したあと、先頭を最後に書きます。途中で電源が切れても今のファームのまま起動し、もう一度走らせれば最後まで進みます。 / **How it writes:** the drive only writes inside the sectors the card's `NETGD.OGF` occupies, never the FAT, a directory or the MBR. It invalidates the header, writes the contents, re-reads them from the card to verify, and writes the header last. A power cut leaves the current firmware running; running the tool again finishes the job.
 - **適用：** 画面で A か START を長押しすると、その場で常駐部が書き込みます（約 3 秒）。B なら次の電源投入で入ります。更新を頼めるのは電源投入ごとに 1 回なので、更新した直後の起動では電源を入れ直してください。 / **Applying:** hold A or START on the confirmation screen to install now (about 3 s); B installs at the next power-on. One request per power-on, so power-cycle first if this boot just installed an update.
 - ツールは NetGD 以外のドライブ（純正 GDEMU など）には何も送りません。 / The tool sends nothing to a drive that is not NetGD (e.g. a stock GDEMU).
+
+### 8. BBA で SD カードにゲームを書く / Writing games to the SD card over the BBA
+
+b7v14 以降（§6 の常駐部 + `NETGD-b7v14.OGF`）。カードを抜かずに、PC のゲームイメージ（`.gdi` / `.cdi`）を Dreamcast の BBA 経由で SD カードの番号つきフォルダに書きます。PC 側は [`tools/netgd-send`](tools/netgd-send)、Dreamcast 側は [`tools/netgd-recv`](tools/netgd-recv/README_ja.md)（dcload-ip で走らせる）。**§7 の「最初の 1 回の詰めた `NETGD.OGF`」はこの機能には要りません**（それはファーム更新のためのもの）。
+
+From b7v14 (the §6 resident + `NETGD-b7v14.OGF`): write a game image (`.gdi` / `.cdi`) from the PC to a numbered folder on the SD card over the Dreamcast's BBA, without taking the card out. PC side: [`tools/netgd-send`](tools/netgd-send); Dreamcast side: [`tools/netgd-recv`](tools/netgd-recv/README_ja.md), run from dcload-ip. **The one-time filled `NETGD.OGF` of §7 is not needed for this** (that is for firmware updates).
+
+```powershell
+# 1. PC：ジョブを作る（Windows の Python で。msys の python はドライブ付きのパスを扱えない）
+#    PC: make the job (Windows Python; the msys python cannot handle drive-letter paths)
+py -3 tools\netgd-send\netgd-send.py prepare D:\games\mygame\disc.gdi --job H:\netgd\dc1 --slot 12
+# 2. Dreamcast で GDmenu から dcload-ip を起動し、netgd-recv を送る（ジョブと同じドライブを /pc/ に）
+#    Start dcload-ip from GDmenu, then send netgd-recv (the job's drive as /pc/)
+<Dreamcast-Dev-Tools-for-BBA>\scripts\dc_run.ps1 tools\netgd-recv\netgd-recv.elf -PcRoot H:\ -Fast
+#    または / or:  dc-tool-ip -t <Dreamcast IP> -c H:\ -f -x tools\netgd-recv\netgd-recv.elf
+# 3. 結果を見る（終了コード 0 = 成功、2 = 途中で止まった・再実行で続く、1 = 失敗）
+#    Check the result (exit code 0 = done, 2 = stopped, run again to continue, 1 = failed)
+py -3 tools\netgd-send\netgd-send.py collect --job H:\netgd\dc1
+# 4. 画面の指示どおり Dreamcast をリセット → GDmenu に新しいフォルダが出る
+#    Reset the Dreamcast as the screen says -> the new folder shows up in GDmenu
+```
+
+- **速さ：** 96 MiB で約 2 分 20 秒、1 GB で約 25〜30 分の見込み。`-f`（`-Fast`）で約 1 割速い。`prepare` が見積もりを出します。 / **Speed:** about 2 min 20 s for 96 MiB, roughly 25–30 min per GB (estimate); `-f` (`-Fast`) is about 10 % faster. `prepare` prints an estimate.
+- **安全：** ドライブは書き込みの間（鍵つきの ARM の間）だけ SD を 2 台目のディスクとして見せ、MBR・ブートセクタ・`NETGD.BIT`・`NETGD.OGF`・今出しているイメージへの書き込みは断ります。普段の遊びでは何も変わりません。書いたファイルはドライブがカードから読み直して照合します。 / **Safety:** the drive exposes the card as a second disk only while a keyed session is armed, and refuses writes to the MBR, boot sector, `NETGD.BIT`, `NETGD.OGF` and the image being served. Nothing changes in normal play. Written files are read back from the card by the drive and verified.
+- **途中で止まったら：** 電源断・B ボタン・`cancel.req` で止まっても、書きかけのフォルダは GDmenu に出ません。`--mode resume` で作ったジョブなら、同じ手順をもう一度実行すると続きから書きます。 / **If it stops:** after a power cut, the B button or `cancel.req`, the half-written folder stays invisible; with a `--mode resume` job, run the same steps again to continue.
+- **dc-tool-ip を強制終了しない**でください（Dreamcast の電源の入れ直しが必要になります）。ときどき PC でカードを `chkdsk` してください。 / **Do not kill dc-tool-ip** (the Dreamcast then needs a power cycle). Check the card with `chkdsk` on a PC now and then.
 
 ## 今のファームウェアにできること / What the firmware does
 

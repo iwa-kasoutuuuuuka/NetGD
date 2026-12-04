@@ -57,7 +57,7 @@ b4 のファームは F6 の書き込みセッション（BEGIN/END/STATUS の F
 R215 の実機 T1（128 GB・クラスタ 32 KiB）では、マウントの FAT 全走査（約 30,500 セクタ × 2 回読み）に **約 21 秒**かかった。SD 書き込みセッションでは代わりに：
 
 - **FSInfo** が揃っていて（3 つの署名、空き数 ≤ クラスタ数、「次の空き」がクラスタ番号か「不明」）妥当なら、その空き数を FatFs の `free_clst` に**見積もり**として入れ、マウントでは FAT を読まない（`NGD:MOUNT pct=100 fat_sectors=0 ms=… free_src=fsinfo`、`NGD:HELLO … free_src=fsinfo`）。FSInfo が使えなければ従来の全走査（`free_src=scan`）。
-- 連続領域の表は**遅延して**作る：必要になったとき、FSInfo の「次の空き」の FAT セクタから 256 セクタずつ（各 2 回読み・CRC 一致）読み、表で足りる空きランが見つかった時点で止める。末尾まで行けば先頭に戻って 1 周。かたまりの境目・1 周の継ぎ目にまたがるランはつなぐ。1 周しても無ければ従来どおり（表があふれていたら全走査をもう一度してから）`EFRAG`。
+- 連続領域の表は**遅延して**作る：必要になったとき、FSInfo の「次の空き」の FAT セクタから 256 セクタずつ（各 2 回読み・CRC 一致）読み、表で足りる空きランが見つかった時点で止める。末尾まで行けば先頭に戻って 1 周。かたまりの境目・1 周の継ぎ目にまたがるランはつなぐ（R218：開始点の直前のかたまりが両側の項目に触れるときは、触れる項目がなくなるまでまとめる）。1 周しても無ければ従来どおり（表があふれていたら全走査をもう一度してから）`EFRAG`。
 - 見積もりは**空きの事前判定と表示だけ**に使う。確保は今までどおり FAT そのもの（claim の 2 回読み、`f_expand`）を見るので、FSInfo が間違っていても重なった確保にはならない（結果が `EFRAG` / `ENOSPC` になるだけ）。
 - 次のときは FAT を数えてから判定する（`NGD:ALLOC pct=100 fat_sectors=…`）：見積もりが「必要量 + 余裕 16 MiB + 1 GiB」より少ない（満杯に近いカード、漏れたクラスタで FSInfo が過大なカード）、対象フォルダに確保の途中で止まった `NETGD.CKP`（ALLOCATING か読めない）がある（自分の確保中の電源断：FSInfo が古い）。
 - `fullscan.req` で従来の全走査に戻せる。F6 のセッション（`FW_CAP_SESSION`）とメニューは従来どおり全走査（`ng_cfg.fast_mount = -1`：SDW のときだけ）。
@@ -71,7 +71,7 @@ R215 の実機 T1（128 GB・クラスタ 32 KiB）では、マウントの FAT 
 
 `netgd-send prepare` は同じ区分の**見積もり**を 2 行出す（`netgd_send/estimate.py`、R215 T1 の実測と dc-tool-ip の待ちから）。
 
-電源断の試験用ビルド：`.\build.ps1 -BbaTools <…> -TestPauseAt N`（`make TEST_PAUSE_AT=N`）で `netgd-recv-pause<N>.elf`。書いたセクタが N を超えたところで `NGD:PAUSE` を出して止まる（ここで電源を切る）。
+電源断の試験用ビルド：`.\build.ps1 -BbaTools <…> -TestPauseAt N`（`make TEST_PAUSE_AT=N`）で `netgd-recv-pause<N>.elf`。書いたセクタが N を超えたところで `NGD:PAUSE` を出して止まる（ここで電源を切る）。R218 の製品確認（96 MiB のジョブの途中）は N = 100000（データの約半分、約 49 MiB）：`netgd-recv-pause100000.elf`。
 
 ## 安全（設計 5.5、8）
 
@@ -147,7 +147,7 @@ python tools\netgd-recv\test\run_tests.py TestBasics    # 動作確認だけ
 6. **`g1_ata_flush`（FLUSH CACHE）が成功するか**（ファーム F2）。失敗すると FatFs の `CTRL_SYNC` が `FR_DISK_ERR` になる。
 7. **マウントの時間**：`NGD:MOUNT pct=100 fat_sectors=… ms=…` の `ms`（FAT 全体を 256 セクタのコマンドで 2 回読む時間）と、SIM 行に相当する `rdmis`（読み直しの回数。コンソールには出ないので、`EIO` が出たら疑う）。256 セクタ（セクタ数レジスタ 0）の読み出しコマンドをファームと KOS `g1ata` が PIO・DMA の両方で通すか。長すぎるなら、2 回読みをやめて 1 回にする（空きの誤差は化け 1 ビットにつき 1 クラスタで、事前判定には 16 MiB の余裕がある）かどうかを、この数字で決める。
 7b. **STATUS の FNV 照合が通るか**：`NGD:HELLO caps=7` のとき `ngblk_stats.fnv_mismatches` が 0 のままか。最初の実行で `fnvbad` が出るなら、ファームの FNV の取り方（コマンド全体で 1 つの値）とアプリの照合（`ngblk_write`）を突き合わせる。
-8. **`/pc/` の読み出し**：64 KiB 単位の `fread`、再開位置の `fseek`（2 GiB を超える位置は読み捨て）。読み出し速度を測る（設計 G2-3b）。
+8. **`/pc/` の読み出し**：64 KiB 単位の `fread`、再開位置の `lseek`（2 GiB を超える位置は lseek で届くところまで進めてから残りを 256 KiB ずつ読み捨て、R218）。読み出し速度を測る（設計 G2-3b）。
 9. **セッション終了後に BIOS がディスクを認識するか**（設計 R10）：`WSESSION_END` の後 `exit(0)` で dcload に戻り、さらに本体メニューへ戻れるか。
 10. **`localtime`/`time`**（`get_fattime`）が RTC を返すか（返さなくても動くが、ファイルの日付が 2025-06-01 になる）。
 11. **スタック**：`ng_probe_t`、`FILINFO`（LFN 255 文字）、`list_rec` の 4 KB 配列が KOS のメインスレッドで足りるか（足りなければ `static` にする）。

@@ -116,7 +116,7 @@ SRAM1 は変わらない（15,656 B）。SRAM0 の静的領域 +112 B（スタ�
 - KOS g1ata の PIO の速さとデバイス 1 のフロー制御の実際の動き（シミュは通る）。`/pc/` の 16 KiB 読みの速さ。
 - R214 の tick 経路の復帰リセットが CMD25 の途中に来たときのカードの振る舞い（CMD0 で戻る見込み）。
 - FAT・ディレクトリの書き込みの照合（いまは無し）。必要なら VERIFY を 1 セクタずつ使う。
-- SDW の約 10.5 KB を製品に入れると残りは 1 KB。既定にする前にログを減らすか決める。
+- SDW の約 10.5 KB を製品に入れると残りは 1 KB。既定にする前にログを減らすか決める。→ **R218 で決めた**：詳しいログを `NETGD_B4_DIAG` の後ろに入れ、SDW を既定でオンにした（§12）。
 
 ## 11. 速さ（R217）**[コード][試験]**（実機は未測定）
 
@@ -161,3 +161,71 @@ INFO / チェックポイントは既に 8 MiB ごと（`ckp_bytes`）で、律�
 6. 比べたい場合：ジョブフォルダに `fullscan.req` を置いて 1 回（マウントの差）。
 
 見る数字：`NGD:MOUNT … fat_sectors=0 … free_src=fsinfo`、`NGD:TIME session … mount_ms`、`NGD:TIME 0001` の `src_kibps`（期待 3,000 前後、`-f` で 6,000 以上）・`dev_kibps`（期待 1,100〜1,200）・`dev_cmds`（約 800 = 256 セクタずつ + FAT・ディレクトリ）・`verify_kibps`（約 2,100）・`ui_ms`・`ckp_n`（11）。RTT：`PF b4 sdw sum … wr_kbps= card_us= host_us=`。だめな形：`src_kibps` が数百（stdio のまま・dcload の再送）、`dev_kibps` が 1,200 より大きく下がる（PIO が律速 → 自前の PIO 書き込みを検討）、`NGD:ALLOC` の行が出る（遅延走査が全周した・FSInfo が使えない）。
+
+## 12. 製品へ（R218、b7v14）**[測定][試験]**（実機は未確認）
+
+### 12.1 変更
+
+- **SDW を既定でオン**（`NETGD_B4_SDW` を書かなければオン、`=0` で外す＝b7v13 と同じ形）。デバイス 1 は今までどおり鍵つきの ARM の間だけ答える。ARM しなければ普段の動きは変わらない（デバイス 1 のコマンドは数えるだけ）。
+- **詳しいログを `NETGD_B4_DIAG=1` の後ろへ**（既定 0。`src/b4.rs` の `diag!`）。製品から消える行：CD_READ ごとの `PF b4 r` と `PF b4 rt`、要約の `PF b4 sdl`・`sdt`・`tp`、`PF b4 sd early`・`sd host`（レジスタの一覧）、ボタンの窓の途中の行（`btn win phase`・`btn win redetect`・`btn cmd`）、音声の `au pad`・`au fmt`・`au ev`・`au grp`、起動時の `b7 v4`・`b7 v5`・`b6 v6`・`wdt`・`boot port`・`c1 ncfg_low`・`ini found=true`・`ini keys`、SDW の最初の 16 件の `sdw r`・`sdw w`・`sdw cmd`（失敗したコマンドの行は残る）。
+- **残す行**：エラー・停止の行すべて、起動の記録（`PF b4 prev` / `flash rec` / `resident`）、`PF b4 cfg`・`sd r=`・`bit`・`gdi`・`trk`・`ps`・`up ms=`・`ini eff`、`PF b4 x`（コマンドごと）、`hl`・`rstn`・`gd`・`btn sw`・`btn win done`・`rst goto`、要約の `PF b4 sum`・`sdm`・`map`・`rec`・`au sum`、`sdw arm`・`sdw verify`・`sdw end`・`sdw sum`・`sdw refused`、`ogfw …`。
+- 起動の版の行を 1 行にまとめた：`PF b4 v5 nop_def= autoq_s= flash= tag= rec_n= rec_max= sderr_n= stop_at= stop_all= sdw= diag=`（`PF b4 b7 v13` と `PF b4 sdw build` は無くなった）。
+- `NETGD_B4_DIAG=1` で作ると b7v13 / b8sdw2 と同じ行が出て、大きさも同じ（SDW オンで 113,152 B、オフで 102,400 B）。
+
+### 12.2 大きさ **[測定]**
+
+`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4,resident`（上限 114,176 B）：
+
+| ビルド | イメージ | 残り | .text | .data | .bss |
+|--------|----------|------|-------|-------|------|
+| 変更前 SDW なし（b7v13） | 102,400 | 11,776 | 95,176 | 844 | 3,204 |
+| 変更前 SDW あり（b8sdw2） | 113,152 | 1,024 | 105,864 | 900 | 3,260 |
+| **変更後 既定（SDW あり、b7v14）** | **109,056** | **5,120** | 101,784 | 900 | 3,204 |
+| 変更後 `NETGD_B4_SDW=0` | 98,304 | 15,872 | 91,512 | 844 | 3,148 |
+| 変更後 `NETGD_B4_DIAG=1` | 113,152 | 1,024 | 105,856 | 900 | 3,260 |
+| 変更後 `NETGD_B4_DIAG=1 NETGD_B4_SDW=0` | 102,400 | 11,776 | 95,176 | 844 | 3,204 |
+
+調べたが採らなかったもの：
+
+- **プロファイル `release-z-hot-s`**（本体は opt-level z、lzma・embassy-atsam3・psload は s）：93,184 B（残り 20,992 B）。`release-z` は 96,768 B（変更前の SDW あり）。ただし z では LLVM の関数の取り出し（`OUTLINED_FUNCTION_*`）とインライン化の差が CD_READ の道（`srv::data_in`・`card::win_load`・`au::pump`）にも入る（逆アセンブルで確認：呼び出しの形が変わる）。安定版の Rust には関数ごとの `#[optimize]` が無く、道だけを s に残せない。実機で読みの速さ（`PF b4 tp`、DIAG ビルド）と CD-DA を測るまでは使わない。
+- 依存を z・本体を s（`package."*"` を z）：逆に 114,176 B に増えた（LTO で混ぜると悪くなる）。
+- `panic-probe`：b4 では使われていない（b4 は自前の panic ハンドラ。cargo が「unused dependency」と言う）。大きさには効かない。`lto = "fat"`・`codegen-units = 1` は既に設定済み。
+- core::fmt は合わせて約 1.5 KB（`Formatter::pad` など）。panic の位置の表示などから来るもので、外すには panic の扱いを変える必要があり、今回は見送り。
+
+速さへの影響：製品のプロファイルは今までどおり `release`（opt-level s）で、消えたのはログの呼び出しだけ。CD_READ の道で消えたのは読みごとの `PF b4 r` / `rt` の 2 行（RTT への書き込み）で、道は短くなる方向にしか変わらない。
+
+### 12.3 netgd-recv（R217 のレビューの指摘）
+
+- `ngfs.c` `lazy_add`：遅延走査の開始点の直前のかたまりは、折り返した側のかけらと最初のかたまりのかけらの **2 つ**に触れることがある。広げた項目を、触れる項目がなくなるまで合わせる（ホスト試験 `test_a_run_bridged_by_the_last_chunk_is_one_entry`：直す前は失敗する）。
+- `xport_pc.c` `src_open`：再開の位置が lseek の届く範囲（dcload は 32 ビット符号つき）を超えるとき、範囲の 64 KiB の倍数まで lseek してから、残りを 256 KiB ずつ読み捨てる（以前は 0 から 8 KiB ずつ：3 GiB の位置なら dcload の読み約 39 万回）。ホスト試験 `test_resume_beyond_the_lseek_limit`（`--seekmax` で範囲を小さくして 1 MiB の位置で通す）。
+- ホスト試験 66 件（+2）すべて通る。
+
+### 12.4 成果物（コミットしない、`tools/pinfind/out/`）
+
+| ファイル | sha256 | 中身 |
+|----------|--------|------|
+| `NETGD-b7v14.OGF` | `e352aad1f5b5eeeb0055e216fcf25847dc2c5f079b01e105cfe569cb221690a4` | 製品候補、詰めた 114,688 B（イメージ 109,056 B）、`NETGD_BUILD_TAG=b7v14` |
+| `b7v14-app.elf` | `b85570a781c604dc625f99a990fb1ce792eb722c88499a1993bf22e1392b9c91` | 上の ELF（seal 済み） |
+| `netgd-recv-r218.elf` | `7bbece6ac4f2915e340d0d4274bfc8bc208eb66ce44a5e1ac1dc5c71507e49e7` | `tools/netgd-recv/netgd-recv.elf` と同じ |
+| `netgd-recv-pause100000.elf` | `c0275ff03f84875f30e7d6ac66ee2ae617e047b6064283d9b481b9989ec07fb0` | 電源断の試験用：書いたセクタが 100,000（約 49 MiB）を超えたところで `NGD:PAUSE` |
+
+作り方（`mcu/netgd` で）：`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=b7v14 cargo build --release --no-default-features --features b4,resident` → `python tools/fwimage/fwimage.py --layout 16k seal <elf> -o b7v14-app.elf` → `python tools/fwimage/fwimage.py --layout 16k build --elf b7v14-app.elf --target 2e --format 3 --fill -o NETGD-b7v14.OGF`。netgd-recv：`tools\netgd-recv\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools`（と `-TestPauseAt 100000`）。
+
+**N = 100,000 の理由**：96 MiB のジョブで書くセクタは約 196,608（データ）+ FAT・ディレクトリ・チェックポイント。100,000 はデータの約半分（約 49 MiB、確保もチェックポイントも済んだ後、確定の前）。
+
+### 12.5 製品の確認の試験（ユーザーの作業）
+
+入れ方：`NETGD-b7v14.OGF` を §7 の BBA 更新（`netgd-ogfput`）で入れるか、SD のルートの `NETGD.OGF` と置き換えて電源を入れる（自動更新）。RTT を見られるなら起動の行 `PF b4 v5 … tag=b7v14 … sdw=true diag=false`。
+
+1. **T2 普段の遊び方が変わらない**：GDmenu → ゲーム（例：Crazy Taxi）を数分、CD 音声（BIOS の CD プレーヤーか CD-DA のあるゲーム）、ボタンの短押しで次のフォルダへの切替を 1 回、ゲーム中のリセットを 1 回。テレビは b7v13 と同じに動くこと。RTT：`PF b4 x` の流れは今までどおり、`PF b4 r` / `rt` / `tp` の行は**もう出ない**（DIAG）、要約の `PF b4 sum`・`map`・`rec`（`stk_free` が 1,500 B 以上）、`PF b4 sdw sum armed=false`。だめな形：`PF b4 stop`、`PF b4 rec reset`、ゲームが止まる・音が出ない。
+2. **T4 書き込み中の電源断**：
+   1. `py -3 tools\netgd-send\netgd-send.py prepare H:\netgd-test\big96\disc.gdi --job H:\netgd\dc1 --slot 162 --mode resume`
+   2. `H:\DC\tools\dc-bba-tools\scripts\dc_run.ps1 H:\OpenGDEmu-b4\tools\pinfind\out\netgd-recv-pause100000.elf -PcRoot H:\ -Log <log>`
+   3. コンソールに `NGD:PAUSE test build: cut the power now` が出たら（開始から 1〜2 分）Dreamcast の電源を切る。
+   4. 電源を入れる → b4 が普通に起動し GDmenu が出る（162 はまだ見えない＝`.NGP` のまま）。ほかのゲームが 1 本起動すること。
+   5. カードを PC で `chkdsk E:`（修正なし）。問題なしを期待（確保は済んでいるので FAT とディレクトリは揃っている）。カードを戻す。
+   6. 普通のアプリで同じジョブ（resume）：`dc_run.ps1 H:\OpenGDEmu-b4\tools\pinfind\out\netgd-recv-r218.elf -PcRoot H:\ -Log <log>` → `NGD:RESUME 0001 … offset=…`（0 でない）、`NGD:DONE 0001 ok`、`NGD:FINISH ok`。`py -3 tools\netgd-send\netgd-send.py collect --job H:\netgd\dc1`（終了コード 0、「resumed from」）。
+   7. Dreamcast をリセット → GDmenu に 162、起動してカラーバー。PC で `chkdsk E:`、`fc /b` で 6 ファイルとも元と一致。
+3. **T6 96 MiB の再実行（`-f`）**：`prepare … --slot 161 --mode overwrite`、`dc_run.ps1 … netgd-recv-r218.elf -PcRoot H:\ -Fast` → collect。`NGD:TIME 0001 total_ms=`（R217 の 139,367 より短い見込み）、`NGD:SDW end … refused=0 io_err=0`、RTT `PF b4 sdw end=1 … refused=0 io_err=0`。リセット → 起動、chkdsk、`fc /b`。
+
+だめな形（どれでも）：`NGD:ERROR`、`refused` か `io_err` が 0 でない、chkdsk の誤り、ほかのファイルの変化、`PF b4 stop`。
