@@ -24,7 +24,7 @@ EXIT_OK, EXIT_ERR, EXIT_INCOMPLETE, EXIT_CANCEL = 0, 1, 2, 3
 class Ctx(object):
     def __init__(self, a, out, err, inp):
         self.a, self.out, self.err, self.inp = a, out, err, inp
-        self.client = cl.NetgdClient(a.host, a.port, timeout=a.timeout)
+        self.client = cl.NetgdClient(a.host, a.port, timeout=a.timeout, retries=a.retries)
 
     def p(self, s=""):
         print(s, file=self.out)
@@ -285,6 +285,7 @@ def build_parser():
     ap.add_argument("--host", default=os.environ.get("NETGD_HOST", DEFAULT_HOST), help="DC IP (default %(default)s, env NETGD_HOST)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("NETGD_PORT", DEFAULT_PORT)))
     ap.add_argument("--timeout", type=float, default=30.0, help="network timeout in seconds")
+    ap.add_argument("--retries", type=int, default=3, help="retries of a dropped request / bad range (default 3)")
     ap.add_argument("--lang", choices=("ja", "en"), help="message language (default ja, env NETGD_LANG)")
     ap.add_argument("--json", action="store_true", help="machine-readable output where it applies")
     ap.add_argument("-q", "--quiet", action="store_true", help="no progress display")

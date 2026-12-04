@@ -1,0 +1,129 @@
+# netgd（NetGD マネージャの PC 側、`netgd` コマンドと Python API）
+
+BBA（ブロードバンドアダプタ）でつないだ Dreamcast の **NetGD の SD カード**と **VMU** を、PC から操作する。
+相手は Dreamcast で動く `netgd-mgr`（`tools/netgd-mgr`、HTTP/1.1 + JSON、ポート 80）。API の仕様は `docs/design/netgd-manager.md`。
+
+> **重要：`netgd-mgr`（DC 側）はまだ無い。実機では何も確かめていない。**
+> ここにあるのは PC 側と、仕様どおりに答える**疑似 DC**（`tests/fake_dc.py`）での単体テストだけ。
+> SD カードに書く道具なので、実機での最初の確認は**捨ててよいカード**で、毎回 chkdsk すること。
+
+GUI（`README_gui_ja.md`）と MCP サーバ（`mcp/README_ja.md`）は、このパッケージの Python API の上に作られている。
+
+## 用意
+
+- Python 3.10 以上（Windows は `py -3`）。**標準ライブラリだけ**。インストールは不要。
+- イメージの検査とマニフェストは `tools/netgd-send` の `netgd_send` を使う（同じリポジトリにあれば自動で読む。別の場所なら環境変数 `NETGD_SEND_PATH`）。
+- 直結ケーブル：PC 192.168.10.1 ／ Dreamcast 192.168.10.2（既定）。
+- dcload から起動するなら DreamSDK の `dc-tool-ip`（`DC_TOOL_IP` か `DREAMSDK_HOME`、無ければ `C:\DreamSDK`、`PATH` の順に探す）。
+
+```
+cd H:\OpenGDEmu-b4\tools\netgd
+py -3 -m netgd --help
+py -3 -m netgd info
+```
+
+## 起動のしかた（Dreamcast 側）
+
+| 形 | 方法 | 違い |
+|----|------|------|
+| 単体 | GDmenu から `netgd-mgr` の CDI を起動 | HTTP だけ。イメージは PC が HTTP で送る |
+| dcload の下 | `py -3 -m netgd start`（dcload-ip の画面で待っている Dreamcast に `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` を送る） | イメージのファイルを **DC が `/pc/` から直接読む**（速い経路） |
+
+`netgd start` は、まず `GET /api/info` で動いているか確かめ、答えが無ければ ping を見てから `dc-tool-ip` を**裏で**起動し、最大 20 秒待つ。
+`dc-tool-ip` はそのまま動き続ける（DC のコンソールと `/pc/` のファイル置き場）。ログは `%LOCALAPPDATA%\netgd\logs\`、状態は `%LOCALAPPDATA%\netgd\launch.json`（`/pc/` がどのドライブか）。
+
+- `--pc-dir H:\games`：`dc-tool-ip` の作業フォルダ。**このドライブが `/pc/` になる**。送るイメージは同じドライブに置くこと（他のドライブのファイル、空白・日本語を含むパスのファイルは自動で HTTP で送る）。
+- `--elf`：`netgd-mgr.elf`（既定は `NETGD_MGR_ELF`、無ければ `tools/netgd-mgr/netgd-mgr.elf`）。
+
+## コマンド
+
+共通：`--host IP`（既定 192.168.10.2、`NETGD_HOST`）、`--lang en`（英語。`NETGD_LANG=en` でも）、`--json`（機械向けの出力）、`-q`（進み具合を出さない）、`--timeout 秒`、`--retries N`。
+
+| コマンド | 内容 |
+|----------|------|
+| `start` | netgd-mgr を探す／dcload の下で起動する |
+| `info` | 版、SD 書き込みセッションの状態、マウント中のイメージ、空き、保護されているもの、VMU |
+| `send IMAGE [--slot auto\|N \| --name 名前] [--title 題名] [--art 絵] [--mode resume\|new\|overwrite] [--via auto\|http\|pc] [--no-verify] [--allow-fragmented]` | `.gdi` / `.cdi` を SD に書く。**途中で止まっても同じコマンドで続きから**（`NETGD.CKP`） |
+| `ls [PATH] [-l]` | 一覧（`-l`：大きさ、日時、イメージの状態 complete/partial/other、保護） |
+| `get REMOTE [LOCAL]` | SD から取得（範囲ごとに CRC を確かめる） |
+| `put LOCAL REMOTE [--overwrite]` | SD へ書く（`~NGTMP.$$$` に書いてから名前を変える。範囲ごとに CRC、切れても再送） |
+| `rm PATH [-r] [-y]` | 削除（確認あり。64 ファイルを超える再帰削除は Dreamcast で A） |
+| `mv SRC DST [--overwrite]` | 名前変更・移動 |
+| `mkdir PATH [-p]` | フォルダ作成 |
+| `verify PATH [--crc32 XXXXXXXX]` | イメージのフォルダを `NETGD.MF` と照合、またはファイルの CRC32 |
+| `df [--exact]` | 空き容量（`--exact` は FAT を数え直す。大きいカードでは 20 秒ほど） |
+| `end [--abort] [--exit]` | SD 書き込みセッションを終える（DISARM）。**そのあと Dreamcast をリセット**（GDEMU がカードを読み直す） |
+| `vmu ls [SLOT]` | VMU の一覧（スロット、またはファイル） |
+| `vmu pull SLOT [NAME] [-o OUT] [--fmt dci\|raw]` | VMU 丸ごと（`.bin`）か 1 ファイル（`.dci`）を保存 |
+| `vmu backup [SLOT ...] [--dir D]` | 挿さっている VMU を全部バックアップ（前回と同じ中身なら保存しない） |
+| `vmu restore SLOT IMAGE.bin` | 丸ごと書き戻し |
+| `vmu push SLOT FILE.dci [--overwrite]` | 1 ファイル追加 |
+| `vmu rm SLOT NAME [-y]` | 1 ファイル削除 |
+
+終了コード：0 成功、1 失敗、2 途中で止まった（同じコマンドで再開できる）、3 確認で「いいえ」。
+
+### 例
+
+```
+py -3 -m netgd start --pc-dir H:\games
+py -3 -m netgd send "H:\games\Crazy Taxi\Crazy Taxi.gdi"            # 空いている番号フォルダ（02 から）へ
+py -3 -m netgd send H:\games\skies.cdi --name SHMUP/SKIES --title "Skies"
+py -3 -m netgd ls / -l
+py -3 -m netgd verify /02
+py -3 -m netgd put GDEMU.ini /GDEMU.INI --overwrite --force       # Dreamcast で A を押す
+py -3 -m netgd vmu backup
+py -3 -m netgd vmu push a1 SONICADV.dci
+py -3 -m netgd end
+```
+
+## 安全のための決まり
+
+DC 側（`netgd-mgr`）が名前を見て必ず拒否する（PC も先に確かめるが、正は DC）：
+
+- 消さない・名前を変えない・上書きしない：ルート、`/NETGD.BIT`、`/NETGD.OGF`、`01`（メニュー）とその中、**マウント中のイメージのフォルダ**、netgd-mgr 自身のフォルダ、それらを中に含むフォルダ。`--force` でも変えられない。
+- `GDEMU.ini`（と `GDEMU.CFG`）は読み取り専用。`--force` を付け、さらに Dreamcast で A を押したときだけ書ける。
+- パスは ASCII だけ、`..` は使えない。
+- VMU の書き込み・削除・書き戻しは、**毎回 Dreamcast で A**（DC の画面の設定で「この起動中は全部許可」にできる。PC からは変えられない）。
+- **VMU に書く前に、PC が必ずその VMU を丸ごとバックアップ**する（`%LOCALAPPDATA%\netgd\vmu-backup\vmu_<識別名>\<日時>_<スロット>.bin`、`NETGD_BACKUP_DIR` で変更）。書くときはその内容の ETag を `If-Match` に付けるので、待っている間に VMU を差し替えられたら書かれない（412）。
+- コピー禁止の VMU セーブは VMU → VMU にコピーしない（PC へのバックアップと書き戻しはできる）。
+
+SD 書き込みセッション：最初の SD 操作で DC がファームを ARM する（600 秒、30 秒ごとに延長）。何かで切れたら `rearm_needed` になり、`send` は 1 回だけ自動で ARM し直して続ける。終わったら `netgd end` → Dreamcast をリセット。
+
+## Python から使う（GUI・MCP・スクリプト）
+
+```python
+import sys; sys.path.insert(0, r"H:\OpenGDEmu-b4\tools\netgd")
+from netgd.client import NetgdClient
+from netgd import ops, vmu, launch
+
+launch.start()                                   # 動いていなければ dcload の下で起動
+c = NetgdClient()                                # 192.168.10.2:80
+print(c.info()["session"])
+r = ops.send_image(c, r"H:\games\skies.cdi", slot="auto", progress=lambda d, t, n: print(d, t))
+print(r["folder"])
+vmu.backup(c)
+c.session_end()
+```
+
+- 例外は `netgd.client.NetgdError` の下に API のエラーコードごと（`Protected`、`ReadOnly`、`Denied`、`RearmNeeded`、`Exists`、`NoSpace`、`PreconditionFailed` …）。`e.code`（API の `error`）、`e.status`、`e.body`。
+- Dreamcast の A 待ちになる操作には `on_approval=lambda info: ...` を渡すと、待ちに入ったときに 1 回呼ばれる（`info["prompt"]`）。
+- 一覧は `docs/design/netgd-manager.md` の 14 章。
+
+## テスト
+
+```
+cd H:\OpenGDEmu-b4\tools\netgd
+py -3 -m unittest discover -s tests
+```
+
+`tests/fake_dc.py` は仕様どおりに答える疑似 DC（メモリ上の FAT 風の木 + VMU、ガード、ARM 切れ、A／B の許可、通信の化け・切断の注入）。
+単体でも動く：`py -3 tests\fake_dc.py 8080` → `py -3 -m netgd --host 127.0.0.1 --port 8080 info`。
+
+| ファイル | 内容 |
+|----------|------|
+| `tests/test_client.py` | セッション（自動 ARM、rearm、end）、範囲の送受信と CRC、再送・応答の消失、一時名、ガード、許可（A/B、全部許可） |
+| `tests/test_ops.py` | イメージ送信（HTTP、`/pc/`、slot auto、中断からの再開、ARM 切れ、化け、空き・断片化・保護） |
+| `tests/test_vmu.py` | VMU のファイルシステム、バックアップ先行、ETag、拒否、コピー禁止 |
+| `tests/test_cli_launch.py` | CLI（日本語／英語、終了コード、確認）、`launch.start`（偽の dc-tool-ip） |
+
+GUI・MCP のテスト（`test_gui_*`、`test_mcp_*`）も同じフォルダにある（PySide6・MCP SDK が無ければ一部は飛ばされる）。
