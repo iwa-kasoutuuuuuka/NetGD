@@ -235,7 +235,7 @@ TOOL_NAMES = ("netgd_status", "netgd_start", "session_end", "job_status", "vmu_e
 
 def main(argv=None) -> int:
     try:
-        import mcp  # noqa: F401
+        from mcp.server.fastmcp import FastMCP  # noqa: F401
     except ImportError:
         sys.stderr.write("netgd.mcp: the MCP Python SDK is not installed:\n"
                          "  py -3 -m pip install \"mcp>=1.10\"\n")
