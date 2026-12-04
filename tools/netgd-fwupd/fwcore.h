@@ -23,8 +23,17 @@
 #define FW_ACCEPT_2       1u                   /* format masks for fw_header_parse_ex / fw_parse_file_ex */
 #define FW_ACCEPT_3       2u
 #define FW_ACCEPT_ANY     3u                   /* what netgd-fwupd itself accepts: the board decides */
+#ifdef FW_LAYOUT_16K
+/* GDEMU 6.0 (LOG R211, bootcore layout-16k): 16 KB resident, app 0x84000..0x9FE00 (0x9FE00 the
+ * spare page, 0x9FF00 b4's record page). Built in by tools/netgd-ogfput only. */
+#define FW_LAYOUT         0x4000u
+#define FW_APP_BASE       0x00084000u
+#define FW_APP_MAX        (0x0009FE00u - FW_APP_BASE)
+#else
 #define FW_LAYOUT         0x2000u              /* size of the resident region */
 #define FW_APP_BASE       0x00082000u
+#define FW_APP_MAX        (FW_PLANE_LEN - FW_LAYOUT)
+#endif
 #define FW_DESC_OFFSET    0x100u               /* "NGAP" descriptor in a format-3 code image */
 #define FW_DESC_LEN       32u
 #define FW_DESC_VERSION   1u
