@@ -285,15 +285,28 @@ const fn ata_str(s: &[u8], i: usize, base: usize, words: usize) -> Option<u16> {
 /// "NetGD SD"). Word 255 is the integrity word (signature 0xA5 + checksum).
 pub const fn identify_word(i: usize, sectors: u32) -> u16 {
     if i == 255 {
-        let mut sum: u32 = 0xA5;
+        let mut sum: u32 = 0;
         let mut k = 0;
         while k < 255 {
-            let w = identify_word(k, sectors);
-            sum += (w & 0xFF) as u32 + (w >> 8) as u32;
+            sum = identify_sum(sum, identify_word(k, sectors));
             k += 1;
         }
-        return ((0u32.wrapping_sub(sum) & 0xFF) as u16) << 8 | 0xA5;
+        return identify_integrity(sum);
     }
+    identify_word_raw(i, sectors)
+}
+/// The byte sum of IDENTIFY words, word by word (for word 255).
+pub const fn identify_sum(sum: u32, w: u16) -> u32 {
+    sum + (w & 0xFF) as u32 + (w >> 8) as u32
+}
+/// Word 255 from the byte sum of words 0..255: signature 0xA5, and a
+/// checksum byte that makes all 512 bytes sum to 0 mod 256.
+pub const fn identify_integrity(sum: u32) -> u16 {
+    ((0u32.wrapping_sub(sum + 0xA5) & 0xFF) as u16) << 8 | 0xA5
+}
+/// [`identify_word`] for words 0..255 (255 itself: 0; the firmware sums the
+/// words as it makes them and ends with [`identify_integrity`]).
+pub const fn identify_word_raw(i: usize, sectors: u32) -> u16 {
     if let Some(w) = ata_str(b"NETGD-SD", i, 10, 10) {
         return w;
     }
@@ -371,6 +384,11 @@ pub struct Prot<'a> {
 impl<'a> Prot<'a> {
     pub fn new(t: &'a mut [u32]) -> Prot<'a> {
         Prot { t, n: 0 }
+    }
+    /// The table as an earlier [`Prot`] left it (`n` runs; clamped).
+    pub fn with(t: &'a mut [u32], n: usize) -> Prot<'a> {
+        let n = n.min(t.len() / 2);
+        Prot { t, n }
     }
     /// Runs held.
     pub fn len(&self) -> usize {

@@ -167,6 +167,10 @@ pub async fn mount_card() -> Result<(), u8> {
         // fat.rs and CMD17 here address blocks (SDHC / SDXC).
         return Err(t::ESC_SD);
     }
+    #[cfg(feature = "resident")]
+    if super::SDW {
+        SDW_CAP.store(c.size_blocks, Relaxed);
+    }
     let Some(g) = fat::probe() else {
         info!("PF b4 fat r=1");
         return Err(t::ESC_FAT);
@@ -398,6 +402,140 @@ pub fn ogfw_write(lba: u32, d: &[u8; 512]) -> bool {
 #[cfg(feature = "resident")]
 pub fn ogfw_read(lba: u32, buf: &mut [u8; 512]) -> bool {
     read_block(lba, buf)
+}
+
+// ---- R215: the SD write session (`psload::sdw`, b4_sdw.rs) ------------------------------------
+
+/// The card's sectors (the mount's CSD).
+#[cfg(feature = "resident")]
+static SDW_CAP: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "resident")]
+pub fn sdw_cap() -> u32 {
+    SDW_CAP.load(Relaxed)
+}
+
+/// The session's allow list, built at ARM: the fixed areas (MBR / gap,
+/// the volume boot sector and its backup, past the volume) and the runs of
+/// `NETGD.BIT`, `NETGD.OGF` and every file of the mounted image, in
+/// `NETGD.BIT`'s per-sector CRC table (dead once the PS load is done; a
+/// recovery reset boots and loads again). Ok: (fixed, runs).
+#[cfg(feature = "resident")]
+pub fn sdw_prot() -> Result<(psload::sdw::Fixed, usize), psload::sdw::Why> {
+    use psload::sdw::{Fixed, Prot, Why};
+    let g = card().geom.ok_or(Why::NoCard)?;
+    if !SD_ON.load(Relaxed) || sdw_cap() == 0 {
+        return Err(Why::NoCard);
+    }
+    // the FAT block buffer: the gather's scratch (idle between commands)
+    let (b, _) = scr().split_at_mut(512);
+    let buf: &mut [u8; 512] = b.try_into().unwrap();
+    let vol = vol_now(&g, buf).ok_or(Why::ProtIo)?;
+    // `buf` holds the volume boot sector now
+    let bk = u16::from_le_bytes([buf[0x32], buf[0x33]]);
+    let tot = u32::from_le_bytes([buf[0x20], buf[0x21], buf[0x22], buf[0x23]]);
+    let f = Fixed {
+        cap: sdw_cap(),
+        part_lba: vol.part_lba,
+        bk_boot: if bk == 0xFFFF { 0 } else { bk },
+        vol_end: (vol.part_lba as u64 + tot as u64).min(sdw_cap() as u64) as u32,
+    };
+    let k = card();
+    let mut p = Prot::new(&mut k.sec[..]);
+    for x in k.ext.iter() {
+        p.add(x.lba, x.blocks)?;
+    }
+    let mut cached = 0u32;
+    let mut fb = [0u8; 512];
+    let mut next = |c: u32| -> Option<u32> {
+        super::beat();
+        fat::fat_next(&g, c, &mut cached, &mut fb).ok().flatten()
+    };
+    if let Ok(name) = ShortFileName::create_from_str("NETGD.OGF") {
+        if let Some(e) = fat::find_in_dir(&g, g.root_cluster, &name, buf).filter(|e| !e.is_dir) {
+            p.add_chain(&vol, e.first_cluster, e.size, &mut next)?;
+        }
+    }
+    let files = unsafe { &*core::ptr::addr_of!(FILES) };
+    let mut last = 0u32;
+    for &(cl, size, _) in files.iter() {
+        // a CDI's tracks share one file
+        if cl < 2 || cl == last {
+            continue;
+        }
+        last = cl;
+        p.add_chain(&vol, cl, size, &mut next)?;
+    }
+    Ok((f, p.len()))
+}
+/// The protected runs `sdw_prot` left (`n` of them).
+#[cfg(feature = "resident")]
+pub fn sdw_runs(n: usize) -> psload::sdw::Prot<'static> {
+    psload::sdw::Prot::with(&mut card().sec[..], n)
+}
+
+/// The session's sector buffer: the window (20 sectors, word-aligned); the
+/// caller forgets the window after ([`win_reset`]).
+#[cfg(feature = "resident")]
+pub fn sdw_buf() -> &'static mut [u16] {
+    win_reset();
+    &mut win()[..]
+}
+#[cfg(feature = "resident")]
+pub fn sdw_buf_bytes() -> &'static mut [u8] {
+    win_reset();
+    win_bytes()
+}
+
+/// `dst.len() / 512` sectors from `lba`: CMD18 (DMAC channel 1) for more
+/// than one, CMD17 for one; a failed CMD18 is read again sector by sector.
+#[cfg(feature = "resident")]
+pub fn sdw_read(lba: u32, dst: &mut [u8]) -> bool {
+    if !SD_ON.load(Relaxed) || dst.len() % 512 != 0 {
+        return false;
+    }
+    if dst.len() > 512 && unsafe { hsmci::read_blocks_dma_raw(lba, dst) }.is_ok() {
+        return true;
+    }
+    for (i, c) in dst.chunks_exact_mut(512).enumerate() {
+        let c: &mut [u8; 512] = c.try_into().unwrap();
+        if !read_block(lba + i as u32, c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// CMD25 of `n` sectors from `lba` (`hsmci::MultiWrite`: CMD12 and the
+/// card's busy at `end`; dropped unfinished, it resets the HSMCI and sends
+/// CMD12 itself, so every exit closes the card's receive state).
+#[cfg(feature = "resident")]
+pub fn sdw_begin(lba: u32, n: u32) -> Option<hsmci::MultiWrite> {
+    if !SD_ON.load(Relaxed) {
+        return None;
+    }
+    unsafe { hsmci::write_multi_begin(lba, n) }.ok()
+}
+#[cfg(feature = "resident")]
+pub fn sdw_feed(w: &mut hsmci::MultiWrite, d: &[u8]) -> bool {
+    let d: &[u8; 512] = match d.try_into() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    unsafe { w.feed(d) }.is_ok()
+}
+#[cfg(feature = "resident")]
+pub fn sdw_end(w: hsmci::MultiWrite) -> bool {
+    unsafe { w.end() }.is_ok()
+}
+
+/// After a session (DISARM, a timeout, a Dreamcast reset): forget every
+/// cached map and window, so the next read goes to the card (the session
+/// never writes the mounted image, but the FAT and the folders changed).
+#[cfg(feature = "resident")]
+pub fn sdw_after() {
+    win_reset();
+    audio_forget();
+    EXT_CL.store(u32::MAX, Relaxed);
 }
 
 /// PA1 (card detect) low: a card is in.

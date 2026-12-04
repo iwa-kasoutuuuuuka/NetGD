@@ -200,6 +200,22 @@ pub(crate) const OGFW: bool = cfg!(feature = "resident")
         },
         None => true,
     };
+/// R215: `NETGD_B4_SDW=1|0` at build time. 1 (and only behind the resident
+/// with the OGF update on): the SD write session (`b4_sdw.rs`,
+/// `psload::sdw`): `0xE0` ARM / DISARM / VERIFY / INFO, and device 1
+/// answered as an ATA disk over the card while armed. Unset / 0 (the
+/// product until the HW sign-off): device 1 is never answered, `0xE0
+/// 10..13` are unknown sub-commands, as before.
+#[cfg_attr(not(feature = "resident"), allow(dead_code))]
+pub(crate) const SDW: bool = OGFW
+    && match option_env!("NETGD_B4_SDW") {
+        Some(s) => match s.as_bytes() {
+            b"1" => true,
+            b"0" | b"" => false,
+            _ => panic!("NETGD_B4_SDW: 1 or 0"),
+        },
+        None => false,
+    };
 /// b7v13 (B7 §2.8): `NETGD_B7_STOP_AT=N` at build time (test builds only;
 /// unset / 0 = off): after N completed DMA reads the service stops with
 /// `AB_WRITE` (class "recover", `psload::b7rob`), on the power-on boot only,
@@ -898,6 +914,9 @@ pub async fn run() -> ! {
         STOP_AT,
         STOP_ALL
     );
+    if SDW {
+        info!("PF b4 sdw build (R215: E0 10..13, device 1 answered while armed)");
+    }
     info!(
         "PF b4 b6 v6 audio={=str} early_rec={=bool} (prog word 30; fault / trip / B4RN records; live reads: word 29 soft misses)",
         if AUDIO_EARLY { "early" } else { "late" },
