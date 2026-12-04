@@ -550,7 +550,15 @@ class NetgdClient(object):
         return self.request("GET", "/api/vmu").get("slots", [])
 
     def vmu_list(self, slot):
-        return self.request("GET", "/api/vmu/%s" % slot)
+        """the listing; a file "date" that is not a valid date (a blank or garbled VMU entry, or an older
+        netgd-mgr that printed undecodable BCD such as "19fe-..") becomes null (the raw text is kept in dateRaw)"""
+        j = self.request("GET", "/api/vmu/%s" % slot)
+        if isinstance(j, dict):
+            from .vmufs import valid_date
+            for f in j.get("files") or []:
+                if isinstance(f, dict) and f.get("date") is not None and not valid_date(f.get("date")):
+                    f["dateRaw"], f["date"] = f["date"], None
+        return j
 
     def vmu_check(self, slot):
         return self.request("GET", "/api/vmu/%s/check" % slot)

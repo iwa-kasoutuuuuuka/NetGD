@@ -203,7 +203,10 @@ class CoreBackend(b.Backend):
             ent = self._entry("", e)
             if ent.is_dir:
                 ent.children = [self._entry(ent.path, x) for x in c.ls(_abs(ent.path))]
-                if ent.name.isdigit():
+                api_title = e.get("title")     # the game title from IP.BIN, when netgd-mgr reports it
+                if isinstance(api_title, str) and api_title.strip():
+                    ent.title = "".join(ch for ch in api_title if ch >= " " and ch != "\x7f").strip()[:128]
+                elif ent.name.isdigit():
                     ent.title = self._title(c, ent.path, ent.children)
                 if e.get("class") == "partial" and not ent.title:
                     ent.title = "(partial)"

@@ -113,7 +113,7 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
         try:
             return await anyio.to_thread.run_sync(lambda: method(*a, **kw))
         except ToolError as e:
-            raise McpToolError("%s: %s%s" % (e.code, e.message, (" %r" % (e.detail,)) if e.detail else ""))
+            raise McpToolError(error_text(e))
 
     Confirm = Annotated[bool, Field(description="false = dry-run preview only (default); true = do it, needs expect")]
     ExpectPaths = Annotated[Optional[List[str]], Field(
@@ -181,7 +181,7 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
 
     async def sd_send_image(image_path: Annotated[str, Field(description="absolute PC path of a .gdi or .cdi inside NETGD_MCP_ROOTS")],
                             slot: Annotated[Optional[int], Field(description="numbered folder (2 -> /02); default: the next free one")] = None,
-                            name: Annotated[Optional[str], Field(description="title shown in the menu, written to name.txt (optional; default: the image file name)")] = None,
+                            name: Annotated[Optional[str], Field(description="title shown in the menu, written to name.txt (optional; default: the IP.BIN game title, else the image name; for disc.gdi its folder name)")] = None,
                             mode: Annotated[Literal["new", "resume", "overwrite"], Field(
                                 description="resume (default) continues an unfinished copy; overwrite replaces the folder")] = "resume",
                             confirm: Confirm = False, expect: ExpectPaths = None, wait_s: WaitS = 30.0,
@@ -266,7 +266,28 @@ TOOL_NAMES = ("netgd_status", "netgd_start", "session_end", "session_arm", "job_
               "vmu_delete_file")
 
 
+def error_text(e: ToolError) -> str:
+    """the text of a failed tool call: "code: message {detail}", one line of valid UTF-8 (control characters and
+    lone surrogates replaced)"""
+    from netgd.mcp.sanitize import clean_str
+    return clean_str("%s: %s%s" % (e.code, e.message, (" %r" % (e.detail,)) if e.detail else ""), 4096)
+
+
+def force_utf8_stdio() -> None:
+    """stdin / stdout / stderr in UTF-8 whatever the console code page is.  The SDK re-wraps the stdio buffers
+    for the protocol itself, but its log lines ("Tool 'sd_delete' failed: ...") went to stderr in cp932 on a
+    Japanese Windows, and a client that reads stderr as UTF-8 showed the Japanese part as mojibake (LOG R219)."""
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        try:
+            if stream is not None and (getattr(stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+                stream.reconfigure(encoding="utf-8", errors="replace" if name == "stdin" else "backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None) -> int:
+    force_utf8_stdio()
     try:
         load_sdk()
     except ImportError:

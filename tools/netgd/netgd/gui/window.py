@@ -417,12 +417,25 @@ class MainWindow(QMainWindow, View):
     def error(self, text):
         _plain(QMessageBox(QMessageBox.Warning, tr("err.title"), text, QMessageBox.Ok, self)).exec()
 
+    def reset_notice(self, text):
+        """after End session: a dialog that cannot be missed -- the card is only re-read after a reset"""
+        box = _plain(QMessageBox(QMessageBox.Warning, tr("conn.end.reset"), tr("conn.end.reset"), QMessageBox.Ok,
+                                 self))
+        f = box.font()
+        f.setPointSizeF(f.pointSizeF() * 1.4 if f.pointSizeF() > 0 else 14)
+        f.setBold(True)
+        box.setFont(f)
+        box.setInformativeText(text)
+        box.exec()
+
     def ask_text(self, prompt, default=""):
         text, ok = QInputDialog.getText(self, tr("app.title"), prompt, QLineEdit.Normal, default)
         return text.strip() if ok else None
 
     def show_connection(self, cv):
         self.lbl_status.setText(cv.status)
+        self.lbl_status.setStyleSheet("color: #cf222e; font-weight: bold" if getattr(cv, "hint", None) == "reset"
+                                      else ("color: #9a6700" if getattr(cv, "hint", None) else ""))
         self.lbl_arm.setText(cv.arm)
         self.lbl_arm.setStyleSheet("color: #1a7f37; font-weight: bold" if cv.armed else "color: #9a6700")
         self.btn_connect.setEnabled(cv.can_connect)

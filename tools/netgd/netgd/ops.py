@@ -45,13 +45,68 @@ class ImagePlan(object):
         return sum(f.size for f in self.files)
 
 
+IP_BIN_MAGIC = b"SEGA SEGAKATANA "
+IP_BIN_TITLE = 0x80     # "software name", 128 bytes of space-padded ASCII
+GENERIC_STEMS = ("disc", "disk", "image", "gdrom", "gd-rom", "cd", "cdrom", "dc", "track01", "track03")
+
+
+def ip_bin_title(image):
+    """The game title from IP.BIN, read on the PC: sector 0 of the first data track of the high-density area
+    (track 3 and later) of a .gdi, offset 0x80.  None for a .cdi, when the track cannot be read or is not a
+    Dreamcast IP.BIN."""
+    if not image.lower().endswith(".gdi"):
+        return None
+    try:
+        gdi = imgmod.check_gdi(image)
+    except (ImageError, OSError):
+        return None
+    data = [t for t in gdi.tracks if t.ctrl == 4]
+    data = [t for t in data if t.number >= 3] or data
+    if not data:
+        return None
+    t = data[0]
+    try:
+        with open(t.path, "rb") as f:
+            raw = f.read(t.sector)
+    except OSError:
+        return None
+    if t.sector == 2048:
+        user = raw
+    elif t.sector == 2336:      # mode 2 without sync + header: 8-byte subheader, then the data
+        user = raw[8:]
+    else:                       # raw 2352: sync + header, then mode 1 data at 16, mode 2 (form 1) at 24
+        user = raw[24:] if len(raw) > 15 and raw[15] == 2 else raw[16:]
+    if len(user) < IP_BIN_TITLE + 128 or not user.startswith(IP_BIN_MAGIC):
+        return None
+    text = "".join(chr(b) if 0x20 <= b < 0x7F else " " for b in user[IP_BIN_TITLE:IP_BIN_TITLE + 128])
+    text = " ".join(text.split())
+    return text or None
+
+
+def default_title(image):
+    """name.txt when nothing else gives one: the IP.BIN title, else the image's file name, or its folder name
+    when the file name says nothing (`disc.gdi`, `game.cdi`, ...)"""
+    t = ip_bin_title(image)
+    if t:
+        return t
+    path = os.path.abspath(image)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = os.path.basename(os.path.dirname(path))
+    if folder and stem.lower() in GENERIC_STEMS:
+        return folder
+    return stem
+
+
 def plan_image(image, slot=None, name=None, title=None, art=None):
     """Check the image and hash its files (nothing is sent).  slot: int, "auto" or None; name: ASCII folder.
-    art: a picture path (PNG) or a finished NETGD.ART; None = no box art.  folder is None for slot="auto"."""
+    art: a picture path (PNG) or a finished NETGD.ART; None = no box art.  folder is None for slot="auto".
+    title: name.txt; None = a name.txt next to the image, else default_title()."""
     art_bytes = None
     if art:
         from netgd_send import art as artmod
         art_bytes = artmod.make_art(art)
+    if title is None and not pushmod.sibling_name_txt(image) and os.path.isfile(image):
+        title = default_title(image)
     kind, desc, files = pushmod.plan_push(image, title=title, art=art_bytes)
     folder = None
     if slot != "auto":

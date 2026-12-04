@@ -31,6 +31,7 @@ class View(object):
     def approval_wait(self, text): pass
     def approval_done(self): pass
     def open_url(self, url): pass
+    def reset_notice(self, text): self.info(text)
 
 
 class SyncRunner(object):
@@ -75,16 +76,17 @@ class Controller(object):
         self.host = self.settings["host"]
         self._end_after = False
         self._polling = False
+        self.hint = None                # "offline" (auto-connect found nothing) / "reset" (session ended)
 
     # ------------------------------------------------------------------------------------------------ plumbing
     def _conn_view(self):
-        return m.ConnectionView(self.state, busy=self.busy, connecting=self.connecting)
+        return m.ConnectionView(self.state, busy=self.busy, connecting=self.connecting, hint=self.hint)
 
     def _refresh_conn(self):
         self.view.show_connection(self._conn_view())
 
-    def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None):
-        """run fn() on the runner; False when another operation is running"""
+    def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None, quiet=False):
+        """run fn() on the runner; False when another operation is running.  quiet: no error dialog"""
         if self.busy:
             self.view.error(tr("err.busy"))
             return False
@@ -100,7 +102,8 @@ class Controller(object):
 
         def err(e):
             self._finish()
-            self._handle_error(e)
+            if not quiet:
+                self._handle_error(e)
             if on_err:
                 on_err(e)
 
@@ -169,22 +172,43 @@ class Controller(object):
         self.host = host.strip() or self.settings["host"]
         self.settings["host"] = self.host
 
-    def connect(self, host=None):
+    def _remember_host(self):
+        """the last address that answered is the one shown at the next start"""
+        self.settings["host"] = self.host
+        if getattr(self.settings, "path", os.devnull) == os.devnull:
+            return
+        try:
+            self.settings.save()
+        except OSError:
+            pass
+
+    def connect(self, host=None, quiet=False):
+        """quiet (auto-connect at start): nothing answering is not an error, the status line says what to do"""
         if host is not None:
             self.set_host(host)
         self.connecting = True
 
         def done(st):
             self.connecting = False
+            self.hint = None
             self.state = st
+            self._remember_host()
             self._refresh_conn()
             self.refresh_all()
 
-        def failed(_e):
+        def failed(e):
             self.connecting = False
+            if quiet:
+                self.state = b.ConnState(False, False, self.host)
+                self.hint = "offline"
             self._refresh_conn()
 
-        return self._run(lambda: self.backend.connect(self.host), done, tr("conn.state.connecting"), on_err=failed)
+        return self._run(lambda: self.backend.connect(self.host), done, tr("conn.state.connecting"), on_err=failed,
+                         quiet=quiet)
+
+    def auto_connect(self):
+        """at start: GET /api/info on the saved address in the background, silently"""
+        return self.connect(quiet=True)
 
     def launch(self, host=None):
         if host is not None:
@@ -192,7 +216,9 @@ class Controller(object):
         p = self._make_progress()
 
         def done(st):
+            self.hint = None
             self.state = st
+            self._remember_host()
             self._refresh_conn()
             self.refresh_all()
 
@@ -213,8 +239,9 @@ class Controller(object):
         def done(_r):
             self.state = b.ConnState(False, False, self.host)
             self.tree = None
+            self.hint = "reset"
             self._refresh_conn()
-            self.view.info(tr("conn.end.done"))
+            self.view.reset_notice(tr("conn.end.done"))
 
         return self._run(self.backend.end_session, done)
 
