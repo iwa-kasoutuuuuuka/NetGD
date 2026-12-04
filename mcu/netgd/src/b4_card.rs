@@ -31,6 +31,8 @@ use heapless::Vec;
 use psload::b1 as b1t;
 use psload::b4 as t;
 use psload::b7;
+#[cfg(feature = "resident")]
+use psload::b8ogf as b8;
 use psload::run6h as h;
 use psload::PsSource;
 
@@ -222,6 +224,12 @@ fn ogf_check(g: &fat::Geometry) {
         info!("PF b4 ogf found=true size={=u32} unusable (too short or too fragmented)", e.size);
         return;
     }
+    // R212: the map the BBA update writes through (also for a file whose
+    // header is invalid: an update cut by a power loss is finished by
+    // running the tool again).
+    if super::OGFW {
+        ogfw_keep(g, &e, &ext, &mut buf);
+    }
     let mut head = [0u8; 512];
     let Some((lba0, _, _)) = fat::locate(&ext, 0) else { return };
     if !read_block(lba0, &mut head) {
@@ -294,6 +302,107 @@ fn ogf_check(g: &fat::Geometry) {
         }
         t::OgfAction::None => {}
     }
+}
+
+// ---- R212: the BBA update in place (`psload::b8ogf`, b4_ogf.rs) ---------------------------------
+
+/// The largest file the update writes: one filled application image.
+#[cfg(feature = "resident")]
+pub const OGFW_MAX_FILE: u32 = 512 + bootcore::app::APP_MAX_LEN;
+
+/// `NETGD.OGF` as the boot mapped it (`ogf_check`), if `b8ogf::map_ok`.
+#[cfg(feature = "resident")]
+static mut OGFW_MAP: Option<b8::Map> = None;
+
+#[cfg(feature = "resident")]
+fn vol_now(g: &fat::Geometry, buf: &mut [u8; 512]) -> Option<b8::Vol> {
+    let part = fat::partition_start(buf).ok()?;
+    if !read_block(part, buf) {
+        return None;
+    }
+    Some(b8::Vol {
+        vol_id: u32::from_le_bytes([buf[0x43], buf[0x44], buf[0x45], buf[0x46]]),
+        part_lba: part,
+        fat_lba: g.fat_lba,
+        data_lba: g.data_lba,
+        spc: g.blocks_per_cluster,
+        clusters: g.clusters,
+        root_cluster: g.root_cluster,
+    })
+}
+
+#[cfg(feature = "resident")]
+fn ogfw_keep(g: &fat::Geometry, e: &fat::Entry, ext: &[Extent], buf: &mut [u8; 512]) {
+    let Some(vol) = vol_now(g, buf) else {
+        info!("PF b4 ogfw map: MBR unreadable");
+        return;
+    };
+    let mut m = b8::Map::EMPTY;
+    m.vol = vol;
+    m.first_cluster = e.first_cluster;
+    m.size = e.size;
+    for (d, x) in m.ext.iter_mut().zip(ext.iter()) {
+        *d = b8::Ext { lba: x.lba, blocks: x.blocks };
+    }
+    m.n = ext.len().min(b8::MAX_EXT) as u8;
+    let ok = ext.len() <= b8::MAX_EXT && b8::map_ok(&m, OGFW_MAX_FILE).is_ok();
+    info!(
+        "PF b4 ogfw map size={=u32} runs={=u8} first_lba={=u32} part={=u32} data={=u32} ok={=bool}",
+        m.size,
+        m.n,
+        m.ext[0].lba,
+        vol.part_lba,
+        vol.data_lba,
+        ok
+    );
+    if ok {
+        unsafe { OGFW_MAP = Some(m) };
+    }
+}
+
+#[cfg(feature = "resident")]
+pub fn ogfw_map() -> Option<b8::Map> {
+    unsafe { *core::ptr::addr_of!(OGFW_MAP) }
+}
+
+/// The card's volume (MBR, boot sector: the partition start and the volume
+/// serial; the geometry is the boot's) and `NETGD.OGF` (first cluster,
+/// size) read again now, OPEN's card-swap check. None: the card, the volume
+/// or the file cannot be read.
+#[cfg(feature = "resident")]
+pub fn ogfw_now() -> Option<(b8::Vol, u32, u32)> {
+    if !SD_ON.load(Relaxed) {
+        return None;
+    }
+    let g = card().geom?;
+    let mut buf = [0u8; 512];
+    let name = ShortFileName::create_from_str("NETGD.OGF").ok()?;
+    let e = fat::find_in_dir(&g, g.root_cluster, &name, &mut buf).filter(|e| !e.is_dir)?;
+    let v = vol_now(&g, &mut buf)?;
+    Some((v, e.first_cluster, e.size))
+}
+
+/// CMD24 of one sector at the bus clock b4 runs (`SD_HZ`, at most 24 MHz),
+/// then CMD17 of the same sector and a compare. Only `b4_ogf.rs` calls it,
+/// with an LBA `b8ogf::Sess::write` returned (inside the boot's map).
+#[cfg(feature = "resident")]
+pub fn ogfw_write(lba: u32, d: &[u8; 512]) -> bool {
+    if !SD_ON.load(Relaxed) || unsafe { hsmci::write_block(lba, d) }.is_err() {
+        return false;
+    }
+    let mut b = [0u8; 512];
+    read_block(lba, &mut b) && b == *d
+}
+
+#[cfg(feature = "resident")]
+pub fn ogfw_read(lba: u32, buf: &mut [u8; 512]) -> bool {
+    read_block(lba, buf)
+}
+
+/// PA1 (card detect) low: a card is in.
+#[cfg(feature = "resident")]
+pub fn card_in() -> bool {
+    pio(0).pdsr.read().bits() & (1 << 1) == 0
 }
 
 /// The boot's disc: the GDI / CDI of folder `dir` (a clean disc first, so a

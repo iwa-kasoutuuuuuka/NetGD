@@ -271,6 +271,7 @@ G3-4（R72・R75）、FAT の実イメージ試験（R67・R70）、GDI の名�
     実機で確かめる項目（R59）：書き込み中の FWS=6、FLOCKE・FCMDE の読み方、4E の GPNVM2、6.0 のボタンのピン、GLB の引数 0x20 の動作。
 - **残る未決**：6.0 のボタンのピンと LED の表示（D6 で保留）。SWD なしで移行するイメージは作らない（D3）。
 - ホスト側のツールは揃っている：`tools/fwimage`（形式 2・3）、`tools/netgd-fwupd`（BBA 経由の送信。実機未検証）。
+- **6.0（b4）の BBA 更新（設計 A、R212、実装はホストまで）**：SD に置いた詰めた `NETGD.OGF`（`fwimage.py fill`、114,688 B）を `tools/netgd-ogfput`（dcload-ip）が b4 の `0xE0` 副命令でその場で上書きし、画面の確認で APPLY（R211 の要求＋リセット）。計画と実機試験 P4 は `docs/research/ag16k-b8-bba-update-plan.md`。
 
 ## 将来の地雷メモ（レビューで判明）
 - slot 0・5・19 の3件は FPGA とファームの両方で対処した（`docs/design/mcu-fpga-handshake.md`、スロットの説明は `docs/AddressMapMCU.md`）。

@@ -3036,6 +3036,26 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 関連：`docs/research/ag16k-b7-resident-plan.md` §7、`docs/design/resident-app-contract.md` §11、`tools/fwimage/FORMAT.md`、`mcu/{bootcore,resident}`、`mcu/netgd/src/{b4,b4_card,b4_flash,resident,main}.rs`、`mcu/netgd/link/sam3u2e_resident16.x`。
 - **実機（2026-12-04、移行と T1〜T7）**：M0（読むだけ：記録 seq 49、0x9FE00 は空）→ M1 `resident-dev3.elf`・M2 `b7v9-app.elf`（どちらも verify OK、記録はそのまま）→ M3 GPBR を 0 に。結果（GPBR1）：T1 ボタンなし 0x4EB10000・GDmenu・Crazy Taxi を 1 分以上でリセットなし（F1）。T2 ボタンを押したまま 0x4EB10103・b4 は逃げ道 (b)（繰り返しは各 1 回だけ）。T4 `NETGD-b7v9b.OGF` で 0x4EB10601、0x84000〜0x9A1FF が b7v9b と一致、次の電源投入は 0x4EB10000。b7v9 へ戻す更新も 0x4EB10601。T4b は b7v9b が入った状態では版の印が同じで頼まない（正しい）。b7v9 の状態で `NETGD-bad.OGF`：0x4EB10208、0x9FE00 に `B4OR`・90,624・0x41ac1c6c・0x48553f12・0xdca467ac、次の電源投入は 0x4EB10000（ボタンに触れた回は 0x4EB10108：常駐部が自分で断り、b4 は逃げ道）。T4c 正しい b7v9b を置き直すと 0x4EB10601（S2）。T5 は LED が見えないので SWD で 0x90000 の 1 ページを 0xFF にし、電源投入で 0x4EB10401（頼みなしで書き直し、ページは元どおり）。**T6 で不具合**：ボタンを押し続けたまま b4 の応答が始まると、F2 で idle を High にした `b7sw::Press` がそれを 3 秒の長押しと数えて静止（記録 seq 50、ab=17、up 2071 ms）。直した（b73153d7：BTN＋WROTE の起動では `Btn::new_held`・`Press::new_held` で離されるまで数えない、psload 335 件、Sonnet の書き込み前レビュー OK。残る細目：`wait_up` は 1 回の High で解ける）。`NETGD-b7v10.OGF`（3390d0ae…、91,648 B）をボタンを押したまま 5 秒で書かせて 0x4EB10501、GDmenu とゲームが止まらない（記録は seq 50 のまま）。T7：0x80000〜0x83FFF は `resident-dev3.bin` と一致、記録は有効。ロック（T8）はまだ。今の実機は常駐部 resident-dev3 ＋ b7v10。
 
+### R212 B8：BBA 経由のファーム更新（設計 A、P0〜P3）（Opus）
+
+- 担当：Opus（サブエージェント、実装）。問い：ユーザーの決定（2026-12-04、設計 A：SD に前もって置いた `NETGD.OGF` を b4 がその場で上書き、dcload-ip で走る Dreamcast のプログラムが `/pc/NETGD.OGF` を運ぶ、画面の確認で APPLY、ヘッダを最後に書く順、`0xE0` のベンダー命令、版の確認で NetGD 以外には送らない）を P0〜P3 として実装する。実機・probe-rs・SD（E:）・push はしていない。設計と試験計画は `docs/research/ag16k-b8-bba-update-plan.md`。
+- 結論：
+  - **後ろに詰め物をしたファイルは今の常駐部が断る**（`bootcore::update::validate` はファイルの終わりまでヘッダを読み、0xFF / 0x00 の 512 B を `BadHeader`、何も消さない）。b4 の起動時の検査は長いファイルを受け付ける。常駐部を変えない代わりに**イメージの中を詰める**：`fwimage.py fill` / `build --fill` がアプリの後ろ（末尾 CRC の前）を 0xFF で埋めて記述子・CRC・ヘッダを付け直す。6.0 では常に 114,688 B。試験 `layout16k.rs` `a_filled_image_is_installed`・`padding_after_the_image_is_refused`（確認済み、ホスト）。
+  - プライマリの書き込み FIFO は 32 語、SET_MODE の data-out は 6 語までの前提（`run6::pop_ok`）。WRITE の 512 B は**スロット 19 bit 2 の PIO 書き込みフロー制御で 1 つの DRQ ブロック**として、ホストが書く間に取り出す。ホストは 1 語ごとに DRQ を見る（一次資料：`ide_device.py`。プライマリでの使用は実機未確認）。
+  - `psload::b8ogf`：`0xE0` 副命令 VERSION 3 / INFO 0x0A / OPEN 0x0B / WRITE 0x0C / VERIFY 0x0D / APPLY 0x0E（後の 4 つは鍵 "NGOF"）、地図の検査（データ領域の中、FAT・予約領域・区画の前・ルートの最初のクラスタに無い、重ならない、大きさ 1,024〜512+0x1BE00）、セクタ → LBA、ヘッダを最後に書く状態遷移、APPLY の判定（このボードのヘッダ、イメージがファイルいっぱい、CRC、今のアプリと違う、覚え書きに無い、X6）。カード差し替えは OPEN で区画の先頭・ボリューム番号・FAT の配置・ファイルの先頭クラスタと大きさを起動時と比べる。
+  - b4（`b4_ogf.rs`）：`0xE0` をどの表より先に答える。WRITE は `Sess::write` が出した LBA だけ CMD24（b4 の SD クロック、既定 24 MHz）→ CMD17 で比較。APPLY は GOOD の 200 ms 後に R14 → バス・FPGA → SD の線、GPBR4 = `B4SP`、`request_recovery()`。`NETGD_B4_OGFW=0` か `resident` なしでは `0xE0` は今までどおり未知。`b4_srv.rs` は `xchg` の完了を `complete()` に出し、`data_in` を out-of-line にしただけ。
+  - `tools/netgd-ogfput`（KOS、DreamSDK でビルド確認）：`52 00` → `E0 03`（OGDM＋機能 0x10）→ INFO → ファイルの検査（netgd-fwupd の `fwcore.c` を `FW_LAYOUT_16K` で）→ OPEN → ヘッダ無効 → 1..n-1 → VERIFY → ヘッダ → INFO（Committed）→ A / START 0.5 秒長押し（B は今はしない：次の電源投入で入る）→ APPLY → 新しい b4 の INFO を最大 60 秒待つ。
+  - `psload::b4::Btn`：押したままのボタンは `BTN_SAMPLES` 回続けて離れて見えるまで待つ（R211 T6 の Sonnet の細目）。
+- 根拠：コミット 74dc5471、f278afc2、f695fb60、01c2950a、94ba03ed（と文書のコミット）。試験：psload 350（+15）、bootcore 145 / `layout-16k` 146、fwimage 66（3 skip）、netgd-ogfput 4,962 項目（電源断を書き込みごとに 3 種）、netgd-fwupd 1,001 項目（既定の 8 KB は不変）。大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096）：イメージ 91,136 → **97,280 B**（使用 90,692 → 97,156）、`NETGD_B4_OGFW=0` は 90,624 B。`--features b4` もビルドできる。
+- 信頼度：ホスト試験とビルドは確認済み。実機は未確認（プライマリの書き込みフロー制御、b4 からの CMD24、サービス中の要求、`ata_kos.c`、確認画面）。目標の +2 KB に対し +6.5 KB。
+- Opus による検証：実装者自身（別のレビューはまだ。書き込み前に Sonnet のレビューが要る）。
+- 実機試験の計画：計画書 §7（P4-0 新しい b4 を詰めた `NETGD.OGF` で入れる、P4-1 INFO だけ、P4-2 捨ててよいカードで書いて適用せず PC で一致と FAT 不変、P4-3 適用、P4-4 書き込み中の電源断、P4-5 再起動中の電源断）。
+- 関連：`common/psload/src/b8ogf.rs`、`mcu/netgd/src/{b4_ogf,b4_card,b4_srv,b4}.rs`、`tools/fwimage/fwimage.py`、`tools/netgd-ogfput/`、`tools/netgd-fwupd/fwcore.{c,h}`、`mcu/bootcore/tests/layout16k.rs`。
+
+- **Sonnet の書き込み前レビュー**：OK（必須の修正なし。細目：書き込みのフロー制御は実機未確認、サービスのスタックに約 1.5 KB、`St::Idle` の説明）。
+- **実機（2026-12-04、P4）**：成果物（コミットしない）`NETGD-b7v11.OGF`（ee4b3954…）と `NETGD-b7v11b.OGF`（c845f4c0…、タグだけ違う）、どちらも 114,688 B。**P4-0** b7v10 から SD の自動更新で b7v11 を入れた：0x4EB10601、0x84000〜 の 114,176 B が中身と一致、次は 0x4EB10000、ゲームも問題なし。**P4-1** 最初は `52 00` に答えなかった：dcload-ip（MIL-CD 起動）の下では G1 ATA のバス保護が 0 のままで、パケットが b4 に届いていなかった（RTT の ntot が増えない）。ツールで KOS `cdrom_init` の前半（BIOS を読む）だけを行うよう直し（285a90d5、ドライブにはコマンドを送らない）、0 → 3 になって `52 00`・`E0 03`（OGDM 3、機能 0x10）・`E0 0A`（114,688 B、1 か所）が答えた。**P4-2**（普段のカード、前後を PC で控えた）BBA で b7v11b を 224 セクタ書いて照合、B で適用せず：カードの `NETGD.OGF` は b7v11b とバイト一致、他の 61 ファイルの一覧（大きさ・日時）とハッシュは同じ、`NETGD.OGF` の日時も同じ（ディレクトリ不変）、chkdsk 問題なし。次の電源投入で b7v11b が入った（0x4EB10601、一致）。**P4-3** 同じ起動の中で 2 回目の要求は規則どおり断る（「power-cycle to install」）。要求のない起動で書いて A：本体がリセットし常駐部が入れ、約 3 秒でツールが「Installed」（0x4EB10601、0x84000〜 が b7v11b と一致、末尾 0x1ec0f55e）。**P4-4** 人の手では書き込み（数秒）の途中を狙えないので、`make TEST_PAUSE_AT=112` の試験用ビルドで 112/223 で止めて電源断：次の起動は 0x4EB10000 で b7v11 のまま（ヘッダ無効のファイルは頼まない、覚え書きも増えない）、普通のツールで書き直すと最後まで通った。**P4-5** A の直後の電源断は間に合わず（常駐部が約 3 秒で書き終えた）、常駐部の書き込み中の電源断は R211 T5 と同じ道なのでそちらで代える。今の実機は常駐部 resident-dev3 ＋ b7v11b。
+- 気づき：VERIFY と OGF 検査の「CRC 0x2144df1c」は CRC-32 の残差（中身＋自分の CRC の CRC は常に同じ値）なので、版の見分けには使えない。版の一致は末尾語と長さで見ている。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3107,3 +3127,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-04 | 更新は b4 がカードに違う `NETGD.OGF` を見つけたら自動（GPBR0 の要求＋リセット）。電源投入時のボタンは予備：違う `NETGD.OGF` があれば更新、無ければ今の b4 の逃げ道 | 純正と同じ「置いて電源を入れるだけ」。毎回の起動の費用は数 ms（R211） | ユーザー（Opus の推奨を承認） |
 | 2026-12-04 | 常駐部は FPGA を起こさない。2 本目のアプリは置かない（戻すのは古い `NETGD.OGF`＋ボタン）。ネットワークは後で SD にファイルを置くところまで | フラッシュに 2 本入らない。書くのは常に常駐部（R211） | ユーザー（Opus の推奨を承認） |
 | 2026-12-04 | 常駐部はロックしない（開発用ビルド）。ロックは T1〜T7 の後、別の OK で。移行は SWD で書くたびに確認。LED は `fw-bootloader.md` §2-3 の表に長い点灯を前置き | 常駐部のバグは SWD でしか直せない（R211） | ユーザー（Opus の推奨を承認） |
+| 2026-12-04 | BBA 更新は設計 A：SD に前もって置いた `NETGD.OGF` を b4 がその場で上書き（FAT・ディレクトリ・MBR は書かない）、dcload-ip のプログラムが運ぶ、画面の確認で APPLY、ヘッダを最後に、`0xE0` の副命令、NetGD 以外には送らない（R212） | 常駐部も FAT の書き込みも増やさずに BBA で更新できる | ユーザー |
+| 2026-12-04 | 詰め物はファイルの後ろでなくイメージの中（`fwimage.py fill`、6.0 では常に 114,688 B）。APPLY はイメージがファイルいっぱいのときだけ | 今の常駐部は最後のイメージの後ろを BadHeader で断る。常駐部は SWD でしか直せない（R212） | Opus（要確認） |
+| 2026-12-04 | WRITE の 512 B はスロット 19 bit 2 の書き込みフロー制御で 1 ブロック、ホストは 1 語ごとに DRQ を見る | プライマリの FIFO は 32 語。小さいブロックの繰り返しは古い DRQ を取り違える（R212） | Opus（要確認、実機未確認） |
+| 2026-12-04 | `NETGD_B4_OGFW` は既定で有効（`b4,resident` のみ）。+6.5 KB、アプリ領域の残り約 16.9 KB | 目標 2 KB は超えたが領域には余裕がある（R212） | Opus（要確認） |

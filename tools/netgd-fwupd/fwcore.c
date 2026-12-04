@@ -96,11 +96,12 @@ fw_verr fw_header_parse(const uint8_t *b, fw_header *h)
 }
 
 /* Is this image for `part` and aimed where it may go (logic.rs check_header)? Format 3: built for
- * this layout, code at exactly APP_BASE, at most PLANE_LEN - LAYOUT long. */
+ * this layout, code at exactly APP_BASE, at most FW_APP_MAX long (PLANE_LEN - LAYOUT; with
+ * FW_LAYOUT_16K up to 0x9FE00). */
 fw_verr fw_header_check(const fw_header *h, int part)
 {
     int v3 = h->format == FW_FORMAT_3;
-    uint32_t limit = v3 && h->kind == FW_KIND_CODE ? FW_PLANE_LEN - FW_LAYOUT : FW_PLANE_LEN;
+    uint32_t limit = v3 && h->kind == FW_KIND_CODE ? FW_APP_MAX : FW_PLANE_LEN;
     if (part == FW_PART_NONE || fw_part_from_cidr(h->target_cidr) != part) return FWV_TARGET;
     if (v3 && h->layout != FW_LAYOUT) return FWV_DEST;
     if (h->kind == FW_KIND_CODE ? h->dest != (v3 ? FW_APP_BASE : FW_PLANE0_BASE)

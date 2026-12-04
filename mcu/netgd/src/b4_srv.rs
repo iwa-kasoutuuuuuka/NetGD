@@ -52,6 +52,11 @@ use psload::run6h as h;
 
 type R<T> = Result<T, u8>;
 
+/// R212: the BBA update in place (`psload::b8ogf`).
+#[cfg(feature = "resident")]
+#[path = "b4_ogf.rs"]
+mod ogf;
+
 /// One command taken: (time, token, CMD/IRR/SECNR/LBAH/DEVICE, packet).
 #[derive(Clone, Copy)]
 struct Pkt {
@@ -822,6 +827,13 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     }
     let cmd = p.w[0] as u8;
     let feat = (p.w[0] >> 8) as u8;
+    // R212: NetGD's vendor packet (the BBA update in place), before every
+    // table: no other path of the service answers it.
+    #[cfg(feature = "resident")]
+    if super::OGFW && cmd == e::PACKET && pk[0] == psload::b8ogf::OP_IMAGE_CTL {
+        count(t::C_NCMD, 1);
+        return ogf::serve(k, p, &pk);
+    }
     let bc = (p.w[2] >> 8) | (p.w[3] & 0xFF) << 8;
     let disc = card::disc();
     // B6: the play's position first (a pause keeps the sector going out
@@ -1489,7 +1501,6 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
         return Ok(());
     }
     x.st |= t::XS_ACK;
-    let seq = r6::cmd_seq(tok);
     let mut sent = 0u32;
     let ok = match (*a, dma) {
         (e::Act::In { gen, off, n }, _) => {
@@ -1529,6 +1540,20 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
         x.st |= t::XS_DATA;
     }
     e::after(&mut sv.d, a, pk, sent);
+    // The completion.
+    let (err, st, ata) = match *a {
+        e::Act::Done { err, st, ata } => (err, st, ata),
+        _ => (0, r6::ST_ATA_IDLE, false),
+    };
+    complete(tok, err, st, ata, x)
+}
+
+/// An exchange's end after its data phase (or none): SECNR read back, then
+/// ERROR `err`, STATUS `st` with INTRQ (IRR = CHECK's status phase unless
+/// `ata`), and the wait for the host's Status read. Shared by `xchg` and
+/// R212's `b4_ogf.rs`.
+fn complete(tok: u16, err: u8, st: u8, ata: bool, x: &mut X) -> R<()> {
+    let seq = r6::cmd_seq(tok);
     // SECNR: the status the table set, read back.
     let want = secnr_lo() as u16;
     let s6 = crd(r6::SL_SECNR)?;
@@ -1536,11 +1561,6 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
         wr_check(r6::SL_SECNR, (s6 & 0xFF00) | want, 0x00FF)?;
     }
     x.sec = crd(r6::SL_SECNR)?;
-    // The completion.
-    let (err, st, ata) = match *a {
-        e::Act::Done { err, st, ata } => (err, st, ata),
-        _ => (0, r6::ST_ATA_IDLE, false),
-    };
     if gone(seq)? {
         x.st |= t::XS_DROP;
         x.nd = t::ND_GONE;
@@ -1606,6 +1626,8 @@ const HOST_WAIT_MS: u32 = 2_000;
 
 /// The PIO data-in of `n` bytes in blocks of at most one sector. Ok(false):
 /// a newer command, a reset, an SD read error or the host's wait ended it.
+// R212: out of line (also called by b4_ogf.rs; one copy, not two).
+#[inline(never)]
 fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let seq = r6::cmd_seq(tok);
     let nw = e::in_words(n);

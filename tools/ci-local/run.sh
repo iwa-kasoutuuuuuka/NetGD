@@ -190,6 +190,12 @@ if want tools; then
         else
             skip tools-netgd-fwupd "gcc not found"
         fi
+        # R212: the BBA update's Dreamcast tool (not in the CI matrix)
+        if command -v gcc >/dev/null 2>&1; then
+            step tools-netgd-ogfput "$WT/tools/netgd-ogfput" "sh test/run_tests.sh"
+        else
+            skip tools-netgd-ogfput "gcc not found"
+        fi
     fi
 fi
 

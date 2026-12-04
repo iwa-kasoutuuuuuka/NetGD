@@ -1,0 +1,5 @@
+test/test_ogfput
+test/test_ogfput.exe
+*.elf
+*.o
+host/

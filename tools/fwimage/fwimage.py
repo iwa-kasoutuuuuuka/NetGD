@@ -481,6 +481,45 @@ def make_image(kind, target, dest, payload, image_version=0, fmt=FORMAT_2):
     return Image(h, payload)
 
 
+def fill_len():
+    """The length of a "fill" image (R212): the largest application image of
+    the layout, so every such file is 512 + app_max_len() bytes."""
+    return app_max_len()
+
+
+def fill_image(img, total=None):
+    """R212 (firmware update over the BBA, docs/research/ag16k-b8-bba-update-plan.md):
+    the format-3 code image `img` grown to `total` payload bytes (default
+    `fill_len()`) by 0xFF *inside* the image, before the trailer: the
+    descriptor length, the trailer CRC and the header (length, payload CRC,
+    header CRC) are made again. The application's bytes are unchanged.
+
+    Why inside: the 6.0 resident reads `NETGD.OGF` image by image to the end
+    of the file and refuses anything after the last image that is not
+    another header (`bootcore::update::validate`), so a file padded after
+    its image would be refused. A filled image always has the same length,
+    so a NETGD.OGF of that size on the card can be overwritten in place by
+    the next one (netgd-ogfput) without touching the FAT."""
+    total = fill_len() if total is None else total
+    h = img.header
+    if h.format != FORMAT_3 or h.kind != KIND_CODE:
+        raise FwImageError("BadHeader", "only a format-3 code image can be filled")
+    if total % BLOCK or total < h.length or total > app_max_len():
+        raise FwImageError("BadLength", f"fill to {total} bytes (image {h.length}, at most {app_max_len()})")
+    body = img.payload[:-TRAILER_LEN] + b"\xff" * (total - h.length) + bytes(TRAILER_LEN)
+    payload = seal_payload(body)
+    nh = Header(h.kind, h.target_cidr, h.dest, total, crc32(payload), h.image_version, h.format, h.layout)
+    return Image(nh, payload)
+
+
+def fill_file(images, total=None):
+    """A whole .ogfw (one format-3 code image, as for a SAM3U2E) filled with
+    `fill_image`; anything else is refused."""
+    if len(images) != 1 or images[0].header.kind != KIND_CODE:
+        raise FwImageError("BadHeader", "fill needs a file with exactly one (code) image (SAM3U2E)")
+    return [fill_image(images[0], total)]
+
+
 def iter_images(data, formats=FORMATS):
     """Split a .ogfw file into its images, verifying header CRC and payload
     CRC. This is the interface a sender uses."""
@@ -858,6 +897,9 @@ def cmd_build(args):
         elf = f.read()
     images = images_from_elf(elf, args.target, args.image_version, args.format)
     check_built_for(images, args.target, code_only=args.code_only, any_sp=args.any_sp)
+    if args.fill:
+        images = fill_file(images)
+        validate_file(images, args.target)
     out = b"".join(i.pack() for i in images)
     with open(args.output, "wb") as f:
         f.write(out)
@@ -866,6 +908,23 @@ def cmd_build(args):
     if PARTS[args.target].has_plane1 and len(images) == 1:
         print("warning: --code-only: the file has a code image only; the board keeps the bitstream it has",
               file=sys.stderr)
+
+
+def cmd_fill(args):
+    with open(args.input, "rb") as f:
+        data = f.read()
+    images = list(iter_images(data, (FORMAT_3,)))
+    target = part_from_cidr(images[0].header.target_cidr)
+    if target is None:
+        raise FwImageError("BadTarget", "image is not for a SAM3U2E or SAM3U4E")
+    validate_file(images, target)
+    out_images = fill_file(images, args.to - HEADER_BYTES if args.to else None)
+    validate_file(out_images, target)
+    out = b"".join(i.pack() for i in out_images)
+    with open(args.output, "wb") as f:
+        f.write(out)
+    print(f"{args.output}: {len(out)} bytes (filled from {len(data)})")
+    describe(out_images)
 
 
 def cmd_seal(args):
@@ -998,7 +1057,16 @@ def main(argv=None):
                    help="4e: accept an ELF without plane-1 content (the board keeps its stored bitstream)")
     b.add_argument("--any-sp", action="store_true",
                    help="accept an initial SP that is not the end of the target's SRAM0")
+    b.add_argument("--fill", action="store_true",
+                   help="format 3: fill the code image with 0xFF to the largest length of the layout "
+                        "(every such file has the same size; R212, BBA update in place)")
     b.set_defaults(fn=cmd_build)
+    fl = sub.add_parser("fill", help="format 3: grow the code image of an .ogfw to a fixed length (0xFF inside the image)")
+    fl.add_argument("input")
+    fl.add_argument("-o", "--output", required=True)
+    fl.add_argument("--to", type=lambda s: int(s, 0), default=0,
+                    help="file size in bytes, header included (default: 512 + the layout's largest image)")
+    fl.set_defaults(fn=cmd_fill)
     s = sub.add_parser("seal", help="write descriptor length/CRC and the image CRC into the ELF (development flashing)")
     s.add_argument("elf")
     s.add_argument("-o", "--output", required=True)

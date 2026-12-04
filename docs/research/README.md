@@ -27,6 +27,8 @@
 | [ag16k-supra-build.md](ag16k-supra-build.md) | Supra 2026.03（Linux 版、ネットワークを切った環境）で NetGD の AG16K 版をビルドした記録：資源・タイミング・ビットストリームの実サイズ（LZMA 後 37,727 B）・inout の問題（R99）。追記 §11〜§14：リポジトリ内のフロー `fpga/agm/` と再現結果（同じ入力でも出力は毎回変わる、LZMA 後 36.7〜40.0 KB）、`board-v60` への埋め込みの大きさ、PS で流す時間の見積もり（LOG 未転記） |
 | [ag16k-b1-plan.md](ag16k-b1-plan.md) | 起動の段階 B1（`ps-b1`）：N10 の導通の測り方、SD・NETGD.BIT・PS の段階・SMC のタイミング（v55s.v から）、SD の用意と実行の手順、psmodel `--b1` の判定、未確認の点（R198） |
 | [ag16k-b4-plan.md](ag16k-b4-plan.md) | 起動の段階 B4（feature `b4`、電源投入で走る製品の形のファーム）：ハーネスの応答の移植、v55p と SMC、逃げ道と GPBR4 / GPBR5、ログと psmodel `--b4`、手順、未確認の点（R199） |
+| [ag16k-b7-resident-plan.md](ag16k-b7-resident-plan.md) | B7 項目 7：16 KB の常駐部と SD の `NETGD.OGF` による更新（R211） |
+| [ag16k-b8-bba-update-plan.md](ag16k-b8-bba-update-plan.md) | B8：BBA 経由のファーム更新（`netgd-ogfput`、b4 の `0xE0`、詰めた `NETGD.OGF` のその場の上書き、実機試験 P4）（R212） |
 | [../../fpga/v55q-ep2c5/README.md](../../fpga/v55q-ep2c5/README.md) | B6（CD-DA）の無音の調査：v55q の slot 33（シリアル形式・ボールの並び）、試験、ビルド、b6v4 との組み合わせ（R200） |
 | [../design/fw-bootloader.md](../design/fw-bootloader.md) | 自己更新の安全対策 B：ロックした常駐ブート領域（R54） |
 | [../design/resident-app-contract.md](../design/resident-app-contract.md) | 常駐部とアプリの引き渡しの取り決め（世代 1）（R79） |

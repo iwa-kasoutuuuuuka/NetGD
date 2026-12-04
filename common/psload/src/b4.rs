@@ -856,7 +856,9 @@ pub struct Btn {
     pub run: u32,
     /// R211 (T6): a press already under way at boot (the button held
     /// through a resident update, [`still_held`]) is not a press: no look
-    /// counts until one reads the idle level.
+    /// counts until `BTN_SAMPLES` looks in a row read the idle level (a
+    /// bounce of the held button is not its release; `run` counts them
+    /// meanwhile).
     pub wait_up: bool,
 }
 impl Btn {
@@ -880,7 +882,18 @@ impl Btn {
         }
         self.t_last = now;
         if self.wait_up {
-            self.wait_up = high != self.idle_high;
+            // Sonnet nit (T6 review): one idle look was enough to end the
+            // wait, so a contact bounce of the held button let the rest of
+            // the hold count as a new press.
+            if high == self.idle_high {
+                self.run += 1;
+                if self.run >= BTN_SAMPLES {
+                    self.wait_up = false;
+                    self.run = 0;
+                }
+            } else {
+                self.run = 0;
+            }
             return false;
         }
         if high != self.idle_high {

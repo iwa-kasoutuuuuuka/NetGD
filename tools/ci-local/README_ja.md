@@ -41,3 +41,4 @@ powershell -File tools\ci-local\run.ps1 --only builds   # PowerShell から
   （版が違うと生成 Verilog の先頭の yosys の版が変わり、Verilog の確認が失敗する）。
   この PC では未導入のため SKIP。
 - tools-netgd-fwupd: CI に無いが実行する。`gen_msgs.py --check` は CRLF/LF の違いを無視するので、autocrlf の checkout でも通る。
+- tools-netgd-ogfput: CI に無いが実行する（BBA 更新の Dreamcast 側、R212。gcc だけで足りる）。
