@@ -1,0 +1,36 @@
+[package]
+name = "resident"
+description = "The resident boot region of the GDEMU 6.0 (SAM3U2E, 16 KB at 0x80000): boot check, hand-off, SD update from NETGD.OGF (docs/research/ag16k-b7-resident-plan.md)"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace root, like bootcore/sizeprobe: a no_std binary for
+# thumbv7m-none-eabi that nothing else in the tree depends on.
+[workspace]
+
+[[bin]]
+name = "resident"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+bootcore = { path = "../bootcore", features = ["layout-16k"] }
+
+[features]
+default = ["dev"]
+# Development resident (owner decision R211: the resident stays unlocked
+# until T1-T7 pass and the owner says otherwise): never issues SLB, accepts
+# an unsealed application (descriptor length 0, `probe-rs` straight from an
+# unsealed ELF), sets INFO_F_DEV. A distribution build is
+# `--no-default-features`; it is not to be flashed before that decision.
+dev = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+# Symbols for probe-rs / the disassembly checks; not in the image.
+debug = true

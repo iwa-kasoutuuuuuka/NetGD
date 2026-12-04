@@ -35,16 +35,19 @@ fn installed_is(b: &Board, img: &[u8]) -> bool {
     b.flash.peek(APP_BASE, img.len()) == img
 }
 
+/// Lock regions of the resident (1, or 2 with layout-16k), as a count of SLBs.
+const NREG: u32 = bootcore::fcr::RESIDENT_REGIONS;
+
 // ------------------------------------------------------------------ B7: lock procedure
 
 #[test]
 fn lock_step_and_report_tables() {
     for glb in [0u32, 1, 2, 3, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF, 0x0000_FFFE] {
         for dev in [false, true] {
-            let want = if dev || glb & 1 != 0 { LockStep::Skip } else { LockStep::Slb };
+            let want = if dev || glb & LOCK_RESIDENT_BIT == LOCK_RESIDENT_BIT { LockStep::Skip } else { LockStep::Slb };
             assert_eq!(lock_step(Some(glb), dev), want, "glb={glb:#x} dev={dev}");
         }
-        assert_eq!(lock_report(Some(glb)), glb & 1 != 0);
+        assert_eq!(lock_report(Some(glb)), glb & LOCK_RESIDENT_BIT == LOCK_RESIDENT_BIT);
         assert!(!lock_unknown(Some(glb)));
     }
     // B12: a GLB that failed is not "locked": no SLB is tried, and the report
@@ -65,7 +68,7 @@ fn a_failed_glb_is_reported_unknown_and_never_locked() {
         // whatever the lock bit really is
         for really_locked in [false, true] {
             let mut b = board(part, false, Some(&app), None);
-            b.flash.lock[0] = really_locked as u32;
+            b.flash.lock[0] = if really_locked { LOCK_RESIDENT_BIT } else { 0 };
             b.flash.glb_fail[0] = u32::MAX;
             let Boot::Jump(r) = b.boot() else { panic!() };
             assert!(r.lock_unknown && !r.locked && !r.slb, "{really_locked}");
@@ -87,7 +90,7 @@ fn a_failed_glb_is_reported_unknown_and_never_locked() {
         let mut lf = FailNthGlb(m, 1);
         let out = lock_resident(&mut lf, part, false);
         assert_eq!(out, LockOutcome { locked: false, slb: true, unknown: true });
-        assert_eq!(lf.0.lock[0] & 1, 1);
+        assert_eq!(lf.0.lock[0] & LOCK_RESIDENT_BIT, LOCK_RESIDENT_BIT);
     }
 }
 
@@ -179,10 +182,10 @@ fn a_failed_glb_does_not_refuse_recovery_for_ever() {
         // than before (no application either way)
         let mut b = board(part, false, None, Some(&file));
         b.flash.glb_fail[0] = u32::MAX;
-        b.flash.lock[0] |= 1 << 1;
+        b.flash.lock[0] |= 1 << NREG; // the application's first region
         assert_eq!(b.boot(), Boot::Waiting(RESULT_LOCKED));
         assert!(b.flash.flocke >= 1);
-        assert_eq!(&b.flash.peek(bootcore::flash::FLASH_BASE, 0x2000)[..], &lcg(99, 0x2000)[..], "the resident is untouched");
+        assert_eq!(&b.flash.peek(bootcore::flash::FLASH_BASE, RES)[..], &lcg(99, RES)[..], "the resident is untouched");
     }
 }
 
@@ -195,13 +198,13 @@ fn first_boot_locks_and_later_boots_do_not_touch_the_lock() {
         let Boot::Jump(r) = b.boot() else { panic!() };
         assert!(r.slb && r.locked && !r.wrote);
         assert_eq!(r.result, RESULT_NONE);
-        assert_eq!(b.flash.slbs, 1);
-        assert_eq!(b.flash.lock[0] & 1, 1);
+        assert_eq!(b.flash.slbs, NREG);
+        assert_eq!(b.flash.lock[0] & LOCK_RESIDENT_BIT, LOCK_RESIDENT_BIT);
         for _ in 0..3 {
             let Boot::Jump(r) = b.boot() else { panic!() };
             assert!(!r.slb && r.locked);
         }
-        assert_eq!(b.flash.slbs, 1);
+        assert_eq!(b.flash.slbs, NREG);
         assert_eq!(b.flash.slb_while_locked, 0);
         assert_eq!(b.flash.fws_violations, 0);
         assert_eq!(b.flash.fws, Some(FWS_RUN));
@@ -218,7 +221,7 @@ fn a_development_resident_never_locks() {
     assert!(!r.slb && !r.locked);
     assert_eq!(b.flash.slbs, 0);
     // and it reports a lock that is there
-    b.flash.lock[0] = 1;
+    b.flash.lock[0] = LOCK_RESIDENT_BIT;
     let Boot::Jump(r) = b.boot() else { panic!() };
     assert!(!r.slb && r.locked);
 }
@@ -237,12 +240,14 @@ fn slb_that_turns_into_clb_or_does_nothing_is_retried_next_boot() {
             assert_eq!(b.flash.lock[0] & 1, 0);
             // the next boot sees an unlocked region and issues SLB again
             let Boot::Jump(r) = b.boot() else { panic!() };
+            // (the fault hits the first SLB, region 0; with layout-16k
+            // region 1 locked fine on the first boot)
             assert!(r.slb && r.locked);
-            assert_eq!(b.flash.slbs, 2);
+            assert_eq!(b.flash.slbs, NREG + 1);
             // and now it stays
             let Boot::Jump(r) = b.boot() else { panic!() };
             assert!(!r.slb && r.locked);
-            assert_eq!(b.flash.slbs, 2);
+            assert_eq!(b.flash.slbs, NREG + 1);
             assert_eq!(b.flash.slb_while_locked, 0, "SLB is never issued to a locked region");
             assert_eq!(b.flash.fws_violations, 0);
         }
@@ -262,8 +267,10 @@ fn power_cut_during_slb_recovers_on_the_next_boot() {
             let Boot::Jump(r) = b.boot() else { panic!() };
             assert!(r.locked, "bit_set={bit_set}");
             // the cut happened inside SLB: if the bit survived, nothing more to do; if not, SLB again
-            assert_eq!(r.slb, !bit_set);
-            assert_eq!(b.flash.slbs, if bit_set { 1 } else { 2 });
+            // (with layout-16k region 1 is still to lock: the cut came in
+            // the first SLB)
+            assert_eq!(r.slb, !bit_set || NREG == 2);
+            assert_eq!(b.flash.slbs, 1 + (NREG - 1) + if bit_set { 0 } else { 1 });
             assert_eq!(b.flash.slb_while_locked, 0);
             assert!(app_valid(&mut b), "the cut did not touch the application");
             assert_eq!(b.flash.fws_violations, 0);
@@ -282,9 +289,9 @@ fn the_slb_word_is_slb_0_on_eefc0_and_only_on_an_unlocked_region() {
     assert_eq!(out, LockOutcome { locked: true, slb: true, unknown: false });
     let out = lock_resident(&mut m, part, false);
     assert_eq!(out, LockOutcome { locked: true, slb: false, unknown: false });
-    assert_eq!(m.slbs, 1);
+    assert_eq!(m.slbs, NREG);
     assert_eq!(m.fws, Some(FWS_RUN));
-    assert_eq!(m.lock_bits(Plane::P0).unwrap() & 1, 1);
+    assert_eq!(m.lock_bits(Plane::P0).unwrap() & LOCK_RESIDENT_BIT, LOCK_RESIDENT_BIT);
 }
 
 // ------------------------------------------------------------------ B4: FWS
@@ -293,7 +300,7 @@ fn the_slb_word_is_slb_0_on_eefc0_and_only_on_an_unlocked_region() {
 fn the_model_counts_wrong_fws_as_violations() {
     let part = Part::Sam3u2e;
     let mut m = Model::new(part);
-    let cmd = bootcore::fcr::FcrCmd::ewp(part, Plane::P0, 40).unwrap();
+    let cmd = bootcore::fcr::FcrCmd::ewp(part, Plane::P0, 80).unwrap();
     // B2: a read before FWS was ever set (the reset value 0)
     let mut x = [0u8; 4];
     assert_eq!(m.fws, None);
@@ -324,7 +331,7 @@ fn the_model_counts_wrong_fws_as_violations() {
     assert_eq!(m.fws_violations, 2);
     // SLB at FWS 4
     m.lock[0] = 0;
-    m.slb(bootcore::fcr::FcrCmd::slb(part, true).unwrap()).unwrap();
+    m.slb(bootcore::fcr::FcrCmd::slb(part, 0, true).unwrap()).unwrap();
     assert_eq!(m.fws_violations, 3);
 }
 

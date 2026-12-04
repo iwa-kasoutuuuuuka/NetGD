@@ -66,8 +66,17 @@ pub const CMD_GLB: u8 = 0x0A;
 
 /// Pages in one 128 KB plane.
 pub const PAGES_PER_PLANE: u32 = 512;
-/// Pages of the resident (lock region 0 of plane 0): 8 KB / 256 B.
-pub const RESIDENT_PAGES: u32 = 32;
+/// Pages of the resident (the first `LAYOUT / 8 KB` lock regions of plane 0):
+/// 32 for the 8 KB layout, 64 for `layout-16k`.
+pub const RESIDENT_PAGES: u32 = crate::app::LAYOUT / 256;
+/// First plane-0 page past the application's end (`app::APP_END`): EWP is
+/// refused from here on (6.0: pages 510 and 511, the spare and the b4
+/// record; v5.5: 512, nothing refused).
+pub const APP_END_PAGE: u32 = (crate::app::APP_END - 0x0008_0000) / 256;
+/// Pages per lock region (8 KB).
+pub const LOCK_REGION_PAGES: u32 = crate::app::LOCK_REGION / 256;
+/// Lock regions of the resident (1 or 2).
+pub const RESIDENT_REGIONS: u32 = crate::app::LAYOUT / crate::app::LOCK_REGION;
 /// The one FARG GLB is issued with (meaningless to the controller).
 pub const GLB_FARG: u32 = 0x20;
 
@@ -117,11 +126,12 @@ impl FcrCmd {
         FcrCmd::new(part, plane, Cmd::Glb, GLB_FARG, false)
     }
 
-    /// SLB (lock the resident's region). `allow_self_lock` is explicit:
-    /// true only in the resident, false in an updater.
+    /// SLB of the resident's lock region `region` (0, or 0 and 1 with
+    /// `layout-16k`); FARG is the region's first page. `allow_self_lock` is
+    /// explicit: true only in the resident, false in an updater.
     #[inline]
-    pub fn slb(part: Part, allow_self_lock: bool) -> Option<FcrCmd> {
-        FcrCmd::new(part, Plane::P0, Cmd::Slb, 0, allow_self_lock)
+    pub fn slb(part: Part, region: u32, allow_self_lock: bool) -> Option<FcrCmd> {
+        FcrCmd::new(part, Plane::P0, Cmd::Slb, region.saturating_mul(LOCK_REGION_PAGES), allow_self_lock)
     }
 
     /// The general constructor; `None` for anything outside the allowlist.
@@ -213,11 +223,11 @@ pub fn fcr_word_raw(part: Part, plane: Plane, cmd: u8, arg: u32, allow_slb: bool
     }
     let ok = match cmd {
         CMD_EWP => match plane {
-            Plane::P0 => arg >= RESIDENT_PAGES && arg < PAGES_PER_PLANE,
+            Plane::P0 => arg >= RESIDENT_PAGES && arg < APP_END_PAGE,
             Plane::P1 => arg < PAGES_PER_PLANE,
         },
         CMD_GLB => arg == GLB_FARG,
-        CMD_SLB => allow_slb && plane == Plane::P0 && arg == 0,
+        CMD_SLB => allow_slb && plane == Plane::P0 && arg < RESIDENT_PAGES && arg % LOCK_REGION_PAGES == 0,
         _ => false,
     };
     if ok {

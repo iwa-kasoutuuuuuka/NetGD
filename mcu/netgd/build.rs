@@ -1104,12 +1104,26 @@ fn select_linker_script(out_dir: &Path) {
     // link/<part>_resident.x. A different file, so the default layout cannot
     // be touched by it.
     let resident = std::env::var_os("CARGO_FEATURE_RESIDENT").is_some();
-    let src = if resident { format!("link/{part}_resident.x") } else { format!("link/{part}.x") };
+    // GDEMU 6.0 (`board-v60`, bootcore `layout-16k`): the 16 KB resident,
+    // the app at 0x84000 (link/sam3u2e_resident16.x, owner decision R211).
+    let v60 = std::env::var_os("CARGO_FEATURE_BOARD_V60").is_some();
+    let src = match (resident, v60) {
+        (true, true) => format!("link/{part}_resident16.x"),
+        (true, false) => format!("link/{part}_resident.x"),
+        _ => format!("link/{part}.x"),
+    };
     println!("cargo:rerun-if-changed={src}");
     let script = std::fs::read(&src).unwrap_or_else(|e| panic!("cannot read {src}: {e}"));
     std::fs::write(out_dir.join("memory.x"), script).expect("write memory.x");
     println!("cargo:rustc-link-search={}", out_dir.display());
-    println!("cargo:warning=part: {part}{}", if resident { " (resident layout, app at 0x00082000)" } else { "" });
+    println!(
+        "cargo:warning=part: {part}{}",
+        match (resident, v60) {
+            (true, true) => " (16 KB resident layout, app at 0x00084000)",
+            (true, false) => " (resident layout, app at 0x00082000)",
+            _ => "",
+        }
+    );
 
     // defmt's formatting is not free on a part with 28 KB less flash, and
     // DEFMT_LOG is read by defmt's own build script, so it cannot be set from

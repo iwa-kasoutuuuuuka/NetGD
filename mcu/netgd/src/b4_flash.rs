@@ -6,7 +6,14 @@
 //! `probe-rs read @P b32 0x9FF00 64`, decoded by `psmodel.py --b4-prev`.
 //!
 //! Rules: only EEFC0's EWP (erase page + write page) on that one page --
-//! never EA, never the GPNVM or lock bits. Written only at the end of a boot
+//! never EA, never the GPNVM or lock bits. Behind the resident (feature
+//! `resident`, R211) this is the one `EEFC_FCR` write outside the resident
+//! that the hand-off contract allows (resident-app-contract.md §5, "b4's
+//! record page"): page 511 only, a constant, outside the application's
+//! image and outside every page the resident or an update may write.
+//! Behind the resident it also writes page 510 (0x9FE00, `t::OGF_MEMO_*`)
+//! once per `NETGD.OGF` the resident refused for its content (R211, F3):
+//! the same routine, the same rules. Written only at the end of a boot
 //! attempt (an escape after the card checks, a stop, a quiesce), after R14,
 //! the bus and the FPGA are released. b6v3 (HW b6v2 left no record at all):
 //! also from a panic / HardFault and from the tick when a trip never
@@ -41,10 +48,23 @@ extern "C" {
 /// The end of what the image puts in flash: .data's load image is the last
 /// FLASH output of cortex-m-rt's script (`.flash1` is empty in `b4`: the
 /// bitstream is on the card; checked with nm for each ELF).
+#[cfg(not(feature = "resident"))]
 fn image_end() -> u32 {
     let li = core::ptr::addr_of!(__sidata) as u32;
     let n = core::ptr::addr_of!(__edata) as u32 - core::ptr::addr_of!(__sdata) as u32;
     li + n
+}
+
+/// Behind the resident (R211): the image ends with its trailer CRC
+/// (`.image_crc`, link/sam3u2e_resident16.x `__eimage`), after `.data`'s
+/// load image and the padding to 512 bytes. The linker script already
+/// asserts it ends below the spare page 0x9FE00.
+#[cfg(feature = "resident")]
+fn image_end() -> u32 {
+    extern "C" {
+        static __eimage: u32;
+    }
+    core::ptr::addr_of!(__eimage) as u32
 }
 
 /// From SRAM (`.data`, copied by Reset): the command, then wait for FRDY.
@@ -130,22 +150,7 @@ pub fn save(rec: &[u32; t::P_NW], extra: &[(usize, u32)]) {
         }
     }
     let w = t::fr_build(&old, rec, &ex[..k]);
-    let fsr = cortex_m::interrupt::free(|_| unsafe {
-        while read_volatile(EEFC_FSR) & FSR_FRDY == 0 {}
-        let fmr = read_volatile(EEFC_FMR);
-        write_volatile(EEFC_FMR, (fmr & !(0xF << 8)) | 0xF << 8);
-        // The latch buffer: the whole page, word by word.
-        let p = t::FLASH_REC_ADDR as *mut u32;
-        for (i, &x) in w.iter().enumerate() {
-            write_volatile(p.add(i), x);
-        }
-        cortex_m::asm::dsb();
-        let s = eefc_cmd_ram(t::eefc_fcr(t::FLASH_PAGE_NO, t::EEFC_EWP));
-        write_volatile(EEFC_FMR, fmr);
-        cortex_m::asm::dsb();
-        cortex_m::asm::isb();
-        s
-    });
+    let fsr = ewp(t::FLASH_REC_ADDR, t::FLASH_PAGE_NO, &w);
     let back = page();
     info!(
         "PF b4 flash w seq={=u32} fsr=0x{=u32:x} cmde={=bool} locke={=bool} verify={=bool} n={=u32}",
@@ -155,5 +160,70 @@ pub fn save(rec: &[u32; t::P_NW], extra: &[(usize, u32)]) {
         fsr & FSR_FLOCKE != 0,
         back == w,
         n + 1
+    );
+}
+
+/// EWP of one of b4's two pages (511, the record; 510, the `NETGD.OGF` memo
+/// behind the resident) with `w`, interrupts off, FWS at its maximum around
+/// the command. The address and page number are the callers' constants.
+/// Any other page is refused at run time (returns 0, nothing written; R211
+/// Sonnet N2): only the two (address, page) pairs below exist.
+fn ewp(addr: u32, page_no: u32, w: &[u32; t::FR_NW]) -> u32 {
+    let ok = (addr == t::FLASH_REC_ADDR && page_no == t::FLASH_PAGE_NO)
+        || (addr == t::OGF_MEMO_ADDR && page_no == t::OGF_MEMO_PAGE);
+    if !ok {
+        warn!("PF b4 flash ewp refused: addr=0x{=u32:08x} page={=u32}", addr, page_no);
+        return 0;
+    }
+    cortex_m::interrupt::free(|_| unsafe {
+        while read_volatile(EEFC_FSR) & FSR_FRDY == 0 {}
+        let fmr = read_volatile(EEFC_FMR);
+        write_volatile(EEFC_FMR, (fmr & !(0xF << 8)) | 0xF << 8);
+        // The latch buffer: the whole page, word by word.
+        let p = addr as *mut u32;
+        for (i, &x) in w.iter().enumerate() {
+            write_volatile(p.add(i), x);
+        }
+        cortex_m::asm::dsb();
+        let s = eefc_cmd_ram(t::eefc_fcr(page_no, t::EEFC_EWP));
+        write_volatile(EEFC_FMR, fmr);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        s
+    })
+}
+
+/// The spare page 0x9FE00 as words (R211, F3: b4's memo of the refused
+/// `NETGD.OGF`).
+#[cfg(feature = "resident")]
+pub fn memo_page() -> [u32; t::FR_NW] {
+    let p = t::OGF_MEMO_ADDR as *const u32;
+    let mut w = [0u32; t::FR_NW];
+    for (i, x) in w.iter_mut().enumerate() {
+        *x = unsafe { read_volatile(p.add(i)) };
+    }
+    w
+}
+
+/// Write the memo (R211, F3): only behind the resident, only if the page is
+/// erased or already a memo, the image ends below it, and not yet more than
+/// `FR_MAX_PER_BOOT` writes this boot (shared with the record).
+#[cfg(feature = "resident")]
+pub fn save_memo(len: u32, trailer: u32, file_crc: u32) {
+    let n = WRITES.load(Relaxed);
+    if n >= t::FR_MAX_PER_BOOT || image_end() > t::OGF_MEMO_ADDR || !t::ogf_memo_page_ours(&memo_page()) {
+        warn!("PF b4 ogf memo w refused (n={=u32} image_end=0x{=u32:08x})", n, image_end());
+        return;
+    }
+    WRITES.store(n + 1, Relaxed);
+    let w = t::ogf_memo_build(len, trailer, file_crc);
+    let fsr = ewp(t::OGF_MEMO_ADDR, t::OGF_MEMO_PAGE, &w);
+    info!(
+        "PF b4 ogf memo w len={=u32} tail=0x{=u32:08x} fcrc=0x{=u32:08x} fsr=0x{=u32:x} verify={=bool}",
+        len,
+        trailer,
+        file_crc,
+        fsr,
+        memo_page() == w
     );
 }

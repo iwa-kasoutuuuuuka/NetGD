@@ -11,6 +11,13 @@ path = "src/lib.rs"
 
 [dependencies]
 
+[features]
+# GDEMU 6.0: the 16 KB resident (lock regions 0 and 1), application at
+# 0x84000, image ending below 0x9FE00 (the b4 record page 0x9FF00 and the
+# spare 0x9FE00 are never the application's). Off: the v5.5 8 KB layout.
+# docs/research/ag16k-b7-resident-plan.md, owner decision R211.
+layout-16k = []
+
 [profile.release]
 opt-level = "s"
 lto = true

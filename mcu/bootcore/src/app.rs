@@ -21,13 +21,40 @@ use crate::flash::Flash;
 use crate::part::{Part, SRAM0_BASE};
 use crate::rd32;
 
-/// First byte of the application: the resident owns the 8 KB before it.
-pub const APP_BASE: u32 = 0x0008_2000;
-/// Size of the resident's lock region (word 9 of an OGFW format 3 header).
+/// One EEFC lock region: 8 KB (32 pages) on both parts (datasheet table 8-3).
+/// Fixed; the resident's size ([`LAYOUT`]) is a whole number of these.
+pub const LOCK_REGION: u32 = 0x2000;
+/// Size of the resident region (word 9 of an OGFW format 3 header).
+///
+/// Per board, chosen at build time with the cargo feature `layout-16k`:
+/// * GDEMU v5.5 (4E / 2E with the Cyclone II bitstream in flash): 8 KB, lock
+///   region 0, application at 0x82000 (`docs/design/fw-bootloader.md`).
+/// * GDEMU 6.0 (`layout-16k`; 2E, the bitstream is `NETGD.BIT` on the card):
+///   16 KB, lock regions 0 and 1, application at 0x84000
+///   (`docs/research/ag16k-b7-resident-plan.md` §2-1, owner decision R211).
+#[cfg(not(feature = "layout-16k"))]
 pub const LAYOUT: u32 = 0x2000;
+#[cfg(feature = "layout-16k")]
+pub const LAYOUT: u32 = 0x4000;
 pub const PLANE_LEN: u32 = 0x0002_0000;
-/// Longest application image: the rest of plane 0.
-pub const APP_MAX_LEN: u32 = PLANE_LEN - LAYOUT;
+/// First byte of the application: the resident owns the [`LAYOUT`] bytes
+/// before it.
+pub const APP_BASE: u32 = 0x0008_0000 + LAYOUT;
+/// One past the last byte an application image may occupy.
+///
+/// 6.0: the last two pages of the plane are not the application's. Page 511
+/// (0x9FF00) is the b4 boot / fault record (`psload::b4::FLASH_REC_ADDR`),
+/// written only by the application itself; page 510 (0x9FE00) is a spare
+/// left erased, because an image ends on a 512-byte boundary. Neither the
+/// resident nor an update ever erases them (`fcr` refuses EWP there too).
+/// v5.5: the rest of plane 0, as before.
+#[cfg(not(feature = "layout-16k"))]
+pub const APP_END: u32 = 0x0008_0000 + PLANE_LEN;
+#[cfg(feature = "layout-16k")]
+pub const APP_END: u32 = 0x0009_FE00;
+/// Longest application image.
+pub const APP_MAX_LEN: u32 = APP_END - APP_BASE;
+const _: () = assert!(LAYOUT % LOCK_REGION == 0 && APP_MAX_LEN % 512 == 0);
 pub const DESC_OFF: u32 = 0x100;
 pub const DESC_LEN: usize = 32;
 /// `"NGAP"` read as a little-endian word.

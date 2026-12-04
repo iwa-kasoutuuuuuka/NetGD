@@ -1,6 +1,8 @@
 //! `b4`: boot stage B4 on the GDEMU 6.0 (`docs/research/ag16k-b4-plan.md`,
 //! pure part `psload::b4`). The first production-style NetGD build: flashed
-//! at 0x80000 on its own (no resident), it runs at power-on with no SWD arm:
+//! at 0x80000 on its own (no resident), or (feature `resident`, R211) at
+//! 0x84000 behind the 16 KB resident (`mcu/resident`), which updates it from
+//! the card's `NETGD.OGF`; it runs at power-on with no SWD arm:
 //!
 //! 1. Escapes first (user decision U3), before any line moves: GPBR4 left at
 //!    `B4RN` (the last run was reset while it may have been driving) or
@@ -426,6 +428,9 @@ const SD_PADS_A: u32 = 1 << 1 | 0x3F << 3;
 /// RTT up channel kept non-blocking (b6v5).
 fn on_tick() {
     let t = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    if WDT_ON.load(Relaxed) {
+        unsafe { core::ptr::write_volatile(WDT_CR as *mut u32, 0xA500_0001) };
+    }
     // b6v5: a probe's detach must not leave the log blocking (`rtt.rs`).
     crate::rtt::nonblock();
     led_tick(t);
@@ -782,6 +787,25 @@ fn end(why: u8, ab: u8, mark: Option<u32>) -> ! {
 // ---- the run ------------------------------------------------------------------------------------
 
 /// The B4 firmware. Called first thing in its task; never returns.
+/// `NETGD_BUILD_TAG` at build time (R211): a label that only shows in the
+/// log, e.g. to make two otherwise equal images differ for the update test
+/// (T4: `NETGD.OGF` from `b7v7` and from `b7v7b`). Empty by default.
+const BUILD_TAG: &str = match option_env!("NETGD_BUILD_TAG") {
+    Some(s) => s,
+    None => "",
+};
+
+/// `WDT_MR` / `WDT_CR` (R211, Fable F1). `embassy_atsam3::init` writes
+/// WDDIS once (`wdt::disable`); `WDT_MR` is write-once and that write can be
+/// lost if it comes within three slow-clock periods of a `WDT_CR` restart
+/// (the resident's hand-off waits `bootcore::boot::WDT_RESTART_TO_JUMP_US`
+/// for that). Read back at boot; if the watchdog still runs, the SysTick
+/// hook keeps it rewound, so b4 behaves exactly as with it off.
+const WDT_CR: u32 = 0x400E_1250;
+const WDT_MR: u32 = 0x400E_1254;
+const WDT_MR_WDDIS: u32 = 1 << 15;
+static WDT_ON: AtomicBool = AtomicBool::new(false);
+
 pub async fn run() -> ! {
     lines_to_input();
     dwt::on();
@@ -793,10 +817,11 @@ pub async fn run() -> ! {
     let mut cfg = t::cfg(host, DEFAULT_DIR);
     cfg.t2 |= DEFAULT_T2;
     info!(
-        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18 gdemu=0x52",
+        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} led=PB18 gdemu=0x52 tag={=str}",
         nop_name(DEFAULT_NOP),
         AUTOQ_S,
-        t::FLASH_REC_ADDR
+        t::FLASH_REC_ADDR,
+        BUILD_TAG
     );
     info!(
         "PF b4 b7 v4 btn={=str} long_ms={=u32} open_env={=?} detect_env={=?} rst_goto={=bool} (window: build > GDEMU.INI > 500/250)",
@@ -836,6 +861,14 @@ pub async fn run() -> ! {
         // since the reset (released), so g1gate drives nothing either way.
         info!("PF b4 note: CONF_DONE high at boot (a warm reset); C-1 unconfigures it before the card");
     }
+    let wdt_mr = unsafe { core::ptr::read_volatile(WDT_MR as *const u32) };
+    WDT_ON.store(wdt_mr & WDT_MR_WDDIS == 0, Relaxed);
+    info!(
+        "PF b4 wdt mr=0x{=u32:08x} wddis={=bool}{=str}",
+        wdt_mr,
+        wdt_mr & WDT_MR_WDDIS != 0,
+        if wdt_mr & WDT_MR_WDDIS != 0 { "" } else { " (WDDIS lost: the tick keeps the watchdog rewound)" }
+    );
     embassy_atsam3::systick::set_tick_hook(on_tick);
     led(t::LED_BOOT, 0);
     // (b) the button: low on every sample.
@@ -869,9 +902,43 @@ pub async fn run() -> ! {
         bl = t::btn_rec(lows, lows2);
         info!("PF b4 boot btn recheck lows={=u32} lows2={=u32} held={=bool}", lows, lows2, held);
     }
+    // R211, behind the 6.0 resident: it reads the button first (with the
+    // same 1 s recheck). A power-on it took as "button held" and that wrote
+    // no new image (none on the card, or the same one) is the old escape (b)
+    // even if the button is let go by now; one that wrote a new image is not
+    // an escape, even if the button is still held, and its idle level is
+    // taken as high. With no `BTN` in its report b4's own samples decide,
+    // as before.
+    #[allow(unused_mut)]
+    let mut btn_still = false;
+    #[cfg(feature = "resident")]
+    if let Some(r) = crate::resident::boot_report() {
+        info!(
+            "PF b4 resident report=0x{=u32:08x} btn={=bool} req={=bool} wrote={=bool} result={=u8} held_b4={=bool}",
+            r.word(),
+            r.trigger.button,
+            r.trigger.request,
+            r.wrote,
+            r.result,
+            held
+        );
+        // F2: with BTN and WROTE the idle level is high, not what the
+        // (maybe still held) button reads now (`psload::b4::after_resident`).
+        (held, idle_lows) = t::after_resident(held, idle_lows, r.trigger.button, r.wrote);
+        // T6 (HW 12-04): a button still held from the update is not a
+        // press; the trackers wait for its release.
+        btn_still = t::still_held(r.trigger.button, r.wrote);
+    }
     BTN_LOWS.store(bl, Relaxed);
-    unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
-    unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new(t::Btn::new(idle_lows).idle_high) };
+    let idle_high = t::Btn::new(idle_lows).idle_high;
+    if btn_still {
+        info!("PF b4 btn held from the update: wait for the release");
+        unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new_held(idle_lows) };
+        unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new_held(idle_high) };
+    } else {
+        unsafe { *core::ptr::addr_of_mut!(BTN) = t::Btn::new(idle_lows) };
+        unsafe { *core::ptr::addr_of_mut!(PRESS) = b7sw::Press::new(idle_high) };
+    }
     let esc = t::escape_at_boot(state, held);
     info!(
         "PF b4 boot btn_lows={=u32} btn_idle={=str} pa20={=bool} esc={=u8}",

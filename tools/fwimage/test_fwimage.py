@@ -795,6 +795,118 @@ class Contract(unittest.TestCase):
                 self.assertEqual(F.main(["inspect", out]), 1)
 
 
+class Layout16k(unittest.TestCase):
+    """GDEMU 6.0 (`--layout 16k`, LOG R211): resident 0x80000..0x84000, app
+    0x84000..0x9FE00 (0x9FE00 spare, 0x9FF00 the b4 record page). The same
+    constants as mcu/bootcore with `layout-16k` (tests/layout16k.rs)."""
+
+    B = 0x84000
+
+    def setUp(self):
+        F.set_layout("16k")
+
+    def tearDown(self):
+        F.set_layout("8k")
+
+    def test_constants(self):
+        self.assertEqual((F.LAYOUT, F.APP_BASE, F.APP_END, F.app_max_len()), (0x4000, 0x84000, 0x9FE00, 0x1BE00))
+        self.assertEqual((F.RESIDENT_LEN, F.INFO_OFFSET), (0x4000, 0x3FF0))
+
+    def test_build_at_0x84000(self):
+        elf = make_elf([(self.B, app_blob(0x1234, base=self.B))])
+        (code,) = F.images_from_elf(elf, "2e", 0, fmt=3)
+        self.assertEqual((code.header.format, code.header.layout, code.header.dest, code.header.length),
+                         (3, 0x4000, self.B, 0x1400))
+        data = code.pack()
+        F.validate_file(list(F.iter_images(data, (3,))), "2e")
+        # an app linked for the 8 KB layout is refused
+        old = make_elf([(0x82000, app_blob(0x400, base=0x82000))])
+        with self.assertRaises(F.FwImageError) as cm:
+            F.images_from_elf(old, "2e", fmt=3)
+        self.assertEqual(cm.exception.kind, "BadDest")
+
+    def test_length_reaches_the_spare_page_not_beyond(self):
+        cidr = F.PARTS["2e"].cidr
+        for length, ok in ((0x1BE00, True), (0x1C000, False), (0x1E000, False)):
+            h = F.Header(F.KIND_CODE, cidr, self.B, length, 0, format=3, layout=0x4000)
+            if ok:
+                F.check_header(h, "2e")
+            else:
+                with self.assertRaises(F.FwImageError) as cm:
+                    F.check_header(h, "2e")
+                self.assertEqual(cm.exception.kind, "BadLength")
+
+    def test_an_8k_file_is_refused_by_a_16k_check(self):
+        F.set_layout("8k")
+        elf = make_elf([(0x82000, app_blob(0x400, base=0x82000))])
+        (code,) = F.images_from_elf(elf, "2e", 0, fmt=3)
+        F.set_layout("16k")
+        with self.assertRaises(F.FwImageError) as cm:
+            F.validate_file(list(F.iter_images(code.pack(), (3,))), "2e")
+        self.assertEqual(cm.exception.kind, "BadDest")
+
+    def resident_elf(self, gap=False):
+        b = bytearray(b"\xff" * 0x4000)
+        b[:16] = struct.pack("<4I", 0x20004000, 0x80041, 0x80043, 0x80045)
+        b[0x3FF0:] = F.pack_info(1, F.INFO_F_DEV | F.INFO_F_BUTTON | F.INFO_F_LED, 0x4000, 0x000100, 0)
+        if gap:
+            return make_elf([(0x80000, bytes(b[:0x100])), (0x80200, bytes(b[0x200:]))],
+                            sections=[(".resident_info", 0x83FF0, 16)])
+        return make_elf([(0x80000, bytes(b))], sections=[(".resident_info", 0x83FF0, 16)])
+
+    def test_seal_resident_16k_and_the_sealed_elf(self):
+        elf = self.resident_elf()
+        region = F.seal_resident(elf)
+        self.assertEqual(len(region), 0x4000)
+        F.check_region(region)
+        sealed = F.seal_resident_elf(elf, region)
+        segs = F.elf_load_segments(sealed)
+        self.assertEqual(F.flash_plane_bytes(segs, 0x80000, 0x84000), region)
+        with self.assertRaises(F.FwImageError) as cm:
+            F.seal_resident_elf(self.resident_elf(gap=True), region)
+        self.assertEqual(cm.exception.kind, "BadElf")
+        # an 8 KB-layout information block is refused
+        b = bytearray(region)
+        b[0x3FF0:] = F.pack_info(1, F.INFO_F_DEV, 0x2000, 0, 0)
+        with self.assertRaises(F.FwImageError):
+            F.seal_resident(make_elf([(0x80000, bytes(b))]))
+
+
+class SealFillsGaps(unittest.TestCase):
+    """R211 / Fable F5: `seal` leaves no unloaded byte inside the image."""
+
+    def covered(self, elf, lo, hi):
+        c = bytearray(hi - lo)
+        for a, d in F.elf_load_segments(elf):
+            for i in range(max(a, lo), min(a + len(d), hi)):
+                c[i - lo] = 1
+        return all(c)
+
+    def test_fill_gaps(self):
+        elf = make_elf([(0x1000, b"\x11" * 16), (0x1020, b"\x22" * 8)])
+        self.assertFalse(self.covered(elf, 0x1000, 0x1030))
+        out = F.fill_gaps(elf, 0x1000, 0x1030)
+        self.assertTrue(self.covered(out, 0x1000, 0x1030))
+        img = F.flash_plane_bytes(F.elf_load_segments(out), 0x1000, 0x1030)
+        self.assertEqual(img, b"\x11" * 16 + b"\xff" * 16 + b"\x22" * 8 + b"\xff" * 8)
+        self.assertEqual(F.fill_gaps(out, 0x1000, 0x1030), out, "no gap left: unchanged")
+
+    def test_seal_output_has_no_gap(self):
+        # an app with a hole between "text" and "data", sealed: every byte of
+        # the image is loaded and the image passes the checks
+        blob = bytearray(app_blob(0x800))
+        tail = AB + 0x800 + 0x10
+        crc_at = (tail + 4 + 511) // 512 * 512 - 4
+        elf = make_elf([(AB, bytes(blob)), (tail, b"\x77" * 12), (crc_at, bytes(4))],
+                       sections=[(F.SEC_DESC, AB + 0x100, 32), (F.SEC_CRC, crc_at, 4)])
+        sealed = F.seal_elf(elf)
+        n = crc_at + 4 - AB
+        self.assertTrue(self.covered(sealed, AB, AB + n))
+        app = F.flash_plane_bytes(F.elf_load_segments(sealed), AB, AB + n)
+        self.assertEqual(len(app), n)
+        F.check_trailer(app)
+
+
 def real(env):
     p = os.environ.get(env)
     return p if p and os.path.exists(p) else None

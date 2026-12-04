@@ -263,16 +263,18 @@ fn info_vectors_shared_with_fwimage() {
 
 #[test]
 fn info_block_position_and_roundtrip() {
-    assert_eq!(INFO_ADDR, 0x0008_1FF0);
+    #[cfg(not(feature = "layout-16k"))]
+    assert_eq!((INFO_ADDR, RESIDENT_LEN), (0x0008_1FF0, 0x2000));
+    #[cfg(feature = "layout-16k")]
+    assert_eq!((INFO_ADDR, RESIDENT_LEN), (0x0008_3FF0, 0x4000));
     assert_eq!(INFO_LEN, 16);
     assert_eq!(INFO_MAGIC, u32::from_le_bytes(*b"NGRS"));
     assert_eq!(IFACE_GEN, 1);
-    assert_eq!(RESIDENT_LEN, 0x2000);
     let flags = INFO_F_SELF_LOCK | INFO_F_BUTTON;
-    let b = pack_info(IFACE_GEN, flags, 0x2000, version(1, 2, 3), 0xDEAD_BEEF);
+    let b = pack_info(IFACE_GEN, flags, LAYOUT, version(1, 2, 3), 0xDEAD_BEEF);
     assert_eq!(&b[..4], b"NGRS");
     let i = resident_info(&b).unwrap();
-    assert_eq!(i, Info { gen: 1, flags, layout_shr8: 0x20, version: 0x0001_0203, crc: 0xDEAD_BEEF });
+    assert_eq!(i, Info { gen: 1, flags, layout_shr8: (LAYOUT >> 8) as u16, version: 0x0001_0203, crc: 0xDEAD_BEEF });
     assert_eq!(i.layout(), LAYOUT);
     assert!(!i.dev());
     assert!(resident_info(&pack_info(1, INFO_F_DEV, 0x2000, 0, 0)).unwrap().dev());
@@ -288,15 +290,16 @@ fn info_block_position_and_roundtrip() {
 fn resident_region_check_is_the_trailer_rule() {
     let mut region = vec![0xFFu8; RESIDENT_LEN];
     region[..16].copy_from_slice(&[0xA5; 16]);
-    let info = pack_info(IFACE_GEN, INFO_F_SELF_LOCK, 0x2000, version(0, 1, 0), 0);
-    region[0x1FF0..].copy_from_slice(&info);
+    let info = pack_info(IFACE_GEN, INFO_F_SELF_LOCK, LAYOUT, version(0, 1, 0), 0);
+    let io = RESIDENT_LEN - 16;
+    region[io..].copy_from_slice(&info);
     let c = bootcore::crc::crc32(&region[..RESIDENT_LEN - 4]);
     region[RESIDENT_LEN - 4..].copy_from_slice(&c.to_le_bytes());
     assert!(check_region(&region));
     assert!(check_trailer(&region)); // the app's own rule accepts it unchanged
-    assert_eq!(resident_info(region[0x1FF0..].try_into().unwrap()).unwrap().crc, c);
+    assert_eq!(resident_info(region[io..].try_into().unwrap()).unwrap().crc, c);
     // one bit anywhere, a wrong length
-    for off in [0, 100, 0x1FEF, 0x1FF0, 0x1FFB, 0x1FFC, 0x1FFF] {
+    for off in [0, 100, io - 1, io, RESIDENT_LEN - 5, RESIDENT_LEN - 4, RESIDENT_LEN - 1] {
         let mut r = region.clone();
         r[off] ^= 0x01;
         assert!(!check_region(&r), "offset {off:#x}");

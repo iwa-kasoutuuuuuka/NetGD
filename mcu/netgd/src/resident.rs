@@ -16,9 +16,14 @@
 
 use core::arch::global_asm;
 
-/// First byte of the application; where the vector table is linked.
-pub const APP_BASE: u32 = 0x0008_2000;
-const _: () = assert!(APP_BASE == bootcore::app::APP_BASE);
+/// First byte of the application; where the vector table is linked:
+/// 0x82000 behind the v5.5 8 KB resident, 0x84000 behind the 6.0 16 KB one
+/// (`board-v60` turns on bootcore's `layout-16k`; owner decision R211).
+pub const APP_BASE: u32 = bootcore::app::APP_BASE;
+#[cfg(feature = "board-v60")]
+const _: () = assert!(APP_BASE == 0x0008_4000);
+#[cfg(not(feature = "board-v60"))]
+const _: () = assert!(APP_BASE == 0x0008_2000);
 
 /// `SCB->VTOR`. Not taken through `cortex_m::Peripherals`: this runs before
 /// `main`, and `Peripherals::take` is spent by `embassy_atsam3::init` later.
@@ -34,7 +39,7 @@ const SCB_VTOR: *mut u32 = 0xE000_ED08 as *mut u32;
 /// writes the same value before it jumps; doing it here as well means the
 /// application does not depend on that (a probe that starts the image
 /// straight at `Reset`, or a resident that forgets). `TBLOFF` is in units of
-/// 128 bytes, and 0x82000 is one. Needs no RAM and no stack.
+/// 128 bytes, and 0x82000 / 0x84000 are multiples. Needs no RAM and no stack.
 #[cortex_m_rt::pre_init]
 unsafe fn vtor_pre_init() {
     core::ptr::write_volatile(SCB_VTOR, APP_BASE);
@@ -91,7 +96,7 @@ pub struct RequestRefused;
 /// when the request is not allowed ([`request_allowed`]); otherwise it never
 /// returns. Interrupts stay off from the GPBR0 write until the reset takes
 /// effect (X5).
-#[allow(dead_code)] // the only caller is the 4E bitstream-stamp check
+#[allow(dead_code)] // callers: the 4E bitstream-stamp check, b4's NETGD.OGF check
 pub fn request_recovery() -> Result<core::convert::Infallible, RequestRefused> {
     if !request_allowed(boot_report()) {
         return Err(RequestRefused);

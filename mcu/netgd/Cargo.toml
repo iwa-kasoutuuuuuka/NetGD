@@ -62,7 +62,10 @@ heapless = { version = "0.8", features = ["defmt-03"] }
 #   `cyclone::pinmap`.
 default = ["board-v55", "lazy-extents"]
 board-v55 = []
-board-v60 = ["sam3u2e", "lazy-extents"]
+# board-v60 implies bootcore's `layout-16k`: with `resident` the app is
+# linked at 0x84000 behind the 16 KB resident (link/sam3u2e_resident16.x,
+# owner decision R211); without it nothing changes (0x80000, link/sam3u2e.x).
+board-v60 = ["sam3u2e", "lazy-extents", "bootcore/layout-16k"]
 
 # GDEMU 6.0 pin-finder (docs/design/g1-ag16k-port.md 2-4 method 2,
 # fpga/pinfind/README_ja.md). NOT a NetGD firmware: it loads the pin-finder

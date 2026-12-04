@@ -28,7 +28,7 @@
 //! written. (Deviation from the design's "two reads"; for a file that starts
 //! with the application image the extra read is 3 sectors plus the FAT.)
 
-use crate::app::{parse_descriptor, verify_flash_app, APP_BASE, DESC_LEN, DESC_OFF, LAYOUT};
+use crate::app::{parse_descriptor, verify_flash_app, APP_BASE, DESC_LEN, DESC_OFF, LOCK_REGION};
 use crate::crc;
 use crate::fat::{BlockRead, DirEnt, FatError, FileReader, Volume};
 use crate::fcr::{FcrCmd, Plane};
@@ -215,7 +215,8 @@ fn validate<D: BlockRead>(vol: &Volume, dev: &mut D, ent: &DirEnt, part: Part, b
 /// GLB bit mask (bit n = lock region n of the plane `dest` is in) of the
 /// regions under `[dest, dest + len)`. Same values as `lock_mask_at` in
 /// `mcu/fwupdater/src/logic.rs` for every range inside a plane; the app at
-/// `APP_BASE` covers bits 1.., never bit 0 (the resident region). A range
+/// `APP_BASE` covers bits `RESIDENT_REGIONS`.. (1.. for the 8 KB layout, 2..
+/// with `layout-16k`), never a bit of the resident's own regions. A range
 /// that is not inside one plane gives all ones ("everything locked"), so a
 /// caller that checks `lock_bits & mask` refuses it; no arithmetic here can
 /// underflow.
@@ -232,8 +233,8 @@ pub fn lock_mask_at(dest: u32, len: u32) -> u32 {
         Some(e) if e <= PLANE_LEN => e,
         _ => return u32::MAX,
     };
-    let first = off / LAYOUT;
-    let last = (end - 1) / LAYOUT;
+    let first = off / LOCK_REGION;
+    let last = (end - 1) / LOCK_REGION;
     let hi = if last >= 31 { u32::MAX } else { (1u32 << (last + 1)) - 1 };
     hi & !((1u32 << first) - 1)
 }
