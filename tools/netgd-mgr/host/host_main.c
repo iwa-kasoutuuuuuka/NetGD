@@ -60,6 +60,7 @@ int main(int argc, char **argv)
     snprintf(g_mgr.ip, sizeof g_mgr.ip, "127.0.0.1");
     snprintf(g_mgr.mac, sizeof g_mgr.mac, "00:00:00:00:00:00");
     mgr_core_init();
+    mgr_g1_boot_check();
     mgr_thread(mgr_worker_main, NULL, 1024 * 1024);
     mgr_thread(ui_main, NULL, 256 * 1024);
     printf("netgd-mgr-host listening on 127.0.0.1:%d\n", port);

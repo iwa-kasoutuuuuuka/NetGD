@@ -167,6 +167,8 @@ SD に触らない（ARM しない）。いつでも速く答える。
 
 `GET /` は簡単な HTML（版と状態の表示だけ。任意）。
 
+`GET /api/debug`（診断用、持ち主だけ・忙しくても答える）：G1 バス保護（`bus.now`、起動時 `bus.boot` と ARM 時 `bus.arm` の before/after/ms、3 = 解除済み）、VERSION の試行・失敗・再試行で回復した回数、最後に失敗した ATAPI コマンド（`last_fail`：止まった段 `step` = idle/drq/bsy/check/drain、`timeout`、終わりの STATUS/ALTSTATUS/ERROR/IREASON/DEVSEL・バイト数・段ごとの ms）、`recover`（失敗後のデバイス 0 選び直し）、最近 8 件の `trace`。DC の画面にも 6 行目にバス保護、11 行目に最後の E0 失敗を出す（2026-12-04 の HW 不具合：E0 03 が netgd-mgr からだけ答えない）。
+
 ## 5. SD 書き込みセッション
 
 ### 5.1 状態

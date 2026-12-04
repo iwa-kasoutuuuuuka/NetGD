@@ -273,6 +273,7 @@ static void api_root(mgr_req_t *rq, mgr_resp_t *rs);
 
 static const route_t routes[] = {
     { "GET",    "api/info",                 api_info },
+    { "GET",    "api/debug",                api_debug },
     { "GET",    "api/events",               api_events },
     { "GET",    "api/approvals/*",          api_approval_get },
     { "GET",    "api/jobs/*",               api_job_get },

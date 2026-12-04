@@ -188,6 +188,8 @@ void mgr_session_lost(const char *reason);      /* g_sd held */
 int mgr_session_alive(void);
 int mgr_session_refused_base(uint32_t *base);   /* INFO's refused count now (0 ok) */
 int mgr_session_fw_json(jw_t *j);               /* "firmware" object */
+void mgr_g1_boot_check(void);                   /* main thread, before any other thread: lift the G1 bus protection */
+void api_debug(mgr_req_t *rq, mgr_resp_t *rs);  /* GET /api/debug: the G1 bus and the last ATAPI transactions */
 int mgr_reset_required(void);
 
 /* ------------------------------------------------------------------ guard (mgr_guard.c) */
@@ -278,6 +280,7 @@ void mgr_vmu_poll(void);                        /* UI thread: VMUs plugged in / 
 
 void mgr_ui_last(const char *fmt, ...);         /* the "last request" line */
 void mgr_ui_note(const char *fmt, ...);         /* a status message (e.g. "Reset the Dreamcast") */
+void mgr_ui_diag(int slot, const char *fmt, ...);   /* G1 diagnostics: slot 0 row 6 (bus), slot 1 row 11 (E0) */
 void mgr_ui_netlog(const char *line);           /* one network bring-up step: the last 3 stay at the bottom */
 void mgr_ui_render(void);                       /* one frame (UI thread) */
 void mgr_ui_pad(void);                          /* one pad look (UI thread) */

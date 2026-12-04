@@ -45,7 +45,32 @@ uint32_t sim_verify_bytes;
 static uint32_t v_crc, v_next = 0xFFFFFFFFu;
 static uint8_t sdw_why, sdw_end;
 
-uint32_t fw_bus_enable(void) { return 3; }
+uint32_t sim_bus_status = 3;                /* G1 bus protection (fwxfer.h): 3 passed; fw_bus_enable passes it */
+fw_bus_info_t fw_bus_last;
+fw_xfer_trace_t fw_xfer_ring[FW_XFER_RING];
+fw_xfer_trace_t fw_xfer_fail;
+volatile uint32_t fw_xfer_seq;
+int sim_recover_calls;
+uint32_t fw_bus_status(void) { return sim_bus_status; }
+uint32_t fw_bus_enable(void)
+{
+    uint32_t before = sim_bus_status;
+    fw_bus_last.calls++;
+    fw_bus_last.before = before;
+    sim_bus_status = 3;
+    fw_bus_last.after = 3;
+    fw_bus_last.ms = before != 3 ? 1 : 0;
+    fw_bus_last.custom_bios = 0;
+    return before;
+}
+int fw_xfer_recover(uint32_t ms, fw_xfer_trace_t *tr)
+{
+    (void)ms;
+    sim_recover_calls++;
+    if (tr) { memset(tr, 0, sizeof *tr); tr->step = FWX_DONE; tr->status = 0x50; tr->altstatus = 0x50; tr->bus = sim_bus_status; }
+    return sim_fw_dead ? -1 : 0;
+}
+static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t *got, uint8_t *err);
 static int copy_out(const uint8_t *src, uint32_t n, void *data, uint32_t alloc, uint32_t *got);
 
 static void le32(uint8_t *b, uint32_t v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); b[2] = (uint8_t)(v >> 16); b[3] = (uint8_t)(v >> 24); }
@@ -146,7 +171,33 @@ static int copy_out(const uint8_t *src, uint32_t n, void *data, uint32_t alloc, 
     return 0;
 }
 
+/* the trace fwxfer_kos.c keeps, from the model's answer (registers: what a drive would show) */
 int fw_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t *got, uint8_t *err)
+{
+    fw_xfer_trace_t t;
+    uint32_t g = 0;
+    uint8_t e = 0;
+    int rc = sim_xfer(pkt, data, alloc, &g, &e);
+    if (got) *got = g;
+    if (err) *err = e;
+    memset(&t, 0, sizeof t);
+    memset(t.step_ms, 0xFF, sizeof t.step_ms);
+    t.seq = fw_xfer_seq + 1;
+    memcpy(t.pkt, pkt, 4);
+    t.rc = (int8_t)rc;
+    t.got = g;
+    t.bus = sim_bus_status;
+    t.error = e;
+    if (rc == 0) { t.step = FWX_DONE; t.status = t.altstatus = 0x50; }
+    else if (e) { t.step = FWX_CHECK; t.status = t.altstatus = 0x51; }
+    else { t.step = FWX_DRQ; t.timeout = 1; t.status = t.altstatus = 0xFF; t.ireason = 0xFF; t.bytecount = 0xFFFF; }
+    fw_xfer_ring[t.seq % FW_XFER_RING] = t;
+    fw_xfer_seq = t.seq;
+    if (rc) fw_xfer_fail = t;
+    return rc;
+}
+
+static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t *got, uint8_t *err)
 {
     *err = 0;
     if (got) *got = 0;

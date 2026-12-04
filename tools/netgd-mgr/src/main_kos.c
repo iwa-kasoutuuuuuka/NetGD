@@ -82,6 +82,9 @@ int main(int argc, char **argv)
     g_mgr.pc_sources = 0;                       /* KOS owns the BBA: no dcload /pc/ (see the top) */
     snprintf(g_mgr.ip, sizeof g_mgr.ip, "%s", NET_IP);
     mgr_core_init();
+    /* the G1 bus protection (a MIL-CD boot: GDmenu, dcload-ip) is lifted here, while this is the only thread: the
+       BIOS read-through must not be interleaved with a screen redraw, whose BIOS font lives in the same ROM */
+    mgr_g1_boot_check();
     mgr_ui_note("bringing up the BBA ...");     /* the last line on the dcload console (dbgio goes off next) */
     mgr_ui_render();
     if (bring_up() != 0) {

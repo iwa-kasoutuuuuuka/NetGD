@@ -11,6 +11,7 @@
 #include "ng_btnguard.h"
 
 static char u_last[64], u_note[64];
+static char u_diag[2][52];              /* G1 diagnostics (rows 6 and 11): the bus protection, the last E0 failure */
 #define NETLOG_N 3
 static char u_net[NETLOG_N][52];        /* the last network bring-up steps (rows 15..17) */
 static ng_btnguard_t g_a, g_b, g_start, g_x;
@@ -43,6 +44,20 @@ void mgr_ui_note(const char *fmt, ...)
     mgr_log("UI: %s", t);
 }
 
+void mgr_ui_diag(int slot, const char *fmt, ...)
+{
+    va_list ap;
+    char t[52];
+    if (slot < 0 || slot > 1) return;
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    lock_st();
+    snprintf(u_diag[slot], sizeof u_diag[slot], "%s", t);
+    unlock_st();
+    mgr_log("G1: %s", t);
+}
+
 void mgr_ui_netlog(const char *line)
 {
     lock_st();
@@ -54,7 +69,7 @@ void mgr_ui_netlog(const char *line)
 
 void mgr_ui_render(void)
 {
-    char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52];
+    char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52], diag[2][52];
     int st = mgr_session_state(), have_prompt;
     mgr_buf_t b;
     jw_t j;
@@ -62,6 +77,7 @@ void mgr_ui_render(void)
     snprintf(last, sizeof last, "%s", u_last);
     snprintf(note, sizeof note, "%s", u_note);
     memcpy(net, u_net, sizeof net);
+    memcpy(diag, u_diag, sizeof diag);
     unlock_st();
     snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
     mgr_plat_draw(0, l);
@@ -90,6 +106,7 @@ void mgr_ui_render(void)
     snprintf(l, sizeof l, "last: %.50s", last);
     mgr_plat_draw(4, l);
     mgr_plat_draw(5, note);
+    mgr_plat_draw(6, diag[0]);
     have_prompt = mgr_approval_prompt(prompt, sizeof prompt);
     if (have_prompt) {
         snprintf(l, sizeof l, "%.50s", prompt);
@@ -103,6 +120,7 @@ void mgr_ui_render(void)
         mgr_plat_draw(9, "");
         mgr_plat_draw(10, "");
     }
+    mgr_plat_draw(11, diag[1]);
     snprintf(l, sizeof l, "START: allow all this boot [%s]", g_mgr.allow_all ? "ON" : "off");
     mgr_plat_draw(12, l);
     mgr_plat_draw(13, "hold X 2 s: release the PC (the next one owns)");

@@ -147,6 +147,17 @@ class HttpTest(unittest.TestCase):
         st, _ = self.s.req("OPTIONS", "/api/sd/file")
         self.assertEqual(st, 204)
 
+    def test_00b_debug_boot(self):
+        # the G1 bus protection (2 = failed, as after a MIL-CD boot) is lifted at start-up, before any thread
+        st, d = self.s.req("GET", "/api/debug")
+        self.assertEqual(st, 200, d)
+        self.assertEqual(d["bus"]["now"], 3)
+        self.assertEqual((d["bus"]["boot"]["before"], d["bus"]["boot"]["after"]), (2, 3))
+        self.assertIsNone(d["bus"]["arm"])
+        self.assertIsNone(d["last_fail"])
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertTrue(any("G1 bus (3=ok): boot 2->3" in l for l in scr["lines"]), scr)
+
     def test_01_ls_arms(self):
         st, ls = self.s.req("GET", "/api/sd/ls?path=/&classify=1")
         self.assertEqual(st, 200, ls)
@@ -161,6 +172,18 @@ class HttpTest(unittest.TestCase):
         self.assertIn("/01", i["guard"]["protected"])
         st, sim = self.s.req("GET", "/api/test/sim")
         self.assertEqual(sim["session"], 1)
+
+    def test_01b_debug_after_arm(self):
+        st, d = self.s.req("GET", "/api/debug")
+        self.assertEqual(st, 200, d)
+        self.assertEqual((d["bus"]["arm"]["before"], d["bus"]["arm"]["after"]), (3, 3))
+        self.assertGreaterEqual(d["version"]["tries"], 1)
+        self.assertEqual(d["version"]["fails"], 0)
+        ver = [t for t in d["trace"] if t["pkt"].startswith("E0 03")]
+        self.assertTrue(ver, d)
+        self.assertEqual((ver[0]["step"], ver[0]["rc"]), ("done", 0))
+        self.assertLessEqual(len(d["trace"]), 8)
+        self.assertEqual(d["trace"][-1]["seq"], d["seq"])
 
     def test_02_guard(self):
         st, b = self.s.req("DELETE", "/api/sd/file?path=/01&recursive=1")
@@ -406,6 +429,36 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((st, b["error"]), (409, "session_ended"))
         st, sim = self.s.req("GET", "/api/test/sim")
         self.assertEqual(sim["session"], 0)
+
+    def test_11b_version_failure_diagnostics(self):
+        # no firmware answers E0 03: 503 with the failing step and registers, one recover + retry, the screen says so
+        st, sim = self.s.req("GET", "/api/test/sim?fw_dead=1")
+        try:
+            rec0 = sim["recover_calls"]
+            st, b = self.s.req("POST", "/api/session/arm")
+            self.assertEqual((st, b["error"]), (503, "no_sdw"), b)
+            self.assertEqual(b["bus"], 3)
+            self.assertEqual(b["step"], "drq")
+            self.assertEqual(b["trace"]["status"], "FF")
+            st, d = self.s.req("GET", "/api/debug")
+            self.assertEqual(d["last_fail"]["pkt"][:5], "E0 03")
+            self.assertEqual(d["last_fail"]["timeout"], "step")
+            self.assertIsNotNone(d["recover"])
+            self.assertGreaterEqual(d["version"]["fails"], 1)
+            st, sim = self.s.req("GET", "/api/test/sim")
+            self.assertEqual(sim["recover_calls"], rec0 + 1)
+            st, scr = self.s.req("GET", "/api/test/screen")
+            self.assertTrue(any("E0 03 x2 drq? stFF" in l for l in scr["lines"]), scr)
+        finally:
+            self.s.req("GET", "/api/test/sim?fw_dead=0")
+        # the bus protection back on (a drive reset): the next ARM lifts it again and goes on
+        self.s.req("GET", "/api/test/sim?bus=2")
+        st, b = self.s.req("POST", "/api/session/arm")
+        self.assertEqual(st, 200, b)
+        st, d = self.s.req("GET", "/api/debug")
+        self.assertEqual((d["bus"]["arm"]["before"], d["bus"]["arm"]["after"]), (2, 3))
+        st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
+        self.assertEqual(st, 200, b)
 
 
     # ---- who may ask, and connections that misbehave (spec 3.1) ----

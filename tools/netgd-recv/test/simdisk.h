@@ -46,6 +46,8 @@ extern int sim_notready_polls;      /* TEST UNIT READY answers NOT READY this ma
 extern int sim_gdemu_mounts;        /* successful 52 82 / 52 81 */
 extern char sim_names[256];         /* '|'-separated names a named MOUNT accepts (upper case); empty = any */
 extern int sim_fw_dead;             /* the firmware does not answer any packet (no OGDM, a stock GDEMU, no board) */
+extern uint32_t sim_bus_status;         /* G1 bus protection status (3 = passed); fw_bus_enable makes it 3 */
+extern int sim_recover_calls;           /* fw_xfer_recover calls */
 extern int sim_trace;               /* print "FW <12 hex bytes>" for every packet */
 extern int sim_mount_in_session;    /* mount-type commands seen while a write session was open */
 extern int sim_tur_calls;           /* TEST UNIT READY packets seen */
