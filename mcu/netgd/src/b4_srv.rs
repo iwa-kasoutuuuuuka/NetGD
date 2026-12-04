@@ -2184,6 +2184,14 @@ pub fn log_sum() {
             card::SD_NSEC.load(Relaxed),
             card::SD_FALLBACK.load(Relaxed)
         );
+        // B7 §2.5: file maps built, of them too fragmented to be held whole
+        // (windowed), and window refills (each a short FAT walk).
+        info!(
+            "PF b4 map builds={=u32} frag={=u32} miss={=u32}",
+            card::MAP_BUILDS.load(Relaxed),
+            card::MAP_FRAG.load(Relaxed),
+            card::MAP_MISS.load(Relaxed)
+        );
         // b7v1: gathers (count, us sum / worst with its sectors, guard trips,
         // CMD18 gathers on now), the worst CMD18 phases (us: NOTBUSY before,
         // data, XFRDONE, CMD12), CMD17 sectors (count, us sum / worst).
