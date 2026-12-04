@@ -619,5 +619,42 @@ class TestCli(Tmp):
         self.assertIn("error:", err.getvalue())
 
 
+
+class TestEstimate(unittest.TestCase):
+    """R217: the host-side time model and the NGD:TIME line in collect."""
+
+    def test_phases_and_options(self):
+        from netgd_send import estimate as est
+        e = est.estimate(100 * est.MIB, 3)
+        for k in ("mount", "alloc", "src", "crc", "dev", "verify", "fixed"):
+            self.assertGreaterEqual(e[k], 0, k)
+        self.assertAlmostEqual(e["total"], sum(v for k, v in e.items() if k not in ("total", "rate")))
+        self.assertGreater(e["dev"], e["src"])                    # the card is the limit once /pc/ reads are big
+        self.assertTrue(0.6 * est.MIB < e["rate"] < 1.2 * est.MIB, e["rate"])
+        full = est.estimate(100 * est.MIB, 3, fast_mount=False)
+        self.assertGreater(full["mount"], 15)                     # 128 GB, 32 KiB clusters: ~30,500 FAT sectors twice
+        fast = est.estimate(100 * est.MIB, 3, dcload_fast=True)
+        self.assertLess(fast["src"], e["src"])
+        lines = est.format_estimate(100 * est.MIB, 3)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("MiB/s", lines[0])
+
+    def test_time_line_in_collect(self):
+        text = ("NGD:HELLO app=1.0.0 fw=OGDM/3 caps=48 free=100 total=200 free_src=fsinfo\n"
+                "NGD:TIME session open_ms=120 mount_ms=40 fat_sectors=0 fast=1\n"
+                "NGD:DONE 0001 ok\n"
+                "NGD:TIME 0001 total_ms=1500 prep_ms=10 alloc_ms=20 open_ms=1 src_ms=300 src_kib=1024 src_calls=5 "
+                "src_kibps=3413 crc_ms=50 dev_ms=900 dev_kibps=1137 dev_cmds=9 dev_sectors=2100 ckp_ms=0 ckp_n=0 ui_ms=5 "
+                "verify_ms=200 verify_kibps=5120 commit_ms=4 fat_scan=3 rate_kibps=682\n"
+                "NGD:END ok=1\n")
+        r = jobmod.parse_result(text)
+        self.assertEqual(r.malformed, [])
+        self.assertEqual(r.put("0001").time["dev_ms"], "900")
+        from netgd_send import estimate as est
+        note = est.time_note(r.put("0001").time)
+        self.assertIn("card 0.9 s", note)
+        self.assertIn("/pc/ 3413 KiB/s in 5 reads", note)
+
+
 if __name__ == "__main__":
     unittest.main()
