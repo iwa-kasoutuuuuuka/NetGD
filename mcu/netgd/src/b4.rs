@@ -891,9 +891,10 @@ pub async fn run() -> ! {
         card::SD_HZ
     );
     info!(
-        "PF b4 b7 v13 rec_n={=u8} rec_max={=u8} stop_at={=u32} stop_all={=bool} (B7 2.8: recovery resets)",
+        "PF b4 b7 v13 rec_n={=u8} rec_max={=u8} sderr_n={=u32} stop_at={=u32} stop_all={=bool} (B7 2.8: SD retry / re-init, recovery resets; PF b4 rec)",
         REC_N.load(Relaxed),
         t::REC_MAX,
+        card::SDERR_N,
         STOP_AT,
         STOP_ALL
     );
