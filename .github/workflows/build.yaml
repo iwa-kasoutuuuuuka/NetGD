@@ -196,6 +196,9 @@ jobs:
           - tool: mksdcard
             dir: tools/mksdcard
             cmd: python tests/test_mksdcard.py
+          - tool: fragcopy
+            dir: tools/mksdcard
+            cmd: python tests/test_fragcopy.py
           - tool: netgd-send
             dir: tools/netgd-send
             cmd: python -m unittest discover -s tests -v
