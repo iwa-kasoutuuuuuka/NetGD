@@ -3184,6 +3184,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 根拠：コミット ab094b27（ファーム）、a8d70c5e（netgd-recv）。
 - 関連：`mcu/netgd/src/{b4,b4_srv,b4_card,b4_cdda,b4_sdw}.rs`、`mcu/netgd/Cargo.toml`、`tools/netgd-recv/src/{ngfs,xport_pc}.c`、`tools/netgd-recv/test/{run_tests.py,test_host.c}`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` §12、`README.md` §8。
 
+- **実機（2026-12-04、製品の確認）**：b7v14（`NETGD-b7v14.OGF` e352aad1…）を BBA 更新で入れた（0x4EB10601、末尾 0x1ba03f66）。**T2**：Crazy Taxi を数分・ゲーム中のリセット・CDDA テスト・ボタンでの切替、すべて問題なし。**T4**：`netgd-recv-pause100000.elf` で 96 MiB をフォルダ 162 へ、49,862,143 B で `NGD:PAUSE` → 電源断 → 普通に起動（GDmenu）。`prepare --mode resume` で r218 を走らせ `NGD:RESUME 0001 file=6 offset=41943040`（8 MiB の確認点まで戻る）→ `DONE ok`、`SDW end … refused=0 io_err=0`、`total_ms=101535`。リセット後フォルダ 162 がカラーバー。PC で 6 ファイルともバイト一致、`NETGD.CKP` は残らない、他のファイルは前と同じ、chkdsk 問題なし。T6（`-f` での再計測）は未実施。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
