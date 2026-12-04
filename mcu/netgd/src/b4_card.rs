@@ -681,13 +681,14 @@ fn find_folder(g: &fat::Geometry, dir: u16) -> Option<u32> {
     cl
 }
 
-/// The folder whose first cluster is `cl` holds a `.GDI` or a `.CDI` (what
-/// `gdi` would serve; not parsed here). False when the card cannot be read.
+/// The folder whose first cluster is `cl` holds a `.GDI`, a `.CDI` or a
+/// `.CUE` (what `gdi` would serve; not parsed here). False when the card
+/// cannot be read.
 pub fn folder_has_image(cl: u32) -> bool {
     let Some(g) = card().geom else { return false };
     let mut found = false;
     walk_dir(&g, cl, |e| {
-        if e[11] & 0x10 == 0 && (e[8..11].eq_ignore_ascii_case(b"GDI") || e[8..11].eq_ignore_ascii_case(b"CDI")) {
+        if e[11] & 0x10 == 0 && [b"GDI", b"CDI", b"CUE"][..2 + super::CUE as usize].iter().any(|x| e[8..11].eq_ignore_ascii_case(*x)) {
             found = true;
             return false;
         }
@@ -816,6 +817,35 @@ struct Sink {
     dcl: u32,
     r: u8,
     n: u8,
+    /// A cue: the file of the last `FILE` line (its tracks are ranges of
+    /// it). `None` for a GDI (each track names its file).
+    cue: Option<fat::Entry>,
+}
+impl Sink {
+    /// The file `name` of the folder (8.3 first, then by its long name).
+    fn find(&self, name: &str) -> Option<fat::Entry> {
+        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
+        // more of `gdi`'s frame.
+        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
+        let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
+        short
+            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
+            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
+            .filter(|e| !e.is_dir)
+    }
+}
+/// R222: a Redump cue/bin set. The parser sizes each `FILE` here and pushes
+/// its tracks complete (LBA, count, the byte offset of `INDEX 01`).
+impl discimg::cue::CueSink for Sink {
+    fn file(&mut self, name: &str) -> Option<u32> {
+        let e = self.find(name);
+        if e.is_none() {
+            info!("PF b4 trk found=false file={=str}", name);
+            self.r = h::GDI_MISSING;
+        }
+        self.cue = e;
+        e.map(|e| e.size)
+    }
 }
 impl discimg::TrackSink for Sink {
     type Error = ();
@@ -827,20 +857,21 @@ impl discimg::TrackSink for Sink {
         if self.r != h::GDI_OK {
             return Ok(());
         }
-        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
-        // more of `gdi`'s frame.
-        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
         let name = d.filename.as_str();
-        let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
-        let e = short
-            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
-            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
-            .filter(|e| !e.is_dir);
+        let e = if self.cue.is_some() { self.cue } else { self.find(name) };
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
-        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 }, ..h::HTRK0 };
+        // A GDI track is its whole file; a cue's comes with its count.
+        let count = if d.sector_count != 0 {
+            d.sector_count
+        } else if ss != 0 {
+            size / ss
+        } else {
+            0
+        };
+        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count, ..h::HTRK0 };
         info!(
-            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} file={=str}",
+            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} off={=u32} file={=str}",
             tk.no,
             tk.lba,
             tk.ctrl,
@@ -848,6 +879,7 @@ impl discimg::TrackSink for Sink {
             e.is_some(),
             size,
             tk.count,
+            d.file_offset,
             name
         );
         let Some(e) = e else {
@@ -857,7 +889,7 @@ impl discimg::TrackSink for Sink {
         let hd = unsafe { &mut *core::ptr::addr_of_mut!(HD) };
         let i = hd.nt as usize;
         match hd.push(tk) {
-            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size, 0) },
+            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size, d.file_offset) },
             Err(r) => self.r = r,
         }
         Ok(())
@@ -865,7 +897,9 @@ impl discimg::TrackSink for Sink {
 }
 
 /// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
-/// file found and sized.
+/// file found and sized. No `.GDI`: the first `.CDI` (`cdi`); neither: the
+/// first `.CUE` (R222: a Redump GD-ROM cue/bin set, `discimg::cue`, served
+/// as the GDI its conversion would give: each track a range of its file).
 fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     let Some(dcl) = find_folder(g, dir) else {
         LAST_R.store(1, Relaxed);
@@ -874,6 +908,7 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     };
     let mut ge: Option<fat::Entry> = None;
     let mut ce: Option<fat::Entry> = None;
+    let mut ue: Option<fat::Entry> = None;
     walk_dir(g, dcl, |e| {
         let ent = || {
             let rd16 = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]) as u32;
@@ -886,19 +921,30 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
                 short,
             }
         };
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
-            ge = Some(ent());
-            return false;
+        if e[11] & 0x10 != 0 {
+            return true;
         }
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") && ce.is_none() {
-            ce = Some(ent());
+        // The first of each kind; a `.GDI` ends the walk (it wins).
+        let x = &e[8..11];
+        let slot = if x.eq_ignore_ascii_case(b"GDI") {
+            &mut ge
+        } else if x.eq_ignore_ascii_case(b"CDI") {
+            &mut ce
+        } else if super::CUE && x.eq_ignore_ascii_case(b"CUE") {
+            &mut ue
+        } else {
+            return true;
+        };
+        if slot.is_none() {
+            *slot = Some(ent());
         }
-        true
+        ge.is_none()
     });
-    let Some(ge) = ge else {
+    let cue = ge.is_none();
+    let Some(ge) = ge.or(if ce.is_none() { ue } else { None }) else {
         let Some(ce) = ce else {
             LAST_R.store(2, Relaxed);
-            info!("PF b4 gdi r=2 dir={=u16} (no .GDI, no .CDI)", dir);
+            info!("PF b4 gdi r=2 dir={=u16} (no .GDI, no .CDI, no .CUE)", dir);
             return Err(t::ESC_GDI);
         };
         return cdi(g, dir, &ce);
@@ -922,9 +968,16 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
             _ => ok = false,
         }
     }
-    let mut sink = Sink { g: *g, dcl, r: h::GDI_OK, n: 0 };
-    let parsed = ok && discimg::gdi::parse(&text[..len], &mut sink).is_ok();
-    let r = if !parsed {
+    let mut sink = Sink { g: *g, dcl, r: h::GDI_OK, n: 0, cue: None };
+    // A cue without a high-density area is a CD's: not served (r=3).
+    let parsed = ok
+        && if cue {
+            matches!(discimg::cue::parse(&text[..len], &mut sink), Ok(i) if i.hd)
+        } else {
+            discimg::gdi::parse(&text[..len], &mut sink).is_ok()
+        };
+    // (a cue's missing file stops its parse: that is 16, not 3)
+    let r = if !parsed && !(cue && sink.r != h::GDI_OK) {
         3
     } else if sink.r != h::GDI_OK {
         10 + sink.r

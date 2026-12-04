@@ -377,6 +377,8 @@ ps-b1 = ["board-v60", "embassy-atsam3/no-board-io"]
 # R218: NETGD_B4_DIAG=1 logs the verbose bring-up lines (per-command /
 # per-read traces, timing splits, register dumps; `diag!` in src/b4.rs);
 # unset / 0 (the product) compiles them out.
+# R222: a folder with no .GDI / .CDI is served from its Redump .CUE
+# (discimg::cue; each track a range of its .bin); NETGD_B4_CUE=0 drops it.
 b4 = ["board-v60", "embassy-atsam3/no-board-io", "dep:stackmark"]
 
 # Read a track file that is too fragmented for the shared extent pool

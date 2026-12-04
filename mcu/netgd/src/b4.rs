@@ -229,6 +229,17 @@ pub(crate) const SDW: bool = OGFW
         },
         None => true,
     };
+/// R222: `NETGD_B4_CUE=1|0` at build time. Unset / 1: a folder with no
+/// `.GDI` and no `.CDI` is served from its Redump `.CUE` (`discimg::cue`).
+/// 0: as before R222 (about 2.1 KB of flash back).
+pub(crate) const CUE: bool = match option_env!("NETGD_B4_CUE") {
+    None => true,
+    Some(v) => match v.as_bytes() {
+        b"" | b"1" => true,
+        b"0" => false,
+        _ => panic!("NETGD_B4_CUE: 1 or 0"),
+    },
+};
 /// R218: `NETGD_B4_DIAG=1|0` at build time. Unset / 0 (the product): the
 /// `diag!` lines are compiled out. 1: they are logged as in b7v13 / b8sdw2
 /// (bench builds; with the SD write session on the image may not fit).

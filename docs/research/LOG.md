@@ -3223,6 +3223,47 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 実機で見ること：(a) `netgd ls /`・`netgd df` → `netgd end`：赤くならず `SD session closed (nothing written, no reset)`、PC は「SD には書いていません」。(b) 何か書いて `end`：赤い画面の下の 5 行が切れずに読める。(c) `netgd install-mgr --slot N`：A の画面が 2 行で読める、B で目印なし、A で `NETGD-MGR.TAG`、リセット後に GDmenu から起動して `guard.self_folders` に `/N`、`rm -r /N` が `403 self`。ゲームのフォルダへの `selftag` は A を出さずに `not_mgr`。(d) `hwtest\vmu-write-test.ps1 -Slot a1`（捨ててよい VMU）。
 - 関連：`docs/design/netgd-manager.md` §3.4・§5.3・§7・§9.2・§9.3・§13・§14、`tools/netgd/README_ja.md`、`tools/netgd-mgr/README_ja.md`。
 
+### R222 Redump の cue/bin を変換なしで SD から出す（`discimg::cue`、b4 のマウント、netgd-mgr の題名）（Fable）
+
+- 担当：Fable（ブランチ `feat/cue-bin`、worktree `H:\OpenGDEmu-wt-cue`）。Opus・Sonnet の検証：まだ。実機では何も確かめていない。
+- 問い：利用者は Redump の GD-ROM のダンプ（cue/bin）を PC で GDI に変換してから SD に置いている（`netgd-images` の `cue2gdi.py`）。b4 が cue/bin をそのまま出せるか。ほかの形式（MDS/MDF、CCD/IMG/SUB、ISO、CHD）は入れる価値があるか。フラッシュの残り（R218 で 5,120 B）に収まるか。
+- 結論：
+  - **cue/bin は入れた（既定で有効、`NETGD_B4_CUE=0` で外せる）。** フォルダに `.GDI` も `.CDI` も無く `.CUE` があれば、それを GD-ROM として出す（順番は GDI → CDI → CUE。今までのカードの動きは変わらない）。GDmenu のフォルダ走査（`folder_has_image`：`52 81`／`52 82`／ボタン）も `.CUE` のフォルダを「イメージあり」と見る。
+  - **写し方は GDI への変換と同じ表を、ファイルを書き換えずに作る。** Redump の GD の cue は、ファイルがディスクの上に順に並ぶ（最初のファイルが LBA 0、`REM HIGH-DENSITY AREA` の後の最初のファイルが LBA 45000）。トラックは `INDEX 01` から始まり、ファイルの中でその前にあるセクタ（`INDEX 00` のプリギャップ：音声は 2 秒＝150、最後のデータトラックは 3 秒＝225）は飛ばす。つまり各トラックは「ファイルの `INDEX 01 × 2352` バイト目から、ファイルの終わり（同じファイルに次のトラックがあればその `INDEX 00`、無ければ `INDEX 01`）まで」。b4 のトラック表（`HDisc`／`FILES` の (クラスタ, 大きさ, オフセット)）は CDI のためにすでにファイル内オフセットを持っているので、CD_READ・CD-DA・TOC・REQ_SES・断片化（`ChainMap`、R213）・SD 書き込みの許可リスト（R215）の道は**一切変えていない**。プリギャップの FAD はどのトラックにも属さない（GDI に変換したときと同じ）。
+  - **パーサ**（`common/discimg/src/cue.rs`、純粋・`no_std`）：`FILE "名前" BINARY`（引用符つき・なし）、`TRACK nn AUDIO | MODE1/2352 | MODE1/2048`、`INDEX 00/01 mm:ss:ff`（分は 99 を超えてよい）、`PREGAP`（ファイルに無いセクタ：以降が後ろへずれる）、`REM HIGH-DENSITY AREA`。大文字小文字を区別しない。空行・`\r\n`・タブ・UTF-8 の BOM・知らない行（`CATALOG`・`FLAGS`・`ISRC`・`TITLE`・ほかの `REM`）は飛ばす。1 ファイルに複数トラック（単一 bin）も可。断るもの（`Error::Parse`）：`MODE2/*` などほかのモード、`WAVE` などほかのファイル種別、`POSTGAP`、`INDEX 01` の無いトラック、ファイルに収まらないトラック、1 ファイルに 2 種類のセクタ長、トラックなし。ファイルが無ければ `Error::Read`（b4 では r=16、`ESC_TRK`：GDI のトラック欠けと同じ）。ファイル名の扱い（長さ 128、0x80 以上のバイト）は GDI と同じ。
+  - **`REM HIGH-DENSITY AREA` の無い cue（CD の cue）は出さない**（r=3）。パーサは `CueInfo.hd=false` で通すが、b4 は GD-ROM の形（セッション 2 つ・領域 2 つ固定）でしか cue を写していない。CD の cue を CD-ROM として出す（CDI の道に載せる）のは次の候補。
+  - **cue の大きさの上限**は GDI と同じ窓（5 セクタ＝11,760 B）。Redump の名前（約 70 字）で 1 トラック約 170 B、b4 の上限 64 トラックで約 10.9 KB。
+  - **netgd-mgr**（`tools/netgd-mgr/src/mgr_title.c`）：フォルダの題名（`/api/sd/title`・`ls?titles=1`）が `.cue` も見る（`kind:"cue"`、順番はファームと同じ GDI → CDI → CUE）。IP.BIN は `REM HIGH-DENSITY AREA` の後の最初のデータトラックの `INDEX 01` から。`mgr_sd.c` の再帰削除は `.CUE` も記述子として先に消す。
+  - **手を入れていないもの**：PC 側 `tools/netgd`（`send` は `.gdi`／`.cdi` だけ。cue の送信はファイル一覧の作り直しが要り、小さくない）、`tools/netgd-menu`（`nm_scan.c` の種類と題名）、旧い主ファームの道（`mcu/netgd/src/gdi.rs`・`ide.rs`、6.0 の製品では使っていない）。カードリーダーで cue/bin のフォルダを SD に写せば、ファームと GDmenu・netgd-mgr の題名は動く。
+- 大きさ（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4,resident`、上限 114,176 B）：
+
+| ビルド | 使用 | イメージ | 残り |
+|---|---|---|---|
+| 前（48a1e057） | 108,740 B | 109,056 B | 5,120 B |
+| R222（cue あり、既定） | 110,884 B | **111,104 B** | **3,072 B** |
+| R222 `NETGD_B4_CUE=0` | 108,900 B | 109,056 B | 5,120 B |
+
+  +2,144 B（パーサ本体は `card::gdi` にインライン展開されて約 1.1 KB、`nums`／`msf`／`dec`／`kw` 316 B、`Sink::find`／`push` を分けた分）。**残り 3,072 B は少ない。** 次に何か入れるときの候補：(a) cue を `NETGD_B4_CUE=0` で外す、(b) `release-z-hot-s`（R218：93 KB まで減るが CD_READ の道のコードも変わるので実機で速さを測ってから）、(c) ログの文字列ではなくコード側の重複（`ogf_check` と `on_card`、R212 の案）、(d) cue のモードを `AUDIO`／`MODE1/2352` だけにする・`PREGAP` を外す（合わせて約 150 B）。
+- スタック：マウントの道（`card::gdi` → 名前の検索 `fat::lookup`）の深さは、GDI で約 1,968 → 2,240 B（+272 B：`gdi` のフレーム 1,140 → 1,220 B と、インラインだった `push`／検索が関数になった分）、cue で約 2,144 B（逆アセンブルの `sub sp` から）。確保は約 8.2 KB。実機では `PF b4 rec` のスタックの水位で確かめる。
+- 根拠：`common/discimg/src/cue.rs`、`mcu/netgd/src/b4_card.rs`（`Sink`・`gdi`・`folder_has_image`）、`mcu/netgd/src/b4.rs`（`CUE`）、`H:\DC\netgd-images\src\cue2gdi\cue2gdi.py`（変換の規則）、Flycast `core/imgread/cue.cpp`（`REM HIGH-DENSITY` で FAD 45150、`StartFAD = ファイルの先頭 + INDEX 01`、ファイル内オフセット `INDEX 01 × セクタ長`：動作の確認だけ、コードは写していない）。テスト（合成の cue と大きさだけ。イメージのバイトは使っていない）：`common/discimg` `cargo test`（186、うち `tests/cue.rs` 14：Redump の並び、GDI への変換と同じ表、`\r\n`・BOM・タブ・大文字小文字・余分な行、引用符なしの名前、単一 bin、`PREGAP`、`MODE1/2048`、CD の cue、欠けたファイル、断る 33 通り、名前の長さ、シンクのエラー）、`common/psload` `cargo test`（`tests/run6h_cue.rs` 2：cue から作った `HDisc` と GDI に変換した `HDisc` で TOC・REQ_SES・形式・全 FAD のトラックと読むバイト位置が同じ）、`tools/netgd-mgr` `make -f Makefile.host`（単体 351、ファザ 200,000 × 8 対象。Python の HTTP テストは走らせていない）。ビルド：製品 `b4,resident`（cue あり・なし）と既定（4E）`cargo check --release`。netgd-mgr の KOS のビルドはしていない。
+- 信頼度：ホストのテストで確認済み。**実機は未確認**（マウント、起動、CD-DA、読みの速さ、GDmenu の一覧）。Redump の実物の cue は手元のテストに使っていない（合成のみ）ので、実物で `PF b4 trk` の行を見ること。
+- ほかの形式（純正が受けるのは GDI・CDI・CCD+IMG+SUB・MDS+MDF・ISO：`docs/research/gdemu6-and-parity.md`。純正は cue/bin を受けない）：
+  - **CD の cue/bin**（`REM HIGH-DENSITY AREA` なし、自作ソフトや MIL-CD）：パーサはそのまま使える。CDI の道（`hdisc_cdi`、セッション）に写す 300〜500 B。Redump の複数セッションの印（`REM SESSION 02`）の扱いを決める必要がある。価値：中（CDI があれば足りる）。
+  - **ISO**（2048 B のデータ 1 トラック）：数百 B。純正は自作ソフト用に受ける。価値：小。
+  - **CCD+IMG+SUB**：`.ccd` は INI の文章（`[Entry n]` の `Point`・`PLBA`・`Control`・`Session`、`[TRACK n]` の `MODE`・`INDEX`）、`.img` は 2352 B の生の 1 ファイル。CD の形式で GD-ROM の高密度領域は書けないので、用途は MIL-CD。CDI の道に写して 1〜1.5 KB。価値：小。
+  - **MDS+MDF**：`.mds` は 2 進の表（88 B のヘッダ、セッション、80 B のトラック項目にモード・セクタ長・開始セクタ・ファイル内オフセット）。約 1 KB。価値：小（今この形式で持っている人は少ない）。
+  - **CHD**：ハンクごとの伸長（zlib・LZMA・FLAC）とハンクの表が要る。フラッシュ（残り 3 KB）にも RAM・読みの時間にも入らない。**やらない**（PC で GDI か cue/bin に戻す）。
+  - 勧め：今回の cue/bin まで。残りのフラッシュは CD の cue か ISO を 1 つ入れられる程度で、どれも利用者から求めがあってから。
+- 実機で見ること（ユーザー）：
+  1. 新しい `NETGD.OGF`（このブランチの製品ビルド、111,104 B）を入れる。今までの GDI・CDI のフォルダが変わらず起動すること（GDmenu、Crazy Taxi、MvC2）。
+  2. 自分の Redump のダンプ（`.cue` と全部の `.bin`）を**変換せずに**そのまま番号つきフォルダ（例 `20`）へ写す。同じゲームの GDI 変換版を別のフォルダ（例 `16`）に残しておく。GDmenu の一覧の作り直し（一覧に載るか）も見る。
+  3. GDmenu から `20` を起動。RTT の `PF b4 trk` を全トラックぶん控える：`found=true`、`lba`・`count` が GDI 版（`16`）と同じ、`off` が音声で 352800（150 × 2352）、最後のデータトラックで 529200（225 × 2352）、トラック 1・3 で 0。`PF b4 gdi r=0`。
+  4. 起動してタイトルまで・ゲーム中の読み込みの時間を GDI 版と比べる（同じはず：読みの道は同じ）。CD-DA の鳴るゲーム（MvC2 など）で曲の頭が欠けない・ずれないこと。
+  5. `.bin` を 1 つ消したフォルダで r=16（`ESC_TRK`）、`.cue` だけ CD のもの（`REM HIGH-DENSITY AREA` なし）で r=3 になり、GDmenu に戻れること。
+  6. `PF b4 rec` のスタックの水位、`PF b4 sum`／`sdt`（fallback・trips が増えていないこと）。
+  7. netgd-mgr（KOS で作り直してから）：`netgd ls --titles /` に cue のフォルダの題名が出ること。
+- 関連：`README.md` の現状の表、`docs/research/gdemu6-and-parity.md`、R213（長い名前・断片化）、R218（大きさ）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3313,3 +3354,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
 | 2026-12-05 | 単体起動の netgd-mgr 自身のフォルダは目印 `NETGD-MGR.TAG` で決める（ルートを 1 回読む探索、32 を超えたら変更を全部断る、目印は API では作らせない）。CDI の名前はファームの起動トラック（最後のセッションの最初のトラック）から | b4 には起動したフォルダを答えるコマンドが無い。目印を API で作れると消せないフォルダができる（R220、Sonnet のレビュー） | Opus（Sonnet の指摘） |
 | 2026-12-05 | 目印 `NETGD-MGR.TAG` を API から付けるのは `POST /api/sd/selftag` だけ：netgd-mgr の CDI（IP.BIN の題名）だけのフォルダに、DC の A（「全部許可」でも省略しない）のあとで。外すのも A。PC は `netgd install-mgr` | PC から入れた netgd-mgr のフォルダが守られなかった（R220 の実機）。PUT で作れるとどのフォルダも消せなくできる（R221） | Fable |
+| 2026-12-05 | Redump の cue/bin を b4 で変換なしに出す（`discimg::cue`、既定で有効、`NETGD_B4_CUE=0` で外せる）。フォルダの中の順番は GDI → CDI → CUE。GD-ROM の cue（`REM HIGH-DENSITY AREA` あり）だけ。MDS・CCD・ISO・CD の cue は求めがあってから、CHD はやらない | GDI への変換と同じトラック表をファイル内オフセットで作れ、読みの道を変えずに済む。イメージ 111,104 B、残り 3,072 B（R222、実機未確認） | Fable（要確認：Opus／Sonnet の検証と実機） |

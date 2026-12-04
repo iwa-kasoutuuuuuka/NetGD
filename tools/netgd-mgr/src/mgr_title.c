@@ -173,10 +173,68 @@ static int name_ok(const char *s)
     return 1;
 }
 
-static void from_gdi(const char *fat_dir, const char *gdi, mgr_title_t *t)
+/* ------------------------------------------------------------------ CUE */
+
+static int tok_is(const char *b, const char *e, const char *word)
+{
+    for (; b < e && *word; b++, word++) {
+        char x = *b;
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (x != *word) return 0;
+    }
+    return b == e && !*word;
+}
+
+/* A Redump GD-ROM cue (the firmware's common/discimg/src/cue.rs): IP.BIN is in the first data track after the line
+   "REM HIGH-DENSITY AREA"; its file, sector size and the bytes its file holds before INDEX 01.  A cue without that
+   line is a CD's (the firmware does not serve it): not found.  1 = found. */
+int mgr_cue_boot_track(const char *data, size_t n, char *fname, size_t fnamen, unsigned *ssz, uint32_t *off)
+{
+    size_t i = 0;
+    const char *nb = NULL, *ne = NULL;  /* the current FILE's name */
+    int hd = 0, want = 0;
+    unsigned ss = 0;
+    if (n >= 3 && (uint8_t)data[0] == 0xEF && (uint8_t)data[1] == 0xBB && (uint8_t)data[2] == 0xBF) { data += 3; n -= 3; }
+    while (i < n) {
+        const char *p = data + i, *e, *kb, *ke, *ab, *ae, *bb, *be;
+        while (i < n && data[i] != '\n' && data[i] != '\r') i++;
+        e = data + i;
+        i++;
+        if (!gfield(&p, e, &kb, &ke) || !gfield(&p, e, &ab, &ae)) continue;
+        if (tok_is(kb, ke, "REM")) {
+            if (tok_is(ab, ae, "HIGH-DENSITY")) hd = 1;
+        } else if (tok_is(kb, ke, "FILE")) {
+            nb = ab; ne = ae;
+            want = 0;
+        } else if (tok_is(kb, ke, "TRACK")) {
+            if (!gfield(&p, e, &bb, &be)) continue;
+            ss = tok_is(bb, be, "MODE1/2352") ? 2352 : tok_is(bb, be, "MODE1/2048") ? 2048 : 0;
+            want = hd && ss && nb;
+        } else if (want && tok_is(kb, ke, "INDEX")) {
+            unsigned long x, m, sec, f;
+            const char *c1, *c2;
+            if (!gnum(ab, ae, &x) || x != 1 || !gfield(&p, e, &bb, &be)) continue;
+            c1 = memchr(bb, ':', (size_t)(be - bb));
+            c2 = c1 ? memchr(c1 + 1, ':', (size_t)(be - c1 - 1)) : NULL;
+            if (!c2 || !gnum(bb, c1, &m) || !gnum(c1 + 1, c2, &sec) || !gnum(c2 + 1, be, &f) || m > 9999 || sec > 59 || f > 74)
+                return 0;
+            if (ne == nb || (size_t)(ne - nb) >= fnamen || memchr(nb, 0, (size_t)(ne - nb))) return 0;
+            memcpy(fname, nb, (size_t)(ne - nb));
+            fname[ne - nb] = 0;
+            *ssz = ss;
+            *off = (uint32_t)(((m * 60 + sec) * 75 + f) * ss);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* the title of a .gdi (cue 0) or of a Redump .cue (cue 1): the text, then one sector of the boot track's file */
+static void from_gdi(const char *fat_dir, const char *gdi, int cue, mgr_title_t *t)
 {
     char p[NG_PATH_BUF + NG_FNAME_BUF], track[NG_FNAME_BUF];
     unsigned ss = 0;
+    uint32_t off = 0;
     UINT got = 0;
     FIL fp;
     snprintf(p, sizeof p, "%s/%s", fat_dir, gdi);
@@ -185,10 +243,13 @@ static void from_gdi(const char *fat_dir, const char *gdi, mgr_title_t *t)
     if (got == GDI_MAX && f_size(&fp) > GDI_MAX)        /* cut: only whole lines (a cut name would be another file) */
         while (got && s_buf[got - 1] != '\n' && s_buf[got - 1] != '\r') got--;
     f_close(&fp);
-    if (!got || !mgr_gdi_boot_track((const char *)s_buf, got, track, sizeof track, &ss) || !name_ok(track)) return;
+    if (!got) return;
+    if (!(cue ? mgr_cue_boot_track((const char *)s_buf, got, track, sizeof track, &ss, &off)
+              : mgr_gdi_boot_track((const char *)s_buf, got, track, sizeof track, &ss)) || !name_ok(track))
+        return;
     snprintf(p, sizeof p, "%s/%s", fat_dir, track);
     if (f_open(&fp, p, FA_READ) != FR_OK) return;
-    if (rd_at(&fp, 0, s_buf, ss) == 0) mgr_ipbin_parse(s_buf, ss, t);
+    if (rd_at(&fp, off, s_buf, ss) == 0) mgr_ipbin_parse(s_buf, ss, t);
     f_close(&fp);
 }
 
@@ -293,7 +354,7 @@ static void sig_add(uint32_t *sig, const FILINFO *f)
 
 int mgr_title_get(const char *norm, mgr_title_t *t)
 {
-    char fat[NG_PATH_BUF], gdi[NG_FNAME_BUF] = "", cdi[NG_FNAME_BUF] = "", ntxt[NG_FNAME_BUF] = "";
+    char fat[NG_PATH_BUF], gdi[NG_FNAME_BUF] = "", cdi[NG_FNAME_BUF] = "", cue[NG_FNAME_BUF] = "", ntxt[NG_FNAME_BUF] = "";
     uint32_t sig = 0, n = 0;
     FILINFO fno;
     DIR d;
@@ -311,6 +372,7 @@ int mgr_title_get(const char *norm, mgr_title_t *t)
         if (fno.fattrib & AM_DIR) continue;
         if (!gdi[0] && ext_is(fno.fname, "GDI")) snprintf(gdi, sizeof gdi, "%s", fno.fname);
         else if (!cdi[0] && ext_is(fno.fname, "CDI")) snprintf(cdi, sizeof cdi, "%s", fno.fname);
+        else if (!cue[0] && ext_is(fno.fname, "CUE")) snprintf(cue, sizeof cue, "%s", fno.fname);
         else if (!ntxt[0] && ieq(fno.fname, "NAME.TXT")) snprintf(ntxt, sizeof ntxt, "%s", fno.fname);
     }
     f_closedir(&d);
@@ -327,11 +389,15 @@ int mgr_title_get(const char *norm, mgr_title_t *t)
     if (gdi[0]) {
         snprintf(t->image, sizeof t->image, "%s", gdi);
         t->kind = "gdi";
-        from_gdi(fat, gdi, t);
+        from_gdi(fat, gdi, 0, t);
     } else if (cdi[0]) {
         snprintf(t->image, sizeof t->image, "%s", cdi);
         t->kind = "cdi";
         from_cdi(fat, cdi, t);
+    } else if (cue[0]) {                /* the firmware's order: .gdi, .cdi, .cue (LOG R222) */
+        snprintf(t->image, sizeof t->image, "%s", cue);
+        t->kind = "cue";
+        from_gdi(fat, cue, 1, t);
     }
     if (ntxt[0]) from_nametxt(fat, ntxt, t);
     if (n > DIR_SCAN_MAX) return 0;

@@ -113,7 +113,7 @@ fn parse_u32(s: &[u8]) -> Result<u32, ()> {
 }
 
 #[inline(always)]
-fn trim(s: &[u8]) -> &[u8] {
+pub(crate) fn trim(s: &[u8]) -> &[u8] {
     let mut start = 0;
     while start < s.len() && (s[start] == b' ' || s[start] == b'\t' || s[start] == b'\r') {
         start += 1;
@@ -125,15 +125,15 @@ fn trim(s: &[u8]) -> &[u8] {
     &s[start..end]
 }
 
-struct SplitLines<'a> {
+pub(crate) struct SplitLines<'a> {
     data: &'a [u8],
     i: usize,
 }
 impl<'a> SplitLines<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, i: 0 }
     }
-    fn next(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn next(&mut self) -> Option<&'a [u8]> {
         if self.i >= self.data.len() {
             return None;
         }
@@ -149,15 +149,15 @@ impl<'a> SplitLines<'a> {
     }
 }
 
-struct SplitWS<'a> {
+pub(crate) struct SplitWS<'a> {
     data: &'a [u8],
     i: usize,
 }
 impl<'a> SplitWS<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, i: 0 }
     }
-    fn next(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn next(&mut self) -> Option<&'a [u8]> {
         while self.i < self.data.len() && (self.data[self.i] == b' ' || self.data[self.i] == b'\t') {
             self.i += 1;
         }
@@ -175,7 +175,7 @@ impl<'a> SplitWS<'a> {
     /// quote (or the end of the line if there is none) and may hold blanks;
     /// the returned slice excludes both quotes. Otherwise it is an ordinary
     /// whitespace-delimited token (with any inner quotes still in it).
-    fn next_name(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn next_name(&mut self) -> Option<&'a [u8]> {
         while self.i < self.data.len() && (self.data[self.i] == b' ' || self.data[self.i] == b'\t') {
             self.i += 1;
         }
