@@ -156,8 +156,19 @@ void mgr_pc_close(int fd) { close(fd); }
 
 /* ------------------------------------------------------------------ screen / pad (scripted) */
 
+/* rows longer than the Dreamcast screen shows (50 columns; 17 big letters): the tests want none */
+int host_overflow;
+char host_overflow_text[96];
+static void width_check(const char *text, size_t max)
+{
+    if (!text || strlen(text) <= max) return;
+    host_overflow++;
+    snprintf(host_overflow_text, sizeof host_overflow_text, "%s", text);
+}
+
 void mgr_plat_draw(int row, const char *text)
 {
+    width_check(text, 50);
     if (row < 0 || row >= 20) return;
     snprintf(host_screen[row], sizeof host_screen[row], "%s", text);
 }
@@ -171,6 +182,9 @@ void mgr_plat_banner(int on, const char *big0, const char *big1, const char *con
     (void)jp;
     host_banner = on;
     if (!on) return;
+    width_check(big0, 17);
+    width_check(big1, 17);
+    for (int i = 0; i < 5; i++) width_check(small ? small[i] : NULL, 50);
     for (int i = 0; i < 20; i++) host_screen[i][0] = 0;
     snprintf(host_screen[0], sizeof host_screen[0], "BIG: %s", big0 ? big0 : "");
     snprintf(host_screen[1], sizeof host_screen[1], "BIG: %s", big1 ? big1 : "");

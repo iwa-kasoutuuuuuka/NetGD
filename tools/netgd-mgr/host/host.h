@@ -8,6 +8,8 @@ extern char host_pc_root[512];
 extern int host_quiet;
 extern char host_screen[20][64];
 extern int host_banner;                 /* mgr_plat_banner is up */
+extern int host_overflow;               /* texts drawn that are wider than the Dreamcast screen (want 0) */
+extern char host_overflow_text[96];     /* the last of them */
 extern uint32_t host_buttons;
 
 /* a FAT32 image of `mib` MiB (MBR + one partition at 2048), cluster `cluster` bytes; 0 ok */

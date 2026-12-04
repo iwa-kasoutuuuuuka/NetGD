@@ -410,6 +410,13 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((st, b["error"]), (412, "etag_mismatch"))
         st, b = self.s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", data, {"If-Match": '"%s"' % etag})
         self.assertEqual((st, b["pending"], b["op"]), (202, "approval", "vmu.put_file"), b)
+        # the DC screen of a VMU write: the countdown, the question whole, the two buttons; nothing too wide
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertRegex(scr["lines"][7], r"^APPROVAL NEEDED \((\d+) s left\):$")
+        self.assertEqual(scr["lines"][8] + scr["lines"][9], "Write to VMU a1 file TESTSAVE (4 blocks)?")
+        self.assertIn("A: approve", scr["lines"][10])
+        self.assertIn("B: deny", scr["lines"][10])
+        self.assertEqual(scr["overflow"], 0, scr)
         self.s.req("POST", "/api/test/button?b=A")
         a = self.s.wait_approval(b["approval"])
         self.assertEqual((a["state"], a["status"]), ("done", 200), a)
@@ -444,6 +451,10 @@ class HttpTest(unittest.TestCase):
         self.assertTrue(b["reset_required"])
         st, scr = self.s.req("GET", "/api/test/screen")
         self.assertTrue(any("RESET" in l for l in scr["lines"]), scr)
+        # the card was written: the red notice, and every line of it fits the 50 columns of the DC screen
+        self.assertTrue(scr["banner"], scr)
+        self.assertEqual(scr["overflow"], 0, scr)
+        self.assertTrue(all(len(l) <= 50 for l in scr["lines"][2:]), scr)
         st, b = self.s.req("GET", "/api/sd/ls?path=/")
         self.assertEqual((st, b["error"]), (409, "session_ended"))
         st, sim = self.s.req("GET", "/api/test/sim")
@@ -698,6 +709,112 @@ class HttpTest(unittest.TestCase):
                 k.close()
         st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
         self.assertEqual(st, 200, b)
+
+    def test_99_screen_width(self):
+        # nothing drawn by any of the tests above was wider than the Dreamcast screen (50 columns of 12 pixels)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertEqual(scr["overflow"], 0, scr)
+
+
+MGR_CDI = os.path.join(TOOL, "netgd-mgr.cdi")
+
+
+class StandaloneTest(unittest.TestCase):
+    """A fresh server in standalone mode: the end of a session that wrote nothing, and POST /api/sd/selftag with the
+    real netgd-mgr.cdi (build.ps1 -Cdi)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.exists(EXE):
+            raise unittest.SkipTest("build the host server first: make -f Makefile.host")
+        cls.tmp = tempfile.mkdtemp(prefix="netgd_mgr_sa_")
+        card = os.path.join(cls.tmp, "card")
+        subprocess.check_call([sys.executable, MKSD, card, "--small"], stdout=subprocess.DEVNULL)
+        cls.img = os.path.join(cls.tmp, "sd.img")
+        subprocess.check_call([EXE, "mkimage", cls.img, "96", "1024"])
+        subprocess.check_call([EXE, "import", cls.img, card])
+        cls.port = free_port()
+        cls.log = open(os.path.join(cls.tmp, "server.log"), "w")
+        cls.proc = subprocess.Popen([EXE, "serve", cls.img, "--port", str(cls.port), "--mode", "standalone",
+                                     "--keepalive-ms", "200"], stdout=cls.log, stderr=subprocess.STDOUT)
+        cls.s = Srv(cls.port)
+        for _ in range(100):
+            try:
+                cls.s.req("GET", "/api/info")
+                break
+            except OSError:
+                time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "proc", None):
+            cls.proc.kill()
+            cls.proc.wait()
+            cls.log.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_1_end_without_writes_is_calm(self):
+        # ls + df only: the session ends with nothing written -> no reset, no red screen, a calm note
+        self.assertEqual(self.s.req("GET", "/api/sd/ls?path=/")[0], 200)
+        self.assertEqual(self.s.req("GET", "/api/sd/statfs")[0], 200)
+        st, b = self.s.req("POST", "/api/session/end", {})
+        self.assertEqual((st, b["session"]["state"], b["session"]["writes"], b["reset_required"]), (200, "ended", 0, False), b)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertFalse(scr["banner"], scr)
+        self.assertIn("SD session closed (nothing written, no reset)", scr["lines"])
+        self.assertFalse(any("RESET" in l for l in scr["lines"]), scr)
+        self.assertIn("SD session: ended", scr["lines"])
+        self.assertEqual(scr["overflow"], 0, scr)
+        # lost without writes: the normal screen as well
+        self.assertEqual(self.s.req("POST", "/api/session/arm")[0], 200)
+        self.assertEqual(self.s.req("POST", "/api/test/lose_arm")[1]["state"], "lost")
+        st, b = self.s.req("GET", "/api/sd/ls?path=/")
+        self.assertEqual((st, b["error"]), (409, "rearm_needed"), b)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertFalse(scr["banner"], scr)
+        self.assertEqual(self.s.req("POST", "/api/session/arm")[0], 200)
+
+    def test_2_selftag_real_cdi(self):
+        if not os.path.exists(MGR_CDI):
+            self.skipTest("no netgd-mgr.cdi (build.ps1 -Cdi)")
+        with open(MGR_CDI, "rb") as f:
+            cdi = f.read()
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/170")[0], 201)
+        off = 0
+        while off < len(cdi):                       # the host build takes 1 MiB ranges
+            chunk = cdi[off:off + (1 << 20)]
+            st, b = self.s.put_range("/api/sd/file?path=/170/netgd-mgr.cdi&offset=%d&size=%d" % (off, len(cdi)), chunk)
+            self.assertIn(st, (200, 201), b)
+            off += len(chunk)
+        self.assertEqual(self.s.put_range("/api/sd/file?path=/170/name.txt&offset=0&size=10", b"netgd-mgr\n")[0], 201)
+        st, b = self.s.req("GET", "/api/sd/title?path=/170")
+        self.assertEqual((b["title"], b["source"], b["kind"]), ("NETGD MANAGER", "ip.bin", "cdi"), b)
+        # still not through a plain PUT
+        st, b = self.s.put_range("/api/sd/file?path=/170/NETGD-MGR.TAG&offset=0&size=0", b"")
+        self.assertEqual((st, b["reason"]), (403, "tag"))
+        # a game folder is refused before anything is asked on the DC
+        st, b = self.s.req("POST", "/api/sd/selftag?path=/02")
+        self.assertEqual((st, b["error"]), (409, "not_mgr"), b)
+        st, b = self.s.req("POST", "/api/sd/selftag?path=/170")
+        self.assertEqual((st, b["pending"], b["op"]), (202, "approval", "sd.selftag"), b)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertEqual(scr["lines"][8] + " " + scr["lines"][9],
+                         "Protect /170 as netgd-mgr's own folder (NETGD-MGR.TAG)?")
+        self.s.req("POST", "/api/test/button?b=A")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["state"], a["status"], a["result"]["tagged"], a["result"]["guarded"]), ("done", 201, True, True), a)
+        st, i = self.s.req("GET", "/api/info")
+        self.assertIn("/170", i["guard"]["self_folders"])
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/170&recursive=1")
+        self.assertEqual((st, b["reason"]), (403, "self"), b)
+        # the tag is found again by the next ARM's scan
+        self.assertEqual(self.s.req("POST", "/api/session/end", {})[0], 200)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertTrue(scr["banner"], scr)         # this time the card was written
+        self.assertEqual(self.s.req("POST", "/api/session/arm")[0], 200)
+        st, i = self.s.req("GET", "/api/info")
+        self.assertEqual(i["guard"]["self_folders"], ["/170"])
+        self.assertEqual(scr["overflow"], 0, scr)
 
 
 if __name__ == "__main__":

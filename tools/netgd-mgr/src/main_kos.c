@@ -82,7 +82,7 @@ static void *hb_main(void *arg)
     for (;;) {
         char l[80], hb[64];
         mgr_ui_hb_line(hb, sizeof hb);
-        snprintf(l, sizeof l, "%s t%u", hb, (unsigned)(mgr_ms() / 1000u % 100000u));
+        snprintf(l, sizeof l, "%s t%u", hb, (unsigned)(mgr_ms() / 1000u % 10000u));
         mgr_plat_draw(MGR_HB_ROW, l);
         thd_sleep(500);
     }
@@ -110,7 +110,7 @@ int main(int argc, char **argv)
         for (;;) thd_sleep(1000);
     }
     mgr_log("netgd-mgr %s: http://%s/ (%s)", MGR_VERSION, g_mgr.ip, g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
-    mgr_ui_note("ready: the SD card is armed on the first SD request");
+    mgr_ui_note("ready: the first SD request arms the SD card");
     mgr_thread(mgr_worker_main, NULL, 128 * 1024);
     mgr_thread(http_main, NULL, 32 * 1024);
     g_hb_on = 1;

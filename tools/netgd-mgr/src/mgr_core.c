@@ -450,13 +450,14 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     return 1;
 }
 
-int mgr_approval_prompt(char *out, size_t n)
+int mgr_approval_prompt(char *out, size_t n, unsigned *left_s)
 {
     int r = 0;
     lock_st();
     if (g_wait && !strcmp(g_wait->state, "waiting")) {
         uint32_t left = MGR_APPROVAL_TIMEOUT_S - (mgr_ms() - g_wait->t0) / 1000u;
-        snprintf(out, n, "%s (%us)", g_wait->prompt, (unsigned)(left > MGR_APPROVAL_TIMEOUT_S ? 0 : left));
+        snprintf(out, n, "%s", g_wait->prompt);
+        if (left_s) *left_s = (unsigned)(left > MGR_APPROVAL_TIMEOUT_S ? 0 : left);
         r = 1;
     }
     unlock_st();

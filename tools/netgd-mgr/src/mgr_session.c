@@ -363,7 +363,7 @@ int mgr_session_arm(mgr_resp_t *rs)
     s_info_left = MGR_ARM_TIMEOUT_S;
     unlock_st();
     set_state(SES_ARMED, NULL);
-    if (nself > MGR_SELF_MAX) mgr_ui_note("%d folders hold NETGD-MGR.TAG (max %d): no SD changes", nself, MGR_SELF_MAX);
+    if (nself > MGR_SELF_MAX) mgr_ui_note("%d NETGD-MGR.TAG folders (max %d): no SD changes", nself, MGR_SELF_MAX);
     else mgr_ui_note("SD session armed%s%s", mounted[0] ? ", mounted " : "", mounted);
     mgr_log("session armed: cap=%u part=%u mounted=%s", (unsigned)in.cap, (unsigned)in.part_lba, mounted[0] ? mounted : "-");
     return 0;
@@ -424,7 +424,9 @@ int mgr_session_end(mgr_resp_t *rs)
     }
     if (s_state == SES_ARMED || s_state == SES_LOST) fw_sdw_disarm();
     set_state(SES_ENDED, NULL);
-    mgr_ui_note("Reset the Dreamcast now (NetGD reads the SD card again)");
+    /* nothing written since the start: NetGD's view of the card is still right, no reset (and no red screen) */
+    if (s_reset_required) mgr_ui_note("SD session ended: reset the Dreamcast now");
+    else mgr_ui_note("SD session closed (nothing written, no reset)");
     return 0;
 }
 
@@ -475,6 +477,7 @@ void api_session_end(mgr_req_t *rq, mgr_resp_t *rs)
     j = rs_json(rs, 200);
     mgr_session_json(j, "session");
     jw_bool(j, "reset_required", s_reset_required);
-    jw_str(j, "message", "Reset the Dreamcast so that GDEMU reads the SD card again");
+    jw_str(j, "message", s_reset_required ? "Reset the Dreamcast so that GDEMU reads the SD card again"
+                                          : "Nothing was written to the SD card: no reset is needed");
     if (exit_ && g_mgr.mode == MODE_DCLOAD) rs->exit_after = 1;
 }

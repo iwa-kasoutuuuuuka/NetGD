@@ -455,6 +455,196 @@ static volatile unsigned appr_denied;
 static void appr_exec(unsigned ext, int *status, char **result, char **error) { (void)ext; *status = 200; *result = NULL; *error = NULL; }
 static void appr_deny(unsigned ext) { appr_denied = ext; }
 
+/* the id of the approval the last answer (a 202) asked for */
+static const char *appr_id(void)
+{
+    static char id[16];
+    const char *p = strstr(R.body, "\"approval\":\"");
+    size_t k = 0;
+    id[0] = 0;
+    if (!p) return id;
+    for (p += 12; p[k] && p[k] != '"' && k + 1 < sizeof id; k++) id[k] = p[k];
+    id[k] = 0;
+    return id;
+}
+
+/* POST /api/sd/selftag (spec 9.3): the only way the API makes NETGD-MGR.TAG.  Comes last in t_routes: /70 is a GDI
+   game, /71 holds netgd-mgr.cdi (IP.BIN title "NETGD MANAGER"). */
+static void t_selftag(void)
+{
+    char t[300], id[16];
+    int ok = 1;
+    g_mgr.mode = MODE_DCLOAD;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    lock_sd();
+    CHECK(f_mkdir("0:/01") == FR_OK);           /* the menu folder (the API cannot make it) */
+    unlock_sd();
+    /* under dcload the tag is made too (the folder is guarded once netgd-mgr runs from the card) */
+    CHECK(call("POST", "/api/sd/mkdir?path=/78", NULL, 0, NULL) == 201);
+    {
+        static uint8_t cdi[16384];
+        uint8_t ip[256];
+        uint32_t n;
+        ipbin(ip, "T-0000", "NETGD MANAGER");
+        n = mk_cdi(cdi, ip);
+        CHECK(put_bin("/78/netgd-mgr.cdi", cdi, n, 0) == 201);
+        CHECK(put_bin("/78/name.txt", "netgd-mgr\n", 10, 0) == 201);
+        CHECK(put_bin("/78/NETGD.MF", "x", 1, 0) == 201);
+        CHECK(call("POST", "/api/sd/selftag?path=/78", NULL, 0, NULL) == 202 && has("\"op\":\"sd.selftag\"") && has("Protect /78"));
+        snprintf(id, sizeof id, "%s", appr_id());
+        mgr_ui_render();
+        CHECK(strstr(host_screen[7], "APPROVAL NEEDED (") && strstr(host_screen[8], "Protect /78") &&
+              strstr(host_screen[9], "NETGD-MGR.TAG") && strstr(host_screen[10], "A: approve"));
+        mgr_approval_answer(1);
+        wait_approval(id);
+        CHECK(has("\"state\":\"done\"") && has("\"status\":201") && has("\"tagged\":true") && has("\"guarded\":false"));
+        CHECK(call("GET", "/api/sd/stat?path=/78/NETGD-MGR.TAG", NULL, 0, NULL) == 200 && has("\"size\":0"));
+        CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"self_folders\":[]"));
+        /* a .cdi that is not netgd-mgr; a second .cdi */
+        CHECK(call("POST", "/api/sd/mkdir?path=/79", NULL, 0, NULL) == 201);
+        ipbin(ip, "T-1234", "SOME GAME");
+        n = mk_cdi(cdi, ip);
+        CHECK(put_bin("/79/game.cdi", cdi, n, 0) == 201);
+        CHECK(call("POST", "/api/sd/selftag?path=/79", NULL, 0, NULL) == 409 && has("\"not_mgr\"") && has("\"why\":\"title\"") &&
+              has("\"title\":\"SOME GAME\""));
+        CHECK(put_bin("/71/second.cdi", cdi, n, 0) == 201);
+        CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 409 && has("\"why\":\"no_cdi\""));
+        CHECK(call("DELETE", "/api/sd/file?path=/71/second.cdi", NULL, 0, NULL) == 200);
+    }
+
+    g_mgr.mode = MODE_STANDALONE;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"/78\"") && has("\"self_overflow\":false"));
+    CHECK(call("DELETE", "/api/sd/file?path=/78/netgd-mgr.cdi", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
+
+    /* what it refuses before it asks */
+    CHECK(call("POST", "/api/sd/selftag", NULL, 0, NULL) == 400);
+    CHECK(call("POST", "/api/sd/selftag?path=/", NULL, 0, NULL) == 400 && has("bad_path"));
+    CHECK(call("POST", "/api/sd/selftag?path=/71/sub", NULL, 0, NULL) == 400 && has("bad_path"));
+    CHECK(call("POST", "/api/sd/selftag?path=/nope", NULL, 0, NULL) == 404);
+    CHECK(call("POST", "/api/sd/selftag?path=/x.txt", NULL, 0, NULL) == 409 && has("not_a_dir"));
+    CHECK(call("POST", "/api/sd/selftag?path=/01", NULL, 0, NULL) == 403 && has("\"reason\":\"menu\""));
+    CHECK(call("POST", "/api/sd/selftag?path=/01&remove=1", NULL, 0, NULL) == 403 && has("\"reason\":\"menu\""));
+    CHECK(call("POST", "/api/sd/selftag?path=/70", NULL, 0, NULL) == 409 && has("\"not_mgr\"") && has("\"why\":\"extra\""));
+    CHECK(call("POST", "/api/sd/selftag?path=/79", NULL, 0, NULL) == 409 && has("\"why\":\"title\""));
+    CHECK(call("POST", "/api/sd/mkdir?path=/71/sub", NULL, 0, NULL) == 201);
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 409 && has("\"why\":\"extra\"") && has("\"name\":\"sub\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/71/sub", NULL, 0, NULL) == 200);
+    CHECK(put("/api/sd/file?path=/71/NETGD.CKP&offset=0&size=1", "z") == 201);
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 409 && has("\"why\":\"unfinished\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/71/NETGD.CKP", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"waiting\":null"));       /* none of them asked */
+
+    /* B: no tag.  "allow all this boot" does not skip the question.  A: the tag, and G5 at once */
+    g_mgr.allow_all = 1;
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 202 && has("\"pending\":\"approval\""));
+    g_mgr.allow_all = 0;
+    snprintf(id, sizeof id, "%s", appr_id());
+    mgr_approval_answer(0);
+    wait_approval(id);
+    CHECK(has("\"state\":\"denied\""));
+    CHECK(call("GET", "/api/sd/stat?path=/71/NETGD-MGR.TAG", NULL, 0, NULL) == 404);
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 202);
+    snprintf(id, sizeof id, "%s", appr_id());
+    /* the folder changes while the question is up: the A tags nothing (the checks run again) */
+    CHECK(put("/api/sd/file?path=/71/extra.bin&offset=0&size=1", "z") == 201);
+    mgr_approval_answer(1);
+    wait_approval(id);
+    CHECK(has("\"state\":\"done\"") && has("\"status\":409") && has("not_mgr"));
+    CHECK(call("GET", "/api/sd/stat?path=/71/NETGD-MGR.TAG", NULL, 0, NULL) == 404);
+    CHECK(call("DELETE", "/api/sd/file?path=/71/extra.bin", NULL, 0, NULL) == 200);
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 202);
+    snprintf(id, sizeof id, "%s", appr_id());
+    mgr_approval_answer(1);
+    wait_approval(id);
+    CHECK(has("\"state\":\"done\"") && has("\"status\":201") && has("\"guarded\":true"));
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"/71\"") && has("\"/78\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/71&recursive=1", NULL, 0, NULL) == 403 && has("\"reason\":\"self\""));
+    CHECK(put("/api/sd/file?path=/71/new&offset=0&size=1", "z") == 403);
+    CHECK(call("POST", "/api/sd/selftag?path=/71", NULL, 0, NULL) == 200 && has("\"changed\":false") && has("\"tagged\":true"));
+    /* the other ways to a tag stay shut */
+    CHECK(put("/api/sd/file?path=/79/NETGD-MGR.TAG&offset=0&size=0", "") == 403 && has("\"reason\":\"tag\""));
+
+    /* remove=1: the A again; the folder is an ordinary one afterwards */
+    CHECK(call("POST", "/api/sd/selftag?path=/79&remove=1", NULL, 0, NULL) == 200 && has("\"changed\":false"));
+    CHECK(call("POST", "/api/sd/selftag?path=/71&remove=1", NULL, 0, NULL) == 202 && has("Unprotect /71"));
+    snprintf(id, sizeof id, "%s", appr_id());
+    mgr_approval_answer(0);
+    wait_approval(id);
+    CHECK(call("DELETE", "/api/sd/file?path=/71&recursive=1", NULL, 0, NULL) == 403);
+    CHECK(call("POST", "/api/sd/selftag?path=/71&remove=1", NULL, 0, NULL) == 202);
+    snprintf(id, sizeof id, "%s", appr_id());
+    mgr_approval_answer(1);
+    wait_approval(id);
+    CHECK(has("\"state\":\"done\"") && has("\"status\":200") && has("\"tagged\":false"));
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && !has("\"/71\"") && has("\"/78\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/71&recursive=1", NULL, 0, NULL) == 200);
+
+    /* MGR_SELF_MAX tagged folders already: one more would switch every change off, so it is refused */
+    g_mgr.mode = MODE_DCLOAD;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    ok = 1;
+    for (int i = 0; i < MGR_SELF_MAX - 1; i++) {        /* /78 + these = MGR_SELF_MAX */
+        snprintf(t, sizeof t, "/api/sd/mkdir?path=/t%02d", i);
+        ok &= call("POST", t, NULL, 0, NULL) == 201;
+        snprintf(t, sizeof t, "0:/t%02d/NETGD-MGR.TAG", i);
+        ok &= fat_put(t, "") == 0;
+    }
+    CHECK(ok);
+    CHECK(call("POST", "/api/sd/mkdir?path=/80", NULL, 0, NULL) == 201);
+    {
+        static uint8_t cdi[16384];
+        uint8_t ip[256];
+        ipbin(ip, "T-0000", "NETGD MANAGER");
+        CHECK(put_bin("/80/netgd-mgr.cdi", cdi, mk_cdi(cdi, ip), 0) == 201);
+    }
+    CHECK(call("POST", "/api/sd/selftag?path=/80", NULL, 0, NULL) == 409 && has("\"why\":\"too_many\""));
+    CHECK(call("DELETE", "/api/sd/file?path=/t00&recursive=1", NULL, 0, NULL) == 200);
+    CHECK(call("POST", "/api/sd/selftag?path=/80", NULL, 0, NULL) == 202);
+    snprintf(id, sizeof id, "%s", appr_id());
+    mgr_approval_answer(1);
+    wait_approval(id);
+    CHECK(has("\"status\":201"));
+    g_mgr.mode = MODE_STANDALONE;
+    CHECK(call("POST", "/api/session/end", NULL, 0, NULL) == 200 && call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"/80\"") && has("\"self_overflow\":false"));
+    g_mgr.mode = MODE_DCLOAD;
+}
+
+/* the text rows: broken at blanks, never wider than the screen */
+static void t_wrap(void)
+{
+    char l[3][MGR_UI_COLS + 1];
+    CHECK(MGR_UI_COLS == 50 && 16 + MGR_UI_COLS * 12 <= 640);       /* the BIOS font: 12 pixels a column, from x = 16 */
+    CHECK(mgr_ui_wrap("short", l, 2) == 1 && !strcmp(l[0], "short") && !l[1][0]);
+    CHECK(mgr_ui_wrap("", l, 2) == 0 && !l[0][0]);
+    CHECK(mgr_ui_wrap("Overwrite on VMU a1 file ABCDEFGHIJKL (200 blocks)?", l, 2) == 2 &&
+          !strcmp(l[0], "Overwrite on VMU a1 file ABCDEFGHIJKL (200") && !strcmp(l[1], "blocks)?"));
+    CHECK(mgr_ui_wrap("12345678901234567890123456789012345678901234567890", l, 2) == 1 && strlen(l[0]) == 50);
+    CHECK(mgr_ui_wrap("12345678901234567890123456789012345678901234567890 x", l, 2) == 2 && strlen(l[0]) == 50 && !strcmp(l[1], "x"));
+    CHECK(mgr_ui_wrap("1234567890123456789012345678901234567890123456789012345", l, 2) == 2 && strlen(l[0]) == 50 &&
+          !strcmp(l[1], "12345"));                      /* no blank: split */
+    CHECK(mgr_ui_wrap("Reset the Dreamcast now (NetGD reads the SD card again)", l, 1) == 1 && strlen(l[0]) <= 50 &&
+          !strcmp(l[0] + strlen(l[0]) - 2, ".."));      /* the HW 2026-12-05 note: cut with a mark, not silently */
+    {
+        char big[400];
+        memset(big, 'w', sizeof big - 1);
+        big[sizeof big - 1] = 0;
+        for (int i = 7; i < 390; i += 9) big[i] = ' ';
+        CHECK(mgr_ui_wrap(big, l, 3) == 3 && strlen(l[0]) <= 50 && strlen(l[1]) <= 50 && strlen(l[2]) <= 50 &&
+              !strcmp(l[2] + strlen(l[2]) - 2, ".."));
+    }
+    /* the longest prompts the routes make (spec 7.1) fit their two rows whole */
+    CHECK(mgr_ui_wrap("Protect /12345678 as netgd-mgr's own folder (NETGD-MGR.TAG)?", l, 2) == 2 && !strstr(l[1], ".."));
+    CHECK(mgr_ui_wrap("Write VMU a1 (128 KiB image, 256 blocks change)?", l, 2) == 1);
+    CHECK(mgr_ui_wrap("Copy 200 file(s) VMU a1 -> b2?", l, 2) == 1);
+    /* a note longer than a row is stored cut */
+    mgr_ui_note("ARM failed: %s", "a reason that is much longer than anything the screen row can show at once");
+    mgr_ui_render();
+    CHECK(strlen(host_screen[5]) <= 50 && strstr(host_screen[5], "ARM failed") && strstr(host_screen[5], ".."));
+    CHECK(host_overflow == 0);
+}
+
 static void t_routes(const char *img)
 {
     char t[256];
@@ -747,7 +937,12 @@ static void t_routes(const char *img)
     CHECK(call("GET", "/api/sd/ls?path=/", NULL, 0, NULL) == 409 && has("session_ended"));
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
     CHECK(call("GET", "/api/sd/stat?path=/x.txt", NULL, 0, NULL) == 200);
+    t_selftag();
     CHECK(sim_violations == 0);
+    /* nothing that was drawn in all of the above was wider than the Dreamcast screen */
+    mgr_ui_render();
+    CHECK(host_overflow == 0);
+    if (host_overflow) printf("too wide for the screen: \"%s\"\n", host_overflow_text);
     host_close_card();
 }
 
@@ -779,6 +974,7 @@ int main(int argc, char **argv)
     t_vmu_date();
     mgr_core_init();
     t_access();
+    t_wrap();
     t_routes(img);
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "OK", checks, fails);
     remove(img);

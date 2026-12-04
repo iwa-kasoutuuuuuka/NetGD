@@ -105,6 +105,7 @@
 | `no_dcload` | 409 | `pc:` の取り込みは dcload の下で、`pc_sources: true` のときだけ | |
 | `fragmented` | 409 | 連続領域が取れない（`allow_fragmented` なし） | |
 | `game_exists` | 409 | VMU にミニゲームが既にある | |
+| `not_mgr` | 409 | `POST /api/sd/selftag`：netgd-mgr だけが入ったフォルダではない（§9.3） | `path`, `why`（`extra`／`unfinished`／`no_cdi`／`title`／`too_many`）、`name`・`title`・`max` |
 | `length_required` | 411 | | |
 | `etag_mismatch` | 412 | `If-Match` が今の VMU と違う | `etag`（今の値） |
 | `too_large` | 413 | 本体が上限を超えた | `max` |
@@ -211,7 +212,8 @@ SD に触らない（ARM しない）。いつでも速く答える。
 
 - 長い処理の途中なら `409 busy`。`abort: true` ならそれを止めてから（イメージは再開できる状態で）終える。
 - 未完了の汎用アップロードの `~NGTMP.$$$` を消す → `f_sync` → アンマウント → DISARM（`E0 11`）。
-- `200 {"session": {"state": "ended", ...}, "reset_required": true, "message": "Reset the Dreamcast so that GDEMU reads the SD card again"}`。DC の画面にも「Dreamcast をリセットしてください」。
+- `200 {"session": {"state": "ended", ...}, "reset_required": true, "message": "Reset the Dreamcast so that GDEMU reads the SD card again"}`。DC の画面にも「Dreamcast をリセットしてください」（赤い全画面、§13）。
+- **何も書いていないとき**（`writes` が 0＝`reset_required: false`。`ls`・`df` だけで終えたなど）：`message` は `"Nothing was written to the SD card: no reset is needed"`、DC の画面は普通のまま 5 行目に `SD session closed (nothing written, no reset)`（2026-12-05 の実機の指摘：読んだだけで赤い「RESET」が出るのは大げさ。ファームが見ているカードの中身は変わっていないのでリセットは要らない）。
 - `exit: true` かつ dcload の下：応答を返してから `exit(0)` で dcload に戻る。単体では無視。
 - ARM していなければ（`idle`）何もせず `200`（`reset_required` はその時点の値）。
 
@@ -251,7 +253,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
  "prompt": "Write VMU A1 (128 KiB image)?", "expires_s": 60}
 ```
 
-- 画面：`prompt` と「A：許可 ／ B：拒否」。同時に出す許可は 1 つ。別の許可待ちがあるときの新しい要求は `409 busy`。
+- 画面：`APPROVAL NEEDED (58 s left):`（残り秒）、`prompt`（空白で折って 2 行まで、1 行 50 文字）、`A: approve    B: deny    (no answer = deny)`。同時に出す許可は 1 つ。別の許可待ちがあるときの新しい要求は `409 busy`。`prompt` は 100 文字以下（2 行に収まる長さ）。
 - **A** → DC がその操作を実行する（要求の本体は DC が RAM に持っている。最大 128 KiB + α）。**B** → 拒否。60 秒で時間切れ。
 - 実行の直前に条件をもう一度確かめる（VMU の `If-Match`、パスの有無、ガード）。待っている間に VMU が差し替えられたら `412`。
 - PC は結果を次のどちらかで待つ（両方使ってよい）：
@@ -280,6 +282,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
 | VMU：イメージの書き戻し、ファイルの書き込み・削除、コピー、整理、初期化、ブロックの書き込み | 毎回 | できる |
 | SD：再帰削除で、消すファイルが 64 を超える | 要る | できる |
 | SD：`GDEMU.ini`（`/GDEMU.INI`・`/GDEMU.CFG`）の書き込み・削除・名前変更（`force=1` が必須） | 毎回 | **できない** |
+| SD：目印 `NETGD-MGR.TAG` を付ける・外す（`POST /api/sd/selftag`、§9.3） | 毎回 | **できない** |
 
 「この起動中は全部許可」は DC の画面（START の設定）でだけ切り替えられる。API からは見えるだけ（`/api/info` の `approval.allow_all`）。省略されたときは許可待ちなしで普通の応答（`200` など）になる。
 
@@ -337,8 +340,29 @@ G1〜G6 は `force` でも変えられない（`403 protected`）。`force=1` �
 ### 9.2 マウント中・自身のフォルダの決め方
 
 - `mounted.folder`：(1) ファームから読めればそれ（`how: "firmware"`）、(2) 無ければ `GDEMU.ini`／`GDEMU.CFG` の既定イメージ（netgd-recv の `ngfs_default_image`、`how: "default_cfg"`）。決まらなければ `null`（G4 なし）。
-- `guard.self`／`guard.self_folders`：単体起動のとき、netgd-mgr 自身のフォルダ。b4 には GDmenu が起動したフォルダを答えるコマンドが無い（E0 13 INFO・52 00 VERSION にも無い。§15）ので、**目印のファイル `NETGD-MGR.TAG` があるルート直下のフォルダ**を ARM のたびに探す（ルートを 1 回読み、各フォルダはそのエントリの開始クラスタから開いて目印を探す：フォルダ数に比例。最大 32 個）。目印のあるフォルダが 32 を超えたら `guard.self_overflow: true`、画面に出し、そのセッションでは**変更を全部断る**（`403 protected`、`reason: "self_unknown"`。余分な目印をカードリーダーで消してから ARM し直す）。**目印は API では作れない**：最後の要素が `NETGD-MGR.TAG`（大文字・小文字を問わない）の書き込み・名前変更の先・フォルダ作成・イメージのファイルは `403 protected`（`reason: "tag"`。一度置くとそのフォルダが消せなくなるため）。`self_folders` が全部、`self` はその先頭（古いクライアント用）。目印が 1 つも無ければ以前どおり既定のイメージのフォルダ（`mounted`）を `self` にする。dcload の下では `null`／`[]`（カードから動いていない）。`make cdi` が目印入りのフォルダ `build/sd/netgd-mgr/` を作る（`tools/netgd-mgr/README_ja.md`）。
+- `guard.self`／`guard.self_folders`：単体起動のとき、netgd-mgr 自身のフォルダ。b4 には GDmenu が起動したフォルダを答えるコマンドが無い（E0 13 INFO・52 00 VERSION にも無い。§15）ので、**目印のファイル `NETGD-MGR.TAG` があるルート直下のフォルダ**を ARM のたびに探す（ルートを 1 回読み、各フォルダはそのエントリの開始クラスタから開いて目印を探す：フォルダ数に比例。最大 32 個）。目印のあるフォルダが 32 を超えたら `guard.self_overflow: true`、画面に出し、そのセッションでは**変更を全部断る**（`403 protected`、`reason: "self_unknown"`。余分な目印をカードリーダーで消してから ARM し直す）。**目印は普通の書き込みでは作れない**：最後の要素が `NETGD-MGR.TAG`（大文字・小文字を問わない）の書き込み・名前変更の先・フォルダ作成・イメージのファイルは `403 protected`（`reason: "tag"`。どのフォルダでも API から消せなくできてしまうため）。作れるのは §9.3 の `POST /api/sd/selftag` だけ（netgd-mgr だけのフォルダに、DC の A で）。`self_folders` が全部、`self` はその先頭（古いクライアント用）。目印が 1 つも無ければ以前どおり既定のイメージのフォルダ（`mounted`）を `self` にする。dcload の下では `null`／`[]`（カードから動いていない）。`make cdi` が目印入りのフォルダ `build/sd/netgd-mgr/` を作る（`tools/netgd-mgr/README_ja.md`）。
 - 両方とも ARM のときに決め、`/api/info` の `guard` に出す。PC はこれで事前に確かめてよいが、**正は DC の判定**。
+
+### 9.3 自身のフォルダの目印を付ける：`POST /api/sd/selftag?path=/NN[&remove=1]`（2026-12-05 追加）
+
+PC から `netgd send netgd-mgr.cdi --slot N` で入れただけの netgd-mgr のフォルダには目印が無く、単体起動しても守られない（R220 の実機）。目印を付ける道はこの 1 つだけにして、**「netgd-mgr だけが入ったフォルダ」に「DC の A を押したとき」だけ**付ける。
+
+検査（順に。許可を出す前に全部、A の後にもう一度全部）：
+
+1. `path` はルート直下のフォルダ（`/NAME`。それ以外は `400 bad_path`）。無ければ `404 not_found`、ファイルなら `409 not_a_dir`、イメージのジョブが書いている途中なら `409 busy`。
+2. 既に目印があれば何もせず `200 {"path", "tagged": true, "changed": false}`（許可も出さない）。
+3. ガード（§9.1）でそのフォルダが変更できること：`/01`（`menu`）、マウント中（`mounted`）、8.3 の別名（`alias`）、目印が多すぎる状態（`self_unknown`）は `403 protected`。
+4. 中身が **`.cdi` ちょうど 1 つ**と、あってもよい `name.txt`・`NETGD.MF` だけ。サブフォルダ・ほかのファイルがあれば `409 not_mgr`（`why: "extra"`、`name` に最初の 1 つ。`.NGP`・`NETGD.CKP`（書きかけのイメージ）なら `why: "unfinished"`）。`.cdi` が 0 個か 2 個以上は `why: "no_cdi"`。`netgd send` が作るフォルダ（`DISC.CDI`・`name.txt`・`NETGD.MF`）と `make cdi` のフォルダはこの形。
+5. その `.cdi` の **IP.BIN の題名が `NETGD MANAGER`**（§11.1 の `GET /api/sd/title` と同じ読み方。`make cdi` の `mkdcdisc -n`）。違えば `409 not_mgr`（`why: "title"`、`title` に読めた題名か `null`）。
+6. カードの目印つきフォルダが 32（`MGR_SELF_MAX`）未満（ルートを 1 回読んで数える）。32 あれば `409 not_mgr`（`why: "too_many"`、`max`）：33 個目を付けると次の ARM で変更が全部断られるため。
+7. **DC の A**（§7。`op: "sd.selftag"`、`prompt: "Protect /NN as netgd-mgr's own folder (NETGD-MGR.TAG)?"`）。「この起動中は全部許可」でも省略しない。B・時間切れなら何も書かない。
+8. 大きさ 0 の `NETGD-MGR.TAG` を作る（`FA_CREATE_NEW`）。単体起動ならその場で `guard.self_folders` に足す（G5 が効く）。dcload の下では足さない（§9.2：カードから動いていない）。`201 {"path", "tagged": true, "changed": true, "guarded": 単体起動か}`。
+
+`remove=1`：目印を外す（付け間違い、古い netgd-mgr のフォルダを消したいとき）。`/01` は `403 protected`（`menu`）、目印が無ければ `200 {"tagged": false, "changed": false}`。あれば **DC の A**（`prompt: "Unprotect /NN (remove its NETGD-MGR.TAG)?"`）のあと目印のファイルだけを消し、`guard.self_folders` から外す：`200 {"path", "tagged": false, "changed": true}`。目印が多すぎて変更が全部断られている状態（`self_overflow`）でも外せる（そこから抜ける道）。中身の検査はしない（カードリーダーで置いた目印も外せる）。
+
+考えた別の案：(a) 単体起動の netgd-mgr がパッドの操作で「自分のフォルダ」に目印を付ける → b4 では自分がどのフォルダから起動されたか分からない（§15）ので、結局 IP.BIN の題名でカード全体を探すことになり、複数あると選べない。(b) `PUT` で目印を書けるようにして A を求める → どのフォルダにも付けられる（ゲームのフォルダを API から消せなくできる）。採った案は、フォルダを PC が名指しし、DC が中身を確かめ、人が DC で A を押す。目印が付くのは netgd-mgr のフォルダだけで、付けても `remove=1`（A）か dcload の下（G5 なし）で元に戻せる。
+
+PC 側：`netgd install-mgr [netgd-mgr.cdi] [--slot N | --name X]` が、CDI の送信（普通のイメージ送信。既に同じものがあれば送らない）→ `selftag` → A 待ちを続けて行う。`netgd install-mgr --untag /NN` が `remove=1`。
 
 ## 10. VMU（セーブマネージャ §6 と互換）
 
@@ -569,7 +593,8 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 - 作業スレッド：引き取り・検証・確定・INFO の keepalive。HTTP スレッドとは状態を鍵で分ける。作業中の SD の変更要求は `409 busy`。
 - `/pc/` の読み：netgd-recv R217 と同じ `open`/`read` で 256 KiB。dc-tool-ip の `-x` で起動され、`pc_sources: true` のときだけ。KOS 版は KOS の網が BBA を持つので **使わない**（dcload のシステムコールが同じ BBA に触る。`fs_dclsocket` の `/pc/` は未試験）。PC 側のテスト用サーバ（`netgd-mgr-host --mode dcload`）だけが `true`（`--no-pc-sources` で `false`）。
 - 画面：IP、モード、セッションの状態（ARM の残り秒）、最後の要求、許可の確認（A／B）、「Dreamcast をリセットしてください」。START で「この起動中は全部許可」。
-- 終わりの画面（2026-12-05、R219 の実機で 1 行の案内に気づかなかった）：`POST /api/session/end` の後と、書いた後にセッションを失ったとき、画面全体を赤にして大きな文字（BIOS フォントの 3 倍）で「RESET THE / DREAMCAST NOW」、2 倍の「Dreamcast をリセットしてください」（BIOS フォントのかな・カナ、起動時に RAM へ写す）、下に理由・手順・持ち主の PC・最後の E0 の失敗。PC がまた ARM するまで（またはリセットまで）出し続ける。許可待ち（VMU の書き込み）があるときだけ普通の画面に戻して A／B を出す。心拍の行（15 行目）はそのまま。
+- 画面の幅（2026-12-05 の実機：55 文字の行の終わりが切れた）：文字は BIOS フォント 12×24、行は x = 16 から **50 文字**（616 px まで。640 px に入る）。どの行も 50 文字以下にする：決まった文は 50 文字以下で書き、長さが決まらないもの（許可の `prompt`、状態の 1 行、G1 の診断）は `mgr_ui_wrap` が空白で折るか、入りきらない分を `..` で切る（切れた分は dcload のログに全文）。ホスト版は 50 文字を超える描画を数え（`/api/test/screen` の `overflow`）、テストが 0 を確かめる。心拍の行は 50 文字に収めるため要求数と秒を下 4 桁にする。
+- 終わりの画面（2026-12-05、R219 の実機で 1 行の案内に気づかなかった）：**この起動で SD に 1 回でも書いた後**（`reset_required`）、`POST /api/session/end` の後と、セッションを失ったとき、画面全体を赤にして大きな文字（BIOS フォントの 3 倍）で「RESET THE / DREAMCAST NOW」、2 倍の「Dreamcast をリセットしてください」（BIOS フォントのかな・カナ、起動時に RAM へ写す）、下に理由・手順・持ち主の PC・最後の E0 の失敗。PC がまた ARM するまで（またはリセットまで）出し続ける。許可待ち（VMU の書き込み）があるときだけ普通の画面に戻して A／B を出す。心拍の行（15 行目）はそのまま。何も書かずに終えたとき（§5.3）は赤くせず、普通の画面の 5 行目に `SD session closed (nothing written, no reset)`。
 - テスト：PC 上で `tools/netgd/tests/fake_dc.py` と同じ応答になるか、`tools/netgd` のテストを実機に向けて確かめる（`NETGD_HOST`）。
 
 ## 14. PC 側（`tools/netgd`）
@@ -587,6 +612,7 @@ c.read_file(path, out, offset=0, length=None, progress=None); c.get_file(path, l
 c.write_file(path, src, size, overwrite=False, force=False, progress=None, on_approval=None); c.put_file(local, path, ...)
 c.mkdir(path, parents=False); c.rename(src, dst, overwrite=False, force=False, on_approval=None)
 c.delete(path, recursive=False, force=False, on_approval=None); c.verify(path, crc32=None, progress=None)
+c.selftag(path, remove=False, on_approval=None)   # §9.3
 c.job(id); c.wait_job(id, progress=None, timeout=None); c.cancel_job(id)
 c.approval(id); c.wait_approval(id, timeout=None, on_approval=None); c.events(since=None, timeout=25)
 c.image_begin(manifest_text, sources=None, mode="resume", allow_fragmented=False)
@@ -604,7 +630,9 @@ ops.get(client, remote, local, progress=None); ops.put(client, local, remote, ov
 vmu.list_slots(client); vmu.list_files(client, slot); vmu.pull(client, slot, name=None, out=None, fmt="dci")
 vmu.backup(client, slots=None, root=None); vmu.restore(client, slot, image_path, root=None, on_approval=None)
 vmu.push_file(client, slot, path, overwrite=False, root=None, on_approval=None); vmu.remove(client, slot, name, root=None, on_approval=None)
-launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.start(host, elf=None, dc_tool=None, wait_s=20)
+launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.find_mgr_cdi(); launch.probe(host); launch.start(host, elf=None, dc_tool=None, wait_s=20)
+ops.install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=None, log=None)   # §9.3: 送信 + selftag
+vmu.copy(client, slot, to, names=None, root=None, on_approval=None)
 ```
 
 進み具合のコールバック：`read_file`／`write_file`／`get_file`／`put_file`／`ops.get`／`ops.put` は `progress(done, total)`、`ops.send_image` は `progress(done, total, file_name_or_None)`、`wait_job`／`verify` は `progress(job_json)`。
@@ -613,7 +641,7 @@ launch.find_dc_tool_ip(); launch.find_mgr_elf(); launch.probe(host); launch.star
 
 ## 15. 未確認・心配な点
 
-- 単体起動のとき netgd-mgr 自身のフォルダ（G5）はファームからは分からない（2026-12-05：目印 `NETGD-MGR.TAG` で守るようにした。§9.2。目印を置き忘れると以下のとおり）：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
+- 単体起動のとき netgd-mgr 自身のフォルダ（G5）はファームからは分からない（2026-12-05：目印 `NETGD-MGR.TAG` で守るようにした。§9.2。PC から入れたフォルダには `netgd install-mgr`（§9.3）で目印を付ける。目印を置き忘れると以下のとおり）：b4 にはマウント中のフォルダを答えるコマンドが無く、`GDEMU.ini`／`GDEMU.CFG` の既定は「電源を入れたときのイメージ」（たいてい GDmenu の `01`）で、GDmenu から選んだ netgd-mgr のフォルダではない。netgd-mgr は全部 RAM に読み込まれて動く（GD-ROM を読まない）ので、自分のフォルダを消されても動き続けるが、カードからは無くなる。PC 側で消す前に確かめること。
 - LAN につないだとき（直結でないとき）：最初に要求した機械が持ち主になる（§3.1）。それより前に別の機械が先に取ると、正しい PC は `403` になる（DC の画面の `PC:` で分かる。X を 2 秒押して外す）。持ち主の PC からは認証なしで全部できる（D1）。dcload の下では `pc:` の取り込みで **PC のファイルを SD に写せる**ので、持ち主の PC 以外から届かないことが前提。
 - 応答の送信（KOS の `send()`）には時間切れが無い（送る前に書けるようになるのを 15 秒待つだけ）。読まない相手が処理スレッドを塞ぐ余地は残る。
 

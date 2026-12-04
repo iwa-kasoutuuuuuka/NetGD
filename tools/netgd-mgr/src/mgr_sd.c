@@ -687,6 +687,142 @@ out:
     unlock_sd();
 }
 
+/* POST /api/sd/selftag?path=/NN[&remove=1] (spec 9.3): the one way the API makes (or removes) NETGD-MGR.TAG, the
+   marker of netgd-mgr's own folder.  Everything else refuses the name (guard "tag"), because a tag protects its folder
+   from the API for good.  So this route only tags a folder that is netgd-mgr and nothing else, and only after the A
+   on the Dreamcast ("allow all this boot" does not skip it):
+     - a folder directly under the root, changeable by the guard (not /01, not the mounted image, no 8.3 alias);
+     - in it exactly one .cdi whose IP.BIN title is MGR_SELF_TITLE, and nothing but name.txt, NETGD.MF and the tag
+       itself: no subfolder, no other file, no unfinished image (.NGP / NETGD.CKP);
+     - fewer than MGR_SELF_MAX tagged folders on the card (one more would switch every change off).
+   remove=1 deletes the tag again (the A too): the folder is an ordinary one afterwards.
+   The checks run again after the A (the request is replayed), so what was approved is what is tagged. */
+static jw_t *not_mgr(mgr_resp_t *rs, const char *norm, const char *why, const char *msg)
+{
+    jw_t *j = rs_err(rs, 409, "not_mgr", msg);
+    jw_str(j, "path", norm);
+    jw_str(j, "why", why);
+    return j;
+}
+
+void api_sd_selftag(mgr_req_t *rq, mgr_resp_t *rs)
+{
+    static char tagged[MGR_SELF_MAX][MGR_SELF_PATH];       /* g_sd held */
+    char norm[NG_PATH_BUF], fat[NG_PATH_BUF], tagp[NG_PATH_BUF + 16], prompt[100], extra[NG_FNAME_BUF] = "";
+    int remove = rq_flag(rq, "remove"), k, ncdi = 0, has_tag = 0, subdir = 0, partial = 0;
+    const char *reason = NULL;
+    mgr_title_t ti;
+    FILINFO fno;
+    DIR d;
+    FIL fp;
+    FRESULT r;
+    jw_t *j;
+    if (sd_path(rq, rs, "path", norm, sizeof norm)) return;
+    if (!norm[1] || strchr(norm + 1, '/')) {
+        jw_str(rs_err(rs, 400, "bad_path", "a folder directly under the root (/NAME)"), "path", norm);
+        return;
+    }
+    if (sd_begin(rs)) return;
+    k = sd_kind(norm, &fno);
+    if (k == 0) { jw_str(rs_err(rs, 404, "not_found", "no such folder"), "path", norm); goto out; }
+    if (k < 0) { sd_io_error(rs, "stat failed", 0); goto out; }
+    if (k != 1) { jw_str(rs_err(rs, 409, "not_a_dir", "not a folder"), "path", norm); goto out; }
+    if (mgr_guard_in_busy_folder(norm)) { rs_err(rs, 409, "busy", "an image job is writing this folder"); goto out; }
+    mgr_path_fat(norm, fat, sizeof fat);
+    snprintf(tagp, sizeof tagp, "%s/%s", fat, MGR_SELF_TAG);
+    if (f_opendir(&d, fat) != FR_OK) { sd_io_error(rs, "cannot read the folder", 0); goto out; }
+    for (int n = 0; n < 65536; n++) {
+        fno.fname[0] = 0;
+        if (f_readdir(&d, &fno) != FR_OK) { f_closedir(&d); sd_io_error(rs, "cannot read the folder", 0); goto out; }
+        if (!fno.fname[0]) break;
+        if (fno.fattrib & AM_DIR) { subdir = 1; snprintf(extra, sizeof extra, "%s", fno.fname); continue; }
+        if (ieq_name(fno.fname, MGR_SELF_TAG)) { has_tag = 1; continue; }
+        if (ieq_name(fno.fname, "NAME.TXT") || ieq_name(fno.fname, "NETGD.MF")) continue;
+        {
+            const char *dot = strrchr(fno.fname, '.');
+            if (dot && ieq_name(dot, ".CDI")) { ncdi++; continue; }
+            if (ieq_name(fno.fname, "NETGD.CKP") || (dot && ieq_name(dot, ".NGP"))) partial = 1;
+        }
+        if (!extra[0]) snprintf(extra, sizeof extra, "%s", fno.fname);
+    }
+    f_closedir(&d);
+    if (remove) {
+        /* /01 never changes; anything else that holds a tag may lose it (also when too many tags switched the
+           changes off: taking tags away is the way out of that) */
+        if (mgr_path_under(norm, "/01")) {
+            j = rs_err(rs, 403, "protected", "protected by the NetGD guard");
+            jw_str(j, "path", norm);
+            jw_str(j, "reason", "menu");
+            goto out;
+        }
+        if (!has_tag) { j = rs_json(rs, 200); jw_str(j, "path", norm); jw_bool(j, "tagged", 0); jw_bool(j, "changed", 0); goto out; }
+        snprintf(prompt, sizeof prompt, "Unprotect %.40s (remove its NETGD-MGR.TAG)?", norm);
+        if (mgr_need_approval(rq, rs, "sd.selftag", prompt, 0)) goto out;
+        r = f_unlink(tagp);
+        if (r != FR_OK) { sd_io_error(rs, "cannot remove the tag", r); goto out; }
+        mgr_session_note_write();
+        lock_st();
+        mgr_guard_remove_self(norm);
+        unlock_st();
+        sd_cache();
+        mgr_log("selftag: %s untagged", norm);
+        j = rs_json(rs, 200);
+        jw_str(j, "path", norm);
+        jw_bool(j, "tagged", 0);
+        jw_bool(j, "changed", 1);
+        goto out;
+    }
+    if (has_tag) {                              /* tagged already: nothing to ask, nothing to write */
+        j = rs_json(rs, 200);
+        jw_str(j, "path", norm);
+        jw_bool(j, "tagged", 1);
+        jw_bool(j, "changed", 0);
+        goto out;
+    }
+    if (mgr_guard_check(norm, GUARD_REMOVE, &reason) == GUARD_PROTECTED) {
+        j = rs_err(rs, 403, "protected", "protected by the NetGD guard");
+        jw_str(j, "path", norm);
+        jw_str(j, "reason", reason);
+        goto out;
+    }
+    if (subdir || extra[0]) {
+        jw_str(not_mgr(rs, norm, partial ? "unfinished" : "extra", partial ? "an unfinished image is in the folder"
+                                                                           : "the folder holds something else"),
+               "name", extra);
+        goto out;
+    }
+    if (ncdi != 1) { not_mgr(rs, norm, "no_cdi", "the folder must hold exactly one .cdi (netgd-mgr.cdi)"); goto out; }
+    if (mgr_title_get(norm, &ti) != 0) { sd_io_error(rs, "cannot read the folder", 0); goto out; }
+    if (!ti.has_ipbin || strcmp(ti.ip_title, MGR_SELF_TITLE)) {
+        jw_str(not_mgr(rs, norm, "title", "the .cdi is not netgd-mgr (IP.BIN title)"), "title", ti.has_ipbin ? ti.ip_title : NULL);
+        goto out;
+    }
+    if (mgr_guard_find_tagged(tagged, MGR_SELF_MAX) >= MGR_SELF_MAX) {
+        jw_int(not_mgr(rs, norm, "too_many", "too many folders hold NETGD-MGR.TAG already"), "max", MGR_SELF_MAX);
+        goto out;
+    }
+    snprintf(prompt, sizeof prompt, "Protect %.40s as netgd-mgr's own folder (NETGD-MGR.TAG)?", norm);
+    if (mgr_need_approval(rq, rs, "sd.selftag", prompt, 0)) goto out;
+    r = f_open(&fp, tagp, FA_WRITE | FA_CREATE_NEW);
+    if (r == FR_OK) r = f_close(&fp);
+    if (r != FR_OK) { sd_io_error(rs, "cannot create the tag", r); goto out; }
+    mgr_session_note_write();
+    if (g_mgr.mode == MODE_STANDALONE) {        /* G5 from now on (under dcload nothing runs from the card) */
+        lock_st();
+        mgr_guard_add_self(norm);
+        unlock_st();
+    }
+    sd_cache();
+    mgr_log("selftag: %s tagged", norm);
+    j = rs_json(rs, 201);
+    jw_str(j, "path", norm);
+    jw_bool(j, "tagged", 1);
+    jw_bool(j, "changed", 1);
+    jw_bool(j, "guarded", g_mgr.mode == MODE_STANDALONE);
+out:
+    unlock_sd();
+}
+
 void api_sd_rename(mgr_req_t *rq, mgr_resp_t *rs)
 {
     char rf[512], rt[512], from[NG_PATH_BUF], to[NG_PATH_BUF], ff[NG_PATH_BUF], ft[NG_PATH_BUF], parent[NG_PATH_BUF];

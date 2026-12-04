@@ -168,6 +168,9 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_arr(j, "lines");
         for (int i = 0; i < 20; i++) jw_str(j, NULL, host_screen[i]);
         jw_end(j);
+        jw_bool(j, "banner", host_banner);
+        jw_int(j, "overflow", host_overflow);
+        jw_str(j, "overflow_text", host_overflow_text);
     } else if (!strcmp(rq->seg[2], "vmu")) {
         static const char *const sl[8] = { "a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2" };
         int s = -1;
