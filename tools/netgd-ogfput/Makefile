@@ -14,6 +14,9 @@ TARGET = netgd-ogfput.elf
 OBJS = $(addprefix $(OBJDIR)/, ogfput.o ata_kos.o main_kos.o fw_fwcore.o fw_fwmsg.o)
 
 KOS_CFLAGS += -DFW_LAYOUT_16K -I src -I $(FW) -std=gnu11 -Wall -Wextra -Wno-unused-parameter -O2
+ifneq ($(TEST_PAUSE_AT),)
+  KOS_CFLAGS += -DOGP_TEST_PAUSE_AT=$(TEST_PAUSE_AT)
+endif
 ifneq ($(OGF_PATH),)
   KOS_CFLAGS += -DOGF_PATH_RAW=$(OGF_PATH)
 endif

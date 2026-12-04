@@ -79,6 +79,15 @@ static void k_progress(void *ctx, int step, uint32_t done, uint32_t total)
         drawf(g_prog_row, COL_GREY, "%s %lu / %lu", name[step], (unsigned long)done, (unsigned long)total);
     else
         drawf(g_prog_row, COL_GREY, "%s", name[step]);
+#ifdef OGP_TEST_PAUSE_AT
+    /* HW test P4-4 only: stop in the middle of the payload so the power can be cut there. */
+    if (step == OGP_P_WRITE && done >= OGP_TEST_PAUSE_AT) {
+        drawf(g_prog_row + 1, COL_YELLOW, "TEST: stopped mid-write. Power off the Dreamcast now.");
+        printf("[netgd-ogfput] TEST: stopped at %lu / %lu, power off now\n", (unsigned long)done,
+               (unsigned long)total);
+        for (;;) thd_sleep(1000);
+    }
+#endif
 }
 
 static uint32_t pad(int *present)
