@@ -45,6 +45,7 @@ use psload::b7ini;
 use psload::b7rob as rob;
 use psload::b7sw as w7;
 use psload::cdda as c;
+use psload::cdrd as v;
 use psload::run4 as r4;
 use psload::run6 as r6;
 use psload::run6e as e;
@@ -937,7 +938,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
                 if cmd == e::PACKET {
                     sv.host_end = false;
                 }
-                h::plan_h(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
+                v::plan_x(&mut sv.d, disc, sv.var, sv.ndone, cmd, feat, bc, &pk, ms())
             }
         }
     };
@@ -953,7 +954,7 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         ev = c::Ev::Stop;
     }
     au_event(ev)?;
-    if !h::act_ok_h(&ha) || matches!(ha, h::HAct::E2(e::Act::Stop(_))) {
+    if !v::act_ok_x(&ha) || matches!(ha, h::HAct::E2(e::Act::Stop(_))) {
         // Never from B4's variant on a GDI (a stop is a harness stage); a
         // CHECK 5/24/00 rather than a command left BSY.
         count(t::C_NSTOP, 1);
@@ -980,6 +981,26 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
     if let h::HAct::Gdemu(g) = ha {
         ha = h::HAct::E2(gdemu_switch(g));
         LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+    }
+    // R224: a read outside the 2048-byte form (`psload::cdrd`). Untyped on a
+    // Mode 2 track: the first data sector's form decides (Form 1 with no
+    // pregap part is the read as it always was). From here on it is a Dma /
+    // Read act of the same start and count, `card::var()` the form.
+    let mut vr = false;
+    if let h::HAct::Var(x0) = ha {
+        card::var_set(Some(x0), true);
+        if x0.fl & v::V_FORM != 0 {
+            let f2 = x0.zeros < x0.cnt && card::win_load_rec(x0.fad + x0.zeros, 1, &mut || check())? && card::var_form2();
+            ha = v::resolve(&x0, f2);
+        }
+        match ha {
+            h::HAct::Var(x) => {
+                card::var_set(Some(x), false);
+                vr = true;
+                ha = if x.dma() { h::HAct::Dma { fad: x.fad, cnt: x.cnt } } else { h::HAct::E2(e::Act::Read { fad: x.fad, cnt: x.cnt as u16 }) };
+            }
+            _ => card::var_set(None, false),
+        }
     }
     let rd = match ha {
         h::HAct::Dma { fad, cnt } => Some((fad, cnt)),
@@ -1034,8 +1055,11 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
             devrst(p.tok, &mut x)
         }
         // Replaced above.
-        h::HAct::Gdemu(_) => Err(t::AB_GUARD),
+        h::HAct::Gdemu(_) | h::HAct::Var(_) => Err(t::AB_GUARD),
     };
+    if vr {
+        card::var_set(None, false);
+    }
     if x.st & t::XS_DROP != 0 {
         count(t::C_NDROP, 1);
     }
@@ -1603,7 +1627,10 @@ fn xchg(k: u32, tok: u16, a: &e::Act, pk: &[u8; 12], x: &mut X, dma: Option<u32>
             o
         }
         (e::Act::Read { fad, cnt }, None) => {
-            let o = data_in(tok, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?;
+            let o = match card::var() {
+                Some(vr) => data_in(tok, Src::Var(vr), vr.bytes(), x)?,
+                None => data_in(tok, Src::Sec(fad), cnt as u32 * e::SECTOR_BYTES, x)?,
+            };
             if o {
                 sent = cnt as u32;
             }
@@ -1704,6 +1731,8 @@ fn devrst(tok: u16, x: &mut X) -> R<()> {
 enum Src {
     Buf(u16, u16),
     Sec(u32),
+    /// R224: the sectors of a `psload::cdrd` read, one a block.
+    Var(v::VRd),
 }
 
 /// A host-side wait inside an exchange (a PIO drain, a SET_MODE data-out)
@@ -1718,6 +1747,7 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let seq = r6::cmd_seq(tok);
     let nw = e::in_words(n);
     let mut w0 = 0u32;
+    let mut blk = 0u32;
     let mut crc = e::CRC_INIT;
     dwt::on();
     let c_rd = dwt::now();
@@ -1731,15 +1761,25 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
             x.nd = t::ND_DGONE;
             break false;
         }
-        let bw = (nw - w0).min(1024);
-        if let Src::Sec(fad) = src {
+        let mut bw = (nw - w0).min(1024);
+        let mut words = card::words();
+        if let Some(f) = match src {
+            Src::Sec(fad) => Some(fad + w0 / 1024),
+            Src::Var(vr) => Some(vr.fad + blk),
+            _ => None,
+        } {
             card::win_reset();
-            let ok = card::win_load_rec(fad + w0 / 1024, 1, &mut || check())?;
+            let ok = card::win_load_rec(f, 1, &mut || check())?;
             x.sd += card::take_sd_us();
             if !ok {
                 count(t::C_NSDERR, 1);
                 x.nd = t::ND_SD;
                 break false;
+            }
+            if let Src::Var(vr) = src {
+                words = card::var_words(&vr, blk);
+                bw = words.len() as u32;
+                blk += 1;
             }
         }
         bsy(tok)?;
@@ -1751,11 +1791,10 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         }
         // Each push counted (slot 10); one that did not land is made once
         // more, one that landed twice stops.
-        let words = card::words();
         for i in 0..bw {
             let w = match src {
                 Src::Buf(off, nb) => e::in_word(&s().buf, off, nb, (w0 + i) as u16),
-                Src::Sec(_) => words[i as usize],
+                _ => words[i as usize],
             };
             cwr(r6::SL_FIFO, w)?;
             let mut lv = crd(r6::SL_RLVL)? as u32;
@@ -1807,11 +1846,15 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     // b7v2: a PIO CD_READ cut short on the host's side (a newer command,
     // the host never drained, a FIFO not empty) is a host-ended read, as the
     // DMA path's RES_HOST / START / STALL / LONG / FIFO (`PF b4 nop`).
-    if let Src::Sec(fad) = src {
+    if let Some((fad, cnt)) = match src {
+        Src::Sec(fad) => Some((fad, n / e::SECTOR_BYTES)),
+        Src::Var(vr) => Some((vr.fad, vr.cnt)),
+        _ => None,
+    } {
         if !ok && matches!(x.nd, t::ND_DGONE | t::ND_DPOST | t::ND_NOREAD | t::ND_NODRAIN | t::ND_FIFO) {
             s().host_end = true;
         }
-        sd_last(fad, n / e::SECTOR_BYTES, true, if ok { 0 } else { x.nd }, x.sd, us_since(c_rd));
+        sd_last(fad, cnt, true, if ok { 0 } else { x.nd }, x.sd, us_since(c_rd));
     }
     // BSY before the flow control goes (its BSY lasts only while armed).
     // Not after a newer command / a reset: STATUS is theirs then.
@@ -2061,7 +2104,14 @@ fn cyc_us(c: u32) -> u32 {
 
 fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: &mut b7r::Split) -> R<bool> {
     let seq = r6::cmd_seq(tok);
-    let nw = cnt * h::SECTOR_WORDS;
+    // R224: a `psload::cdrd` read's stream (`card::var_chunk`) in place of
+    // the window's 2048-byte sectors; its last chunk ends in `pad` zero
+    // words (a whole burst for the core's DMARQ).
+    let vr = card::var();
+    let nw = match vr {
+        Some(x) => x.words(),
+        None => cnt * h::SECTOR_WORDS,
+    };
     let mut crc = e::CRC_INIT;
     let mut done = 0u32;
     let mut armed = false;
@@ -2079,19 +2129,29 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
     let t0 = ms();
     let max_ms = h::h_max_ms(cnt);
     loop {
-        let n = g::chunk_words(nw - done);
+        let n = if vr.is_some() { (nw - done).min(v::VCHUNK_WORDS) } else { g::chunk_words(nw - done) };
         let (s0, off, ns) = h::window(done, n);
         if gone(seq)? {
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_HOST);
         }
-        if !card::win_load_rec(fad + s0, ns, &mut || check())? {
+        let mut pad = 0u32;
+        let ok = match vr {
+            Some(x) => {
+                if done + n == nw {
+                    pad = v::dma_pad_words(n);
+                }
+                card::var_chunk(&x, done, n, pad, &mut || check())?
+            }
+            None => card::win_load_rec(fad + s0, ns, &mut || check())?,
+        };
+        if !ok {
             q[h::R_SD_US] += card::take_sd_us();
             q[h::R_PUSHED] = done;
             return end_h(q, armed, h::RES_SD);
         }
         q[h::R_SD_US] += card::take_sd_us();
-        let wds = &card::words()[off as usize..(off + n) as usize];
+        let wds = if vr.is_some() { &card::words()[..(n + pad) as usize] } else { &card::words()[off as usize..(off + n) as usize] };
         let cp = dwt::now();
         // SMC + DMAC, then the level must be the chunk (DMA off: nothing
         // pops). A short chunk cannot be taken back: no completion (B3's
@@ -2099,7 +2159,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
         let ok = bus::push(wds)?;
         check()?;
         let lv = crd(r6::SL_RLVL)? as u32;
-        if !ok || lv != n {
+        if !ok || lv != n + pad {
             q[h::R_LVBAD] = lv << 16 | n;
             q[h::R_PUSHED] = done;
             error!("PF b4 push bad ok={=bool} lv={=u32} n={=u32}", ok, lv, n);
@@ -2144,7 +2204,7 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
             q[h::R_TARM] = ms();
         }
         let first = done == 0;
-        let mut lvp = n;
+        let mut lvp = n + pad;
         let mut moved = false;
         let mut cm = cm0;
         let mut zeros = 0u8;
@@ -2190,7 +2250,9 @@ fn dma_inner(tok: u16, fad: u32, cnt: u32, x: &mut X, q: &mut [u32; h::NR], sp: 
                 cm = dwt::now();
             }
             zeros = if lv == 0 { zeros + 1 } else { 0 };
-            if zeros >= g::E3_ZEROS {
+            // R224: only the pad left and standing: a host that stopped at
+            // its own length (`cdrd::PAD_SETTLE_US`). Never with `pad` 0.
+            if zeros >= g::E3_ZEROS || (lv != 0 && lv == pad && us_since(cm) > v::PAD_SETTLE_US) {
                 break h::RES_OK;
             }
         };
