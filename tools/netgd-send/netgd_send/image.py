@@ -203,6 +203,12 @@ def check_gdi(gdi_path):
         if lba <= prev_lba:
             raise ImageError("track %d: start LBA %d is not after the previous track" % (num, lba))
         prev_lba = lba
+        # A .gdi is text from anywhere: its tracks are files in its own folder (or below).  A name that climbs out
+        # (`..\..\x.bin`) or is absolute (`C:\x.bin`, `\\host\share\x`) would copy some other file to the card.
+        parts = fname.replace("\\", "/").split("/")
+        if (not fname or ".." in parts or fname.replace("\\", "/").startswith("/") or os.path.isabs(fname)
+                or os.path.splitdrive(fname)[0] or "\0" in fname):
+            raise ImageError("track %d: the file name %r points outside the image's folder" % (num, fname))
         path = os.path.normpath(os.path.join(base, fname.replace("\\", os.sep)))
         if not os.path.isfile(path):
             raise ImageError("track %d: file %s not found" % (num, path))

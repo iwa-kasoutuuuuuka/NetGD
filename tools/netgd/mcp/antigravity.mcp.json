@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "netgd": {
+      "command": "py",
+      "args": ["-3", "-m", "netgd.mcp"],
+      "env": {
+        "PYTHONPATH": "H:/OpenGDEmu-b4/tools/netgd",
+        "NETGD_MCP_ROOTS": "H:/Games;H:/netgd-work",
+        "NETGD_HOST": "192.168.10.2"
+      }
+    }
+  }
+}

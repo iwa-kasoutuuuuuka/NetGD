@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 
+from . import estimate as estmod
 from . import image as imgmod
 from .manifest import (DEFAULT_CHUNK_BYTES, FileEntry, Manifest, ManifestError, hash_file, parse_chunks,
                        parse_manifest, render_chunks, crc_hex)
@@ -297,6 +298,7 @@ class PutState(object):
         self.done = False
         self.error = None      # {'code':..., ...}
         self.files = {}        # file index -> (size, crc)
+        self.time = None       # the NGD:TIME key=values (R217 phase timing)
 
 
 class Result(object):
@@ -364,6 +366,10 @@ def parse_result(text):
             elif head == "FINISH":
                 st, _, tail = rest.partition(" ")
                 r.finish = dict(_kv(tail), ok=(st == "ok"))
+            elif head == "TIME":  # R217: where the time of a put went (session lines are not per put)
+                num, _, tail = rest.partition(" ")
+                if re.fullmatch(r"\d{4}", num):
+                    r.put(num).time = _kv(tail)
             elif head == "END":  # DESIGN-GAP: end marker
                 r.end = _kv(rest)
             # other NGD: lines (progress chatter) are ignored
@@ -524,6 +530,8 @@ def evaluate(jobdir):
                 pr.resume_point = (manifest.files[0].name, 0)
         for p in problems:
             pr.notes.append("PROBLEM: " + p)
+        if st.time:
+            pr.notes.append(estmod.time_note(st.time))
         if problems and pr.state == "incomplete":
             pr.state = "failed"
 

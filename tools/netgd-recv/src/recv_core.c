@@ -6,6 +6,7 @@
 #include "ngfs.h"
 #include "ngdev.h"
 #include "crc32.h"
+#include "fwxfer.h"
 
 ng_cfg_t ng_cfg;
 
@@ -19,6 +20,8 @@ void ng_cfg_defaults(void)
     ng_cfg.force_slow = 0;
     ng_cfg.headroom = 16u * 1024 * 1024;
     ng_cfg.mount_line_ms = 1000;
+    ng_cfg.fast_mount = -1;
+    ng_cfg.est_margin_mib = 1024;
 }
 
 const char *ng_err_name(ng_err_t e)
@@ -30,10 +33,25 @@ const char *ng_err_name(ng_err_t e)
     return (unsigned)e < sizeof n / sizeof n[0] ? n[e] : "EUNKNOWN";
 }
 
-static uint8_t iobuf[65536] __attribute__((aligned(32)));
+/* R217: one /pc/ read = one dcload transfer (dc-tool-ip pauses ~25 ms after each one without -f): 256 KiB blocks in an
+   SD write session.  Also the read-back buffer. */
+#ifndef NG_IOBUF_BYTES
+#define NG_IOBUF_BYTES (256u * 1024)
+#endif
+#define NG_SDW_READ_BYTES (256u * 1024)
+static uint8_t iobuf[NG_IOBUF_BYTES] __attribute__((aligned(32)));
 static ng_manifest_t vm;                 /* manifest of verify / list work */
 static ng_fwinfo_t g_fw;
 static int g_session;
+/* R215: NetGD b4's SD write session instead of the F6 one (FW_CAP_SDW without SESSION / CHECKSUM): ARM / DISARM,
+   no per-write check value, the firmware's VERIFY of every file at the end; g_sdw_ran: the Dreamcast must be
+   reset afterwards (b4 reads the card again then). */
+static int g_sdw, g_sdw_ran;
+/* ARM's idle timeout: the longest the firmware waits for the next device-1 command (a slow /pc/ read, a long
+   VERIFY count as traffic) before it ends the session by itself */
+#define NG_SDW_TIMEOUT_S 300
+static uint32_t g_sdw_refused;          /* INFO's refused writes when the current put started */
+int ng_session_sdw(void) { return g_sdw_ran; }
 
 const ng_fwinfo_t *ng_session_fw(void) { return &g_fw; }
 
@@ -62,6 +80,21 @@ void ng_emit_error(const ng_sink_t *sk, const char *tag, ng_err_t e, int file, u
 }
 
 static uint32_t now(const ng_sink_t *sk) { return sk->millis ? sk->millis(sk->ctx) : 0; }
+
+/* ------------------------------------------------------------------ phase timing (R217) */
+
+uint32_t (*ng_time_us)(void);
+static uint32_t us(const ng_sink_t *sk) { return ng_time_us ? ng_time_us() : now(sk) * 1000u; }
+static uint32_t ms_of(uint64_t u) { return (uint32_t)((u + 500) / 1000); }
+static uint32_t kibps(uint64_t bytes, uint64_t u) { return u ? (uint32_t)(bytes * 1000000u / 1024u / u) : 0; }
+
+/* where the time of one put goes; NGD:TIME at its end */
+typedef struct {
+    uint64_t prep, alloc, open, src, crc, dev, ckp, ui, verify, commit;    /* microseconds */
+    uint64_t src_bytes, dev_bytes, verify_bytes;
+    uint32_t src_calls, ckp_n;
+} put_time_t;
+static put_time_t g_tm;
 
 /* ------------------------------------------------------------------ session */
 
@@ -117,40 +150,87 @@ ng_err_t ng_session_open(const ng_sink_t *sk)
     uint64_t fr = 0, tot = 0;
     mount_prog_t mp;
     ng_err_t e;
+    uint32_t t_open = us(sk), t_mount, scan0;
+    int fast;
 
+    {
+        /* started from dcload-ip after a MIL-CD boot, the G1 bus protection still blocks the drive's registers */
+        uint32_t bp = fw_bus_enable();
+        if (bp != 3) ng_emitf(sk, 0, "NGD:NOTE G1 bus protection was %u: lifted", (unsigned)bp);
+    }
     if (fw_version(&g_fw) != 0) {
         ng_emit_error(sk, "session", NG_E_FW, 0, 0, "no NetGD firmware answered (this is not a NetGD)");
         return NG_E_FW;
     }
     /* Writing needs the protected area and the write-check value of the firmware: the KOS g1ata PIO
-       write does not report errors, so the FNV-1a in STATUS is the only proof that a sector arrived. */
+       write does not report errors, so the FNV-1a in STATUS is the only proof that a sector arrived.
+       R215: or NetGD b4's SD write session (FW_CAP_SDW), whose proof is the firmware's VERIFY of every
+       file read straight from the card at the end. */
+    g_sdw = 0;
     if ((g_fw.caps & (FW_CAP_SESSION | FW_CAP_CHECKSUM)) != (FW_CAP_SESSION | FW_CAP_CHECKSUM)) {
-        ng_emit_error(sk, "session", NG_E_FW, 0, 0,
-                      "firmware lacks FW_CAP_SESSION and FW_CAP_CHECKSUM (VERSION caps bit0, bit1): will not write");
-        return NG_E_FW;
+        if (!(g_fw.caps & FW_CAP_SDW)) {
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0,
+                          "firmware lacks FW_CAP_SESSION and FW_CAP_CHECKSUM (VERSION caps bit0, bit1): will not write");
+            return NG_E_FW;
+        }
+        g_sdw = 1;
     }
-    if (ngdev_init() != 0) {
-        ng_emit_error(sk, "session", NG_E_IO, 0, 0, "no secondary IDE disk");
-        return NG_E_IO;
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        uint8_t sense = 0;
+        char why[96];
+        int armed = fw_sdw_arm(NG_SDW_TIMEOUT_S, &sense) == 0;
+        if (fw_sdw_info(&in) != 0 || !(in.flags & FW_SDW_INFO_ARMED)) {
+            snprintf(why, sizeof why, "NetGD refused ARM (sense %u, why %u): device 1 stays off, nothing written",
+                     (unsigned)sense, (unsigned)(armed ? 0 : 1));
+            if (fw_sdw_info(&in) == 0) snprintf(why, sizeof why, "NetGD refused ARM (why=%u): nothing written", (unsigned)in.why);
+            if (armed) fw_sdw_disarm();         /* ARM took but INFO did not answer: do not leave device 1 open */
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0, why);
+            return NG_E_FW;
+        }
+        g_session = 1;
+        g_sdw_ran = 1;
+        ng_emitf(sk, 0, "NGD:SDW arm cap=%u part=%u vol_end=%u runs=%u", (unsigned)in.cap, (unsigned)in.part_lba,
+                 (unsigned)in.vol_end, (unsigned)in.runs);
+        /* KOS g1ata waits for ever on a device that does not answer: look first */
+        if (ngdev_probe_slave(3000) != 0 || ngdev_init() != 0) {
+            ng_emit_error(sk, "session", NG_E_IO, 0, 0, "device 1 (the SD card) does not answer although armed");
+            ng_session_close(sk, 1, NULL, 1);
+            return NG_E_IO;
+        }
+        ngblk_check_fnv = 0;
+        ngdev_use_dma = 0;                      /* device 1 is PIO only */
+        if (ng_cfg.read_bytes == 64u * 1024) ng_cfg.read_bytes = NG_SDW_READ_BYTES;   /* dcload /pc/: big reads (R217) */
+    } else {
+        if (ngdev_init() != 0) {
+            ng_emit_error(sk, "session", NG_E_IO, 0, 0, "no secondary IDE disk");
+            return NG_E_IO;
+        }
+        ngblk_check_fnv = 1;
+        ngdev_use_dma = (g_fw.caps & FW_CAP_DMA) != 0;
+        if (fw_session_begin(&g_fw) != 0) {
+            ng_emit_error(sk, "session", NG_E_FW, 0, 0, "write session refused");
+            return NG_E_FW;
+        }
+        g_session = 1;
     }
-    ngblk_check_fnv = 1;
-    ngdev_use_dma = (g_fw.caps & FW_CAP_DMA) != 0;
-    if (fw_session_begin(&g_fw) != 0) {
-        ng_emit_error(sk, "session", NG_E_FW, 0, 0, "write session refused");
-        return NG_E_FW;
-    }
-    g_session = 1;
     mp.sk = sk; mp.total = 0; mp.t0 = mp.tlast = now(sk);
-    e = ngfs_mount(why, sizeof why, mount_tick, &mp);
+    fast = ng_cfg.fast_mount > 0 || (ng_cfg.fast_mount < 0 && g_sdw);
+    t_mount = us(sk);
+    scan0 = ngfs_scan_sectors;
+    e = fast ? ngfs_mount_fast(why, sizeof why, mount_tick, &mp) : ngfs_mount(why, sizeof why, mount_tick, &mp);
     if (e) {
         ng_emit_error(sk, "session", e, 0, 0, why);
         ng_session_close(sk, 1, NULL, 1);           /* the session is open: always end it (default image back) */
         return e;
     }
-    ng_emitf(sk, 0, "NGD:MOUNT pct=100 fat_sectors=%u ms=%u", (unsigned)mp.total, (unsigned)(now(sk) - mp.t0));
+    ng_emitf(sk, 0, "NGD:MOUNT pct=100 fat_sectors=%u ms=%u free_src=%s", (unsigned)(ngfs_scan_sectors - scan0),
+             (unsigned)(now(sk) - mp.t0), ngfs_free_is_estimate() ? "fsinfo" : "scan");
+    ng_emitf(sk, 0, "NGD:TIME session open_ms=%u mount_ms=%u fat_sectors=%u fast=%d", ms_of(t_mount - t_open),
+             ms_of(us(sk) - t_mount), (unsigned)(ngfs_scan_sectors - scan0), fast);
     ngfs_statfs(&fr, &tot, NULL);
-    ng_emitf(sk, 0, "NGD:HELLO app=%s fw=OGDM/%d caps=%d free=%llu total=%llu", NG_APP_VERSION, g_fw.proto, g_fw.caps,
-             (unsigned long long)fr, (unsigned long long)tot);
+    ng_emitf(sk, 0, "NGD:HELLO app=%s fw=OGDM/%d caps=%d free=%llu total=%llu free_src=%s", NG_APP_VERSION, g_fw.proto,
+             g_fw.caps, (unsigned long long)fr, (unsigned long long)tot, ngfs_free_is_estimate() ? "fsinfo" : "scan");
     if (g_fw.caps & FW_CAP_STACK) {             /* a stack-hw firmware: its stack high-water mark (PLAN A-1) */
         ng_fwstack_t st;
         if (fw_stack(&st) == 0)
@@ -178,6 +258,24 @@ ng_err_t ng_session_close(const ng_sink_t *sk, int mode, const char *folder, int
         }
     }
     ngfs_unmount();
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        if (fw_sdw_info(&in) == 0)
+            ng_emitf(sk, 0, "NGD:SDW end wr_cmds=%u wr_sectors=%u rd_sectors=%u refused=%u first_refused=%u io_err=%u",
+                     (unsigned)in.wr_cmds, (unsigned)in.wr_sectors, (unsigned)in.rd_sectors, (unsigned)in.refused,
+                     (unsigned)in.first_refused, (unsigned)in.io_err);
+        rc = fw_sdw_disarm();
+        g_session = 0;
+        if (!quiet) {
+            if (rc != 0) ng_emitf(sk, 0, "NGD:FINISH fail code=EFW");
+            else {
+                if (mode == 2) ng_emitf(sk, 0, "NGD:NOTE finish mount: NetGD b4 cannot mount by name; reset the Dreamcast");
+                ng_emitf(sk, 0, "NGD:FINISH ok");
+            }
+        }
+        ng_emitf(sk, 0, "NGD:RESET msg=\"reset the Dreamcast now: NetGD reads the card again\"");
+        return rc == 0 ? NG_OK : NG_E_FW;
+    }
     rc = fw_session_end(&g_fw, fwmode, mounted);
     g_session = 0;
     if (!quiet) {
@@ -246,6 +344,24 @@ static int rb_tick(void *ctx, uint32_t done)
     return 0;
 }
 
+/* R215: the CRC-32 of a file that is one run of clusters, read from the card by NetGD b4 (VERIFY, chained in
+   FW_SDW_VERIFY_CHUNK pieces): 0 ok, 1 not one run (read it back over G1 instead), NG_E_* on an error. */
+static int sdw_file_crc(const char *path, uint32_t *size, uint32_t *crc, rb_t *rb)
+{
+    uint32_t lba = 0, done = 0;
+    int c = ngfs_file_extent(path, &lba, size);
+    if (c < 0) return NG_E_IO;
+    if (c > 0) return 1;
+    *crc = 0;
+    while (done < *size) {
+        uint32_t n = *size - done > FW_SDW_VERIFY_CHUNK ? FW_SDW_VERIFY_CHUNK : *size - done;
+        if (fw_sdw_verify(lba + done / 512, n, done != 0, crc) != 0) return NG_E_IO;
+        done += n;
+        if (rb_tick(rb, done)) return NG_E_STOP;
+    }
+    return 0;
+}
+
 /* read every file back and compare CRC32; returns 0 or an error with *bad = file index.
    NG_E_STOP: reload.req / cancel.req / B was seen (nothing is changed on the card by a read-back). */
 static ng_err_t readback_all(const ng_sink_t *sk, const char *dir, const ng_manifest_t *m, const char *ngp,
@@ -266,7 +382,12 @@ static ng_err_t readback_all(const ng_sink_t *sk, const char *dir, const ng_mani
             snprintf(path, sizeof path, "%s/%s", dir, m->files[i].name);
         }
         rb.fi = i + 1; rb.name = m->files[i].name;
-        e = ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb);
+        if (g_sdw) {
+            int r = sdw_file_crc(path, &size, &crc, &rb);
+            e = r == 1 ? ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb) : (ng_err_t)r;
+        } else {
+            e = ngfs_file_crc(path, &size, &crc, iobuf, sizeof iobuf, rb_tick, &rb);
+        }
         *bad = i;
         if (e) return e;
         if (size != m->files[i].size || crc != m->files[i].crc) return NG_E_CRC;
@@ -276,8 +397,8 @@ static ng_err_t readback_all(const ng_sink_t *sk, const char *dir, const ng_mani
     return NG_OK;
 }
 
-ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, const char *mtext, size_t mlen,
-                const ng_src_t *src, int mode)
+static ng_err_t put_body(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, const char *mtext, size_t mlen,
+                         const ng_src_t *src, int mode)
 {
     enum { A_NEW, A_INPLACE, A_CONTINUE, A_COMPLETE } action;
     char dir[NG_PATH_BUF], path[NG_PATH_BUF], ngp[16], fin[16];
@@ -286,8 +407,9 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
     ng_err_t e;
     uint64_t free_b = 0, tot_b = 0;
     uint32_t cb = 0;
-    int destroy = 0, n = m->nfiles, bad = 0, contig;
+    int destroy = 0, n = m->nfiles, bad = 0, contig, stop;
     prog_t pg;
+    uint32_t t, t2, t_put = us(sk), t_alloc = 0, t_verify, t_commit;
 
     ng_manifest_ngp_name(m, ngp, fin);
     ngfs_dirpath(m->image, dir, sizeof dir);
@@ -357,6 +479,15 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         }
     }
 
+    /* R217 fast mount: FSInfo's free count is only an estimate.  A checkpoint of ours that is not past the allocation
+       (or unreadable) means a run was cut inside it: FSInfo may still count the clusters it took as free.  Count. */
+    if (ngfs_free_is_estimate() && (action == A_NEW || action == A_INPLACE) && (pr.ckp == CKP_ALLOCATING || pr.ckp == -1)) {
+        uint32_t t = us(sk);
+        g_alloc_prog.sk = sk;
+        e = ngfs_exact_free(alloc_tick, &g_alloc_prog);
+        g_tm.alloc += us(sk) - t;
+        if (e) { ng_emit_error(sk, tag, e, 0, 0, "cannot read the FAT"); return e; }
+    }
     ngfs_statfs(&free_b, &tot_b, &cb);
     pg.sk = sk; pg.tag = tag; pg.name = ""; pg.fi = 1; pg.fn = n; pg.total = m->total_bytes;
     pg.base_cum = 0; pg.t0 = pg.tlast = now(sk);
@@ -373,6 +504,15 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         uint64_t need = (uint64_t)8 * cb, reclaim = 0;
         for (int i = 0; i < n; i++) need += ((uint64_t)m->files[i].size + cb - 1) / cb * cb;
         if (action == A_INPLACE) reclaim = ngfs_dir_bytes(dir);
+        /* an estimate (fast mount) that is not far above the need is not trusted for the decision: count first */
+        if (ngfs_free_is_estimate() && free_b + reclaim < need + ng_cfg.headroom + ((uint64_t)ng_cfg.est_margin_mib << 20)) {
+            uint32_t t = us(sk);
+            g_alloc_prog.sk = sk;
+            e = ngfs_exact_free(alloc_tick, &g_alloc_prog);
+            g_tm.alloc += us(sk) - t;
+            if (e) { ng_emit_error(sk, tag, e, 0, 0, "cannot read the FAT"); return e; }
+            ngfs_statfs(&free_b, &tot_b, &cb);
+        }
         if (free_b + reclaim < need + ng_cfg.headroom) {
             ng_emitf(sk, 0, "NGD:ERROR %s code=ENOSPC need=%llu free=%llu", tag, (unsigned long long)need,
                      (unsigned long long)free_b);
@@ -396,6 +536,7 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         e = ngfs_ckp_create(dir, &ck);
         if (e) goto fail_new;
         if (ng_phase_hook) ng_phase_hook("ckp_created");
+        t_alloc = us(sk);
         g_alloc_prog.sk = sk;
         ngfs_set_scan_progress(alloc_tick, &g_alloc_prog);
         for (int i = 0; i < n; i++) {
@@ -411,6 +552,7 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         ck.state = CKP_TRANSFER;
         e = ngfs_ckp_write(&ck);
         if (e) goto fail_new;
+        g_tm.alloc += us(sk) - t_alloc;
         if (ng_phase_hook) ng_phase_hook("alloc_done");
     } else {
         e = ngfs_ckp_open(dir);
@@ -420,7 +562,12 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
                      (unsigned long long)ck.offset, (unsigned)ck.crc);
     }
     contig = !(ck.flags & CKP_FL_FRAG) && !ng_cfg.force_slow;
+    if (g_sdw) {
+        ng_sdwinfo_t in;
+        g_sdw_refused = fw_sdw_info(&in) == 0 ? in.refused : 0;
+    }
 
+    g_tm.prep = (uint64_t)(us(sk) - t_put) - g_tm.alloc;
     /* 2. transfer */
     {
         uint64_t done_before = 0;
@@ -437,7 +584,9 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         for (int k = 0; k < i; k++) cum_before += m->files[k].size;
         pg.fi = i + 1; pg.name = f->name;
         file_path(path, sizeof path, dir, m, i, ngp, 1);
+        t = us(sk);
         e = ngfs_wfile_open(&w, path, f->size, contig);
+        g_tm.open += us(sk) - t;
         if (e) { ng_emit_error(sk, tag, e, i + 1, pos, "cannot open the pre-allocated file"); return e; }
         if (w.note)
             ng_emitf(sk, 0, "NGD:NOTE %s file=%d slow-path reason=\"%s\"", tag, i + 1, w.note);
@@ -452,19 +601,28 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
             if (want > sizeof iobuf) want = sizeof iobuf;
             if (want > f->size - pos) want = (uint32_t)(f->size - pos);
             if (want > bound - pos) want = (uint32_t)(bound - pos);
+            t = us(sk);
             while (got < want) {
                 int32_t r = src->read(src->ctx, iobuf + got, want - got);
+                g_tm.src_calls++;
                 if (r <= 0) break;
                 got += (uint32_t)r;
             }
+            g_tm.src += us(sk) - t;
+            g_tm.src_bytes += got;
             if (got != want) {
                 src->close(src->ctx);
                 ngfs_wfile_close(&w);
                 ng_emit_error(sk, tag, NG_E_SRC, i + 1, pos, "short read from the source");
                 return NG_E_SRC;
             }
+            t = us(sk);
             crc = ng_crc32(crc, iobuf, got);
+            t2 = us(sk);
+            g_tm.crc += t2 - t;
             e = ngfs_wfile_write(&w, (uint32_t)pos, iobuf, got);
+            g_tm.dev += us(sk) - t2;
+            g_tm.dev_bytes += got;
             if (e) {
                 src->close(src->ctx);
                 ngfs_wfile_close(&w);
@@ -474,12 +632,18 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
             pos += got;
             if (pos < f->size && pos % ng_cfg.ckp_bytes == 0) {
                 ck.state = CKP_TRANSFER; ck.files_done = (uint16_t)i; ck.offset = pos; ck.crc = crc;
+                t = us(sk);
                 e = ngfs_ckp_write(&ck);
+                g_tm.ckp += us(sk) - t;
+                g_tm.ckp_n++;
                 if (e) { src->close(src->ctx); ngfs_wfile_close(&w); ng_emit_error(sk, tag, e, i + 1, pos, "checkpoint write failed"); return e; }
                 if (ng_phase_hook) ng_phase_hook("checkpoint");
             }
+            t = us(sk);
             progress(&pg, cum_before + pos, 0);
-            if (sk->poll && sk->poll(sk->ctx)) {
+            stop = sk->poll && sk->poll(sk->ctx);
+            g_tm.ui += us(sk) - t;
+            if (stop) {
                 src->close(src->ctx);
                 ngfs_wfile_close(&w);
                 ng_emitf(sk, 0, "NGD:STOP %s", tag);
@@ -504,6 +668,7 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
     }
 
     /* 3. verify (readback is required when the firmware cannot check the bus: 4.5) */
+    t_verify = us(sk);
     if (ng_cfg.readback || !ngblk_check_fnv) {
         if (ng_phase_hook) ng_phase_hook("readback");
         e = readback_all(sk, dir, m, ngp, fin, &bad, tag, 0);
@@ -521,7 +686,22 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
         }
         if (ng_phase_hook) ng_phase_hook("verified");
     }
+    if (g_sdw) {
+        /* KOS g1ata reports no PIO write error: a write NetGD refused (allow list) shows in INFO only */
+        ng_sdwinfo_t in;
+        if (fw_sdw_info(&in) != 0) { ng_emit_error(sk, tag, NG_E_FW, 0, 0, "NetGD INFO does not answer"); return NG_E_FW; }
+        if (in.refused != g_sdw_refused) {
+            char why[96];
+            snprintf(why, sizeof why, "NetGD refused %u write(s) to protected sectors (first lba %u)",
+                     (unsigned)(in.refused - g_sdw_refused), (unsigned)in.first_refused);
+            ng_emit_error(sk, tag, NG_E_PROTECTED, 0, 0, why);
+            return NG_E_PROTECTED;
+        }
+    }
 
+    g_tm.verify = us(sk) - t_verify;
+    g_tm.verify_bytes = m->total_bytes;
+    t_commit = us(sk);
     /* 4. commit: CKP "complete", one 3-byte directory-entry change, then drop the CKP */
     ck.state = CKP_COMPLETE; ck.files_done = (uint16_t)n; ck.offset = 0; ck.crc = 0;
     e = ngfs_ckp_write(&ck);
@@ -537,12 +717,39 @@ ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, co
     if (ng_phase_hook) ng_phase_hook("committed");
     e = ngfs_ckp_delete(dir);
     if (e) { ng_emit_error(sk, tag, e, 0, 0, "cannot remove NETGD.CKP"); return e; }
+    g_tm.commit = us(sk) - t_commit;
     ng_emitf(sk, 0, "NGD:DONE %s ok", tag);
     return NG_OK;
 
 fail_new:
     if (e != NG_E_FRAG) ng_emit_error(sk, tag, e, 0, 0, "could not set up the image folder");
     if (action == A_NEW) ngfs_delete_image(dir, 1);       /* leave nothing half-made behind a folder we created */
+    return e;
+}
+
+/* R217: ng_put = put_body + one NGD:TIME line (also after a failure or a stop) with where the time went:
+   prep (probe, space check, folder, NETGD.MF/.CKP), alloc (contiguous search + f_expand, FAT counts), open (the
+   contiguity check of each file), src (/pc/ reads), crc (CRC-32 of the received bytes), dev (device writes: the
+   card), ckp (checkpoints), ui (progress lines, screen, B and the *.req polls), verify (VERIFY / read-back + INFO),
+   commit; dev_cmds / dev_sectors count every ATA write command of the put (FAT and directory too), fat_scan the
+   FAT sectors read by scans and claims. */
+ng_err_t ng_put(const ng_sink_t *sk, const char *tag, const ng_manifest_t *m, const char *mtext, size_t mlen,
+                const ng_src_t *src, int mode)
+{
+    uint32_t t0 = us(sk), w0 = ngblk_stats.writes, s0 = ngblk_stats.sectors_written, f0 = ngfs_scan_sectors, tot;
+    ng_err_t e;
+    memset(&g_tm, 0, sizeof g_tm);
+    e = put_body(sk, tag, m, mtext, mlen, src, mode);
+    tot = us(sk) - t0;
+    ng_emitf(sk, 0, "NGD:TIME %s total_ms=%u prep_ms=%u alloc_ms=%u open_ms=%u src_ms=%u src_kib=%u src_calls=%u "
+             "src_kibps=%u crc_ms=%u dev_ms=%u dev_kibps=%u dev_cmds=%u dev_sectors=%u ckp_ms=%u ckp_n=%u ui_ms=%u "
+             "verify_ms=%u verify_kibps=%u commit_ms=%u fat_scan=%u rate_kibps=%u",
+             tag, ms_of(tot), ms_of(g_tm.prep), ms_of(g_tm.alloc), ms_of(g_tm.open), ms_of(g_tm.src),
+             (unsigned)(g_tm.src_bytes >> 10), (unsigned)g_tm.src_calls, kibps(g_tm.src_bytes, g_tm.src), ms_of(g_tm.crc),
+             ms_of(g_tm.dev), kibps(g_tm.dev_bytes, g_tm.dev), (unsigned)(ngblk_stats.writes - w0),
+             (unsigned)(ngblk_stats.sectors_written - s0), ms_of(g_tm.ckp), (unsigned)g_tm.ckp_n, ms_of(g_tm.ui),
+             ms_of(g_tm.verify), kibps(g_tm.verify ? g_tm.verify_bytes : 0, g_tm.verify), ms_of(g_tm.commit),
+             (unsigned)(ngfs_scan_sectors - f0), kibps(g_tm.dev_bytes, tot));
     return e;
 }
 

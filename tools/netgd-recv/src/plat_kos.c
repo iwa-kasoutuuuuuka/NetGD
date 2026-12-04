@@ -23,6 +23,8 @@ void ng_plat_console(const char *line)
     fflush(stdout);
 }
 
+void ng_plat_pause(void) { thd_sleep(1000); }
+
 int ng_plat_user_stop(uint32_t *pad, int *odd)
 {
     maple_device_t *cont = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);

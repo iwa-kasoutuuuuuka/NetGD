@@ -53,6 +53,25 @@ static void start_watch(void)
 void ngdev_watch_begin(void) { start_watch(); set_busy(timer_ms_gettime64()); }
 void ngdev_watch_end(void) { set_busy(0); }
 
+int ngdev_probe_slave(uint32_t ms)
+{
+    uint64_t t0;
+    uint8_t st = 0xFF;
+    int rc = -1;
+    /* also after ngdev_init: netgd-mgr asks again at every ARM (device 1 is closed between its sessions) */
+    if (g1_ata_mutex_lock() != 0) return -1;
+    *(volatile uint8_t *)0xA05F7098 = 0xF0;             /* DEVICE: the slave, LBA */
+    t0 = timer_ms_gettime64();
+    while (timer_ms_gettime64() - t0 < ms) {
+        st = *(volatile uint8_t *)0xA05F7018;           /* Alt Status */
+        if (st != 0xFF && !(st & 0x80)) { rc = 0; break; }
+    }
+    *(volatile uint8_t *)0xA05F7098 = 0xA0;             /* back to the master (the GD-ROM) */
+    g1_ata_mutex_unlock();
+    if (rc) dbglog(DBG_WARNING, "netgd-recv: device 1 does not answer (status %02x)\n", st);
+    return rc;
+}
+
 int ngdev_init(void)
 {
     kos_blockdev_t bd;

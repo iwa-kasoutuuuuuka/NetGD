@@ -26,6 +26,8 @@ extern uint32_t sim_last_lba, sim_last_n, sim_last_fnv;
 extern int sim_last_ok;
 extern int sim_session;             /* write session active (fwctl_sim) */
 extern int sim_unsessioned_writes;  /* writes while no session was active */
+int sim_raw_read(uint32_t lba, uint32_t n, void *buf);  /* the card as it is (no flips, no counting); 0 ok */
+extern int sim_dev1_refused;        /* R215: device-1 I/O while NetGD b4 was not armed (refused) */
 
 /* firmware (fwctl_sim.c) */
 extern uint8_t sim_caps;            /* VERSION feature byte; default 7 */
@@ -44,6 +46,8 @@ extern int sim_notready_polls;      /* TEST UNIT READY answers NOT READY this ma
 extern int sim_gdemu_mounts;        /* successful 52 82 / 52 81 */
 extern char sim_names[256];         /* '|'-separated names a named MOUNT accepts (upper case); empty = any */
 extern int sim_fw_dead;             /* the firmware does not answer any packet (no OGDM, a stock GDEMU, no board) */
+extern uint32_t sim_bus_status;         /* G1 bus protection status (3 = passed); fw_bus_enable makes it 3 */
+extern int sim_recover_calls;           /* fw_xfer_recover calls */
 extern int sim_trace;               /* print "FW <12 hex bytes>" for every packet */
 extern int sim_mount_in_session;    /* mount-type commands seen while a write session was open */
 extern int sim_tur_calls;           /* TEST UNIT READY packets seen */
@@ -52,6 +56,10 @@ extern int sim_stock;               /* a stock GDEMU 6.0 (record 08): 52 00 answ
 extern int sim_e0_packets;          /* 0xE0 packets seen */
 extern int sim_ua_on_e0;            /* the next 0xE0 packet gets a UNIT ATTENTION */
 extern uint32_t sim_probe_limit_max;
+/* NetGD b4's SD write session (R215; VERSION caps FW_CAP_SDW): sim_session is "armed" */
+extern int sim_sdw_refuse;          /* ARM is refused */
+extern int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
+extern uint32_t sim_verify_bytes;
 
 /* platform (plat_host.c) */
 extern char sim_pc_root[260];       /* what "/pc" maps to */

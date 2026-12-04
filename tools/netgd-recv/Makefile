@@ -18,6 +18,11 @@ KOS_CFLAGS += -I src -I $(FATFS) -std=gnu11 -Wall -Wno-unused-function -Wno-form
 # NG_JOBDIR_RAW is passed WITHOUT quotes and made a string in src/xport_pc.h (as gdprobe does with
 # HOST_DIR_RAW): a \"...\" inside -D does not survive kos-cc (KOS CI: missing terminating " character).
 # So the path may not hold spaces, "//", quotes, or a component that is a C macro name.
+ifneq ($(TEST_PAUSE_AT),)
+  # power-cut test build (R215): stop after this many sectors written
+  KOS_CFLAGS += -DNG_TEST_PAUSE_AT=$(TEST_PAUSE_AT)
+  TARGET = netgd-recv-pause$(TEST_PAUSE_AT).elf
+endif
 ifeq ($(DEBUG),1)
   KOS_CFLAGS += -g -O0
 else

@@ -7,6 +7,7 @@
 #include "ngdev.h"
 #include "crc32.h"
 #include "simdisk.h"
+#include "fwctl.h"
 
 int ngdev_use_dma;
 int64_t sim_cut_after = -1;
@@ -55,14 +56,38 @@ void sim_close(void)
     img = NULL;
 }
 
-int ngdev_init(void) { return img ? 0 : -1; }
+int sim_dev1_refused;
+
+/* NetGD b4 (VERSION caps SDW without SESSION): device 1 answers only while armed (sim_session) */
+static int dev1_off(void)
+{
+    if ((sim_caps & FW_CAP_SDW) && !(sim_caps & FW_CAP_SESSION) && !sim_session && !sim_part_off) {
+        sim_dev1_refused++;
+        return 1;
+    }
+    return 0;
+}
+
+int ngdev_probe_slave(uint32_t ms) { (void)ms; return dev1_off() ? -1 : 0; }
+
+int ngdev_init(void) { return img && !dev1_off() ? 0 : -1; }
+
+int sim_raw_read(uint32_t lba, uint32_t n, void *buf)
+{
+    size_t got;
+    if (!img || (uint64_t)lba + n > nsec) return -1;
+    fseek(img, (long)((uint64_t)lba * 512), SEEK_SET);
+    got = fread(buf, 1, (size_t)n * 512, img);
+    if (got < (size_t)n * 512) memset((uint8_t *)buf + got, 0, (size_t)n * 512 - got);
+    return 0;
+}
 
 uint32_t ngdev_sectors(void) { return nsec - sim_part_off; }
 
 int ngdev_read(uint32_t lba, uint32_t n, void *buf)
 {
     size_t got;
-    if (sim_dead || !img || n > 256 || (uint64_t)lba + sim_part_off + n > nsec) return -1;
+    if (sim_dead || !img || n > 256 || (uint64_t)lba + sim_part_off + n > nsec || dev1_off()) return -1;
     fseek(img, (long)(((uint64_t)lba + sim_part_off) * 512), SEEK_SET);
     got = fread(buf, 1, (size_t)n * 512, img);
     if (got < (size_t)n * 512) memset((uint8_t *)buf + got, 0, (size_t)n * 512 - got);   /* beyond EOF = zeros */
@@ -87,9 +112,12 @@ int ngdev_write(uint32_t lba, uint32_t n, const void *buf)
 {
     static uint8_t tmp[256 * 512];
     uint32_t i;
-    if (sim_dead || !img || n > 256 || (uint64_t)lba + sim_part_off + n > nsec) return -1;
+    if (sim_dead || !img || n > 256 || (uint64_t)lba + sim_part_off + n > nsec || dev1_off()) return -1;
     if (!sim_session && !sim_part_off) sim_unsessioned_writes++;
-    if (sim_session && sim_protect_lba && lba < sim_protect_lba) {       /* firmware F7 */
+    if (sim_session && sim_protect_lba &&
+        (lba < sim_protect_lba ||                                           /* firmware F7 */
+         ((sim_caps & FW_CAP_SDW) && !(sim_caps & FW_CAP_SESSION) &&        /* b4 (R215): the VBR and its backup too */
+          ((lba <= sim_protect_lba && sim_protect_lba < lba + n) || (lba <= sim_protect_lba + 6 && sim_protect_lba + 6 < lba + n))))) {
         sim_violations++;
         sim_last_ok = 0;
         return -1;

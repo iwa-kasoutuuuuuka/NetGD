@@ -49,6 +49,17 @@ typedef void (*ngfs_scan_tick)(void *ctx, uint32_t done, uint32_t total);
    after every command pair, the last call has done == total.  NULL = silent. */
 void ngfs_set_scan_progress(ngfs_scan_tick tick, void *ctx);
 ng_err_t ngfs_mount(char *why, size_t whyn, ngfs_scan_tick tick, void *ctx);
+/* R217 fast mount: the same checks, but no FAT scan when FSInfo is complete and plausible (ngfs.c fsinfo_read): its
+   free count becomes FatFs's free_clst as an ESTIMATE (ngfs_free_is_estimate), and the contiguous search fills the
+   run table lazily, one 256-sector chunk at a time from FSInfo's next-free hint (each chunk read twice, as the full
+   scan does).  The estimate is only used for the space check and the HELLO line: every allocation still reads the
+   FAT itself (claims, f_expand), so a wrong FSInfo costs an EFRAG/ENOSPC, never a wrong allocation.  Without a
+   usable FSInfo it is ngfs_mount.  On a 128 GB card: 0 FAT sectors at mount instead of ~30,500 (x2, ~21 s). */
+ng_err_t ngfs_mount_fast(char *why, size_t whyn, ngfs_scan_tick tick, void *ctx);
+int ngfs_free_is_estimate(void);               /* 1 while the free count is FSInfo's (fast mount, no count yet) */
+/* count the free clusters now (the full scan of ngfs_mount, run table rebuilt) if the count is an estimate */
+ng_err_t ngfs_exact_free(ngfs_scan_tick tick, void *ctx);
+extern uint32_t ngfs_scan_sectors;             /* FAT sectors read by bulk scans / claims / lazy steps (each read twice) */
 /* Read-only mount for the menu (netgd-menu): the same checks as ngfs_mount, but the FAT is NOT scanned
    (no free-space count, no run table) and ngblk_readonly is set, so nothing is ever written.  Only
    f_opendir/f_readdir/f_closedir, f_open(FA_READ)/f_read/f_lseek/f_close/f_stat, ngfs_default_image
@@ -101,6 +112,9 @@ ng_err_t ngfs_wfile_write(ng_wfile_t *w, uint32_t off, const void *buf, uint32_t
 ng_err_t ngfs_wfile_close(ng_wfile_t *w);
 
 int ngfs_stat_size(const char *path, uint32_t *size);          /* 0 if it is a file */
+/* R215: where a file lies when it is ONE run of clusters (checked in the FAT, as the direct-write path does):
+   0 = *lba / *size set (an empty file: *lba = 0), 1 = not one run, -1 = a read error / no such file. */
+int ngfs_file_extent(const char *path, uint32_t *lba, uint32_t *size);
 
 /* read a file back through FatFs: CRC32 + size check.  tick (may be NULL) is called after every
    bufn-byte read with the bytes done so far; non-zero stops the read (returns NG_E_STOP). */

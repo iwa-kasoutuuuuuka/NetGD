@@ -369,6 +369,14 @@ ps-b1 = ["board-v60", "embassy-atsam3/no-board-io"]
 # sub-commands, src/b4_ogf.rs, psload::b8ogf), on unless NETGD_B4_OGFW=0.
 # b7v13 (B7 §2.8): the stack is painted at boot and its high-water mark
 # logged in `PF b4 rec` and kept in the boot record (stack.rs, stackmark).
+# R215: with `resident` the SD write session (`0xE0` 10..13, src/b4_sdw.rs,
+# psload::sdw): after a keyed ARM, device 1 answers as an ATA disk over the
+# whole card (allow list: never the MBR / gap, the boot sector and its
+# backup, NETGD.BIT, NETGD.OGF or the mounted image). R218 (b7v14): on by
+# default in the product; NETGD_B4_SDW=0 drops it (the b7v13 image).
+# R218: NETGD_B4_DIAG=1 logs the verbose bring-up lines (per-command /
+# per-read traces, timing splits, register dumps; `diag!` in src/b4.rs);
+# unset / 0 (the product) compiles them out.
 b4 = ["board-v60", "embassy-atsam3/no-board-io", "dep:stackmark"]
 
 # Read a track file that is too fragmented for the shared extent pool

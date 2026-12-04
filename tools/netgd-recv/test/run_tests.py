@@ -595,7 +595,10 @@ def sweep(test, base_img, job, folder, exp, old=None, stride=1, ckp="4096", extr
         copy(base_img, img)
         r = test.run_app(img, job, "--ckp", ckp, "--cut", str(n), *extra)
         test.assertEqual(r.n("violations"), 0)
-        test.assertEqual((r.n("begin"), r.n("end")), (1, 1), "session must always be closed: cut %d" % n)
+        if SDW_CAPS in extra:           # NetGD b4 (R215): ARM / DISARM instead of BEGIN / END
+            test.assertEqual((r.n("arm"), r.n("disarm"), r.n("armed")), (1, 1, 0), "session must always be closed: cut %d" % n)
+        else:
+            test.assertEqual((r.n("begin"), r.n("end")), (1, 1), "session must always be closed: cut %d" % n)
         fc = test.fs(img)
         test.assertEqual(fc.errors, [], "cut %d: structure" % n)
         # (b) never mounted-but-corrupt: a visible image is the complete old one or the complete new one
@@ -685,6 +688,286 @@ class TestPowerLoss(Base):
         exp = self.expected(gdi, prep_info(self, r, "j"))
         st = sweep(self, img, "j", "PL4", exp, stride=13, ckp="32768")
         print("\nsweep medium:", st)
+
+
+SDW_CAPS = str(0x30)     # VERSION caps of NetGD b4 with the SD write session: OGFW | SDW, no SESSION / CHECKSUM
+
+
+class TestSdw(Base):
+    """NetGD b4's SD write session (R215, common/psload/src/sdw.rs): ARM before device 1 is touched, no per-write
+    check value, the firmware's VERIFY of every file at the end, DISARM on every way out, the reset prompt."""
+
+    def test_put_arm_verify_disarm(self):
+        for slow in (False, True):
+            img = self.mkimage()
+            gdi = self.make_gdi("src%d" % slow, sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+            r = self.prepare(gdi, "job%d" % slow, "GAME1", mode="new")
+            exp = self.expected(gdi, prep_info(self, r, "job%d" % slow))
+            run = self.run_app(img, "job%d" % slow, "--caps", SDW_CAPS, *(["--slow"] if slow else []))
+            self.assertEqual(run.rc, 0, run.text)
+            for line in ("NGD:SDW arm ", "NGD:HELLO", "NGD:DONE 0001 ok", "NGD:SDW end ", "NGD:FINISH ok", "NGD:RESET ",
+                         "NGD:END ok=1"):
+                self.assertTrue(run.has(line), line + "\n" + run.text)
+            self.assertLess(run.text.index("NGD:SDW end"), run.text.index("NGD:FINISH ok"))
+            self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed"), run.n("begin"), run.n("end")), (1, 1, 0, 0, 0))
+            self.assertEqual((run.n("violations"), run.n("unsess"), run.n("dev1off"), run.n("fnvbad")), (0, 0, 0, 0))
+            # every file verified by the firmware (one run each), nothing read back over G1 for it
+            self.assertEqual(run.n("vbytes"), sum(len(v) for v in exp.values()))
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assertEqual(fc.lost_clusters(), 0)
+            self.assert_image(fc, "GAME1", exp)
+            code, out = self.collect("job%d" % slow)        # netgd-send collect ignores the SDW / RESET lines
+            self.assertEqual(code, 0, out)
+
+    def test_refused_arm_writes_nothing(self):
+        img = self.mkimage()
+        before = self.file_hash(img)
+        gdi = self.make_gdi("src")
+        self.prepare(gdi, "job", "GAME1")
+        run = self.run_app(img, "job", "--caps", SDW_CAPS, "--sdw-refuse")
+        self.assertEqual(run.rc, 1, run.text)
+        self.assertTrue(run.has("NGD:ERROR session code=EFW"), run.text)
+        self.assertFalse(run.has("NGD:RESET"), run.text)
+        # device 1 was never touched (KOS g1ata would wait for ever on it)
+        self.assertEqual((run.n("arm"), run.n("dev1off"), run.n("cmds"), run.n("rcmds")), (1, 0, 0, 0))
+        self.assertEqual(self.file_hash(img), before)
+
+    def test_a_write_the_bus_corrupted_fails_the_firmware_verify(self):
+        img0 = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        self.prepare(gdi, "j", "FLIP")
+        for k in (60, 100):                      # data commands (no FNV check: the bit lands on the card)
+            img = self.mkimage("c%d.img" % k)
+            self.set_mode("j", "new")
+            # 16 KiB reads (one 32-sector command each) keep these command numbers inside the data
+            run = self.run_app(img, "j", "--caps", SDW_CAPS, "--flip", str(k), "--read", "16384")
+            self.assertEqual(run.rc, 1, run.text)
+            self.assertTrue(run.has("NGD:ERROR 0001 code=ECRC"), run.text)
+            self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed")), (1, 1, 0))
+            self.assertTrue(run.has("NGD:RESET "), run.text)
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assertEqual(list(fc.visible_images()), [], "a corrupt image must not become visible")
+        self.assertTrue(os.path.exists(img0))
+
+    def test_cancel_and_resume_under_arm(self):
+        img = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(200 * 2352, 50 * 2352, 60 * 2048))
+        r = self.prepare(gdi, "j", "BIGGAME", mode="resume", chunk_mib=1)
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--ckp", "65536", "--stopafter", "3", "--pollms", "0")
+        self.assertEqual(run.rc, 2, run.text)
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed")), (1, 1, 0))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--ckp", "65536")
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertTrue(run.has("NGD:RESUME"), run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "BIGGAME", exp)
+
+    def test_resume_beyond_the_lseek_limit(self):
+        # R218 (review of R217): a resume offset past what lseek reaches (> 2 GiB on dcload) seeks to the limit's 64 KiB
+        # multiple and reads the rest in big pieces; --seekmax lowers the limit so a 1 MiB offset takes that path
+        MIB = 1 << 20
+        for seekmax in ("100000", "0"):
+            img = self.mkimage("s%s.img" % seekmax)
+            gdi = self.make_gdi("s" + seekmax, sizes=(1000 * 2352, 500 * 2352, 600 * 2048))
+            r = self.prepare(gdi, "j" + seekmax, "BIGGAME", mode="resume", chunk_mib=1)
+            exp = self.expected(gdi, prep_info(self, r, "j" + seekmax))
+            run = self.run_app(img, "j" + seekmax, "--ckp", str(MIB), "--pollms", "0", "--stopafter", "20")
+            self.assertEqual(run.rc, 2, run.text)
+            run = self.run_app(img, "j" + seekmax, "--ckp", str(MIB), "--seekmax", seekmax)
+            self.assertEqual(run.rc, 0, run.text)
+            res = run.has("NGD:RESUME 0001")
+            self.assertEqual(len(res), 1, run.text)
+            self.assertNotRegex(res[0], r"offset=0\b", "must resume inside the file: " + run.text)
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assert_image(fc, "BIGGAME", exp)
+
+
+class TestSdwPowerLoss(Base):
+    sectors = 80 * 2048
+    cluster = 1024
+
+    def test_sweep_fresh_small_sdw(self):
+        img = self.mkimage()
+        gdi = self.make_gdi("s", sizes=(10 * 2352, 5 * 2352, 9 * 2048))
+        r = self.prepare(gdi, "j", "PL1", mode="resume")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        st = sweep(self, img, "j", "PL1", exp, ckp="4096", extra=("--caps", SDW_CAPS))
+        print("\nsweep fresh/small sdw:", st)
+        self.assertGreater(st["resumed"], 5)
+        self.assertGreater(st["visible_new"], 0)
+
+
+class TestFastMount(Base):
+    """R217: mount without the full FAT scan (FSInfo's free count as an estimate, the contiguous search scans lazily from
+    FSInfo's next-free hint), the default of NetGD b4 SD write sessions; NGD:TIME phase lines."""
+
+    def write_job(self, job, text):
+        os.makedirs(self.jobdir(job), exist_ok=True)
+        with open(os.path.join(self.jobdir(job), "job.ngj"), "w", newline="") as f:
+            f.write(text)
+
+    def fsinfo(self, img, free=None, nxt=None, lead=None):
+        """poke FSInfo (the sector after the boot sector); returns (free, next) as they were"""
+        with open(img, "r+b") as f:
+            pstart = struct.unpack_from("<I", f.read(512), 446 + 8)[0]
+            f.seek((pstart + 1) * 512)
+            sec = bytearray(f.read(512))
+            old = struct.unpack_from("<II", sec, 488)
+            if free is not None:
+                struct.pack_into("<I", sec, 488, free)
+            if nxt is not None:
+                struct.pack_into("<I", sec, 492, nxt)
+            if lead is not None:
+                struct.pack_into("<I", sec, 0, lead)
+            f.seek((pstart + 1) * 512)
+            f.write(sec)
+        return old
+
+    def time_line(self, run, tag="0001"):
+        m = re.search(r"^NGD:TIME %s (.*)$" % tag, run.text, re.M)
+        self.assertTrue(m, run.text)
+        kv = dict(re.findall(r"(\w+)=(\d+)", m.group(1)))
+        for k in ("total_ms", "prep_ms", "alloc_ms", "src_ms", "src_kib", "src_calls", "dev_ms", "dev_cmds", "dev_sectors",
+                  "ckp_ms", "ui_ms", "verify_ms", "commit_ms", "fat_scan"):
+            self.assertIn(k, kv, m.group(0))
+        return {k: int(v) for k, v in kv.items()}
+
+    def test_large_fat_no_scan_at_mount(self):
+        sectors = 4000000                                    # a FAT of 30,000+ sectors (a 128 GB card's size)
+        img = self.mkimage("big.img", sectors=sectors, cluster=512)
+        scan = TestHardening.fat_ref(self, img)[1]
+        self.assertGreater(scan, 30000)
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        r = self.prepare(gdi, "j", "FAST1")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertTrue(run.has("NGD:MOUNT pct=100 fat_sectors=0 ms="), run.text)
+        self.assertTrue(run.has("NGD:MOUNT")[-1].endswith(" free_src=fsinfo"), run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertRegex(run.text, r"(?m)^NGD:TIME session open_ms=\d+ mount_ms=\d+ fat_sectors=0 fast=1$")
+        tm = self.time_line(run)
+        self.assertLess(tm["fat_scan"], 300, "one lazy chunk (256 sectors) and the claims, not the whole FAT")
+        self.assertEqual(tm["src_kib"], sum(len(v) for v in exp.values()) // 1024)
+        self.assertLess(run.n("rcmds"), 400, run.text)       # the full scan alone is 2 * 120 commands
+        self.assertEqual(run.has("NGD:ALLOC"), [], run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "FAST1", exp)
+        code, out = self.collect("j")
+        self.assertEqual(code, 0, out)
+        # the same card with fullscan.req: the old mount (every FAT sector, twice)
+        open(os.path.join(self.jobdir("j"), "fullscan.req"), "w").close()
+        self.set_mode("j", "overwrite")
+        full = self.run_app(img, "j", "--caps", SDW_CAPS, sectors=sectors)
+        self.assertEqual(full.rc, 0, full.text)
+        self.assertTrue(full.has("NGD:MOUNT pct=100 fat_sectors=%d ms=" % scan), full.text)
+        self.assertRegex(full.text, r"(?m)^NGD:HELLO .* free_src=scan$")
+        self.assertGreater(full.n("rcmds"), 2 * (scan // 256))
+        print("\nfast mount: %d read commands for mount + put (full scan: %d)" % (run.n("rcmds"), full.n("rcmds")),
+              file=sys.stderr)
+
+    def test_bad_fsinfo_falls_back_to_the_scan(self):
+        for poke in ({"lead": 0}, {"free": 0xFFFFFFFF}, {"free": 10 ** 9}, {"nxt": 1}):
+            img = self.mkimage("c.img")
+            scan = TestHardening.fat_ref(self, img)[1]
+            self.fsinfo(img, **poke)
+            run = TestHardening.statfs(self, img, "--fastmount", "1")
+            self.assertEqual(run.rc, 0, run.text)
+            self.assertTrue(run.has("NGD:MOUNT pct=100 fat_sectors=%d ms=" % scan), "%r\n%s" % (poke, run.text))
+            self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=scan$")
+            self.assertEqual(TestHardening.free_of(self, run), TestHardening.fat_ref(self, img)[0])
+
+    def test_leaked_clusters_still_say_enospc(self):
+        # FSInfo says "all free", the FAT says 80 % used (a power cut inside someone's allocation): the estimate is near
+        # the need, so the space check counts the FAT first
+        sectors = 40 * 2048
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 100, [0x0FFFFFFF] * int(n * 0.8))
+        before = self.file_hash(img)
+        gdi = self.make_gdi("s")
+        self.prepare(gdi, "j", "LEAKY")
+        run = self.run_app(img, "j", "--fastmount", "1", sectors=sectors)
+        self.assertEqual(run.rc, 1, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        m = re.search(r"code=ENOSPC need=(\d+) free=(\d+)", run.text)
+        self.assertTrue(m, run.text)
+        self.assertLess(int(m.group(2)), 10 * 1024 * 1024, "the free space of the decision must be counted")
+        self.assertEqual(self.file_hash(img), before)
+
+    def test_a_run_across_the_start_point_is_found_without_a_rescan(self):
+        # free clusters only in [A, B); FSInfo's hint H inside it, 100 entries into FAT sector 100: the lazy scan starts at
+        # sector 100, wraps, and must merge the two pieces of [A, H] to fit the big track
+        sectors, a, h = 40 * 2048, 1000, 128 * 100 + 100
+        b = h + 40
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 3, [0x0FFFFFFF] * (a - 3))
+        TestHardening.poke_fat(self, img, b, [0x0FFFFFFF] * (n + 2 - b))
+        self.fsinfo(img, free=b - a, nxt=h)
+        big = 2580 * 2352                                    # 11,852 clusters: more than either piece, less than both
+        self.assertGreater(-(-big // 512), 128 * 100 - a)
+        gdi = self.make_gdi("s", sizes=(big, 3 * 2352, 5 * 2048))
+        r = self.prepare(gdi, "j", "WRAP")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--headroom", "0", "--estmargin", "0", sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        # one lazy pass over the whole FAT (one closing ALLOC line), no full rescan after it
+        self.assertEqual(len(run.has("NGD:ALLOC pct=100 ")), 1, run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "WRAP", exp)
+
+    def test_a_run_bridged_by_the_last_chunk_is_one_entry(self):
+        # R218 (review of R217): free clusters only in [A, B), the hint H in FAT sector 300, A in sector 7.  The lazy scan
+        # takes [H's sector, B) first, wraps, takes [A, 32768) from chunk 0..255, then chunk 256..299 is free from end to
+        # end and touches BOTH entries: they must become one, or the big track (more than either) finds no run
+        sectors, a, h = 40 * 2048, 1000, 128 * 300 + 100
+        b = h + 40
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 3, [0x0FFFFFFF] * (a - 3))
+        TestHardening.poke_fat(self, img, b, [0x0FFFFFFF] * (n + 2 - b))
+        self.fsinfo(img, free=b - a, nxt=h)
+        big = 7400 * 2352                                    # 33,994 clusters: more than [A, 32768) or [32768, B)
+        self.assertGreater(-(-big // 512), b - 32768)
+        self.assertGreater(-(-big // 512), 32768 - a)
+        gdi = self.make_gdi("s", sizes=(big, 3 * 2352, 5 * 2048))
+        r = self.prepare(gdi, "j", "BRIDGE")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--headroom", "0", "--estmargin", "0", sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertEqual(len(run.has("NGD:ALLOC pct=100 ")), 1, run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "BRIDGE", exp)
+
+    def test_resume_after_a_cut_inside_the_allocation_counts_the_fat(self):
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        r = self.prepare(gdi, "j", "CUTA", mode="resume")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        ref = self.run_app(self.mkimage("ref.img"), "j", "--caps", SDW_CAPS)
+        self.assertEqual(ref.rc, 0, ref.text)
+        lo, hi = ref.phase["ckp_created"][0], ref.phase["alloc_done"][0]
+        self.assertGreater(hi - lo, 2, ref.text)
+        img = self.mkimage()
+        cut = self.run_app(img, "j", "--caps", SDW_CAPS, "--cut", str((lo + hi) // 2))
+        self.assertNotEqual(cut.rc, 0, cut.text)
+        run = self.run_app(img, "j", "--caps", SDW_CAPS)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertTrue(run.has("NGD:ALLOC pct=100 fat_sectors="), "the interrupted allocation must make it count\n" + run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "CUTA", exp)
 
 
 class TestHardening(Base):

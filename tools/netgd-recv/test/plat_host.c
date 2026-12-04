@@ -27,6 +27,8 @@ void ng_plat_console(const char *line)
     if (!sim_quiet) printf("%s\n", line);
 }
 
+void ng_plat_pause(void) { }
+
 int ng_plat_user_stop(uint32_t *pad, int *odd)
 {
     *pad = 1;

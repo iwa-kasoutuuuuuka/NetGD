@@ -10,6 +10,7 @@ import sys
 
 from . import __version__
 from . import art as artmod
+from . import estimate as estmod
 from . import image as imgmod
 from . import job as jobmod
 from . import ngtp
@@ -34,6 +35,8 @@ def cmd_prepare(a):
     for f in m.files:
         print("  %-12s %12d  CRC32 %08X" % (f.name, f.size, f.crc))
     print("manifest CRC32: %08X" % m.crc())
+    for ln in estmod.format_estimate(m.total_bytes(), len(m.files)):
+        print(ln)
     for w in r.warnings:
         print("warning: " + w)
     print("next: send netgd-recv.elf with dc_auto (preset netgd.ps1), then `collect --job %s`" % a.job)

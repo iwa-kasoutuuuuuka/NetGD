@@ -196,6 +196,20 @@ class TestImages(Tmp):
         case("x\n", {}, "bad count")
         case("1\ngarbage\n", {}, "bad line")
 
+    def test_gdi_tracks_stay_in_the_image_folder(self):
+        """a track name that climbs out of the folder or is absolute is refused (the file exists and would fit)"""
+        outside = self.write("secret.bin", b"\0" * 2352)
+        self.write("g/sub/in.bin", b"\0" * 2352)
+        for ref in ("..\\secret.bin", "../secret.bin", "sub/../../secret.bin", outside, '"%s"' % outside,
+                    "\\secret.bin", "/secret.bin"):
+            p = self.write("g/disc.gdi", ("1\n1 0 4 2352 %s 0\n" % ref).encode())
+            with self.assertRaises(imgmod.ImageError, msg=ref) as cm:
+                imgmod.check_gdi(p)
+            self.assertIn("outside", str(cm.exception), ref)
+        for ref in ("sub/in.bin", "sub\\in.bin"):
+            p = self.write("g/disc.gdi", ("1\n1 0 4 2352 %s 0\n" % ref).encode())
+            self.assertEqual(len(imgmod.check_gdi(p).tracks), 1)
+
     def test_gdi_rewrite(self):
         p = self.make_gdi(names=("Game (Track 1).bin", "Game (Track 2).raw", "Game (Track 3).bin"))
         g = imgmod.check_gdi(p)
@@ -617,6 +631,43 @@ class TestCli(Tmp):
             code = main(["prepare", self.path("nope.gdi"), "--job", self.path("job")])
         self.assertEqual(code, 1)
         self.assertIn("error:", err.getvalue())
+
+
+
+class TestEstimate(unittest.TestCase):
+    """R217: the host-side time model and the NGD:TIME line in collect."""
+
+    def test_phases_and_options(self):
+        from netgd_send import estimate as est
+        e = est.estimate(100 * est.MIB, 3)
+        for k in ("mount", "alloc", "src", "crc", "dev", "verify", "fixed"):
+            self.assertGreaterEqual(e[k], 0, k)
+        self.assertAlmostEqual(e["total"], sum(v for k, v in e.items() if k not in ("total", "rate")))
+        self.assertGreater(e["dev"], e["src"])                    # the card is the limit once /pc/ reads are big
+        self.assertTrue(0.6 * est.MIB < e["rate"] < 1.2 * est.MIB, e["rate"])
+        full = est.estimate(100 * est.MIB, 3, fast_mount=False)
+        self.assertGreater(full["mount"], 15)                     # 128 GB, 32 KiB clusters: ~30,500 FAT sectors twice
+        fast = est.estimate(100 * est.MIB, 3, dcload_fast=True)
+        self.assertLess(fast["src"], e["src"])
+        lines = est.format_estimate(100 * est.MIB, 3)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("MiB/s", lines[0])
+
+    def test_time_line_in_collect(self):
+        text = ("NGD:HELLO app=1.0.0 fw=OGDM/3 caps=48 free=100 total=200 free_src=fsinfo\n"
+                "NGD:TIME session open_ms=120 mount_ms=40 fat_sectors=0 fast=1\n"
+                "NGD:DONE 0001 ok\n"
+                "NGD:TIME 0001 total_ms=1500 prep_ms=10 alloc_ms=20 open_ms=1 src_ms=300 src_kib=1024 src_calls=5 "
+                "src_kibps=3413 crc_ms=50 dev_ms=900 dev_kibps=1137 dev_cmds=9 dev_sectors=2100 ckp_ms=0 ckp_n=0 ui_ms=5 "
+                "verify_ms=200 verify_kibps=5120 commit_ms=4 fat_scan=3 rate_kibps=682\n"
+                "NGD:END ok=1\n")
+        r = jobmod.parse_result(text)
+        self.assertEqual(r.malformed, [])
+        self.assertEqual(r.put("0001").time["dev_ms"], "900")
+        from netgd_send import estimate as est
+        note = est.time_note(r.put("0001").time)
+        self.assertIn("card 0.9 s", note)
+        self.assertIn("/pc/ 3413 KiB/s in 5 reads", note)
 
 
 if __name__ == "__main__":
