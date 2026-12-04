@@ -21,9 +21,9 @@ It is developed **for homebrew**: running your own disc images, GDmenu, dcload-i
 
 ## 状況 / Status
 
-2026-12-03、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **b7v6**（feature `b4`）+ FPGA ビットストリーム **v55r**。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v5）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R210 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
+2026-12-04、実機（Dreamcast + GDEMU 6.0）で確認。製品ファームは **常駐部 + b7v10**（feature `b4,resident`、SD から更新できる形）+ FPGA ビットストリーム **v55r**。常駐部なしの **b7v6**（feature `b4`）も同じように動きます。詳細は B6 までが [`docs/research/ag16k-ps-runs-20261124.md`](docs/research/ag16k-ps-runs-20261124.md) の §41〜§47、B7（b7v1〜b7v10）が [`docs/research/LOG.md`](docs/research/LOG.md) の R205〜R211 と [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（いずれも日本語）。
 
-Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmware **b7v6** (feature `b4`) with FPGA bitstream **v55r**. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v5) in LOG entries R205–R210 and the B7 plan (all Japanese).
+Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-04. Product firmware **resident + b7v10** (features `b4,resident`, updatable from the SD card) with FPGA bitstream **v55r**; **b7v6** (feature `b4`, no resident) works the same otherwise. Details: up to B6 in runs §41–§47 of the first file above; B7 (b7v1–b7v10) in LOG entries R205–R211, the B7 plan and the resident plan [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) (all Japanese).
 
 | 項目 / Item | 状態 / State | 備考 / Notes |
 |---|---|---|
@@ -42,7 +42,7 @@ Verified on real hardware (Dreamcast + GDEMU 6.0) on 2026-12-03. Product firmwar
 | イメージの形式・フォルダ / Image formats and folders | 一部 / Partial | cue/bin・MDS/CCD は未対応。フォルダ番号は `01`〜`99` / No cue/bin or MDS/CCD; folder numbers `01`–`99` only |
 | `CD_READ` の変種 / `CD_READ` variants | 未対応 / Not done | MSF 指定・生セクタ・Form 2・`CD_READ2` は拒否 / MSF addressing, raw sectors, Form 2 and `CD_READ2` are refused |
 | 複数枚組の入れ替え / Multi-disc swap | 一部 / Partial | ボタンで次の番号のフォルダに入れ替えられる。複数枚組のゲームでは未確認 / The button swaps to the next numbered folder; not yet tried with a multi-disc game |
-| ファーム更新 / Firmware update | SWD のみ / SWD only | SD や BBA からの更新（常駐部・ブートローダー）は未対応 / No update from SD or BBA (no resident updater / bootloader) |
+| ファーム更新 / Firmware update | SD から動く / Works from SD | 16 KB の常駐部（`0x80000`〜`0x83FFF`）が本体（`0x84000`〜）を書き換える。SD のルートに今と違う `NETGD.OGF` を置いて電源を入れるだけで自動で更新（b7v9〜b7v10、R211）。壊れたファイルは書かずに断り、二度と頼まない。書き込み中の電源断は次の電源投入で自動で書き直す。ボタンを押したまま電源を入れると、本体を通さずに常駐部が `NETGD.OGF` を書く（予備）。BBA からの更新はまだ。常駐部そのものは SWD でしか書き換えられない / A 16 KB resident (`0x80000`–`0x83FFF`) rewrites the application (`0x84000`–). Put a different `NETGD.OGF` in the card root and power on: the update runs by itself (b7v9–b7v10, R211). A broken file is refused, never written, and not asked for again; a power cut while writing is repaired at the next power-on. Holding the button at power-on makes the resident write `NETGD.OGF` without going through the application (fallback). No update over the BBA yet. The resident itself can only be rewritten over SWD |
 | 堅牢性 / Robustness | 一部 / Partial | SD の読み誤りや止まった後の復帰などは B7 の計画の残り / Recovery from SD errors and from stalls is still on the B7 plan |
 | BBA 経由の SD への書き込み（G2）/ SD writes over the BBA (G2) | 試作 / Prototype | 6.0 の NetGD 本体では未検証 / Not verified with the NetGD firmware on 6.0 |
 
@@ -61,9 +61,9 @@ Measured on hardware (Dreamcast + GDEMU 6.0 + v55r) on 2026-12-03, booting Crazy
 純正の値は 16 セクタの PIO 読み 64 回の測定（LOG R119・R124）で、条件は同じではありません。残りの時間は SD（約 1/3）と CRC の残りが主です。
 The stock figure comes from 64 PIO reads of 16 sectors (LOG R119, R124), so the conditions differ. What remains is mostly the SD (~1/3) and the leftover CRC.
 
-残り（イメージの形式、`CD_READ` の変種、常駐部、堅牢性、純正に届かない読み込み速度）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
+残り（イメージの形式、`CD_READ` の変種、BBA からの更新、堅牢性、純正に届かない読み込み速度）の計画と優先順位は [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md)（B7）にあります。
 
-The plan and priorities for what remains (image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
+The plan and priorities for what remains (image formats, `CD_READ` variants, updates over the BBA, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
 
 ## クイックスタート / Quick start
 
@@ -208,6 +208,35 @@ docs/               計画・調査・設計・基板の資料                  
 
 The firmware crate and binary are `netgd` (`mcu/netgd`, `netgd.elf`). The upstream name remains only in the IDENTIFY model string, the SD-card `OPENGDEMU.CFG` name, and FPGA file names (e.g. `OpenGDEMU.rbf`).
 
+### 6. 常駐部と SD からの更新 / The resident and updates from SD
+
+常駐部を入れると、2 回目からは SWD なしで SD からファームを更新できます。最初の 1 回だけ SWD で常駐部と本体を書きます（手順と確認は [`docs/research/ag16k-b7-resident-plan.md`](docs/research/ag16k-b7-resident-plan.md) §9）。
+
+With the resident installed, later firmware updates need no SWD: they come from the SD card. Only the first install is over SWD (procedure and checks in §9 of the resident plan, Japanese).
+
+```sh
+# 常駐部 / the resident (0x80000-0x83FFF)
+cd mcu/resident && cargo build --release && cd ../..
+python tools/fwimage/fwimage.py --layout 16k seal-resident   mcu/resident/target/thumbv7m-none-eabi/release/resident -o resident.bin --elf-out resident.elf
+
+# 本体（常駐部の後ろ、0x84000〜）/ the application (behind the resident, from 0x84000)
+cd mcu/netgd
+NETGD_B4_DIR=01 DEFMT_RTT_BUFFER_SIZE=4096   cargo build --release --no-default-features --features b4,resident
+cd ../..
+python tools/fwimage/fwimage.py --layout 16k seal mcu/netgd/target/thumbv7m-none-eabi/release/netgd -o app.elf
+python tools/fwimage/fwimage.py --layout 16k build --elf app.elf --target 2e --format 3 -o NETGD.OGF
+
+# 最初の 1 回だけ SWD で（SD は抜いておく）/ first install only, over SWD (card removed)
+probe-rs download --chip ATSAM3U2E --protocol swd --speed 100 --verify --binary-format elf resident.elf
+probe-rs download --chip ATSAM3U2E --protocol swd --speed 100 --verify --binary-format elf app.elf
+```
+
+- **更新：** `NETGD.OGF` を SD のルートに置き、電源を入れます。本体が今と違うファイルに気づくと、常駐部に頼んでリセットし、常駐部が書き込んでから起動します（数秒）。同じファイルなら何もしません。 / **Updating:** put `NETGD.OGF` in the card root and power on. If it differs from what is installed, the application asks the resident (via a reset); the resident writes it and boots it (a few seconds). The same file is left alone.
+- **結果：** 常駐部はその起動の結果を GPBR1（`0x400E1294`）に `0x4EB1xxxx` で残します（`probe-rs read ... b32 0x400E1290 8`）。例：`0x4EB10000` = 何もしない、`0x4EB10601` = 頼まれて書いた、`0x4EB10208` = ファイルの CRC が合わず断った。 / **Result:** the resident leaves `0x4EB1xxxx` in GPBR1 (`0x400E1294`): e.g. `0x4EB10000` nothing to do, `0x4EB10601` written on request, `0x4EB10208` refused (file CRC mismatch).
+- **予備：** 本体が起動しなくなっても、SD に正しい `NETGD.OGF` を置いて電源を入れれば常駐部が書き直します。ボタンを押したまま電源を入れても同じです。 / **Fallback:** if the application no longer starts, a good `NETGD.OGF` on the card is written at the next power-on; holding the button at power-on does the same.
+- 常駐部は開発中はロックしていません（SWD で直せるように）。ロックすると SWD 以外では二度と書き換えられません。 / The resident is not locked during development (so SWD can still fix it).
+- 戻すときは、常駐部なしの `b4` ビルド（§2）を SWD で書きます。 / To go back, flash the plain `b4` build (§2) over SWD.
+
 ## 今のファームウェアにできること / What the firmware does
 
 コード上の内容です。実機で確認済みなのは上の「状況」の表の項目で、それ以外（セカンダリ IDE ディスク、`GDEMU.CFG`、BBA 書き込み、ファーム更新など）は NetGD としては実機で未確認です。製品の `b4` ビルドは GDI / CDI の配信、`0x52`、CD 音声、ボタンでの次のディスク、`GDEMU.ini`（`open_time`・`detect_time`・`reset_goto`）、起動の逃げ道に絞った構成で、この表の全部は載っていません。
@@ -226,9 +255,9 @@ Per the code. What is hardware-verified is the "Status" table above; the rest (s
 | BBA 書き込み用 | セカンダリへの書き込みセッション（`0xE0` の 6/7/8）、MBR の保護、書き込みデータの FNV-1a、FLUSH CACHE、MWDMA2 | **For BBA writes:** a write session on IMAGE_CTL (`0xE0` 6/7/8), MBR protection, per-command FNV-1a of written data, FLUSH CACHE, MWDMA2 |
 | ファーム更新 | セカンダリへの独自コマンド `0xF9` で、RAM 上の更新プログラムに切り替えて書き換える | **Firmware update:** vendor command `0xF9` on the secondary hands over to the RAM-resident updater |
 
-本家との残りの差（活線挿抜、SD からのファーム更新など）は [`docs/research/gdemu6-and-parity.md`](docs/research/gdemu6-and-parity.md) にあります。
+本家との残りの差（活線挿抜など。SD からのファーム更新は上の §6 で対応）は [`docs/research/gdemu6-and-parity.md`](docs/research/gdemu6-and-parity.md) にあります。
 
-Remaining gaps against the original (card hot-swap, firmware update from SD, …) are listed in [`docs/research/gdemu6-and-parity.md`](docs/research/gdemu6-and-parity.md).
+Remaining gaps against the original (card hot-swap, …; firmware update from SD is now covered by §6 above) are listed in [`docs/research/gdemu6-and-parity.md`](docs/research/gdemu6-and-parity.md).
 
 ## ビルドとテスト / Build and test
 
