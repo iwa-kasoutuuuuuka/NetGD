@@ -89,6 +89,10 @@ fn served_reads_are_unchanged() {
                                     assert!(act_ok_x(&new_a));
                                     same += 1;
                                 }
+                                // A PIO byte count below a sector was 5/24/00: now blocks of that size.
+                                _ if t.data() && feat == 0 && bc == 2046 && old.1 == CK(ASC_BAD_FIELD) => {
+                                    assert_eq!(var(new.0).blk, 2046)
+                                }
                                 _ if t.data() => assert_eq!(new, old, "fl {fl:#x} fad {fad} cnt {cnt} feat {feat} bc {bc}"),
                                 // An audio track: 0x24 / 0x28 stay 5/64/00, untyped is now read (below).
                                 _ if fl != 0x20 && fad + cnt <= t.end_fad() => assert_eq!(new, old),
@@ -193,14 +197,18 @@ fn plans_of_the_new_forms() {
     let (g, c) = (gd(), cd());
     // Whole sectors of a GDI's 2352-byte track, PIO and DMA.
     let x = var(plan(&g, 1, 0, &rd_cdb(0x10, 45150, 7)).0);
-    assert_eq!(x, VRd { fad: 45150, cnt: 7, zeros: 0, zb: 2352, off: 0, len: 2352, ti: 2, fl: V_DMA });
+    assert_eq!(x, VRd { fad: 45150, cnt: 7, zeros: 0, zb: 2352, off: 0, len: 2352, blk: 0xFFFE, ti: 2, fl: V_DMA });
     assert_eq!((x.bytes(), x.words(), dma_pad_words(x.words())), (16464, 8232, 8));
     assert_eq!(dma_pad_words(2 * 1176), 0);
     let x = var(plan(&g, 0, 0, &rd_cdb(0x10, 45150, 1)).0);
     assert_eq!((x.len, x.fl), (2352, 0));
-    // The byte count limit must hold a sector.
-    assert_eq!(plan(&g, 0, 2048, &rd_cdb(0x10, 45150, 1)).1, CK(ASC_BAD_FIELD));
-    assert!(matches!(plan(&g, 0, 2352, &rd_cdb(0x10, 45150, 1)).0, HAct::Var(_)));
+    // A byte count below a sector (gdprobe's 0x800): the sector in blocks of that at most.
+    let y = var(plan(&g, 0, 2048, &rd_cdb(0x10, 45150, 2)).0);
+    assert_eq!((y.blk, y.pio_block(0), y.pio_block(2048), y.pio_block(2352), y.pio_block(4400)), (2048, (0, 0, 2048), (0, 2048, 304), (1, 0, 2048), (1, 2048, 304)));
+    assert_eq!(var(plan(&g, 0, 2353, &rd_cdb(0x10, 45150, 1)).0).pio_block(0), (0, 0, 2352));
+    assert_eq!(x.pio_block(0), (0, 0, 2352));
+    assert_eq!(var(plan(&g, 0, 7, &rd_cdb(0x84, 45150, 2)).0).pio_block(4), (1, 0, 4));
+    assert_eq!(plan(&g, 0, 1, &rd_cdb(0x10, 45150, 1)).1, CK(ASC_BAD_FIELD));
     // A 2048-byte track has no whole sector; its header is made up.
     assert_eq!(plan(&g, 0, 0, &rd_cdb(0x10, 45250, 1)).1, CK(ASC_BAD_FIELD));
     assert_eq!(var(plan(&g, 0, 0, &rd_cdb(0xA4, 45250, 2)).0).len, 2052);
@@ -211,7 +219,7 @@ fn plans_of_the_new_forms() {
     assert_eq!(var(plan(&g, 0, 0, &rd_cdb(0x22, 600, 3)).0).len, 2352);
     assert_eq!(plan(&g, 0, 0, &rd_cdb(0x22, 45150, 1)).1, CK(ASC_BAD_MODE));
     // A CDI's Mode 2 track: Form 2, subheader, no form.
-    assert_eq!(var(plan(&c, 0, 0, &rd_cdb(0x2A, 11852, 4)).0), VRd { fad: 11852, cnt: 4, zeros: 0, zb: 2324, off: 24, len: 2324, ti: 1, fl: 0 });
+    assert_eq!(var(plan(&c, 0, 0, &rd_cdb(0x2A, 11852, 4)).0), VRd { fad: 11852, cnt: 4, zeros: 0, zb: 2324, off: 24, len: 2324, blk: 0xFFFE, ti: 1, fl: 0 });
     assert_eq!(var(plan(&c, 1, 0, &rd_cdb(0x48, 11852, 100)).0).bytes(), 800);
     assert_eq!(var(plan(&c, 0, 0, &rd_cdb(0xE6, 11852, 1)).0).len, 2340);
     assert_eq!(plan(&c, 0, 0, &rd_cdb(0x24, 11852, 1)).1, CK(ASC_BAD_MODE));
@@ -238,7 +246,7 @@ fn pregap_starts() {
     let (g, c) = (gd(), cd());
     // Track 1's pregap (FAD 0..149), track 3's (45000..45149): zeros, then the track (stock R176 / R179).
     let x = var(plan(&g, 0, 0, &rd_cdb(0x20, 140, 16)).0);
-    assert_eq!(x, VRd { fad: 140, cnt: 16, zeros: 10, zb: 2048, off: 16, len: 2048, ti: 0, fl: 0 });
+    assert_eq!(x, VRd { fad: 140, cnt: 16, zeros: 10, zb: 2048, off: 16, len: 2048, blk: 0xFFFE, ti: 0, fl: 0 });
     assert_eq!(x.bytes(), 16 * 2048);
     let x = var(plan(&g, 1, 0, &rd_cdb(0x24, 45000, 3)).0);
     assert_eq!((x.zeros, x.zb, x.ti, x.bytes()), (3, 2048, 2, 3 * 2048));
@@ -261,8 +269,10 @@ fn pregap_starts() {
     assert_eq!((y.bytes(), y.fl), (35_528, 0));
     assert_eq!((y.at(0), y.at(2323), y.at(2324), y.at(23_240), y.at(23_240 + 2047), y.at(35_527)), ((0, 0), (0, 2323), (1, 0), (10, 0), (10, 2047), (15, 2047)));
     assert_eq!((y.sec_bytes(9), y.sec_bytes(10)), (2324, 2048));
-    // The byte count limit must hold the bigger block.
-    assert_eq!(plan(&c, 0, 2048, &rd_cdb(0x20, 11842, 16)).1, CK(ASC_BAD_FIELD));
+    // Untyped with a byte count below 2048: Form 1 is not `rd`'s read then (it refused that), blocks of the limit.
+    let z = var(plan(&c, 0, 1024, &rd_cdb(0x20, 11852, 2)).0);
+    assert_eq!(var(resolve(&z, false)).pio_block(1024), (0, 1024, 1024));
+    assert_eq!(var(plan(&c, 0, 1024, &rd_cdb(0x28, 11852, 2)).0).pio_block(3072), (1, 1024, 1024));
     // Typed: zeros as long as the track's own sectors.
     assert_eq!(var(plan(&c, 0, 0, &rd_cdb(0x28, 11842, 16)).0).zb, 2048);
     // All in the pregap.

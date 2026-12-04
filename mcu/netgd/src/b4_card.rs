@@ -1608,14 +1608,16 @@ fn var_load(v: &x::VRd, fad: u32) -> bool {
     VAR_FAD.store(fad, Relaxed);
     true
 }
-/// The words of sector `i` of read `v` (after `win_load_rec(v.fad + i, 1)`).
-pub fn var_words(v: &x::VRd, i: u32) -> &'static [u16] {
-    let a = (VR_AT + v.off as usize) / 2;
-    &win()[a..a + v.sec_bytes(i) as usize / 2]
+/// `n` bytes from byte `so` of the sector of read `v` that is held (after
+/// `win_load_rec`): its words. `v.off + so + n` <= 2352 (`cdrd::act_ok_x`,
+/// `VRd::pio_block`), inside the window's tail.
+pub fn var_words(v: &x::VRd, so: u32, n: u32) -> &'static [u16] {
+    let a = ((VR_AT as u32 + v.off as u32 + so) / 2).min((WIN_WORDS as u32).saturating_sub(n / 2));
+    unsafe { core::slice::from_raw_parts(win().as_ptr().add(a as usize), n as usize / 2) }
 }
 /// The submode byte of the raw sector held says Form 2.
 pub fn var_form2() -> bool {
-    x::form2_of(win_bytes()[VR_AT + 18])
+    x::form2_of((win()[(VR_AT + 18) / 2] & 0xFF) as u8)
 }
 /// Words `done .. done + n` of read `v`'s stream at the window's start,
 /// then `pad` zero words. Ok(false): an SD read failed.
@@ -1632,7 +1634,10 @@ pub fn var_chunk(v: &x::VRd, done: u32, n: u32, pad: u32, tick: &mut dyn FnMut()
     });
     match r {
         Ok(()) => {
-            win()[n as usize..(n + pad) as usize].fill(0);
+            // `n + pad` <= `VCHUNK_WORDS` (the caller's chunk).
+            for i in n..(n + pad).min(x::VCHUNK_WORDS) {
+                win()[i as usize] = 0;
+            }
             Ok(true)
         }
         Err(None) => Ok(false),

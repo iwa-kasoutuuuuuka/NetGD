@@ -1747,7 +1747,6 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
     let seq = r6::cmd_seq(tok);
     let nw = e::in_words(n);
     let mut w0 = 0u32;
-    let mut blk = 0u32;
     let mut crc = e::CRC_INIT;
     dwt::on();
     let c_rd = dwt::now();
@@ -1763,9 +1762,15 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
         }
         let mut bw = (nw - w0).min(1024);
         let mut words = card::words();
+        // R224: a `cdrd` read's block: to its sector's end, the host's byte
+        // count at most.
+        let vb = match src {
+            Src::Var(vr) => vr.pio_block(w0 * 2),
+            _ => (0, 0, 0),
+        };
         if let Some(f) = match src {
             Src::Sec(fad) => Some(fad + w0 / 1024),
-            Src::Var(vr) => Some(vr.fad + blk),
+            Src::Var(vr) => Some(vr.fad + vb.0),
             _ => None,
         } {
             card::win_reset();
@@ -1777,9 +1782,8 @@ fn data_in(tok: u16, src: Src, n: u32, x: &mut X) -> R<bool> {
                 break false;
             }
             if let Src::Var(vr) = src {
-                words = card::var_words(&vr, blk);
-                bw = words.len() as u32;
-                blk += 1;
+                words = card::var_words(&vr, vb.1, vb.2);
+                bw = vb.2 / 2;
             }
         }
         bsy(tok)?;

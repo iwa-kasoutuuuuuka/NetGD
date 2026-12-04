@@ -54,6 +54,9 @@ pub struct VRd {
     pub zb: u16,
     pub off: u16,
     pub len: u16,
+    /// PIO: the most bytes of one DRQ block (the PACKET byte count, even;
+    /// a longer sector goes in several blocks).
+    pub blk: u16,
     pub ti: u8,
     pub fl: u8,
 }
@@ -84,6 +87,13 @@ impl VRd {
     }
     pub const fn dma(&self) -> bool {
         self.fl & V_DMA != 0
+    }
+    /// The PIO block at byte `pos` of the stream: (the sector, the byte in
+    /// it, the block's bytes): to the sector's end, [`VRd::blk`] at most.
+    pub const fn pio_block(&self, pos: u32) -> (u32, u32, u32) {
+        let (i, so) = self.at(pos);
+        let n = self.sec_bytes(i) - so;
+        (i, so, if n < self.blk as u32 { n } else { self.blk as u32 })
     }
 }
 
@@ -309,14 +319,14 @@ pub fn rd_x(d: &mut Drv, hd: &HDisc, v: u32, feat: u8, bc: u16, p: &[u8; 12]) ->
         if cnt > MAX_SECTORS_DMA {
             return ck(d, ASC_BAD_FIELD);
         }
-    } else {
-        let blk = if zeros != 0 && zb > len { zb } else { len };
-        if cnt > MAX_SECTORS_PIO_X || (bc != 0 && bc < blk) {
-            return ck(d, ASC_BAD_FIELD);
-        }
+    } else if cnt > MAX_SECTORS_PIO_X || bc == 1 {
+        return ck(d, ASC_BAD_FIELD);
     }
-    let x = VRd { fad, cnt, zeros, zb, off, len, ti: ti as u8, fl: (dma as u8) * V_DMA | (form as u8) * V_FORM };
-    if zeros == 0 && !form && plain(off, len, tm) {
+    let blk = if bc == 0 { 0xFFFE } else { bc & !1 };
+    let x = VRd { fad, cnt, zeros, zb, off, len, blk, ti: ti as u8, fl: (dma as u8) * V_DMA | (form as u8) * V_FORM };
+    // `rd`'s read (by PIO: a sector a block, so only with a byte count
+    // that holds one; `rd` refused a smaller one, here it is a `VRd`).
+    if zeros == 0 && !form && plain(off, len, tm) && (dma || blk as u32 >= SECTOR_BYTES) {
         return plain_act(&x);
     }
     HAct::Var(x)
@@ -339,7 +349,7 @@ pub const fn resolve(x: &VRd, form2: bool) -> HAct {
     y.fl &= !V_FORM;
     if form2 {
         y.len += FORM2_MORE;
-    } else if y.zeros == 0 && plain(y.off, y.len, TM_MODE2) {
+    } else if y.zeros == 0 && plain(y.off, y.len, TM_MODE2) && (y.dma() || y.blk as u32 >= SECTOR_BYTES) {
         return plain_act(&y);
     }
     HAct::Var(y)
@@ -360,7 +370,8 @@ pub fn act_ok_x(a: &HAct) -> bool {
     match a {
         HAct::E2(Act::Read { cnt, .. }) => *cnt >= 1,
         HAct::Var(x) => {
-            x.cnt >= 1 && x.zeros <= x.cnt && x.len >= 2 && x.len % 2 == 0 && x.zb % 2 == 0 && x.off as u32 + x.len as u32 <= RAW
+            // (`lay` keeps every range even and inside the raw sector.)
+            x.cnt >= 1 && x.zeros <= x.cnt && x.blk >= 2
         }
         a => act_ok_h(a),
     }
