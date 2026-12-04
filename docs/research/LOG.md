@@ -3156,6 +3156,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 未決：`/pc/` と書き込みの重ね合わせ（残り約 2 割）、LBA48 の大きいコマンド、速いマウントを F6 / メニューにも使うか。R216 の実機記録の `--job H:\netgd\dc1` は改行に化けている（正しくは `H:\netgd\dc1`）。
 - 関連：`tools/netgd-recv/src/{xport_pc,ngfs,recv_core,ngblk,main}.c`、`src/{ng,ngfs,recv_core}.h`、`test/{run_tests.py,test_host.c,make_big_gdi.py}`、`README_ja.md`、`tools/netgd-send/netgd_send/{estimate,job,__main__}.py`、`tests/test_netgd_send.py`、`docs/research/ag16k-b8-bba-sdwrite-plan.md` 11。
 
+- **実機（2026-12-04）**：b8sdw2 のまま、`netgd-recv-r217.elf`（2dd4090e…）で 96 MiB の合成 GDI（`make_big_gdi.py`、gd_b0hello のトラック 05 を伸ばしたもの）をフォルダ 161 へ。`NGD:MOUNT … fat_sectors=0 ms=6 free_src=fsinfo`、`NGD:TIME 0001 total_ms=139367 src_kibps=3594 dev_kibps=1731 dev_cmds=958 verify_kibps=2179 rate_kibps=705`（見積もり 2 分 51 秒に対し 2 分 19 秒、`-f` なし）、`NGD:SDW end … refused=0 io_err=0`。リセット後 GDmenu から起動してカラーバー。PC で 6 ファイルとも元とバイト一致、他のファイルの一覧は前と同じ、chkdsk 問題なし。T1 の 37 KB/s から書き込み部分は約 29 倍、1 GB は約 25 分の見込み。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
