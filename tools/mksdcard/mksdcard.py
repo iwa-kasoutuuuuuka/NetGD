@@ -170,6 +170,16 @@ def raw_xa_form1(lba, user):
     return SYNC + msf_bytes(lba) + b'\x02' + stored_form1(user)
 
 
+FORM2_SUBHEADER = bytes((1, 1, 0x28, 0, 1, 1, 0x28, 0))   # file 1, channel 1, submode Form 2 | data
+
+
+def stored_form2(payload):
+    """2336-byte Mode 2 Form 2 sector without sync/header: subheader, 2324 payload bytes, EDC (LOG R224)."""
+    assert len(payload) == 2324
+    body = FORM2_SUBHEADER + payload
+    return body + struct.pack('<I', edc(body))
+
+
 _gap = bytearray(2336)           # mkdcdisc write_mode2_pregap
 _gap[0:8] = bytes((0, 0, 0x20, 0, 0, 0, 0x20, 0))
 _gap[2332:2336] = bytes((0x3F, 0x13, 0xB0, 0xBE))
@@ -206,6 +216,19 @@ def user_data(img, trk, lba, ip_product=None):
     return blk
 
 
+def form2_payload(img, trk, lba):
+    """The 2324 payload bytes of the Form 2 sector at `lba` (a 'cdi_xa_mixed_2336' track, LOG R224)."""
+    t = ('NETGD-PROBE-F2 img=%02d trk=%d lba=%08d ' % (img, trk, lba)).encode('ascii')
+    return t + hashlib.shake_128(b'netgd-probe-f2 %d %d %d' % (img, trk, lba)).digest(2324 - len(t))
+
+
+def is_form2(track, lba):
+    """Is `lba` of a 'cdi_xa_mixed_2336' track one of its Form 2 sectors (track['form2'] = [first, count],
+    relative to the track's start)?"""
+    first, count = track.get('form2') or (0, 0)
+    return first <= lba - track['start_lba'] < first + count
+
+
 def audio_sector(lba):
     """2352 bytes: 588 stereo 16-bit frames; frame 0 = (lba & 0xFFFF, lba >> 16), then a quiet sawtooth."""
     out = bytearray(2352)
@@ -237,14 +260,25 @@ def sector_for(track, lba, want):
     form = track['form']
     if form == 'audio_2352':
         return (audio_sector(lba), None) if want == 2352 else (None, 'audio track needs ssz 2352')
+    if form == 'cdi_xa_mixed_2336' and is_form2(track, lba):
+        pay = form2_payload(track['img'], track['number'], lba)
+        if want == 2324:
+            return pay, None
+        if want == 2336:
+            return stored_form2(pay), None
+        if want == 2352:
+            return SYNC + msf_bytes(lba) + b'\x02' + stored_form2(pay), None
+        return None, 'Form 2 sector needs ssz 2324 / 2336 / 2352'
     user = _user(track, lba)
     if want == 2048:
         return user, None
+    if form == 'gd_mode1_2048':
+        return None, 'unsupported ssz %d for %s' % (want, form)
     if form == 'gd_mode1_2352' and want == 2352:
         return raw_mode1(lba, user), None
     if form == 'cdi_mode1_2352' and want == 2352:
         return raw_mode1(lba, user), None
-    if form == 'cdi_xa_form1_2336':
+    if form in ('cdi_xa_form1_2336', 'cdi_xa_mixed_2336'):
         if want == 2336:
             return stored_form1(user), None
         if want == 2352:
@@ -257,7 +291,11 @@ def stored_sector(track, lba):
     form = track['form']
     if form == 'audio_2352':
         return audio_sector(lba)
+    if form == 'cdi_xa_mixed_2336' and is_form2(track, lba):
+        return stored_form2(form2_payload(track['img'], track['number'], lba))
     user = _user(track, lba)
+    if form == 'gd_mode1_2048':
+        return user
     return raw_mode1(lba, user) if form in ('gd_mode1_2352', 'cdi_mode1_2352') else stored_form1(user)
 
 
@@ -271,13 +309,17 @@ def sector_crc(data):
 # ----------------------------------------------------------------------------
 
 def build_gdi(folder, img, spec):
-    """spec: list of (type, start_lba, count, ip_product|None). Returns the manifest entry."""
+    """spec: list of (type, start_lba, count, ip_product|None). type 'data' = 2352-byte raw Mode 1, 'data2048' =
+    the 2048 user bytes only (a .iso track, LOG R224), 'audio'. Returns the manifest entry."""
     os.makedirs(folder, exist_ok=True)
     tracks, lines, files = [], [str(len(spec))], []
     for i, (typ, start, count, ip) in enumerate(spec, 1):
-        fname = 'track%02d.%s' % (i, 'bin' if typ == 'data' else 'raw')
-        t = {'number': i, 'type': typ, 'form': 'gd_mode1_2352' if typ == 'data' else 'audio_2352',
-             'start_lba': start, 'sector_count': count, 'sector_size': 2352, 'file': fname, 'file_offset': 0,
+        ssz = 2048 if typ == 'data2048' else 2352
+        fname = 'track%02d.%s' % (i, {'data': 'bin', 'data2048': 'iso', 'audio': 'raw'}[typ])
+        form = {'data': 'gd_mode1_2352', 'data2048': 'gd_mode1_2048', 'audio': 'audio_2352'}[typ]
+        typ = 'audio' if typ == 'audio' else 'data'
+        t = {'number': i, 'type': typ, 'form': form,
+             'start_lba': start, 'sector_count': count, 'sector_size': ssz, 'file': fname, 'file_offset': 0,
              'img': img, 'ip_product': ip, 'ctrl': 4 if typ == 'data' else 0, 'parsed_sector_count': count}
         crc = 0
         with open(os.path.join(folder, fname), 'wb') as f:
@@ -286,9 +328,9 @@ def build_gdi(folder, img, spec):
                 crc = zlib.crc32(s, crc)
                 f.write(s)
         t['crc32'] = '%08x' % (crc & 0xFFFFFFFF)
-        t['bytes'] = count * 2352
+        t['bytes'] = count * ssz
         tracks.append(t)
-        lines.append('%d %d %d 2352 %s 0' % (i, start, t['ctrl'], fname))
+        lines.append('%d %d %d %d %s 0' % (i, start, t['ctrl'], ssz, fname))
         files.append(fname)
     text = '\n'.join(lines) + '\n'
     with open(os.path.join(folder, 'disc.gdi'), 'wb') as f:
@@ -343,7 +385,8 @@ PREGAP, DATA_POSTGAP, CDDA_MIN = 150, 2, 302
 def build_cdi(folder, img, sessions, volname='disc.cdi'):
     """sessions: list of sessions, each a list of (type, count, ip_product|None).
     type 'data' = Mode 2 Form 1 (2336 bytes stored, mkdcdisc), 'data1' = Mode 1 (2352 raw bytes stored,
-    DiscJuggler read mode 2). Audio counts are raised to 302 (mkdcdisc's floor). Returns the manifest entry."""
+    DiscJuggler read mode 2), ('datax', first, n) = Mode 2 stored 2336 whose sectors first .. first + n - 1
+    (relative to the track) are Form 2, the others Form 1 (LOG R224). Audio counts are raised to 302 (mkdcdisc's floor). Returns the manifest entry."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'disc.cdi')
     tracks, sess_lens, layout = [], [], []
@@ -356,18 +399,24 @@ def build_cdi(folder, img, sessions, volname='disc.cdi'):
         row = []
         for (typ, count, ip) in sess:
             number += 1
+            form2 = None
+            if isinstance(typ, tuple):
+                typ, form2 = typ[0], [typ[1], typ[2]]
             if typ == 'audio':
                 count, post = max(count, CDDA_MIN), 0
             else:
                 post = DATA_POSTGAP
-            form = {'audio': 'audio_2352', 'data': 'cdi_xa_form1_2336', 'data1': 'cdi_mode1_2352'}[typ]
-            ssz = 2336 if form == 'cdi_xa_form1_2336' else 2352
+            form = {'audio': 'audio_2352', 'data': 'cdi_xa_form1_2336', 'data1': 'cdi_mode1_2352',
+                    'datax': 'cdi_xa_mixed_2336'}[typ]
+            ssz = 2336 if form in ('cdi_xa_form1_2336', 'cdi_xa_mixed_2336') else 2352
             t = {'number': number, 'type': 'audio' if typ == 'audio' else 'data', 'session': si + 1,
                  'form': form,
                  'start_lba': pos, 'sector_count': count, 'pregap': PREGAP, 'postgap': post,
                  'sector_size': ssz, 'file': 'disc.cdi',
                  'img': img, 'ip_product': ip, 'ctrl': 0 if typ == 'audio' else 4,
                  'parsed_sector_count': count + post}
+            if form2:
+                t['form2'] = form2
             t['file_offset'] = base + PREGAP * t['sector_size']
             base += (PREGAP + count + post) * t['sector_size']
             pos += PREGAP + count + post
@@ -379,7 +428,7 @@ def build_cdi(folder, img, sessions, volname='disc.cdi'):
         session_start += sl
     with open(path, 'wb') as f:
         for t in tracks:
-            gap = FORM2_GAP if t['form'] == 'cdi_xa_form1_2336' else bytes(2352)   # audio / Mode 1 gaps: zero sectors
+            gap = FORM2_GAP if t['sector_size'] == 2336 else bytes(2352)   # audio / Mode 1 gaps: zero sectors
             f.write(gap * PREGAP)
             crc = 0
             for n in range(t['sector_count']):
@@ -404,8 +453,8 @@ def build_cdi(folder, img, sessions, volname='disc.cdi'):
                 d += track_header()
                 last = ti == len(row) - 1
                 # DiscJuggler: track mode 0 audio / 1 Mode 1 / 2 Mode 2; read mode 0 = 2048, 1 = 2336, 2 = 2352 bytes stored
-                track_mode = {'audio_2352': 0, 'cdi_mode1_2352': 1, 'cdi_xa_form1_2336': 2}[t['form']]
-                read_mode = {'audio_2352': 2, 'cdi_mode1_2352': 2, 'cdi_xa_form1_2336': 1}[t['form']]
+                track_mode = {'audio_2352': 0, 'cdi_mode1_2352': 1}.get(t['form'], 2)
+                read_mode = 1 if t['sector_size'] == 2336 else 2
                 tl = t['sector_count'] + t['postgap']
                 td = bytearray()
                 td += struct.pack('<H', 2)
@@ -494,6 +543,46 @@ def crc_file(path):
 VARIANTS = ((8, 'gdi', gdi_spec_08), (9, 'gdi', gdi_spec_09), (10, 'cdi', cdi_spec_10), (11, 'cdi', cdi_spec_11))
 
 
+# CD_READ variant set (--set cdvar, LOG R224): the two images tools/cdvar reads (its cases.h holds the lengths
+# and CRCs, from cdvar_cases.py). Sizes are fixed (no --small): the contents never change.
+# 20 = GDI: track 1 data (2352), track 2 audio, track 3 data (2352, IP.BIN), track 4 data stored 2048.
+# 21 = CDI: session 1 audio, session 2 a Mode 2 track stored 2336 with Form 2 sectors 64..95 (+ the postgap).
+def gdi_spec_20(small):
+    return [('data', 0, 300, None), ('audio', 756, 302, None), ('data', 45000, 200, 'NETGD CDVAR 20'),
+            ('data2048', 45350, 100, None)]
+
+
+def cdi_spec_21(small):
+    return [[('audio', CDDA_MIN, None)], [(('datax', 64, 32), 400, 'NETGD CDVAR 21')]]
+
+
+CDVAR = ((20, 'gdi', gdi_spec_20), (21, 'cdi', cdi_spec_21))
+
+
+def make_cdvar(outdir, dirs=None, force=False):
+    """--set cdvar: images 20 (GDI) and 21 (CDI) into OUTDIR/<dirs[0]> and OUTDIR/<dirs[1]> (default 20, 21;
+    the folder names do not change the contents)."""
+    dirs = dirs or [n for n, _, _ in CDVAR]
+    if len(dirs) != len(CDVAR) or len(set(dirs)) != len(dirs) or any(not 1 <= d <= 9999 for d in dirs):
+        raise SystemExit('error: --dirs takes two different folder numbers, e.g. --dirs 170,171')
+    if os.path.exists(outdir) and os.listdir(outdir) and not force:
+        raise SystemExit('error: %s is not empty (use --force to write into it)' % outdir)
+    os.makedirs(outdir, exist_ok=True)
+    manifest = {'tool': 'mksdcard', 'version': VERSION, 'small': False, 'set': 'cdvar', 'folders': {}, 'images': {}}
+    for (n, kind, spec), d in zip(CDVAR, dirs):
+        name = '%02d' % d
+        folder = os.path.join(outdir, name)
+        e = build_gdi(folder, n, spec(False)) if kind == 'gdi' else build_cdi(folder, n, spec(False))
+        e['folder'] = name
+        e['img'] = n
+        e['file_crc32'] = {fn: crc_file(os.path.join(folder, fn)) for fn in e['files']}
+        manifest['images'][name] = e
+    with open(os.path.join(outdir, MANIFEST_NAME), 'w') as f:
+        json.dump(manifest, f, indent=1, sort_keys=True)
+        f.write('\n')
+    return manifest
+
+
 def make_variants(outdir, small=False, force=False, only=None):
     """--set variants: only the extra images 08, 09 (GDI), 10 (CDI, Mode 1) and 11 (CDI, audio only), to copy next
     to an existing card's 01-07. only = a set of folder numbers to build (None = all of them)."""
@@ -573,9 +662,11 @@ def main(argv=None):
     ap.add_argument('--dcload', help='dcload-ip CDI to copy as OUTDIR/02/disc.cdi')
     ap.add_argument('--small', action='store_true', help='a few MB instead of ~100 MB (for tests)')
     ap.add_argument('--force', action='store_true', help='write into a non-empty OUTDIR')
-    ap.add_argument('--set', choices=('card', 'variants'), default='card',
+    ap.add_argument('--set', choices=('card', 'variants', 'cdvar'), default='card',
                     help='card = the full 01-07 card (default); variants = only the extra images 08, 09 (GDI), '
-                         '10 (CDI, Mode 1) and 11 (CDI, audio only)')
+                         '10 (CDI, Mode 1) and 11 (CDI, audio only); cdvar = the two images tools/cdvar reads '
+                         '(20 GDI, 21 CDI with Form 2 sectors)')
+    ap.add_argument('--dirs', help='with --set cdvar: the two folder numbers to write (default 20,21)')
     ap.add_argument('--only', help='with --set variants: comma-separated folder numbers to build (e.g. 11)')
     a = ap.parse_args(argv)
     only = None
@@ -588,7 +679,17 @@ def main(argv=None):
             raise SystemExit('error: --only takes folder numbers, e.g. --only 11')
         if not only:
             raise SystemExit('error: --only takes folder numbers, e.g. --only 11')
-    if a.set == 'variants':
+    dirs = None
+    if a.dirs is not None:
+        if a.set != 'cdvar':
+            raise SystemExit('error: --dirs needs --set cdvar')
+        try:
+            dirs = [int(x) for x in a.dirs.split(',')]
+        except ValueError:
+            raise SystemExit('error: --dirs takes two folder numbers, e.g. --dirs 170,171')
+    if a.set == 'cdvar':
+        m = make_cdvar(a.outdir, dirs, a.force)
+    elif a.set == 'variants':
         m = make_variants(a.outdir, a.small, a.force, only)
     else:
         m = make_card(a.outdir, a.menu, a.dcload, a.small, a.force)
