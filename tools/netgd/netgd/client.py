@@ -89,6 +89,7 @@ ERRORS = {
     "exists": Exists, "not_empty": NotEmpty, "not_a_dir": Conflict, "is_a_dir": Conflict, "busy": Busy,
     "rearm_needed": RearmNeeded, "session_ended": SessionEnded, "offset_mismatch": OffsetMismatch,
     "job_state": JobState, "no_dcload": NoDcload, "fragmented": Fragmented, "game_exists": Conflict,
+    "not_mgr": Conflict,
     "etag_mismatch": PreconditionFailed, "if_match_required": PreconditionFailed,
     "crc_mismatch": CrcMismatch, "file_crc_mismatch": FileCrcMismatch, "verify_mismatch": FileCrcMismatch,
     "no_sdw": Unavailable, "arm_failed": Unavailable, "vmu_unreadable": Unavailable,
@@ -512,6 +513,15 @@ class NetgdClient(object):
     def rename(self, src, dst, overwrite=False, force=False, on_approval=None):
         return self.request("POST", "/api/sd/rename", json_body={"from": src, "to": dst, "overwrite": bool(overwrite),
                                                                   "force": bool(force)}, on_approval=on_approval)
+
+    def selftag(self, path, remove=False, on_approval=None):
+        """POST /api/sd/selftag (spec 9.3): mark the folder `path` (directly under the root, holding netgd-mgr.cdi and
+        nothing else) as netgd-mgr's own with NETGD-MGR.TAG, or remove=True: take the mark away.  The Dreamcast asks
+        for the A button every time.  Returns {"path", "tagged", "changed", ...}."""
+        q = {"path": path}
+        if remove:
+            q["remove"] = 1
+        return self.request("POST", "/api/sd/selftag", q, on_approval=on_approval)
 
     def delete(self, path, recursive=False, force=False, on_approval=None):
         q = {"path": path}

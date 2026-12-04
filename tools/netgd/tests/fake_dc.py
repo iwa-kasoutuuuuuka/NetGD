@@ -465,7 +465,8 @@ class FakeDC(object):
             self.state = "ended"
             self._event(type="session", state="ended")
         return 200, {"session": self._session(), "reset_required": self.reset_required,
-                     "message": "Reset the Dreamcast so that GDEMU reads the SD card again"}
+                     "message": "Reset the Dreamcast so that GDEMU reads the SD card again" if self.reset_required
+                     else "Nothing was written to the SD card: no reset is needed"}
 
     def _job(self, jid):
         j = self.jobs.get(jid)
@@ -695,6 +696,66 @@ class FakeDC(object):
         self._mk(path, True)
         self._wrote()
         return 201, {"path": path}
+
+    def r_selftag(self, q, h, b):
+        """POST /api/sd/selftag (spec 9.3): the one way to NETGD-MGR.TAG, always behind the A button"""
+        self._sd_gate()
+        self._busy()
+        path = self._path(q)
+        if path == "/" or path.count("/") != 1:
+            raise ApiError(400, "bad_path", "a folder directly under the root (/NAME)", path=path)
+        remove = q.get("remove") == "1"
+        n = self.node(path)
+        if n is None:
+            raise ApiError(404, "not_found", "%s not found" % path, path=path)
+        if not n.dir:
+            raise ApiError(409, "not_a_dir", "%s is not a folder" % path, path=path)
+        has_tag = n.child(SELF_TAG) is not None
+
+        def check():
+            if paths.under(path, "/01"):
+                raise ApiError(403, "protected", "%s is protected" % path, path=path, reason="menu")
+            if remove or n.child(SELF_TAG) is not None:
+                return
+            hit = paths.guard(path, "delete", self.mounted, self.self_folder)
+            if hit is not None and hit[0] == "protected":
+                raise ApiError(403, "protected", "%s is protected" % path, path=path, reason=hit[1])
+            kids = list(n.kids.values())
+            extra = [k for k in kids if k.dir or not (k.name.lower() in ("name.txt", "netgd.mf")
+                                                      or k.name.lower().endswith(".cdi"))]
+            if extra:
+                unfinished = any(k.name.lower() == "netgd.ckp" or k.name.lower().endswith(".ngp") for k in extra)
+                raise ApiError(409, "not_mgr", "the folder holds something else", path=path,
+                               why="unfinished" if unfinished else "extra", name=extra[0].name)
+            if sum(1 for k in kids if k.name.lower().endswith(".cdi")) != 1:
+                raise ApiError(409, "not_mgr", "exactly one .cdi", path=path, why="no_cdi")
+            ti = folder_title(n)
+            if not ti["ipbin"] or ti["ipbin"]["title"] != "NETGD MANAGER":
+                raise ApiError(409, "not_mgr", "the .cdi is not netgd-mgr", path=path, why="title",
+                               title=(ti["ipbin"] or {}).get("title"))
+        check()
+        if remove and not has_tag:
+            return 200, {"path": path, "tagged": False, "changed": False}
+        if not remove and has_tag:
+            return 200, {"path": path, "tagged": True, "changed": False}
+
+        def run():
+            check()                                     # again after the A: the folder may have changed
+            if remove:
+                n.kids.pop(SELF_TAG.lower(), None)
+                if self.self_folder and paths.same(self.self_folder, path):
+                    self.self_folder = None
+                self._wrote()
+                return 200, {"path": path, "tagged": False, "changed": True}
+            n.add(Node(SELF_TAG, False))
+            guarded = self.mode == "standalone"
+            if guarded:
+                self.self_folder = path
+            self._wrote()
+            return 201, {"path": path, "tagged": True, "changed": True, "guarded": guarded}
+        prompt = ("Unprotect %s (remove its NETGD-MGR.TAG)?" if remove
+                  else "Protect %s as netgd-mgr's own folder (NETGD-MGR.TAG)?") % path
+        return self._approval("sd.selftag", prompt, run, bypass=False)
 
     def r_rename(self, q, h, b):
         self._sd_gate()
@@ -1372,6 +1433,7 @@ ROUTES = [
     ("PUT", r"/api/sd/file", FakeDC.r_file_put),
     ("DELETE", r"/api/sd/file", FakeDC.r_delete),
     ("POST", r"/api/sd/mkdir", FakeDC.r_mkdir),
+    ("POST", r"/api/sd/selftag", FakeDC.r_selftag),
     ("POST", r"/api/sd/rename", FakeDC.r_rename),
     ("POST", r"/api/sd/verify", FakeDC.r_verify),
     ("POST", r"/api/sd/image", FakeDC.r_image_begin),

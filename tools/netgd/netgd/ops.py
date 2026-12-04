@@ -243,6 +243,28 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             mode = "resume"
 
 
+def install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=None, log=None):
+    """Put netgd-mgr itself on the SD card so that GDmenu can start it, and have the Dreamcast mark the folder as its
+    own (NETGD-MGR.TAG, spec 9.3): send `cdi` like any image (resumable; nothing is sent when the folder already
+    holds it), then POST /api/sd/selftag, which the Dreamcast asks its A button for.  The DC refuses the mark unless
+    the folder holds the netgd-mgr CDI and nothing else.  A folder that is marked already (and so guarded when
+    netgd-mgr runs from the card) is left as it is.
+    Returns {"folder", "sent" (the send_image result or None), "tagged", "changed"}."""
+    if not str(cdi).lower().endswith(".cdi"):
+        raise ImageError("install-mgr takes netgd-mgr.cdi, not %s" % os.path.basename(str(cdi)))
+    sent = None
+    try:
+        sent = send_image(client, cdi, slot=slot, name=name, progress=progress, log=log)
+        folder = sent["folder"]
+    except cl.Protected as e:
+        # only "this very folder is netgd-mgr's own already" goes on to the (idempotent) mark
+        folder = (e.body or {}).get("path")
+        if (e.body or {}).get("reason") != "self" or not folder:
+            raise
+    r = client.selftag(folder, on_approval=on_approval)
+    return {"folder": folder, "sent": sent, "tagged": bool(r.get("tagged")), "changed": bool(r.get("changed"))}
+
+
 def _stop_own_stale_job(client, jid, folder_path):
     """True when job `jid` was an image job for folder_path that nobody feeds (state `transfer`) and is now stopped"""
     if not jid:
