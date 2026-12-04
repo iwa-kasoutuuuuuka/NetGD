@@ -3135,6 +3135,9 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：コードとホスト試験。実機は未確認。Sonnet の再レビューが必要。
 - 関連：`mcu/netgd/src/{b4_sdw,b4_srv}.rs`、`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`tools/netgd-recv/src/recv_core.c`、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
 
+- **実機（2026-12-04、R215/R216 の T1）**：`NETGD-b8sdw2.OGF` を BBA 更新で入れた（「Installed」、末尾 0x4384aef7）。`netgd-send prepare gd_b0hello/disc.gdi --job H:
+etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ付きの道を扱えない）、dc_run で `netgd-recv.elf`。**デバイス 1 が実機で初めて動いた**：ARM → 6 ファイル（1,043,967 B）を `NGD:DONE 0001 ok`・`NGD:FINISH ok`、`PF b4 sdw end=1 wr_cmds=195 wr_sec=2166 rd_sec=62868 refused=0 io_err=0`、ファイルごとの VERIFY はすべて ok（2.2 MB/s）。ドライブのカード書き込みは `wr_kbps=1224`（card_us の大半）、全体は `rate≈37 KB/s`（`/pc/` 読みか KOS g1ata の PIO が律速、未切り分け）。リセット後 GDmenu にフォルダ 160 が出てカラーバー。PC で 6 ファイルとも元とバイト一致（`DISC.GDI` は大文字・`NETGD.MF` が増える、日付は 1998-12-02＝KOS の時計）、他のファイルの一覧・ハッシュは前と同じ、chkdsk 問題なし。残り：全体の速さ（1 GB で数時間）、T2〜T4。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
