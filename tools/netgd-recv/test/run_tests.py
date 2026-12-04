@@ -740,7 +740,8 @@ class TestSdw(Base):
         for k in (60, 100):                      # data commands (no FNV check: the bit lands on the card)
             img = self.mkimage("c%d.img" % k)
             self.set_mode("j", "new")
-            run = self.run_app(img, "j", "--caps", SDW_CAPS, "--flip", str(k))
+            # 16 KiB reads (one 32-sector command each) keep these command numbers inside the data
+            run = self.run_app(img, "j", "--caps", SDW_CAPS, "--flip", str(k), "--read", "16384")
             self.assertEqual(run.rc, 1, run.text)
             self.assertTrue(run.has("NGD:ERROR 0001 code=ECRC"), run.text)
             self.assertEqual((run.n("arm"), run.n("disarm"), run.n("armed")), (1, 1, 0))
@@ -779,6 +780,149 @@ class TestSdwPowerLoss(Base):
         print("\nsweep fresh/small sdw:", st)
         self.assertGreater(st["resumed"], 5)
         self.assertGreater(st["visible_new"], 0)
+
+
+class TestFastMount(Base):
+    """R217: mount without the full FAT scan (FSInfo's free count as an estimate, the contiguous search scans lazily from
+    FSInfo's next-free hint), the default of NetGD b4 SD write sessions; NGD:TIME phase lines."""
+
+    def write_job(self, job, text):
+        os.makedirs(self.jobdir(job), exist_ok=True)
+        with open(os.path.join(self.jobdir(job), "job.ngj"), "w", newline="") as f:
+            f.write(text)
+
+    def fsinfo(self, img, free=None, nxt=None, lead=None):
+        """poke FSInfo (the sector after the boot sector); returns (free, next) as they were"""
+        with open(img, "r+b") as f:
+            pstart = struct.unpack_from("<I", f.read(512), 446 + 8)[0]
+            f.seek((pstart + 1) * 512)
+            sec = bytearray(f.read(512))
+            old = struct.unpack_from("<II", sec, 488)
+            if free is not None:
+                struct.pack_into("<I", sec, 488, free)
+            if nxt is not None:
+                struct.pack_into("<I", sec, 492, nxt)
+            if lead is not None:
+                struct.pack_into("<I", sec, 0, lead)
+            f.seek((pstart + 1) * 512)
+            f.write(sec)
+        return old
+
+    def time_line(self, run, tag="0001"):
+        m = re.search(r"^NGD:TIME %s (.*)$" % tag, run.text, re.M)
+        self.assertTrue(m, run.text)
+        kv = dict(re.findall(r"(\w+)=(\d+)", m.group(1)))
+        for k in ("total_ms", "prep_ms", "alloc_ms", "src_ms", "src_kib", "src_calls", "dev_ms", "dev_cmds", "dev_sectors",
+                  "ckp_ms", "ui_ms", "verify_ms", "commit_ms", "fat_scan"):
+            self.assertIn(k, kv, m.group(0))
+        return {k: int(v) for k, v in kv.items()}
+
+    def test_large_fat_no_scan_at_mount(self):
+        sectors = 4000000                                    # a FAT of 30,000+ sectors (a 128 GB card's size)
+        img = self.mkimage("big.img", sectors=sectors, cluster=512)
+        scan = TestHardening.fat_ref(self, img)[1]
+        self.assertGreater(scan, 30000)
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        r = self.prepare(gdi, "j", "FAST1")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertTrue(run.has("NGD:MOUNT pct=100 fat_sectors=0 ms="), run.text)
+        self.assertTrue(run.has("NGD:MOUNT")[-1].endswith(" free_src=fsinfo"), run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertRegex(run.text, r"(?m)^NGD:TIME session open_ms=\d+ mount_ms=\d+ fat_sectors=0 fast=1$")
+        tm = self.time_line(run)
+        self.assertLess(tm["fat_scan"], 300, "one lazy chunk (256 sectors) and the claims, not the whole FAT")
+        self.assertEqual(tm["src_kib"], sum(len(v) for v in exp.values()) // 1024)
+        self.assertLess(run.n("rcmds"), 400, run.text)       # the full scan alone is 2 * 120 commands
+        self.assertEqual(run.has("NGD:ALLOC"), [], run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "FAST1", exp)
+        code, out = self.collect("j")
+        self.assertEqual(code, 0, out)
+        # the same card with fullscan.req: the old mount (every FAT sector, twice)
+        open(os.path.join(self.jobdir("j"), "fullscan.req"), "w").close()
+        self.set_mode("j", "overwrite")
+        full = self.run_app(img, "j", "--caps", SDW_CAPS, sectors=sectors)
+        self.assertEqual(full.rc, 0, full.text)
+        self.assertTrue(full.has("NGD:MOUNT pct=100 fat_sectors=%d ms=" % scan), full.text)
+        self.assertRegex(full.text, r"(?m)^NGD:HELLO .* free_src=scan$")
+        self.assertGreater(full.n("rcmds"), 2 * (scan // 256))
+        print("\nfast mount: %d read commands for mount + put (full scan: %d)" % (run.n("rcmds"), full.n("rcmds")),
+              file=sys.stderr)
+
+    def test_bad_fsinfo_falls_back_to_the_scan(self):
+        for poke in ({"lead": 0}, {"free": 0xFFFFFFFF}, {"free": 10 ** 9}, {"nxt": 1}):
+            img = self.mkimage("c.img")
+            scan = TestHardening.fat_ref(self, img)[1]
+            self.fsinfo(img, **poke)
+            run = TestHardening.statfs(self, img, "--fastmount", "1")
+            self.assertEqual(run.rc, 0, run.text)
+            self.assertTrue(run.has("NGD:MOUNT pct=100 fat_sectors=%d ms=" % scan), "%r\n%s" % (poke, run.text))
+            self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=scan$")
+            self.assertEqual(TestHardening.free_of(self, run), TestHardening.fat_ref(self, img)[0])
+
+    def test_leaked_clusters_still_say_enospc(self):
+        # FSInfo says "all free", the FAT says 80 % used (a power cut inside someone's allocation): the estimate is near
+        # the need, so the space check counts the FAT first
+        sectors = 40 * 2048
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 100, [0x0FFFFFFF] * int(n * 0.8))
+        before = self.file_hash(img)
+        gdi = self.make_gdi("s")
+        self.prepare(gdi, "j", "LEAKY")
+        run = self.run_app(img, "j", "--fastmount", "1", sectors=sectors)
+        self.assertEqual(run.rc, 1, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        m = re.search(r"code=ENOSPC need=(\d+) free=(\d+)", run.text)
+        self.assertTrue(m, run.text)
+        self.assertLess(int(m.group(2)), 10 * 1024 * 1024, "the free space of the decision must be counted")
+        self.assertEqual(self.file_hash(img), before)
+
+    def test_a_run_across_the_start_point_is_found_without_a_rescan(self):
+        # free clusters only in [A, B); FSInfo's hint H inside it, 100 entries into FAT sector 100: the lazy scan starts at
+        # sector 100, wraps, and must merge the two pieces of [A, H] to fit the big track
+        sectors, a, h = 40 * 2048, 1000, 128 * 100 + 100
+        b = h + 40
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 3, [0x0FFFFFFF] * (a - 3))
+        TestHardening.poke_fat(self, img, b, [0x0FFFFFFF] * (n + 2 - b))
+        self.fsinfo(img, free=b - a, nxt=h)
+        big = 2580 * 2352                                    # 11,852 clusters: more than either piece, less than both
+        self.assertGreater(-(-big // 512), 128 * 100 - a)
+        gdi = self.make_gdi("s", sizes=(big, 3 * 2352, 5 * 2048))
+        r = self.prepare(gdi, "j", "WRAP")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--headroom", "0", "--estmargin", "0", sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        # one lazy pass over the whole FAT (one closing ALLOC line), no full rescan after it
+        self.assertEqual(len(run.has("NGD:ALLOC pct=100 ")), 1, run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "WRAP", exp)
+
+    def test_resume_after_a_cut_inside_the_allocation_counts_the_fat(self):
+        gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))
+        r = self.prepare(gdi, "j", "CUTA", mode="resume")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        ref = self.run_app(self.mkimage("ref.img"), "j", "--caps", SDW_CAPS)
+        self.assertEqual(ref.rc, 0, ref.text)
+        lo, hi = ref.phase["ckp_created"][0], ref.phase["alloc_done"][0]
+        self.assertGreater(hi - lo, 2, ref.text)
+        img = self.mkimage()
+        cut = self.run_app(img, "j", "--caps", SDW_CAPS, "--cut", str((lo + hi) // 2))
+        self.assertNotEqual(cut.rc, 0, cut.text)
+        run = self.run_app(img, "j", "--caps", SDW_CAPS)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertTrue(run.has("NGD:ALLOC pct=100 fat_sectors="), "the interrupted allocation must make it count\n" + run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "CUTA", exp)
 
 
 class TestHardening(Base):

@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "xport_pc.h"
 #include "ng_plat.h"
 #include "ngdev.h"
@@ -93,10 +95,18 @@ static uint32_t sink_millis(void *ctx) { (void)ctx; return ng_plat_millis(); }
 
 /* ------------------------------------------------------------------ source */
 
+/* The image files are read with open()/read(), NOT stdio (R217): KOS has no fstat for /pc/ files, so newlib gives a
+   FILE a BUFSIZ (1 KiB) buffer and fread() of a 16 KiB block became 16 dcload reads of 1 KiB, each with dc-tool-ip's
+   ~25 ms end-of-transfer pause (send_data without -f): the 37 KB/s of the first HW test (R215 T1).  One read() here is
+   ONE dcload read of the whole block (ng_cfg.read_bytes, 256 KiB in an SD write session). */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 typedef struct {
     char paths[NG_MAX_FILES][200];
     int n;
-    FILE *f;
+    int fd;                                 /* -1 = closed */
 } src_t;
 
 static int src_open(void *ctx, int idx, uint64_t off)
@@ -104,17 +114,17 @@ static int src_open(void *ctx, int idx, uint64_t off)
     src_t *s = (src_t *)ctx;
     char buf[256];
     if (idx < 0 || idx >= s->n) return -1;
-    if (s->f) fclose(s->f);
-    s->f = fopen(ng_plat_pcpath(s->paths[idx], buf, sizeof buf), "rb");
-    if (!s->f) return -1;
+    if (s->fd >= 0) close(s->fd);
+    s->fd = open(ng_plat_pcpath(s->paths[idx], buf, sizeof buf), O_RDONLY | O_BINARY);
+    if (s->fd < 0) return -1;
     if (off && off <= 0x7FFFFFFFull) {
-        if (fseek(s->f, (long)off, SEEK_SET) != 0) return -1;
-    } else if (off) {                       /* beyond a 32-bit long: read and discard */
+        if (lseek(s->fd, (long)off, SEEK_SET) != (long)off) return -1;
+    } else if (off) {                       /* beyond a 32-bit offset: read and discard */
         static char skip[8192];
         uint64_t left = off;
         while (left) {
             size_t c = left > sizeof skip ? sizeof skip : (size_t)left;
-            if (fread(skip, 1, c, s->f) != c) return -1;
+            if (read(s->fd, skip, (unsigned)c) != (int)c) return -1;
             left -= c;
         }
     }
@@ -124,18 +134,18 @@ static int src_open(void *ctx, int idx, uint64_t off)
 static int32_t src_read(void *ctx, void *b, uint32_t n)
 {
     src_t *s = (src_t *)ctx;
-    if (!s->f) return -1;
-    return (int32_t)fread(b, 1, n, s->f);
+    if (s->fd < 0) return -1;
+    return (int32_t)read(s->fd, b, n);
 }
 
 static void src_close(void *ctx)
 {
     src_t *s = (src_t *)ctx;
-    if (s->f) fclose(s->f);
-    s->f = NULL;
+    if (s->fd >= 0) close(s->fd);
+    s->fd = -1;
 }
 
-static src_t g_src;
+static src_t g_src = { .fd = -1 };
 static ng_manifest_t g_man;
 
 static int load_src_list(const char *entry_dir, int nfiles, char *err, size_t en)
@@ -161,7 +171,8 @@ static int load_src_list(const char *entry_dir, int nfiles, char *err, size_t en
     free(txt);
     if (n != nfiles) { snprintf(err, en, "src.txt has %d lines, manifest has %d files", n, nfiles); return -1; }
     g_src.n = n;
-    g_src.f = NULL;
+    if (g_src.fd >= 0) close(g_src.fd);
+    g_src.fd = -1;
     return 0;
 }
 
@@ -279,6 +290,8 @@ int ng_pc_run(const char *jobdir, void (*ui)(const ng_ui_t *))
     if (pc_exists(path)) { ng_cfg.force = 1; had_force = 1; }
     snprintf(path, sizeof path, "%s/fragok.req", jobdir);
     if (pc_exists(path)) ng_cfg.allow_frag = 1;
+    snprintf(path, sizeof path, "%s/fullscan.req", jobdir);    /* R217: count the whole FAT at mount, not FSInfo */
+    if (pc_exists(path)) ng_cfg.fast_mount = 0;
     if (ng_pc_cfg_hook) ng_pc_cfg_hook();
 
     snprintf(path, sizeof path, "%s/job.ngj", jobdir);

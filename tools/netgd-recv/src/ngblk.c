@@ -92,8 +92,11 @@ int ngblk_write(uint32_t lba, uint32_t n, const void *buf)
 #ifdef NG_TEST_PAUSE_AT
     test_pause();
 #endif
+    /* R217: without the firmware's per-command check (NetGD b4's SD write session) nothing ties a command to one
+       STATUS compare: up to 256 sectors (one LBA28 WRITE SECTORS = one CMD25 on the card) per command. */
+    uint32_t max = ngblk_check_fnv ? NGBLK_WRITE_MAX : 256;
     while (n) {
-        uint32_t c = n > NGBLK_WRITE_MAX ? NGBLK_WRITE_MAX : n;
+        uint32_t c = n > max ? max : n;
         int r = write_cmd(lba, c, buf);
         if (r) return r;
         lba += c; n -= c; buf = (const uint8_t *)buf + (size_t)c * 512;

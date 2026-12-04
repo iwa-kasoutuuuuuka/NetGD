@@ -53,6 +53,9 @@ ng_err_t ng_delete(const ng_sink_t *sk, const char *folder);
 ng_err_t ng_list(const ng_sink_t *sk, const char *folder);
 ng_err_t ng_statfs(const ng_sink_t *sk);
 
+/* R217: a microsecond clock for the NGD:TIME phase lines (KOS: timer_us_gettime64); NULL = the sink's millis x 1000 */
+extern uint32_t (*ng_time_us)(void);
+
 /* a put-time error line: NGD:ERROR <tag> code=... */
 void ng_emit_error(const ng_sink_t *sk, const char *tag, ng_err_t e, int file, uint64_t off, const char *msg);
 void ng_emitf(const ng_sink_t *sk, int throttled, const char *fmt, ...);

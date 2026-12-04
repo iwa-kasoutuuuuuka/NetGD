@@ -96,7 +96,16 @@ static void *g_alloc_ctx;
 
 static void runs_stale(void);
 static void note_overwrite(const char *path);
+static uint32_t get32(const uint8_t *p);
 static void runs_reset(void) { g_nruns = 0; g_runs_evicted = 0; g_runs_stale = 0; }
+
+/* R217 fast mount (ngfs_mount_fast): no scan at mount; the table is filled LAZILY, one NGFS_SCAN_SECTORS chunk at a
+   time, starting at the FAT sector of FSInfo's next-free hint and wrapping around once.  While g_lazy is set the
+   table only describes the sectors scanned so far, so "no run" is never concluded from it (find_run scans on). */
+static int g_lazy;
+static uint32_t g_lz_next, g_lz_left, g_lz_start;   /* next FAT sector (relative), sectors still to scan, first one */
+static int g_free_est;                              /* free_clst came from FSInfo, not from a count */
+uint32_t ngfs_scan_sectors;                         /* FAT sectors read by the bulk scans, claims and lazy steps */
 
 static void runs_add(uint32_t start, uint32_t len)
 {
@@ -123,9 +132,11 @@ static int scan_fat(ngfs_scan_tick tick, void *ctx, int mount)
     uint32_t total = (uint32_t)(((uint64_t)nent * 4 + 511) / 512);
     uint32_t nfree = 0, first_free = 0, ent = 0, rs = 0, rl = 0;
     runs_reset();
+    g_lazy = 0;                                                 /* a full scan makes the table complete */
     if (!mount && tick) tick(ctx, 0, total);
     for (uint32_t done = 0; done < total;) {
         uint32_t n = total - done > NGFS_SCAN_SECTORS ? NGFS_SCAN_SECTORS : total - done;
+        ngfs_scan_sectors += n;
         if (ngblk_read_twice((uint32_t)g_fs.fatbase + done, n, chunk)) { runs_reset(); g_runs_stale = 1; return -1; }
         for (const uint8_t *e = chunk, *end = chunk + (size_t)n * 512; e < end && ent < nent; e += 4, ent++) {
             if (ent >= 2 && fat_free(e)) {
@@ -143,7 +154,64 @@ static int scan_fat(ngfs_scan_tick tick, void *ctx, int mount)
     if (mount) {
         g_fs.free_clst = nfree;
         g_fs.fsi_flag |= 1;
+        g_free_est = 0;
         if (first_free && (g_fs.last_clst < 2 || g_fs.last_clst >= nent)) g_fs.last_clst = first_free - 1;
+    }
+    return 0;
+}
+
+static uint32_t fat_total_sectors(void) { return (uint32_t)(((uint64_t)g_fs.n_fatent * 4 + 511) / 512); }
+
+static void lazy_begin(uint32_t hint_clst)
+{
+    runs_reset();
+    if (hint_clst < 2 || hint_clst >= (uint32_t)g_fs.n_fatent) hint_clst = 2;
+    g_lz_start = g_lz_next = hint_clst / 128;
+    g_lz_left = fat_total_sectors();
+    g_lazy = 1;
+}
+
+/* A piece of a free run seen by a lazy step.  Runs go on across chunk boundaries (and across the start point, where
+   the scan wraps): a piece that touches a table entry is merged into it, so the table holds the whole run. */
+static void lazy_add(uint32_t start, uint32_t len)
+{
+    for (int i = 0; i < g_nruns; i++) {
+        if (g_runs[i].start + g_runs[i].len == start) { g_runs[i].len += len; return; }
+        if (start + len == g_runs[i].start) { g_runs[i].start = start; g_runs[i].len += len; return; }
+    }
+    runs_add(start, len);
+}
+
+/* One lazy chunk: read it twice (ngblk_read_twice), add its free runs to the table (lazy_add).  At the end of the FAT the
+   scan goes on at sector 0; when every sector has been scanned the table is complete (g_lazy = 0).  If the table
+   overflowed on the way, a piece of a run may have been dropped while the rest of it stayed (pessimistic): then the
+   table is marked stale, so that find_run scans the whole FAT once more before it says "no run".  0 ok, -1 read error. */
+static int lazy_step(void)
+{
+    static uint8_t chunk[NGFS_SCAN_SECTORS * 512] __attribute__((aligned(32)));
+    uint32_t total = fat_total_sectors(), nent = (uint32_t)g_fs.n_fatent;
+    uint32_t n = g_lz_left > NGFS_SCAN_SECTORS ? NGFS_SCAN_SECTORS : g_lz_left;
+    uint32_t ent, end, rs = 0, rl = 0;
+    if (n > total - g_lz_next) n = total - g_lz_next;
+    ngfs_scan_sectors += n;
+    if (ngblk_read_twice((uint32_t)g_fs.fatbase + g_lz_next, n, chunk)) { g_lazy = 0; runs_reset(); g_runs_stale = 1; return -1; }
+    ent = g_lz_next * 128;
+    end = (g_lz_next + n) * 128 < nent ? (g_lz_next + n) * 128 : nent;
+    for (const uint8_t *e = chunk; ent < end; e += 4, ent++) {
+        if (ent >= 2 && fat_free(e)) {
+            if (!rl++) rs = ent;
+        } else if (rl) {
+            lazy_add(rs, rl);
+            rl = 0;
+        }
+    }
+    if (rl) lazy_add(rs, rl);
+    g_lz_next += n;
+    g_lz_left -= n;
+    if (g_lz_next >= total) g_lz_next = 0;
+    if (!g_lz_left) {
+        g_lazy = 0;
+        if (g_runs_evicted) g_runs_stale = 1;
     }
     return 0;
 }
@@ -185,12 +253,65 @@ ng_err_t ngfs_mount(char *why, size_t whyn, ngfs_scan_tick tick, void *ctx)
     return NG_OK;
 }
 
+/* FSInfo (the sector after the boot sector, where FatFs found it): 0 and *free / *next when it is complete and
+   plausible (all three signatures, free count <= clusters, next-free a cluster or "unknown"), else -1.  Read like
+   every metadata sector (ngblk_read: twice and compared). */
+static int fsinfo_read(uint32_t *free_cl, uint32_t *next)
+{
+    uint32_t ncl = (uint32_t)g_fs.n_fatent - 2, f, nx;
+    if (g_fs.fsi_flag & 0x80) return -1;            /* FatFs found no FSInfo next to the boot sector */
+    if (ngblk_read((uint32_t)g_fs.volbase + 1, 1, g_sec)) return -1;
+    if (get32(g_sec) != 0x41615252u || get32(g_sec + 484) != 0x61417272u || get32(g_sec + 508) != 0xAA550000u) return -1;
+    f = get32(g_sec + 488);
+    nx = get32(g_sec + 492);
+    if (f > ncl) return -1;                         /* 0xFFFFFFFF ("unknown") too */
+    if (nx != 0xFFFFFFFFu && (nx < 2 || nx >= (uint32_t)g_fs.n_fatent)) return -1;
+    *free_cl = f;
+    *next = nx == 0xFFFFFFFFu ? 2 : nx;
+    return 0;
+}
+
+ng_err_t ngfs_mount_fast(char *why, size_t whyn, ngfs_scan_tick tick, void *ctx)
+{
+    ng_err_t e;
+    uint32_t fr = 0, nx = 2;
+    ngblk_readonly = 0;
+    if ((e = mount_checked(why, whyn)) != NG_OK) return e;
+    if (fsinfo_read(&fr, &nx) != 0) {               /* no usable FSInfo: count the FAT as ngfs_mount does */
+        if (scan_fat(tick, ctx, 1)) {
+            snprintf(why, whyn, "cannot read the FAT (no two reads agree)");
+            f_mount(NULL, "0:", 0);
+            return NG_E_IO;
+        }
+        g_mounted = 1;
+        return NG_OK;
+    }
+    g_fs.free_clst = fr;                            /* an estimate (see ngfs_free_is_estimate) */
+    g_free_est = 1;
+    if (g_fs.last_clst < 2 || g_fs.last_clst >= g_fs.n_fatent) g_fs.last_clst = nx;
+    lazy_begin(nx);
+    g_mounted = 1;
+    return NG_OK;
+}
+
+int ngfs_free_is_estimate(void) { return g_mounted && g_free_est; }
+
+ng_err_t ngfs_exact_free(ngfs_scan_tick tick, void *ctx)
+{
+    if (!g_mounted) return NG_E_STATE;
+    if (!g_free_est) return NG_OK;
+    if (tick) tick(ctx, 0, fat_total_sectors());
+    return scan_fat(tick, ctx, 1) ? (ng_diskio_bus_error ? NG_E_BUS : NG_E_IO) : NG_OK;
+}
+
 ng_err_t ngfs_mount_light(char *why, size_t whyn)
 {
     ng_err_t e;
     ngblk_readonly = 1;                 /* before the first FatFs call: nothing below may write */
     if ((e = mount_checked(why, whyn)) != NG_OK) { ngblk_readonly = 0; return e; }
     runs_reset();                       /* no FAT scan: there is no run table */
+    g_lazy = 0;
+    g_free_est = 0;
     g_mounted = 1;
     return NG_OK;
 }
@@ -199,6 +320,8 @@ void ngfs_unmount(void)
 {
     if (g_mounted) f_mount(NULL, "0:", 0);
     g_mounted = 0;
+    g_lazy = 0;
+    g_free_est = 0;
     g_alloc_tick = NULL;
     g_alloc_ctx = NULL;
     if (!ngblk_readonly) ngdev_flush();
@@ -710,8 +833,13 @@ static int claim_in_run(int idx, uint32_t need, uint32_t *at)
     g_runs[idx] = g_runs[--g_nruns];
     while (cl < end && !found) {
         uint32_t s0 = cl / 128, s1 = (end - 1) / 128;
-        uint32_t n = s1 - s0 + 1 > NGFS_SCAN_SECTORS ? NGFS_SCAN_SECTORS : s1 - s0 + 1;
-        uint32_t lim = (s0 + n) * 128 < end ? (s0 + n) * 128 : end;
+        /* R217: no further than the clusters still needed (a small file in a huge run: one sector, not 256) */
+        uint32_t s2 = (cl + (need - cn) - 1) / 128;
+        uint32_t n = (s2 < s1 ? s2 : s1) - s0 + 1;
+        uint32_t lim;
+        if (n > NGFS_SCAN_SECTORS) n = NGFS_SCAN_SECTORS;
+        lim = (s0 + n) * 128 < end ? (s0 + n) * 128 : end;
+        ngfs_scan_sectors += n;
         if (ngblk_read_twice((uint32_t)g_fs.fatbase + s0, n, chunk)) { runs_stale(); return -1; }
         for (; cl < lim; cl++) {
             if (fat_free(chunk + (size_t)(cl - s0 * 128) * 4)) {
@@ -740,12 +868,19 @@ static int best_run(uint32_t need)
 /* Where a run of `need` clusters is free: 1 *at, 0 there is none, -1 error, -2 unknown (use FatFs). */
 static int find_run(uint32_t need, uint32_t *at)
 {
-    int rescanned = 0;
+    int rescanned = 0, lazy_ticked = 0;
     for (;;) {
         int i = best_run(need);
         if (i >= 0) {
             int r = claim_in_run(i, need, at);
             if (r) return r;
+            continue;
+        }
+        if (g_lazy) {                               /* fast mount: scan on (one chunk) before anything is concluded */
+            uint32_t total = fat_total_sectors();
+            if (g_alloc_tick && !lazy_ticked++) g_alloc_tick(g_alloc_ctx, 0, total);
+            if (lazy_step()) return -1;
+            if (g_alloc_tick) g_alloc_tick(g_alloc_ctx, total - g_lz_left, total);
             continue;
         }
         if (!g_runs_stale && g_runs_evicted < need) return 0;

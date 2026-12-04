@@ -66,11 +66,15 @@ static void ui_progress(const ng_ui_t *u)
     }
 }
 
+static uint32_t time_us(void) { return (uint32_t)timer_us_gettime64(); }
+
 int main(int argc, char **argv)
 {
     char jobdir[160];
     int rc;
     (void)argc; (void)argv;
+
+    ng_time_us = time_us;                       /* NGD:TIME phase lines (R217) */
 
     ui_init();
     if (dcload_type != DCLOAD_TYPE_IP) {

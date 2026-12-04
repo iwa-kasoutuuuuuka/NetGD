@@ -32,6 +32,11 @@ typedef struct {
     int force_slow;         /* tests: use the FatFs write path even when the allocation is contiguous */
     uint32_t headroom;      /* free space kept beyond the need; design: 16 MiB */
     uint32_t mount_line_ms; /* least time between two NGD:MOUNT progress lines; 1000 */
+    /* R217: mount without the full FAT scan (ngfs_mount_fast: FSInfo's free count as an estimate, the contiguous
+       search scans the FAT lazily from FSInfo's next-free hint).  -1 = auto (NetGD b4 SD write sessions only),
+       0 = always the full scan (fullscan.req), 1 = always fast. */
+    int fast_mount;
+    uint32_t est_margin_mib;/* fast mount: an FSInfo estimate below need + headroom + this is checked by a FAT count; 1024 */
 } ng_cfg_t;
 
 extern ng_cfg_t ng_cfg;
