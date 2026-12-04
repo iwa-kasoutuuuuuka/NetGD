@@ -80,7 +80,7 @@ fn long_named_fragmented_tracks_in_a_numbered_folder() {
     // alias, some sharing a long prefix.
     let names = [
         "Track 03 - High Density Area.bin".to_string() + "x", // 33
-        "Crazy Taxi (Europe) (En,Fr,De,Es) (Track 03).bin".to_string(),
+        "Some Long Game Title (Region) (Lang,Lang) (Track 03).bin".to_string(),
         format!("{} (Track 01).bin", "A Very Long Game Title".repeat(3)),
         format!("{}.bin", "n".repeat(124)),
     ];
