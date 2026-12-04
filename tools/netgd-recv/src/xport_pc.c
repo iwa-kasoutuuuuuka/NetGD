@@ -109,6 +109,31 @@ typedef struct {
     int fd;                                 /* -1 = closed */
 } src_t;
 
+/* The largest offset src_open reaches with lseek (dcload's lseek takes a 32-bit signed offset).  A variable so that
+   the host tests can lower it (test_host --seekmax) and exercise the >2 GiB resume path on small files. */
+uint32_t ng_pc_seek_max = 0x7FFFFFFFu;
+
+/* Read and discard `left` bytes (resume beyond ng_pc_seek_max).  R218 (review of R217): big reads, one dcload read
+   per NG_SKIP_BYTES instead of per 8 KiB (each dcload read costs dc-tool-ip's ~25 ms pause without -f: a 3 GiB
+   resume used to spend hours here).  0 ok, -1 short file / read error. */
+#define NG_SKIP_BYTES (256u * 1024)
+static int src_skip(int fd, uint64_t left)
+{
+    static char small[8192];
+    char *b = left > sizeof small ? (char *)malloc(NG_SKIP_BYTES) : NULL;
+    uint32_t cap = b ? NG_SKIP_BYTES : (uint32_t)sizeof small;
+    int rc = 0;
+    if (!b) b = small;
+    while (left) {
+        uint32_t c = left > cap ? cap : (uint32_t)left;
+        int r = read(fd, b, c);
+        if (r <= 0) { rc = -1; break; }
+        left -= (uint32_t)r;
+    }
+    if (b != small) free(b);
+    return rc;
+}
+
 static int src_open(void *ctx, int idx, uint64_t off)
 {
     src_t *s = (src_t *)ctx;
@@ -117,16 +142,13 @@ static int src_open(void *ctx, int idx, uint64_t off)
     if (s->fd >= 0) close(s->fd);
     s->fd = open(ng_plat_pcpath(s->paths[idx], buf, sizeof buf), O_RDONLY | O_BINARY);
     if (s->fd < 0) return -1;
-    if (off && off <= 0x7FFFFFFFull) {
+    if (off && off <= ng_pc_seek_max) {
         if (lseek(s->fd, (long)off, SEEK_SET) != (long)off) return -1;
-    } else if (off) {                       /* beyond a 32-bit offset: read and discard */
-        static char skip[8192];
-        uint64_t left = off;
-        while (left) {
-            size_t c = left > sizeof skip ? sizeof skip : (size_t)left;
-            if (read(s->fd, skip, (unsigned)c) != (int)c) return -1;
-            left -= c;
-        }
+    } else if (off) {
+        /* Beyond a 32-bit offset: seek as far as lseek goes (a 64 KiB multiple), then read and discard the rest. */
+        long base = (long)(ng_pc_seek_max & ~0xFFFFu);
+        if (base && lseek(s->fd, base, SEEK_SET) != base) return -1;
+        if (src_skip(s->fd, off - (uint64_t)base)) return -1;
     }
     return 0;
 }

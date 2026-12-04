@@ -10,7 +10,8 @@
      test_host hang                       (never returns: for the time-limit test of run_tests.py)
    options: --cut N --ckp N --read N --readback 0|1 --slow --flip K --caps C --frag --force --sdw-refuse
             --stopafter N --pollms N --quiet --rflip K --rflip-all --rflipn K --rflipn-all --mountms N
-            --ua --failend2 --rflipn-from K --headroom BYTES --fastmount -1|0|1 --estmargin MIB */
+            --ua --failend2 --rflipn-from K --headroom BYTES --fastmount -1|0|1 --estmargin MIB
+            --seekmax BYTES (src_open: lseek limit, the >2 GiB resume path on small files) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,7 @@ extern void (*ng_pc_cfg_hook)(void);
 extern int ng_pc_pad_healthy;
 extern int sim_b_stuck;
 extern ngblk_stats_t ngblk_stats;
+extern uint32_t ng_pc_seek_max;
 
 static struct { long ckp, read; int readback, slow, frag, force; long mountms; long headroom; int fastmount; long estmargin; } opt =
     { -1, -1, -1, 0, 0, 0, -1, -1, -2, -1 };
@@ -387,6 +389,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--mountms")) opt.mountms = atol(argv[++i]);
         else if (!strcmp(argv[i], "--fastmount")) opt.fastmount = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--estmargin")) opt.estmargin = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--seekmax")) ng_pc_seek_max = (uint32_t)atol(argv[++i]);
         else if (!strcmp(argv[i], "--ua")) { sim_ua_mode = 1; sim_ua_pending = 1; }
         else if (!strcmp(argv[i], "--failend2")) sim_fail_end2 = 1;
         else if (!strcmp(argv[i], "--sdw-refuse")) sim_sdw_refuse = 1;

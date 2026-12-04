@@ -766,6 +766,26 @@ class TestSdw(Base):
         self.assertEqual(fc.errors, [])
         self.assert_image(fc, "BIGGAME", exp)
 
+    def test_resume_beyond_the_lseek_limit(self):
+        # R218 (review of R217): a resume offset past what lseek reaches (> 2 GiB on dcload) seeks to the limit's 64 KiB
+        # multiple and reads the rest in big pieces; --seekmax lowers the limit so a 1 MiB offset takes that path
+        MIB = 1 << 20
+        for seekmax in ("100000", "0"):
+            img = self.mkimage("s%s.img" % seekmax)
+            gdi = self.make_gdi("s" + seekmax, sizes=(1000 * 2352, 500 * 2352, 600 * 2048))
+            r = self.prepare(gdi, "j" + seekmax, "BIGGAME", mode="resume", chunk_mib=1)
+            exp = self.expected(gdi, prep_info(self, r, "j" + seekmax))
+            run = self.run_app(img, "j" + seekmax, "--ckp", str(MIB), "--pollms", "0", "--stopafter", "20")
+            self.assertEqual(run.rc, 2, run.text)
+            run = self.run_app(img, "j" + seekmax, "--ckp", str(MIB), "--seekmax", seekmax)
+            self.assertEqual(run.rc, 0, run.text)
+            res = run.has("NGD:RESUME 0001")
+            self.assertEqual(len(res), 1, run.text)
+            self.assertNotRegex(res[0], r"offset=0\b", "must resume inside the file: " + run.text)
+            fc = self.fs(img)
+            self.assertEqual(fc.errors, [])
+            self.assert_image(fc, "BIGGAME", exp)
+
 
 class TestSdwPowerLoss(Base):
     sectors = 80 * 2048
@@ -904,6 +924,31 @@ class TestFastMount(Base):
         fc = self.fs(img)
         self.assertEqual(fc.errors, [])
         self.assert_image(fc, "WRAP", exp)
+
+    def test_a_run_bridged_by_the_last_chunk_is_one_entry(self):
+        # R218 (review of R217): free clusters only in [A, B), the hint H in FAT sector 300, A in sector 7.  The lazy scan
+        # takes [H's sector, B) first, wraps, takes [A, 32768) from chunk 0..255, then chunk 256..299 is free from end to
+        # end and touches BOTH entries: they must become one, or the big track (more than either) finds no run
+        sectors, a, h = 40 * 2048, 1000, 128 * 300 + 100
+        b = h + 40
+        img = self.mkimage(sectors=sectors, cluster=512)
+        n = self.fs(img).ncl
+        TestHardening.poke_fat(self, img, 3, [0x0FFFFFFF] * (a - 3))
+        TestHardening.poke_fat(self, img, b, [0x0FFFFFFF] * (n + 2 - b))
+        self.fsinfo(img, free=b - a, nxt=h)
+        big = 7400 * 2352                                    # 33,994 clusters: more than [A, 32768) or [32768, B)
+        self.assertGreater(-(-big // 512), b - 32768)
+        self.assertGreater(-(-big // 512), 32768 - a)
+        gdi = self.make_gdi("s", sizes=(big, 3 * 2352, 5 * 2048))
+        r = self.prepare(gdi, "j", "BRIDGE")
+        exp = self.expected(gdi, prep_info(self, r, "j"))
+        run = self.run_app(img, "j", "--caps", SDW_CAPS, "--headroom", "0", "--estmargin", "0", sectors=sectors)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertRegex(run.text, r"(?m)^NGD:HELLO .* free_src=fsinfo$")
+        self.assertEqual(len(run.has("NGD:ALLOC pct=100 ")), 1, run.text)
+        fc = self.fs(img)
+        self.assertEqual(fc.errors, [])
+        self.assert_image(fc, "BRIDGE", exp)
 
     def test_resume_after_a_cut_inside_the_allocation_counts_the_fat(self):
         gdi = self.make_gdi("s", sizes=(300 * 2352, 61 * 2352, 130 * 2048))

@@ -172,14 +172,31 @@ static void lazy_begin(uint32_t hint_clst)
 }
 
 /* A piece of a free run seen by a lazy step.  Runs go on across chunk boundaries (and across the start point, where
-   the scan wraps): a piece that touches a table entry is merged into it, so the table holds the whole run. */
+   the scan wraps): a piece that touches a table entry is merged into it, so the table holds the whole run.  R218: the
+   last chunk before the start point can touch two entries at once (the wrapped part's piece at its start, the first
+   chunk's piece at its end); the grown entry is then merged with every entry it touches, until no pair touches. */
 static void lazy_add(uint32_t start, uint32_t len)
 {
-    for (int i = 0; i < g_nruns; i++) {
-        if (g_runs[i].start + g_runs[i].len == start) { g_runs[i].len += len; return; }
-        if (start + len == g_runs[i].start) { g_runs[i].start = start; g_runs[i].len += len; return; }
-    }
-    runs_add(start, len);
+    int i, k, merged;
+    for (i = 0; i < g_nruns; i++)
+        if (g_runs[i].start + g_runs[i].len == start || start + len == g_runs[i].start) break;
+    if (i == g_nruns) { runs_add(start, len); return; }
+    if (start < g_runs[i].start) g_runs[i].start = start;
+    g_runs[i].len += len;
+    do {
+        merged = 0;
+        for (k = 0; k < g_nruns; k++) {
+            if (k == i) continue;
+            if (g_runs[k].start + g_runs[k].len != g_runs[i].start && g_runs[i].start + g_runs[i].len != g_runs[k].start)
+                continue;
+            if (g_runs[k].start < g_runs[i].start) g_runs[i].start = g_runs[k].start;
+            g_runs[i].len += g_runs[k].len;
+            g_runs[k] = g_runs[--g_nruns];      /* the last entry moves into slot k */
+            if (i == g_nruns) i = k;            /* ... and that may have been the grown one */
+            merged = 1;
+            break;
+        }
+    } while (merged);
 }
 
 /* One lazy chunk: read it twice (ngblk_read_twice), add its free runs to the table (lazy_add).  At the end of the FAT the
