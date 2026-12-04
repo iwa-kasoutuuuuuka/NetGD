@@ -18,7 +18,11 @@ KOS_CFLAGS += -Wall -Wextra -Wno-unused-parameter -I../gdprobe \
 
 vpath %.c ../gdprobe
 
-all: rm-elf $(TARGET)
+# main.o holds GDI / CDI / RET / STOCK: always rebuilt, so a new value takes without `make clean`.
+all: rm-elf rm-main $(TARGET)
+
+rm-main:
+	-rm -f main.o
 
 include $(KOS_BASE)/Makefile.rules
 
