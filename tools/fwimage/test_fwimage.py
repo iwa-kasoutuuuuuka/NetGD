@@ -872,6 +872,77 @@ class Layout16k(unittest.TestCase):
             F.seal_resident(make_elf([(0x80000, bytes(b))]))
 
 
+class Fill16k(unittest.TestCase):
+    """R212 (BBA update in place): `fill` / `build --fill` grow the code image
+    inside, so the file always has the same size and the 6.0 resident, which
+    reads image after image to the end of the file, accepts it."""
+
+    B = 0x84000
+
+    def setUp(self):
+        F.set_layout("16k")
+
+    def tearDown(self):
+        F.set_layout("8k")
+
+    def small(self):
+        elf = make_elf([(self.B, app_blob(0x1234, base=self.B))])
+        (code,) = F.images_from_elf(elf, "2e", 9, fmt=3)
+        return code
+
+    def test_fill_keeps_the_app_and_reseals(self):
+        code = self.small()
+        (f,) = F.fill_file([code])
+        self.assertEqual(f.header.length, 0x1BE00)
+        self.assertEqual(len(f.pack()), 512 + 0x1BE00)
+        n = code.header.length
+        # the application's bytes are unchanged, the gap is erased flash
+        self.assertEqual(f.payload[:0x100], code.payload[:0x100])
+        self.assertEqual(f.payload[0x120:n - 4], code.payload[0x120:n - 4])
+        self.assertEqual(f.payload[n - 4:0x1BE00 - 4], b"\xff" * (0x1BE00 - n))
+        F.check_descriptor(f.payload[0x100:0x120], 0x1BE00)
+        F.check_trailer(f.payload)
+        self.assertEqual((f.header.image_version, f.header.layout, f.header.dest), (9, 0x4000, self.B))
+        F.validate_file(list(F.iter_images(f.pack(), (3,))), "2e")
+        # filling twice is the same file
+        self.assertEqual(F.fill_file([f])[0].pack(), f.pack())
+
+    def test_fill_sizes(self):
+        code = self.small()
+        (f,) = F.fill_file([code], 0x8000)
+        self.assertEqual(f.header.length, 0x8000)
+        for bad in (0x1BE00 + 512, 0x1C000, 0x1000 - 512, 0x8000 + 4):
+            with self.assertRaises(F.FwImageError) as cm:
+                F.fill_file([code], bad)
+            self.assertEqual(cm.exception.kind, "BadLength")
+
+    def test_fill_refuses_other_files(self):
+        code = self.small()
+        bits = F.make_image(F.KIND_BITSTREAM, "2e", F.PLANE1_BASE, b"\x11" * 512, 0, 3)
+        for imgs in ([code, bits], [bits], []):
+            with self.assertRaises(F.FwImageError):
+                F.fill_file(imgs)
+
+    def test_cli_build_fill_and_fill(self):
+        elf = make_elf([(self.B, app_blob(0x1234, base=self.B))])
+        with tempfile.TemporaryDirectory() as d:
+            e = os.path.join(d, "a.elf")
+            o1 = os.path.join(d, "a.ogf")
+            o2 = os.path.join(d, "b.ogf")
+            o3 = os.path.join(d, "c.ogf")
+            with open(e, "wb") as f:
+                f.write(elf)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(F.main(["--layout", "16k", "build", "--elf", e, "--target", "2e", "--format", "3",
+                                         "-o", o1, "--image-version", "3"]), 0)
+                self.assertEqual(F.main(["--layout", "16k", "build", "--elf", e, "--target", "2e", "--format", "3",
+                                         "-o", o2, "--image-version", "3", "--fill"]), 0)
+                self.assertEqual(F.main(["--layout", "16k", "fill", o1, "-o", o3]), 0)
+            b2, b3 = open(o2, "rb").read(), open(o3, "rb").read()
+            self.assertEqual(len(b2), 114688)
+            self.assertEqual(b2, b3)
+
+
 class SealFillsGaps(unittest.TestCase):
     """R211 / Fable F5: `seal` leaves no unloaded byte inside the image."""
 
