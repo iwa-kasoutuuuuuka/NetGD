@@ -108,7 +108,9 @@ class TestServer(unittest.TestCase):
         t = self.server.netgd_tools
         img = os.path.join(self.tmp, "game.gdi")
         with open(img, "wb") as f:
-            f.write(b"1 1 0 4 2352 track01.bin 0")
+            f.write(b"1\n1 0 4 2352 track01.bin 0\n")
+        with open(os.path.join(self.tmp, "track01.bin"), "wb") as f:
+            f.write(b"t" * 2352)
         job = t.sd_send_image(img, wait_s=0)
         fn = self.server._tool_manager.get_tool("job_status").fn
         res = anyio.run(lambda: fn(job_id=job["job_id"], wait_s=10, ctx=Ctx()))

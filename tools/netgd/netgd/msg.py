@@ -103,6 +103,7 @@ E = {
     "no_dc_tool": ("dc-tool-ip が見つかりません（DC_TOOL_IP か DREAMSDK_HOME を設定）", "dc-tool-ip not found (set DC_TOOL_IP or DREAMSDK_HOME)"),
     "no_elf": ("netgd-mgr.elf が見つかりません（NETGD_MGR_ELF を設定）", "netgd-mgr.elf not found (set NETGD_MGR_ELF)"),
     "exited": ("dc-tool-ip が終了しました（ログを確認してください）", "dc-tool-ip exited (see the log)"),
+    "bad_host": ("Dreamcast のアドレスが正しくありません（例: 192.168.10.2）", "not a valid Dreamcast address (example: 192.168.10.2)"),
 }
 
 REASONS = {

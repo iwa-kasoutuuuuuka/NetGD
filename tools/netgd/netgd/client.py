@@ -119,6 +119,20 @@ class Response(object):
         return self.headers.get(name.lower(), default)
 
 
+MAX_DIR_ENTRIES = 65536       # FAT: at most 65536 entries in one folder
+_NAME_BAD = set('/\\:')
+
+
+def check_entry_name(name, where=""):
+    """A name in a folder listing becomes part of SD paths and, on a download, of PC paths.  A real card cannot
+    hold these names; an answer that has one (a broken or fake server) is refused instead of being joined into
+    a path (`..\\..\\x`, `C:x`, `/abs`)."""
+    if (not isinstance(name, str) or not name or name in (".", "..") or any(c in _NAME_BAD or ord(c) < 0x20 for c in name)
+            or len(name) > 255):
+        raise ProtocolError("%s: the listing has a name that cannot be a file name: %r" % (where, name))
+    return name
+
+
 def _source_reader(src):
     """bytes / bytearray / seekable binary file -> read(offset, n)"""
     if isinstance(src, (bytes, bytearray, memoryview)):
@@ -201,7 +215,7 @@ class NetgdClient(object):
             if r.status == 202 and j.get("pending") == "approval" and wait_approval:
                 if on_approval:
                     on_approval(j)
-                return self.wait_approval(j["approval"], timeout=j.get("expires_s", 60) + 30)
+                return self.wait_approval(j.get("approval"), timeout=_expires(j.get("expires_s")) + 30)
             return j
         return r
 
@@ -276,10 +290,15 @@ class NetgdClient(object):
         while True:
             j = self.request("GET", "/api/sd/ls", {"path": path, "start": start, "limit": 512,
                                                     "classify": int(bool(classify))})
-            out.extend(j.get("entries", []))
-            start += len(j.get("entries", []))
-            if not j.get("entries") or start >= j.get("total", 0):
+            page = j.get("entries") or []
+            for e in page:
+                check_entry_name(e.get("name") if isinstance(e, dict) else None, path)
+            out.extend(page)
+            start += len(page)
+            if not page or start >= j.get("total", 0):
                 return out
+            if start > MAX_DIR_ENTRIES:
+                raise ProtocolError("%s: more than %d entries in one folder" % (path, MAX_DIR_ENTRIES))
 
     def stat(self, path):
         return self.request("GET", "/api/sd/stat", {"path": path})
@@ -305,8 +324,15 @@ class NetgdClient(object):
             if r.status >= 400:
                 raise error_from(r.status, _safe_json(r), "GET %s" % path)
             want = r.header("x-crc32")
-            if want is None or int(want, 16) == crc32(r.body):
-                return r.body, int(r.header("x-file-size", offset + len(r.body)))
+            try:
+                want_crc = None if want is None else int(want, 16)
+                size = int(r.header("x-file-size", offset + len(r.body)))
+            except ValueError:
+                raise ProtocolError("GET %s: bad X-CRC32 / X-File-Size header" % path, r.status)
+            if len(r.body) > length:
+                raise ProtocolError("GET %s: %d bytes answered, %d asked for" % (path, len(r.body), length), r.status)
+            if want_crc is None or want_crc == crc32(r.body):
+                return r.body, size
             last = "range %d+%d of %s: CRC %08X, expected %s" % (offset, length, path, crc32(r.body), want)
             time.sleep(self.backoff_s)
         raise ProtocolError(last)
@@ -506,6 +532,15 @@ class NetgdClient(object):
             body["names"] = list(names)
         return self.request("POST", "/api/vmu/%s/copy" % slot, json_body=body, headers={"If-Match": '"%s"' % etag},
                             on_approval=on_approval)
+
+
+def _expires(v, default=60.0, most=600.0):
+    """`expires_s` of a 202 answer, kept inside sane limits (a wrong value must not block the caller for hours)"""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return min(max(v, 1.0), most) if v == v else default
 
 
 def _safe_json(r):

@@ -11,6 +11,11 @@ vmu_delete_file, and sd_send_image with mode=overwrite):
   checked before anything is sent.
 - Before every VMU write the current VMU image is saved on the PC (design D10), in NETGD_MCP_VMU_BACKUP or
   <first root>/netgd-vmu-backup.
+- A confirm=true call is only accepted when this server process handed out the dry-run preview for exactly the same
+  arguments (same PC file content stamp, same SD paths / VMU etag) within PREVIEW_TTL_S, and each preview is used
+  once: a preview of one target cannot confirm another (`preview_required`).
+- Strings that come from the card, the VMU or the Dreamcast are cleaned and marked as data (sanitize.py).
+- netgd_start only talks to the configured Dreamcast address (NETGD_HOST) or one listed in NETGD_MCP_HOSTS.
 - Operations the Dreamcast must approve (VMU writes, deleting > 64 files, GDEMU.ini with force) wait up to
   approval_wait_s (60 s, the DC's own timeout) and otherwise return {"status": "pending_approval", "event_id"};
   vmu_event_status / job_status poll it.
@@ -18,6 +23,7 @@ vmu_delete_file, and sd_send_image with mode=overwrite):
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import threading
 import time
@@ -27,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .backend import Backend, BackendError
 from .jobs import Job, JobManager
 from .paths import PathError, PcRoots, check_change, norm_sd, sd_parent
+from .sanitize import DATA_NOTE, clean, clean_str
 
 Tick = Optional[Callable[[Job], None]]
 
@@ -35,6 +42,10 @@ VMU_IMAGE_BYTES = 128 * 1024
 APPROVAL_WAIT_S = 60.0
 TICK_S = 0.5
 ENV_VMU_BACKUP = "NETGD_MCP_VMU_BACKUP"
+ENV_HOSTS = "NETGD_MCP_HOSTS"
+PREVIEW_TTL_S = 600.0
+START_TIMEOUT_MAX_S = 180.0
+_RESERVED_KW = ("code", "message", "event_id", "job_id")
 
 
 class ToolError(Exception):
@@ -51,8 +62,23 @@ def _wrap(e: Exception) -> ToolError:
     if isinstance(e, PathError):
         return ToolError(e.code, e.message)
     if isinstance(e, BackendError):
-        return ToolError(e.code, e.message, **e.info)
-    return ToolError("internal", "%s: %s" % (type(e).__name__, e))
+        info = clean({k: v for k, v in (e.info or {}).items() if k not in _RESERVED_KW})
+        return ToolError(clean_str(str(e.code), 64), clean_str(str(e.message)), **info)
+    return ToolError("internal", clean_str("%s: %s" % (type(e).__name__, e)))
+
+
+def parse_hosts(text: Optional[str]) -> List[Any]:
+    """NETGD_MCP_HOSTS: IPv4 addresses or networks (192.168.10.0/24), separated by ',' ';' or spaces."""
+    out: List[Any] = []
+    for part in (text or "").replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            pass
+    return out
 
 
 def _norm_slot(slot: str) -> str:
@@ -87,10 +113,20 @@ def _dci_name(data: bytes) -> str:
     return data[4:16].split(b"\0", 1)[0].decode("ascii", "replace").rstrip()
 
 
+def _file_stamp(path: str):
+    st = os.stat(path)
+    return (os.path.normcase(path), st.st_size, st.st_mtime_ns)
+
+
 class NetgdTools(object):
     def __init__(self, backend: Backend, roots: PcRoots, approval_wait_s: float = APPROVAL_WAIT_S,
-                 tick_s: float = TICK_S, vmu_backup_dir: Optional[str] = None):
+                 tick_s: float = TICK_S, vmu_backup_dir: Optional[str] = None,
+                 allowed_hosts: Optional[Sequence[Any]] = None):
         self.b = backend
+        # netgd_start(host=...): only the backend's own address, plus NETGD_MCP_HOSTS (addresses / networks)
+        self.allowed_hosts = list(parse_hosts(os.environ.get(ENV_HOSTS)) if allowed_hosts is None else allowed_hosts)
+        self._previews: Dict[Any, Any] = {}
+        self._previews_lock = threading.Lock()
         self.roots = roots
         self.approval_wait_s = approval_wait_s
         self.tick_s = tick_s
@@ -108,11 +144,39 @@ class NetgdTools(object):
             raise ToolError("busy", "a NetGD job is running: %s (poll job_status)"
                             % ", ".join(j.id for j in self.jobs.running()))
         try:
-            return fn(*a, **kw)
+            return clean(fn(*a, **kw))
         except Exception as e:
             raise _wrap(e)
         finally:
             self._link.release()
+
+    # A destructive tool runs only after its own dry-run: the preview is remembered under (tool, every argument
+    # that decides what happens) together with the state it showed (SD path list / VMU etag), and is used up by
+    # the confirm call.
+    def _remember(self, tool: str, key: Any, state: Any = None) -> None:
+        now = time.monotonic()
+        with self._previews_lock:
+            for k in [k for k, v in self._previews.items() if v[0] < now]:
+                del self._previews[k]
+            self._previews[(tool, key)] = (now + PREVIEW_TTL_S, state)
+
+    def _preview_ok(self, tool: str, key: Any, state: Any = None, changed: str = "expect_mismatch") -> None:
+        with self._previews_lock:
+            v = self._previews.get((tool, key))
+        if v is None or v[0] < time.monotonic():
+            raise ToolError("preview_required", "confirm=true is only accepted after this tool's dry-run preview "
+                                                "with exactly the same arguments (and unchanged PC files) in the "
+                                                "last %d minutes; call it without confirm, show the preview to the "
+                                                "user and get their OK first (先にプレビューを取り、ユーザーの了承を得てください)"
+                            % (PREVIEW_TTL_S // 60))
+        if v[1] != state:
+            raise ToolError(changed, "the card / VMU changed since the preview; nothing was done. Run the tool "
+                                     "again without confirm (内容が変わりました)")
+
+    def _use_preview(self, tool: str, key: Any, state: Any = None, changed: str = "expect_mismatch") -> None:
+        self._preview_ok(tool, key, state, changed)
+        with self._previews_lock:
+            self._previews.pop((tool, key), None)
 
     def _guard(self) -> Dict[str, Any]:
         try:
@@ -207,7 +271,8 @@ class NetgdTools(object):
         job = self._start(kind, summary, fn, self.approval_wait_s if wait_s is None else wait_s, tick, prefix="op")
         if job.state == "failed":
             err = dict(job.error or {})
-            raise ToolError(err.pop("code", "failed"), err.pop("message", "failed"), event_id=job.id, **err)
+            code, message = err.pop("code", "failed"), err.pop("message", "failed")
+            raise ToolError(code, message, event_id=job.id, **{k: v for k, v in err.items() if k not in _RESERVED_KW})
         return self._status(job)
 
     # --- connection -------------------------------------------------------------------------------------------
@@ -221,11 +286,41 @@ class NetgdTools(object):
             out["busy"] = True
             out["note"] = "a job holds the DC link; the DC is queried again when it ends"
             return out
-        out.update(self._call(self.b.status) or {})
+        st = self._call(self.b.status) or {}
+        out.update({k: v for k, v in st.items() if k not in out})
+        out["data_note"] = DATA_NOTE
         return out
 
+    def _check_host(self, host: Optional[str]) -> Optional[str]:
+        """netgd_start's host: None (the configured Dreamcast), that same address, or one in NETGD_MCP_HOSTS.
+        Anything else is refused: the tools would send HTTP requests (and then PC files) to a host the model
+        chose, and dc-tool-ip would be started against it."""
+        if host is None or not str(host).strip():
+            return None
+        h = str(host).strip()
+        own = str(getattr(self.b, "host", "") or "")
+        if own and h.lower() == own.lower():
+            return own
+        try:
+            ip = ipaddress.ip_address(h)
+        except ValueError:
+            raise ToolError("host_not_allowed", "host must be an IPv4 address (the Dreamcast's): %r" % (h[:64],))
+        if not any(ip in net for net in self.allowed_hosts):
+            raise ToolError("host_not_allowed", "%s is not the configured Dreamcast (%s): set NETGD_HOST, or list "
+                                                "more addresses in %s (許可されていない接続先)"
+                            % (ip, own or "NETGD_HOST", ENV_HOSTS))
+        return str(ip)
+
     def netgd_start(self, host: Optional[str] = None, timeout_s: float = 60.0) -> Dict[str, Any]:
-        return self._call(self.b.start, host, timeout_s)
+        host = self._check_host(host)
+        try:
+            timeout_s = float(timeout_s)
+        except (TypeError, ValueError):
+            raise ToolError("bad_param", "timeout_s must be a number")
+        if not timeout_s == timeout_s:     # NaN
+            raise ToolError("bad_param", "timeout_s must be a number")
+        timeout_s = min(max(timeout_s, 1.0), START_TIMEOUT_MAX_S)
+        return dict(self._call(self.b.start, host, timeout_s) or {}, data_note=DATA_NOTE)
 
     def session_end(self, abort: bool = False) -> Dict[str, Any]:
         return self._call(self.b.session_end, abort) or {}
@@ -246,7 +341,7 @@ class NetgdTools(object):
     def sd_list(self, path: str = "/") -> Dict[str, Any]:
         p = self._sd(path)
         entries = self._call(self.b.sd_list, p)
-        return {"path": p, "count": len(entries), "entries": entries}
+        return {"path": p, "count": len(entries), "entries": entries, "data_note": DATA_NOTE}
 
     def sd_stat(self, path: str) -> Dict[str, Any]:
         p = self._sd(path)
@@ -272,7 +367,8 @@ class NetgdTools(object):
     def _job_or_raise(self, job: Job) -> Dict[str, Any]:
         if job.state == "failed":
             err = dict(job.error or {})
-            raise ToolError(err.pop("code", "failed"), err.pop("message", "failed"), job_id=job.id, **err)
+            code, message = err.pop("code", "failed"), err.pop("message", "failed")
+            raise ToolError(code, message, job_id=job.id, **{k: v for k, v in err.items() if k not in _RESERVED_KW})
         return self._status(job)
 
     def sd_verify(self, path: str, local_path: Optional[str] = None, wait_s: float = 300.0,
@@ -309,12 +405,15 @@ class NetgdTools(object):
         if d.lower().startswith(s.lower() + "/"):
             raise ToolError("bad_path", "cannot move a folder into itself")
         actual = sorted([s, d], key=str.lower)
+        key = (s.lower(), d.lower())
         if not confirm:
+            self._remember("sd_rename", key)
             return {"dry_run": True, "action": "rename", "from": s, "to": d, "type": st.get("type"),
                     "expect": actual,
                     "next": "show this to the user; after their OK call sd_rename again with confirm=true and "
                             "expect=%s (ユーザーの了承後に実行)" % actual}
         self._check_expect(expect, actual)
+        self._use_preview("sd_rename", key)
         return self._op("sd_rename", {"from": s, "to": d},
                         lambda j: self.b.sd_rename(s, d, on_approval=j.on_approval), None, tick)
 
@@ -345,15 +444,18 @@ class NetgdTools(object):
         p = self._sd(path)
         self._check(p, "delete")
         paths, total, files, is_dir = self._delete_set(p, recursive)
+        key, state = (p.lower(), bool(recursive)), tuple(x.lower() for x in paths)
         if not confirm:
+            self._remember("sd_delete", key, state)
             d = {"dry_run": True, "action": "delete", "path": p, "is_dir": is_dir, "will_delete": paths,
-                 "count": len(paths), "files": files, "bytes": total, "expect": paths,
+                 "count": len(paths), "files": files, "bytes": total, "expect": paths, "data_note": DATA_NOTE,
                  "next": "show this list to the user; after their OK call sd_delete again with confirm=true and "
                          "expect=<will_delete> (ユーザーの了承後に削除)"}
             if len(paths) - 1 > 64:
                 d["approval"] = "more than 64 entries: the Dreamcast will also ask for the A button"
             return d
         self._check_expect(expect, paths)
+        self._use_preview("sd_delete", key, state)
         return self._op("sd_delete", {"path": p, "count": len(paths)},
                         lambda j: self.b.sd_delete(p, recursive=recursive, on_approval=j.on_approval), None, tick)
 
@@ -372,7 +474,9 @@ class NetgdTools(object):
             raise ToolError("not_found", "SD folder does not exist: %s (sd_mkdir first)" % sd_parent(p))
         size = os.path.getsize(src)
         actual = [p]
+        key = (_file_stamp(src), p.lower(), bool(overwrite), bool(force), bool(st))
         if not confirm:
+            self._remember("sd_put", key)
             d = {"dry_run": True, "action": "put", "local_path": src, "path": p, "bytes": size,
                  "overwrites": bool(st), "old_size": st.get("size") if st else None, "expect": actual,
                  "next": "show this to the user; after their OK call sd_put again with confirm=true and "
@@ -381,6 +485,7 @@ class NetgdTools(object):
                 d["approval"] = "read-only file: the Dreamcast will ask for the A button"
             return d
         self._check_expect(expect, actual)
+        self._use_preview("sd_put", key)
         return self._op("sd_put", {"path": p, "local_path": src, "bytes": size},
                         lambda j: self.b.sd_put(src, p, overwrite=overwrite, force=force, progress=j.progress,
                                                 on_approval=j.on_approval), wait_s, tick)
@@ -393,6 +498,9 @@ class NetgdTools(object):
             raise ToolError("bad_param", "image must be a .gdi or .cdi file: %s" % image_path)
         if mode not in ("new", "resume", "overwrite"):
             raise ToolError("bad_param", "mode must be new, resume or overwrite")
+        if name is not None:
+            name = clean_str(str(name), 64)
+        self._image_sources(src)
         folder = None
         if slot is not None:
             slot = int(slot)
@@ -406,18 +514,51 @@ class NetgdTools(object):
             st = self._stat(folder)
             if st:
                 actual = [folder]
+                key = (_file_stamp(src), folder, name)
                 if not confirm:
                     contents = [e.get("name") for e in self._call(self.b.sd_list, folder)]
+                    self._remember("sd_send_image", key)
                     return {"dry_run": True, "action": "send_image (overwrite)", "image": src, "folder": folder,
-                            "replaces": contents, "expect": actual,
+                            "replaces": contents, "expect": actual, "data_note": DATA_NOTE,
                             "next": "show this to the user; after their OK call sd_send_image again with "
                                     "confirm=true and expect=%s" % actual}
                 self._check_expect(expect, actual)
+                self._use_preview("sd_send_image", key)
         job = self._start("sd_send_image", {"image": src, "folder": folder, "mode": mode},
-                          lambda j: self.b.sd_send_image(src, slot="auto" if slot is None else slot, name=name,
-                                                         mode=mode, progress=j.progress),
+                          lambda j: self.b.sd_send_image(src, slot="auto" if slot is None else slot, title=name,
+                                                         mode=mode, progress=j.progress, pc_check=self._pc_source),
                           wait_s, tick)
         return self._job_or_raise(job)
+
+    def _pc_source(self, path: str) -> str:
+        """A file an image send reads (a track named in the .gdi, name.txt): it must be inside the roots too."""
+        try:
+            return self.roots.check(path, must_exist=True)
+        except PathError as e:
+            raise BackendError(e.code, "the image refers to a file outside %s: %s (%s)"
+                               % ("NETGD_MCP_ROOTS", clean_str(str(path), 300), e.message))
+
+    def _image_sources(self, src: str) -> None:
+        """Before anything is read or hashed: every file the .gdi names must be inside the roots.  A .gdi is
+        text from anywhere; `1 0 4 2048 ..\\..\\secret.bin 0` would otherwise copy that file to the card.
+        (The backend checks the files it really opens again, through pc_check.)"""
+        if not src.lower().endswith(".gdi"):
+            return
+        try:
+            from netgd import ops
+        except ImportError:        # a backend without the core (tests): its own pc_check call is the check
+            return
+        try:
+            _count, rows, _nl = ops.imgmod._read_gdi(src)
+        except ops.ImageError as e:
+            raise ToolError("bad_image", clean_str(str(e)))
+        base = os.path.dirname(src)
+        for row in rows:
+            fname = str(row[4])
+            try:
+                self._pc_source(os.path.normpath(os.path.join(base, fname.replace("\\", os.sep))))
+            except BackendError as e:
+                raise _wrap(e)
 
     # --- VMU --------------------------------------------------------------------------------------------------
 
@@ -426,7 +567,7 @@ class NetgdTools(object):
         for s in slots:
             if s.get("slot"):
                 s["slot"] = str(s["slot"]).upper()
-        return {"slots": slots}
+        return {"slots": slots, "data_note": DATA_NOTE}
 
     def _vmu_list(self, s: str) -> Dict[str, Any]:
         d = dict(self._call(self.b.vmu_list, s) or {})
@@ -435,7 +576,7 @@ class NetgdTools(object):
         return d
 
     def vmu_list(self, slot: str) -> Dict[str, Any]:
-        return self._vmu_list(_norm_slot(slot))
+        return dict(self._vmu_list(_norm_slot(slot)), data_note=DATA_NOTE)
 
     def vmu_backup(self, slot: str, local_path: str, overwrite: bool = False) -> Dict[str, Any]:
         s = _norm_slot(slot)
@@ -462,8 +603,20 @@ class NetgdTools(object):
                 return f
         raise ToolError("not_found", "no file %r on VMU %s" % (name, listing.get("slot")))
 
+    @staticmethod
+    def _vmu_expect(s: str, expect, listing: Dict[str, Any]) -> None:
+        etag = listing.get("etag")
+        if expect is None:
+            raise ToolError("expect_required", "confirm=true needs expect = the VMU etag from the dry-run preview",
+                            etag=etag)
+        if _etag(expect) != etag:
+            raise ToolError("etag_mismatch", "VMU %s changed since the preview (etag %s, now %s); nothing was done. "
+                                             "Run the tool again without confirm (VMU の内容が変わりました)"
+                            % (s, clean_str(_etag(expect), 16), etag), etag=etag)
+
     def _vmu_confirm(self, s: str, expect, listing: Dict[str, Any]) -> str:
-        """Check expect against the VMU now, then save the VMU image on the PC (design D10).  Returns the etag."""
+        """Check expect against the VMU now, then save the VMU image on the PC (design D10).  Returns the backup
+        file's path."""
         etag = listing.get("etag")
         if expect is None:
             raise ToolError("expect_required", "confirm=true needs expect = the VMU etag from the dry-run preview",
@@ -498,16 +651,23 @@ class NetgdTools(object):
         if size != VMU_IMAGE_BYTES:
             raise ToolError("bad_param", "a VMU image is 131072 bytes; %s is %d" % (src, size))
         listing = self._vmu_list(s)
+        key, state = (s, _file_stamp(src)), listing.get("etag")
         if not confirm:
+            self._remember("vmu_restore", key, state)
             return {"dry_run": True, "action": "vmu_restore", "slot": s, "local_path": src,
                     "replaces_files": [f.get("name") for f in listing.get("files", [])],
-                    "expect": listing.get("etag"),
+                    "expect": listing.get("etag"), "data_note": DATA_NOTE,
                     "next": "show this to the user; after their OK call vmu_restore again with confirm=true and "
                             "expect=<etag>. The current VMU is saved on the PC first; the Dreamcast asks for A "
                             "(VMU 全体を上書き)"}
+        self._vmu_expect(s, expect, listing)
+        self._preview_ok("vmu_restore", key, state, "etag_mismatch")
         backup = self._vmu_confirm(s, expect, listing)
         with open(src, "rb") as f:
             data = f.read()
+        if len(data) != VMU_IMAGE_BYTES:
+            raise ToolError("bad_param", "%s changed since the preview" % src)
+        self._use_preview("vmu_restore", key, state, "etag_mismatch")
         etag = listing["etag"]
         d = self._op("vmu_restore", {"slot": s, "local_path": src, "backup": backup},
                      lambda j: self.b.vmu_put_image(s, data, etag, on_approval=j.on_approval), None, tick)
@@ -548,13 +708,18 @@ class NetgdTools(object):
         if free is not None and blocks > int(free) + (int(old.get("blocks") or 0) if old else 0):
             raise ToolError("vmu_full", "needs %d blocks, VMU %s has %s free" % (blocks, s, free), need=blocks,
                             free=free)
+        key, state = (s, _file_stamp(src), zlib.crc32(data), name, fmt, bool(overwrite)), listing.get("etag")
         if not confirm:
+            self._remember("vmu_push_file", key, state)
             return {"dry_run": True, "action": "vmu_push_file", "slot": s, "name": name, "fmt": fmt,
                     "local_path": src, "blocks": blocks, "overwrites": old is not None, "free": free,
                     "expect": listing.get("etag"),
                     "next": "show this to the user; after their OK call vmu_push_file again with confirm=true and "
                             "expect=<etag>. The current VMU is saved on the PC first; the Dreamcast asks for A"}
+        self._vmu_expect(s, expect, listing)
+        self._preview_ok("vmu_push_file", key, state, "etag_mismatch")
         backup = self._vmu_confirm(s, expect, listing)
+        self._use_preview("vmu_push_file", key, state, "etag_mismatch")
         etag = listing["etag"]
         return self._op("vmu_push_file", {"slot": s, "name": name, "local_path": src, "backup": backup},
                         lambda j: self.b.vmu_put_file(s, name, data, etag, fmt=fmt, overwrite=overwrite,
@@ -565,12 +730,17 @@ class NetgdTools(object):
         s = _norm_slot(slot)
         listing = self._vmu_list(s)
         f = self._vmu_find(listing, name)
+        key, state = (s, name), listing.get("etag")
         if not confirm:
+            self._remember("vmu_delete_file", key, state)
             return {"dry_run": True, "action": "vmu_delete_file", "slot": s, "file": f,
-                    "expect": listing.get("etag"),
+                    "expect": listing.get("etag"), "data_note": DATA_NOTE,
                     "next": "show this to the user; after their OK call vmu_delete_file again with confirm=true "
                             "and expect=<etag>. The current VMU is saved on the PC first; the Dreamcast asks for A"}
+        self._vmu_expect(s, expect, listing)
+        self._preview_ok("vmu_delete_file", key, state, "etag_mismatch")
         backup = self._vmu_confirm(s, expect, listing)
+        self._use_preview("vmu_delete_file", key, state, "etag_mismatch")
         etag = listing["etag"]
         return self._op("vmu_delete_file", {"slot": s, "name": name, "backup": backup},
                         lambda j: self.b.vmu_delete(s, name, etag, on_approval=j.on_approval), None, tick)

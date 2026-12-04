@@ -159,6 +159,38 @@ class TestStatusAndSd(Base):
         r = self.t.session_end()
         self.assertEqual(r["session"]["state"], "ended")
 
+    def test_send_image_title_goes_to_name_txt(self):
+        """the MCP `name` argument is the menu title (name.txt), not a folder name"""
+        img = self.pc("game/disc.gdi", b"1\r\n1 0 4 2352 track01.bin 0\r\n")
+        self.pc("game/track01.bin", os.urandom(SECTOR * 4))
+        r = self.t.sd_send_image(img, slot=6, name="My Game 2", wait_s=30)
+        self.assertEqual(r["status"], "done", r)
+        self.assertEqual(self.dc.read("/06/name.txt"), b"My Game 2\n")
+
+    def test_gdi_cannot_pull_files_from_outside_the_roots(self):
+        """a .gdi is untrusted text: a track path that leaves NETGD_MCP_ROOTS must not be read or sent"""
+        secret = os.path.join(self.tmp, "secret.bin")           # next to the root, not inside it
+        with open(secret, "wb") as f:
+            f.write(b"S" * (SECTOR * 2))
+        self.pc("game/track01.bin", os.urandom(SECTOR * 2))
+        n = len(self.dc.requests)
+        for ref in ("..\\..\\secret.bin", "../../secret.bin", secret, '"%s"' % secret):
+            img = self.pc("game/disc.gdi", ("1\r\n1 0 4 2352 %s 0\r\n" % ref).encode("utf-8"))
+            self.assertCode("outside_roots", self.t.sd_send_image, img, slot=7)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/07"))
+
+    def test_gdi_swapped_after_the_check_is_caught_by_the_backend(self):
+        """the backend checks the files of the plan it really sends (pc_check), not only the first reading"""
+        secret = os.path.join(self.tmp, "secret.bin")
+        with open(secret, "wb") as f:
+            f.write(b"S" * (SECTOR * 2))
+        img = self.pc("game/disc.gdi", b"1\r\n1 0 4 2352 ..\\..\\secret.bin 0\r\n")
+        self.t._image_sources = lambda src: None               # as if the .gdi changed after the first check
+        e = self.assertCode("outside_roots", self.t.sd_send_image, img, slot=7, wait_s=30)
+        self.assertIn("NETGD_MCP_ROOTS", e.message)
+        self.assertFalse(self.dc.exists("/07"))
+
 
 class TestVmu(Base):
     def setUp(self):
@@ -217,7 +249,11 @@ class TestVmu(Base):
         self.t.vmu_restore("A1", self.pc("a1.bin"), confirm=True, expect=r["expect"])
         self.assertEqual(self.t.vmu_list("A1")["etag"], before["etag"])
         self.t.vmu_pull_file("A1", "SONICADV_INT", self.pc("s.dci"))
-        self.t.vmu_restore("A1", img, confirm=True, expect=self.t.vmu_list("A1")["etag"])
+        # an etag read from vmu_list is not a preview: the confirm needs its own dry-run first
+        self.assertCode("preview_required", self.t.vmu_restore, "A1", img, confirm=True,
+                        expect=self.t.vmu_list("A1")["etag"])
+        r = self.t.vmu_restore("A1", img)
+        self.t.vmu_restore("A1", img, confirm=True, expect=r["expect"])
         p = self.t.vmu_push_file("A1", self.pc("s.dci"))
         self.assertEqual((p["name"], p["fmt"], p["blocks"]), ("SONICADV_INT", "dci", 2))
         self.assertEqual(self.t.vmu_push_file("A1", self.pc("s.dci"), confirm=True, expect=p["expect"])["status"],

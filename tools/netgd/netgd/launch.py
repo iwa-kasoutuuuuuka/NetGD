@@ -65,7 +65,38 @@ def find_dc_tool_ip():
     p = os.path.join(sdk, "opt", "toolchains", "dc", "bin", "dc-tool-ip.exe")
     if os.path.exists(p):
         return p
-    return shutil.which("dc-tool-ip") or shutil.which("dc-tool-ip.exe")
+    return _which_on_path("dc-tool-ip")
+
+
+def _which_on_path(name):
+    """shutil.which without the Windows habit of looking in the current folder first: the program that gets the
+    Dreamcast's console and serves the PC's files must not be whatever `dc-tool-ip.exe` lies in the folder the
+    tool happened to be started in (a downloaded game folder, a project checkout)."""
+    dirs = [d.strip('"') for d in (os.environ.get("PATH") or "").split(os.pathsep)]
+    dirs = [d for d in dirs if d and d != os.curdir and os.path.isabs(d)]
+    if not dirs:
+        return None
+    if sys.platform != "win32":
+        return shutil.which(name, path=os.pathsep.join(dirs))
+    exts = [e for e in (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    for d in dirs:
+        for ext in exts:
+            p = os.path.join(d, name + ext)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+_HOST_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+
+
+def check_host(host):
+    """An IPv4 address or host name.  It becomes an argument of ping and dc-tool-ip: nothing that starts with
+    '-' (an option), no spaces, no other characters."""
+    h = str(host or "")
+    if not h or len(h) > 253 or h[0] in "-." or any(c not in _HOST_OK for c in h):
+        raise LaunchError("bad_host", "not an IP address or host name: %r" % (h[:80],))
+    return h
 
 
 def find_mgr_elf():
@@ -114,7 +145,9 @@ def start(host=DEFAULT_HOST, port=DEFAULT_PORT, elf=None, dc_tool=None, wait_s=2
     """Return the running netgd-mgr, or start it under dcload-ip and wait up to wait_s for /api/info.
 
     cwd: dc-tool-ip's working folder (its drive becomes /pc/; default: the current folder).
-    Raises LaunchError(code): no_dc (no ping answer), no_dc_tool, no_elf, exited (dc-tool-ip ended), timeout."""
+    Raises LaunchError(code): bad_host, no_dc (no ping answer), no_dc_tool, no_elf, exited (dc-tool-ip ended),
+    timeout."""
+    host = check_host(host)
     info = probe(host, port)
     if info:
         st = read_state() or {}
@@ -156,4 +189,4 @@ def start(host=DEFAULT_HOST, port=DEFAULT_PORT, elf=None, dc_tool=None, wait_s=2
                 return LaunchResult(info, True, proc.pid, log, drive)
             raise LaunchError("exited", "dc-tool-ip ended (exit %s):\n%s" % (proc.returncode, _tail(log)), log)
         time.sleep(0.5)
-    raise LaunchError("timeout", "netgd-mgr did not answer within %d s (log: %s)\n%s" % (wait_s, log, _tail(log)), log)
+    raise LaunchError("timeout", "netgd-mgr did not answer within %s s (log: %s)\n%s" % (wait_s, log, _tail(log)), log)

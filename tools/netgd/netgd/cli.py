@@ -21,20 +21,27 @@ from .msg import human, t
 EXIT_OK, EXIT_ERR, EXIT_INCOMPLETE, EXIT_CANCEL = 0, 1, 2, 3
 
 
+def printable(s):
+    """File names, save names and messages come from the card / VMU / Dreamcast: no terminal control sequences
+    (ESC, CSI ...) reach the console through them."""
+    return "".join(ch if (ch in "\n\t" or (ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F)) else "?"
+                   for ch in str(s))
+
+
 class Ctx(object):
     def __init__(self, a, out, err, inp):
         self.a, self.out, self.err, self.inp = a, out, err, inp
         self.client = cl.NetgdClient(a.host, a.port, timeout=a.timeout, retries=a.retries)
 
     def p(self, s=""):
-        print(s, file=self.out)
+        print(printable(s), file=self.out)
         self.out.flush() if hasattr(self.out, "flush") else None
 
     def j(self, obj):
         self.p(json.dumps(obj, indent=1, ensure_ascii=False))
 
     def on_approval(self, info):
-        print(t("approve", prompt=info.get("prompt", "")), file=self.err)
+        print(printable(t("approve", prompt=info.get("prompt", ""))), file=self.err)
 
     def progress(self):
         if self.a.quiet:
@@ -409,7 +416,7 @@ def report_error(c, e):
         text = msg.describe_error(e.code) + "\n" + str(e)
     else:
         text = str(e)
-    print(t("error", msg=text), file=c.err)
+    print(printable(t("error", msg=text)), file=c.err)
 
 
 def main(argv=None, out=None, err=None, inp=None):

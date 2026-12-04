@@ -68,8 +68,12 @@ class Backend(Protocol):
                progress: Progress = None, on_approval: OnApproval = None) -> Dict[str, Any]: ...
 
     def sd_send_image(self, image_path: str, slot: Any = "auto", name: Optional[str] = None,
-                      mode: str = "resume", progress: Progress = None) -> Dict[str, Any]:
-        """ops.send_image: plan, begin, transfer (pull from /pc/ under dcload, else HTTP), commit with verify."""
+                      mode: str = "resume", progress: Progress = None, title: Optional[str] = None,
+                      pc_check: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
+        """ops.send_image: plan, begin, transfer (pull from /pc/ under dcload, else HTTP), commit with verify.
+        name: ASCII folder name (instead of a slot); title: the text of name.txt (what the menu shows).
+        pc_check(path) is called for every PC file the plan reads (the tracks a .gdi names, name.txt) before
+        anything is sent; it raises BackendError for a file outside the allowed folders."""
 
     def sd_verify(self, path: str, crc32: Optional[str] = None, progress: Progress = None) -> Dict[str, Any]: ...
 

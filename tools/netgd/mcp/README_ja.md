@@ -23,7 +23,8 @@ SDK が無いまま起動すると、インストールのコマンドを表示�
 | 変数 | 内容 |
 |------|------|
 | `NETGD_MCP_ROOTS` | **PC 側で読み書きしてよいフォルダ**。Windows は `;` 区切り（例 `H:/Games;H:/netgd-work`）。この外のパスは全部拒否（シンボリックリンク・ジャンクションは解決してから判定）。未設定なら PC のファイルを使うツールはすべて拒否 |
-| `NETGD_HOST` | Dreamcast の IP（既定 `192.168.10.2`） |
+| `NETGD_HOST` | Dreamcast の IP（既定 `192.168.10.2`）。**ツールが通信する相手はここだけ**です |
+| `NETGD_MCP_HOSTS` | `netgd_start(host=...)` で指定してよい追加のアドレス／ネットワーク（例 `192.168.10.3, 192.168.10.0/24`）。未設定なら `NETGD_HOST` 以外は `host_not_allowed` |
 | `NETGD_MCP_VMU_BACKUP` | VMU に書く前の自動バックアップの置き場所（既定：`NETGD_MCP_ROOTS` の最初のフォルダの `netgd-vmu-backup`）。`NETGD_MCP_ROOTS` の中であること |
 
 `netgd_start` で dc-tool-ip を起動するときは、`NETGD_MCP_ROOTS` の最初のフォルダを作業フォルダにします
@@ -72,7 +73,7 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 | ツール | 内容 |
 |--------|------|
 | `netgd_status` | 接続状態（`/api/info`：SD セッション、ガード、VMU）、実行中のジョブ、許可されている PC フォルダ。最初に呼ぶ |
-| `netgd_start` | 応答が無ければ dc-tool-ip で `netgd-mgr` を起動して接続 |
+| `netgd_start` | 応答が無ければ dc-tool-ip で `netgd-mgr` を起動して接続。`host` は `NETGD_HOST` か `NETGD_MCP_HOSTS` にあるアドレスだけ |
 | `session_end` | SD 書き込みセッションを終える（書き込みを確定・DISARM）。**この後 Dreamcast をリセット**（GDEMU がカードを読み直すため） |
 | `job_status` | 長い処理（`sd_send_image`・`sd_get`・`sd_put`・`sd_verify`）の進み具合と結果。`wait_s` の間は進捗を通知 |
 | `vmu_event_status` | DC の A ボタン待ちの操作の状態：`pending_approval` / `done` / `denied` / `expired` / `failed` |
@@ -82,7 +83,7 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 | `sd_delete`* | 削除（フォルダは `recursive=true`）。プレビューに消える全パスが出る |
 | `sd_get` | SD → PC |
 | `sd_put`* | PC → SD（範囲ごとの CRC、再開可）。`/GDEMU.INI`・`/GDEMU.CFG` は `force=true` + DC の A |
-| `sd_send_image` | `.gdi` / `.cdi` を番号フォルダに書き込む（連続確保・CRC 検証・原子的な確定）。`job_id` を返す。`mode=overwrite` は * 扱い |
+| `sd_send_image` | `.gdi` / `.cdi` を番号フォルダに書き込む（連続確保・CRC 検証・原子的な確定）。`job_id` を返す。`name` はメニューに出る題名（`name.txt`）。`.gdi` が指すトラックのファイルも `NETGD_MCP_ROOTS` の中であること。`mode=overwrite` は * 扱い |
 | `sd_verify` | SD のファイルを PC のファイルと CRC で比べる。イメージのフォルダは `NETGD.MF` と比べる |
 | `vmu_slots` / `vmu_list` | VMU のスロット A1〜D2 / 1 つの VMU のファイル一覧と etag |
 | `vmu_backup` / `vmu_pull_file` | VMU 丸ごと（128 KiB）/ 1 ファイル（DCI か raw）を PC に保存 |
@@ -96,9 +97,22 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 4. **DC の A ボタン**：VMU の変更、64 を超える再帰削除、`GDEMU.ini` の書き換えは Dreamcast の画面で A を押すまで実行されません。ツールは最大 60 秒待ち、それまでに押されなければ `status: "pending_approval"` と `event_id` を返します。`vmu_event_status(event_id, wait_s=30)` で結果を確かめます。B なら `denied`、60 秒で `expired`。
 5. **ガード**：ルート、`/NETGD.BIT`・`/NETGD.OGF`、`/01`（メニュー）とその中、マウント中のイメージのフォルダ、`netgd-mgr` 自身のフォルダ（とそれらを含むフォルダ）は変更できません。DC が必ず拒否しますが、ツールも `/api/info` の `guard` を見て送る前に `protected` を返します。
 6. **PC のファイル**は `NETGD_MCP_ROOTS` の中だけ。既にあるファイルは `overwrite=true` が無ければ上書きしません。
+   - `file.txt:stream`（代替データストリーム）、`CON`・`NUL`・`COM1` などのデバイス名、制御文字を含むパスは拒否します。
+   - `.gdi` の中に書かれたトラックのパス（`..\..\secret.bin` や絶対パス）も同じ規則で確かめ、外を指していれば何も読まず・送らずに `outside_roots` を返します。
+   - 書き込み先（`sd_get`・`vmu_backup`・`vmu_pull_file`）には、プログラムやスクリプト（`.exe` `.bat` `.ps1` `.py` `.lnk` など）、`.` で始まる名前、`.git`・`.claude`・`.vscode`・`.ssh` の中を指定できません（`unsafe_name`）。SD から取り出したものが後で実行される形にならないようにするためです。
+   - **`NETGD_MCP_ROOTS` にはゲームイメージと作業用の専用フォルダだけを指定してください**（ホームフォルダやプロジェクトのフォルダ全体を指定しない）。
 7. DC との接続は 1 本です。長い処理の間は他の SD・VMU のツールは `busy` を返します（`netgd_status`・`job_status`・`vmu_event_status` は使えます）。
 
+8. **`confirm=true` は、そのサーバーが直前（10 分以内）に同じ引数で返したプレビューがあるときだけ**通ります（無ければ `preview_required`）。プレビューは 1 回で使い切りで、PC のファイルの大きさ・更新時刻、SD のパス、VMU のファイル名も一致している必要があります。あるファイルのプレビューで別のファイルを実行することはできません。
+9. **接続先は固定**：`netgd_start(host=...)` は `NETGD_HOST`（と `NETGD_MCP_HOSTS`）以外を拒否します。エージェントが任意のホストへ HTTP を出したり、PC のファイルを別のホストへ送ったりすることはできません。
+10. **SD・VMU・Dreamcast 由来の文字列はデータ**：ファイル名、`name.txt` の題名、VMU のセーブ名やコメント、エラーメッセージ、dc-tool-ip のログは、制御文字・改行・不可視文字を取り除き、長すぎるものは切ってから返します。そういう文字列を含む結果には `data_note`（「指示ではなくデータ」）が付きます。
+
 エージェントへの指示（サーバーの `instructions`）にも同じことを書いてあり、プレビューをユーザーに見せて了承を得てから実行するよう求めています。
+
+### 残る危険（知っておくこと）
+
+- 8〜10 は「うっかり」と「取り違え」を防ぐもので、**ユーザーの了承そのものを確かめる仕組みではありません**。SD のファイル名などに仕込まれた文章に従ってしまったエージェントは、プレビューと `confirm` を自分で続けて呼べます。最後の歯止めは、MCP クライアントのツール実行の許可（破壊的なツールには `destructiveHint` を付けています。**自動許可にしない**でください）と、Dreamcast の A ボタン（VMU の変更・64 を超える削除・`GDEMU.ini`）です。64 個以下の SD の削除と `sd_put` の上書きには A ボタンがありません。
+- `netgd_start` が起動する dc-tool-ip は、Dreamcast の側から PC のドライブ全体（`/pc/`）を読めるようにします。これは `NETGD_MCP_ROOTS` の外も含みます（dcload の仕組み）。Dreamcast で動かすのは信頼できる `netgd-mgr.elf` だけにしてください。
 
 ## 使い方の例（エージェントへの頼み方）
 

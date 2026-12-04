@@ -78,6 +78,7 @@ class CoreBackend(object):
     @_guarded
     def start(self, host=None, timeout_s=60.0):
         from netgd import launch
+        # the MCP layer (NetgdTools._check_host) has already limited `host` to the configured / listed addresses
         if host and host != self.host:
             from netgd.client import NetgdClient
             self.host = host
@@ -143,9 +144,21 @@ class CoreBackend(object):
         return self.c.put_file(local_path, path, overwrite, force, progress, on_approval)
 
     @_guarded
-    def sd_send_image(self, image_path, slot="auto", name=None, mode="resume", progress: Progress = None):
+    def sd_send_image(self, image_path, slot="auto", name=None, mode="resume", progress: Progress = None,
+                      title=None, pc_check=None):
         from netgd import ops
-        return ops.send_image(self.c, image_path, slot=slot, name=name, mode=mode, progress=progress)
+        if name is not None and slot == "auto":
+            slot = None
+        elif slot is None and name is None:
+            slot = "auto"
+        plan = ops.plan_image(image_path, slot=slot, name=name, title=title)
+        if pc_check is not None:
+            # the files this plan opens (and, under dcload, the files the Dreamcast pulls through /pc/)
+            for f in plan.files:
+                if f.path:
+                    pc_check(f.path)
+        return ops.send_image(self.c, image_path, slot=slot, name=name, title=title, mode=mode, progress=progress,
+                              plan=plan)
 
     @_guarded
     def sd_verify(self, path, crc32=None, progress: Progress = None):

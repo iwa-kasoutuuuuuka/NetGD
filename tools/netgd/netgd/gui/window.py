@@ -1,5 +1,6 @@
 """The Qt main window: a passive view for controller.Controller (needs PySide6)."""
 
+import html
 import os
 
 from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
@@ -17,6 +18,19 @@ from .controller import View
 from .i18n import tr
 
 ROLE_ENTRY = Qt.UserRole + 1
+
+
+def plain_tip(text):
+    """Tool tips are rich text when they look like it; names from the card / VMU must stay plain."""
+    return ("<qt>%s</qt>" % html.escape(text).replace("\n", "<br>")) if text else ""
+
+
+def _plain(label):
+    """QLabel / QMessageBox guess "rich text" from the content.  Their texts carry strings from the Dreamcast
+    (version, file and save names, name.txt titles, error messages): shown as HTML, an `<img src=...>` in one of
+    them would make Qt fetch that file or network path.  Plain text only."""
+    label.setTextFormat(Qt.PlainText)
+    return label
 
 
 def lock_icon(size=16):
@@ -139,8 +153,8 @@ class MainWindow(QMainWindow, View):
         bar.addWidget(self.ip)
         self.btn_connect = QPushButton(tr("conn.connect"))
         self.btn_start = QPushButton(tr("conn.start"))
-        self.lbl_status = QLabel(tr("conn.state.offline"))
-        self.lbl_arm = QLabel(tr("conn.arm.unknown"))
+        self.lbl_status = _plain(QLabel(tr("conn.state.offline")))
+        self.lbl_arm = _plain(QLabel(tr("conn.arm.unknown")))
         self.btn_end = QPushButton(tr("conn.end"))
         for w in (self.btn_connect, self.btn_start):
             bar.addWidget(w)
@@ -164,7 +178,7 @@ class MainWindow(QMainWindow, View):
 
         # transfer bar
         xb = QHBoxLayout()
-        self.lbl_xfer = QLabel(tr("xfer.idle"))
+        self.lbl_xfer = _plain(QLabel(tr("xfer.idle")))
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
@@ -207,7 +221,7 @@ class MainWindow(QMainWindow, View):
         v.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         top.addWidget(QLabel("<b>%s</b>" % tr("sd.title")))
-        self.lbl_free = QLabel("")
+        self.lbl_free = _plain(QLabel(""))
         top.addWidget(self.lbl_free)
         top.addStretch(1)
         self.btn_send = QPushButton(tr("sd.send"))
@@ -391,17 +405,17 @@ class MainWindow(QMainWindow, View):
 
     # ------------------------------------------------------------------------------------------------ View
     def confirm(self, title, text):
-        box = QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No, self)
+        box = _plain(QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No, self))
         box.button(QMessageBox.Yes).setText(tr("yes"))
         box.button(QMessageBox.No).setText(tr("no"))
         box.setDefaultButton(QMessageBox.No)
         return box.exec() == QMessageBox.Yes
 
     def info(self, text):
-        QMessageBox.information(self, tr("app.title"), text)
+        _plain(QMessageBox(QMessageBox.Information, tr("app.title"), text, QMessageBox.Ok, self)).exec()
 
     def error(self, text):
-        QMessageBox.warning(self, tr("err.title"), text)
+        _plain(QMessageBox(QMessageBox.Warning, tr("err.title"), text, QMessageBox.Ok, self)).exec()
 
     def ask_text(self, prompt, default=""):
         text, ok = QInputDialog.getText(self, tr("app.title"), prompt, QLineEdit.Normal, default)
@@ -424,7 +438,7 @@ class MainWindow(QMainWindow, View):
         it = QTreeWidgetItem([row.name, row.title, row.size_text])
         it.setData(0, ROLE_ENTRY, row.entry)
         it.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
-        it.setToolTip(0, row.tooltip)
+        it.setToolTip(0, plain_tip(row.tooltip))
         if row.locked:
             it.setIcon(0, self._lock)
             for c in range(3):
@@ -475,7 +489,7 @@ class MainWindow(QMainWindow, View):
 
     def approval_wait(self, text):
         if self._approval is None:
-            box = QMessageBox(QMessageBox.Information, tr("vmu.approve.title"), text, QMessageBox.Cancel, self)
+            box = _plain(QMessageBox(QMessageBox.Information, tr("vmu.approve.title"), text, QMessageBox.Cancel, self))
             box.button(QMessageBox.Cancel).setText(tr("cancel"))
             box.setWindowModality(Qt.WindowModal)
             box.rejected.connect(lambda: self.ctl.cancel())

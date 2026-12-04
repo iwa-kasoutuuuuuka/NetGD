@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, Iterable, List, Optional
 
 ENV_ROOTS = "NETGD_MCP_ROOTS"
+
+# Windows device names: `<root>\CON`, `<root>\COM1.txt` open the device, not a file (reads can hang, writes vanish)
+_DEVICE_RE = re.compile(r"^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)(\..*)?$", re.I)
+# Files an MCP tool never creates or replaces, even inside a root: a prompt-injected agent could otherwise turn
+# "copy this SD file to the PC" into code that runs later (scripts, programs, shortcuts, tool/VCS configuration).
+_NO_WRITE_EXT = (".exe", ".dll", ".com", ".scr", ".sys", ".cpl", ".msi", ".bat", ".cmd", ".ps1", ".psm1", ".vbs",
+                 ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".lnk", ".url", ".pif", ".reg", ".py", ".pyw", ".pyc",
+                 ".sh", ".jar", ".application", ".appref-ms", ".scf", ".inf", ".msc")
 
 
 class PathError(Exception):
@@ -19,6 +28,23 @@ class PathError(Exception):
 
 def _real(p: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(p)))
+
+
+def _components(path: str) -> List[str]:
+    rest = os.path.splitdrive(path)[1]
+    return [c for c in rest.replace("\\", "/").split("/") if c]
+
+
+def _check_form(path: str) -> None:
+    """Refuse path forms that do not name an ordinary file: NUL bytes / control characters, NTFS alternate data
+    streams (`file:stream`), Windows device names (CON, NUL, COM1 ...)."""
+    if any(ord(ch) < 0x20 for ch in path):
+        raise PathError("outside_roots", "PC path has control characters: %r" % (path,))
+    for c in _components(path):
+        if ":" in c:
+            raise PathError("outside_roots", "PC path names an alternate data stream (':' in %r): %r" % (c, path))
+        if os.name == "nt" and _DEVICE_RE.match(c.strip(" ")):
+            raise PathError("outside_roots", "PC path names a Windows device (%s): %r" % (c, path))
 
 
 class PcRoots(object):
@@ -40,33 +66,49 @@ class PcRoots(object):
     def describe(self) -> List[str]:
         return list(self.roots)
 
-    def _inside(self, real: str) -> bool:
+    def _root_of(self, real: str) -> Optional[str]:
+        real = os.path.normcase(real)
         for r in self.roots:
             try:
                 if os.path.commonpath([r, real]) == r:
-                    return True
+                    return r
             except ValueError:  # different drives
                 pass
-        return False
+        return None
+
+    def _inside(self, real: str) -> bool:
+        return self._root_of(real) is not None
 
     def check(self, path: str, must_exist: bool = False, want_file: bool = True) -> str:
         """Return the resolved absolute path, or raise PathError (EROOT / ENOENT / EISDIR)."""
         if not self.roots:
             raise PathError("outside_roots", "PC file access is off: set %s to the folders the server may use "
                                      "(PC ファイルの操作には %s の設定が必要)" % (ENV_ROOTS, ENV_ROOTS))
-        if not path or not os.path.isabs(path):
+        if not path or not isinstance(path, str) or not os.path.isabs(path):
             raise PathError("outside_roots", "PC path must be absolute: %r" % (path,))
-        real = _real(path)
+        _check_form(path)
+        try:
+            real = _real(path)
+            resolved = os.path.realpath(os.path.abspath(path))
+        except (OSError, ValueError) as e:
+            raise PathError("outside_roots", "PC path cannot be resolved: %r (%s)" % (path, e))
+        _check_form(resolved)
         if not self._inside(real):
             raise PathError("outside_roots", "PC path is outside %s: %s (許可フォルダの外)" % (ENV_ROOTS, path))
         if must_exist and not os.path.exists(real):
             raise PathError("not_found", "PC file not found: %s" % path)
         if must_exist and want_file and os.path.isdir(real):
             raise PathError("is_a_dir", "PC path is a folder, a file is needed: %s" % path)
-        return os.path.realpath(os.path.abspath(path))
+        return resolved
 
     def check_output(self, path: str, overwrite: bool) -> str:
         real = self.check(path)
+        base = os.path.basename(real).lower()
+        below = [c.lower() for c in _components(os.path.normcase(real)[len(self._root_of(real) or ""):])]
+        if (base.endswith(_NO_WRITE_EXT) or base.startswith(".")
+                or any(c in (".git", ".claude", ".vscode", ".ssh") for c in below)):
+            raise PathError("unsafe_name","the NetGD tools do not write programs, scripts or dot-files "
+                                             "(choose another name): %s" % path)
         if os.path.isdir(real):
             raise PathError("is_a_dir", "PC path is a folder: %s" % path)
         if os.path.exists(real) and not overwrite:

@@ -10,6 +10,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from .backend import BackendError
+from .sanitize import clean, clean_str
 
 
 class Job(object):
@@ -33,10 +34,10 @@ class Job(object):
         if total is not None:
             self.total_bytes = int(total)
         if message:
-            self.message = message
+            self.message = clean_str(str(message), 256)
 
     def on_approval(self, info: Dict[str, Any]) -> None:
-        self.approval = dict(info or {})
+        self.approval = clean(dict(info or {}))
         self.approval.setdefault("asked_at", time.time())
 
     def wait(self, timeout_s: float) -> bool:
@@ -94,14 +95,14 @@ class JobManager(object):
 
         def run():
             try:
-                job.result = fn(job) or {}
+                job.result = clean(fn(job) or {})
                 job.state = "done"
             except BackendError as e:
                 job.state = "failed"
-                job.error = dict(e.info, code=e.code, message=e.message)
+                job.error = clean(dict(e.info, code=e.code, message=e.message))
             except Exception as e:  # keep the server alive; report it
                 job.state = "failed"
-                job.error = {"code": "internal", "message": "%s: %s" % (type(e).__name__, e)}
+                job.error = clean({"code": "internal", "message": "%s: %s" % (type(e).__name__, e)})
             finally:
                 job.finished = time.time()
                 self._link.release()
