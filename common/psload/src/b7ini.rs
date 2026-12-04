@@ -90,10 +90,11 @@ pub const fn window(build_open: Option<u32>, build_detect: Option<u32>, ini: &In
     )
 }
 
-/// `reset_goto` as a folder B4 can serve (1..=99), else None.
-pub const fn goto_dir(reset_goto: u16) -> Option<u8> {
-    if reset_goto >= 1 && reset_goto <= GD_DIR_MAX as u16 {
-        Some(reset_goto as u8)
+/// `reset_goto` as a folder B4 can serve (1..=9999; b7v4..b7v6: 1..=99),
+/// else None.
+pub const fn goto_dir(reset_goto: u16) -> Option<u16> {
+    if reset_goto >= 1 && reset_goto <= GD_DIR_MAX {
+        Some(reset_goto)
     } else {
         None
     }
@@ -101,7 +102,7 @@ pub const fn goto_dir(reset_goto: u16) -> Option<u8> {
 
 /// GPBR5's explicit folder (a valid override word whose folder bits are
 /// not 0), else None (`b4::cfg`'s rules).
-pub const fn host_dir(host_word: u32) -> Option<u8> {
+pub const fn host_dir(host_word: u32) -> Option<u16> {
     let c = b4::cfg(host_word, 1);
     if c.host && host_word & b4::HOST_DIR_MASK != 0 {
         Some(c.dir)
@@ -125,14 +126,14 @@ pub enum BootSrc {
 /// mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boot {
-    pub first: u8,
-    pub fallback: Option<u8>,
+    pub first: u16,
+    pub fallback: Option<u16>,
     pub src: BootSrc,
 }
 
 /// The power-on folder: `host` = [`host_dir`], `build` = `b4::cfg(..).dir`
-/// (GPBR5 with folder 0, else the build's folder, always 1..=99).
-pub const fn boot(host: Option<u8>, reset_goto: u16, build: u8) -> Boot {
+/// (GPBR5 with folder 0, else the build's folder, always 1..=9999).
+pub const fn boot(host: Option<u16>, reset_goto: u16, build: u16) -> Boot {
     if let Some(h) = host {
         return Boot { first: h, fallback: None, src: BootSrc::Host };
     }
@@ -146,7 +147,7 @@ pub const fn boot(host: Option<u8>, reset_goto: u16, build: u8) -> Boot {
 /// The boot mount: `mount(n)` tries folder `n` (true: it serves a disc).
 /// Some((folder, fell_back)), or None when neither mounts (the caller's
 /// escape, as before b7v4).
-pub fn boot_mount(b: &Boot, mut mount: impl FnMut(u8) -> bool) -> Option<(u8, bool)> {
+pub fn boot_mount(b: &Boot, mut mount: impl FnMut(u16) -> bool) -> Option<(u16, bool)> {
     if mount(b.first) {
         return Some((b.first, false));
     }
@@ -169,7 +170,7 @@ pub const fn ini_in(found: bool, open_set: bool, open: u16, detect_set: bool, de
 /// The folder a Dreamcast reset switches to (None: the reset changes no
 /// disc). `enabled`: the build switch; `src`: where the boot folder came
 /// from ([`reset_act`] then compares it with what is served).
-pub const fn reset_target(enabled: bool, reset_goto: u16, src: BootSrc) -> Option<u8> {
+pub const fn reset_target(enabled: bool, reset_goto: u16, src: BootSrc) -> Option<u16> {
     if !enabled || matches!(src, BootSrc::Host) {
         return None;
     }
@@ -185,9 +186,9 @@ pub enum RstAct {
     /// to the same folder does nothing, R160).
     Same,
     /// Switch to this folder, with the window.
-    Go(u8),
+    Go(u16),
 }
-pub const fn reset_act(target: Option<u8>, cur: u8, empty: bool) -> RstAct {
+pub const fn reset_act(target: Option<u16>, cur: u16, empty: bool) -> RstAct {
     match target {
         None => RstAct::Off,
         Some(n) if n == cur && !empty => RstAct::Same,

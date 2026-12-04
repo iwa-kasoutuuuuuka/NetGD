@@ -389,9 +389,10 @@ impl Press {
 // ---- the flash record's button word (`b4::FR_BTN`) ------------------------------------------------
 
 /// `FR_BTN` bits 10..15: button switches this boot (saturating), 16..22:
-/// the folder the last one went to, 23: it ended with no image. Bits 0..9
-/// are b4v4's (boot lows, idle level, quiesce).
-pub const fn fr_btn_sw(nsw: u32, to: u8, empty: bool) -> u32 {
+/// the folder the last one went to (127: 127 and above), 23: it ended with
+/// no image. Bits 0..9 are b4v4's (boot lows, idle level, quiesce).
+pub const fn fr_btn_sw(nsw: u32, to: u16, empty: bool) -> u32 {
     let n = if nsw > 63 { 63 } else { nsw };
-    n << 10 | ((to & 0x7F) as u32) << 16 | (empty as u32) << 23
+    let to = if to > 127 { 127 } else { to };
+    n << 10 | (to as u32) << 16 | (empty as u32) << 23
 }
