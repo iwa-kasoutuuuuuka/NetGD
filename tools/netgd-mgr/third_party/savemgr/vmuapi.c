@@ -175,9 +175,12 @@ static void out_hex(const char *s) {
     out("\"");
 }
 
+/* 日時を "YYYY-MM-DDTHH:MM:SS" で。BCD でない書き方 (KOS で作ったセーブの "19fe" など) は vc_decode_timestamp が直し、
+ * 読めなければ null */
 static void out_date(const uint8_t *ts) {
-    if(!memcmp(ts, "\0\0\0\0\0\0\0", 7)) { out("null"); return; }
-    out("\"%02x%02x-%02x-%02xT%02x:%02x:%02x\"", ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6]);
+    int v[6];
+    if(vc_decode_timestamp(ts, v) <= 0) { out("null"); return; }
+    out("\"%04d-%02d-%02dT%02d:%02d:%02d\"", v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
 static void begin_json(void) { body_len = 0; body_overflow = 0; }

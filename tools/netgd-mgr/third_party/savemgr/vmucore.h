@@ -148,6 +148,11 @@ void vc_swap32(const uint8_t *src, uint8_t *dst, size_t len);
 
 /* ---- その他 ---- */
 void vc_encode_timestamp(uint8_t ts[8], int year, int month, int day, int hour, int min, int sec, int wday_mon0);
+/* 8 バイトの日時を読む (src/vmu.js の decodeTimestampParts と同じ)。v[0..5] = 年, 月, 日, 時, 分, 秒。
+ * 戻り値: 1 = BCD のまま正しい、2 = 直して読んだ (自作ソフトの書き方: KOS の vmufs は 2000 年以降の世紀を 0x1a、
+ * 2000 年より前の年を負の数の BCD (1998 年 = 19 fe) で書く。BCD でないバイトは範囲内なら 2 進数として読む)、
+ * 0 = 全部 0 (日時なし)、-1 = 読めない (表示は null)。 */
+int vc_decode_timestamp(const uint8_t ts[8], int v[6]);
 uint32_t vc_crc32(const uint8_t *p, size_t n);   /* イメージの版 (ETag) 用 */
 const char *vmucore_strerror(int err);
 

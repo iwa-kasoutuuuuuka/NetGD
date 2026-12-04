@@ -514,6 +514,41 @@ void vc_encode_timestamp(uint8_t ts[8], int year, int month, int day, int hour, 
     ts[7] = (uint8_t)to_bcd(wday_mon0);
 }
 
+/* BCD の 1 バイト: 0..99、BCD でなければ -1 */
+static int from_bcd(uint8_t b) { return ((b >> 4) <= 9 && (b & 15) <= 9) ? (b >> 4) * 10 + (b & 15) : -1; }
+
+/* lo..hi の値: BCD で読めればそれ、だめなら 2 進数として範囲内ならそれ、どちらでもなければ -1 */
+static int ts_field(uint8_t b, int lo, int hi) {
+    int v = from_bcd(b);
+    if(v >= lo && v <= hi) return v;
+    if(b >= lo && b <= hi) return b;
+    return -1;
+}
+
+/* KOS の vmufs_dir_fill_time が年 n (= tm_year - 100、2000 年より前は負) に書くバイト: dec_to_bcd(n) の下位 8 ビット */
+static int kos_bcd(int n) { return (int)((((unsigned)(n % 10)) & 0xffu) | ((((unsigned)((n / 10) % 10)) << 4) & 0xffu)); }
+
+int vc_decode_timestamp(const uint8_t ts[8], int v[6]) {
+    static const int lo[5] = { 1, 1, 0, 0, 0 }, hi[5] = { 12, 31, 23, 59, 59 };
+    int c = from_bcd(ts[0]), y = from_bcd(ts[1]), year = -1, fixed = 0;
+    if(!memcmp(ts, "\0\0\0\0\0\0\0", 7)) return 0;
+    if(c >= 0 && y >= 0) year = c * 100 + y;
+    else if(ts[0] == 0x1a && y >= 0) year = 2000 + y;           /* KOS: dec_to_bcd(1) + 0x19 */
+    else if(ts[0] == 0x19) {                                     /* KOS before 2000: 1999 = 19 ff, 1998 = 19 fe */
+        for(int n = -1; n >= -99 && year < 0; n--)
+            if(kos_bcd(n) == ts[1]) year = 2000 + n;
+    } else if((ts[0] == 19 || ts[0] == 20) && ts[1] < 100) year = ts[0] * 100 + ts[1];   /* 2 進数 */
+    if(year < 0) return -1;
+    if(c < 0 || y < 0) fixed = 1;
+    v[0] = year;
+    for(int i = 0; i < 5; i++) {
+        v[i + 1] = ts_field(ts[i + 2], lo[i], hi[i]);
+        if(v[i + 1] < 0) return -1;
+        if(from_bcd(ts[i + 2]) != v[i + 1]) fixed = 1;
+    }
+    return fixed ? 2 : 1;
+}
+
 uint32_t vc_crc32(const uint8_t *p, size_t n) {
     uint32_t c = 0xffffffffu;
     for(size_t i = 0; i < n; i++) {
