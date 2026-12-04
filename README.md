@@ -289,8 +289,7 @@ Dreamcast で管理プログラム [`tools/netgd-mgr`](tools/netgd-mgr/README_ja
 Run the manager [`tools/netgd-mgr`](tools/netgd-mgr/README_ja.md) (HTTP/JSON) on the Dreamcast to list, send, fetch, rename, delete and create folders on the SD card and to list, back up and restore VMUs from the PC (R219, verified on hardware: uploads about 635 KiB/s). PC side: [`tools/netgd`](tools/netgd/README_ja.md) — the `netgd` command, a PySide6 GUI and an MCP server for Claude Code / Antigravity.
 
 ```powershell
-cd tools
-etgd
+cd tools\netgd
 py -3 -m netgd start          # Dreamcast で dcload-ip を起動しておく / with dcload-ip running on the Dreamcast
 py -3 -m netgd ls /
 py -3 -m netgd send D:\games\mygame\disc.gdi --slot auto
