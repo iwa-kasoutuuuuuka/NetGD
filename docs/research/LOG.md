@@ -3432,6 +3432,32 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - Sonnet の検証（7248ac92、重大なし・危険 4・細かい 2）を受けて直した（2 つ目のコミット）：(1) 普通のファイルの道の `_choose_cue_slot` は、DC が `image_types` に cue を出すとき class `complete` のフォルダも候補にする（送り終えた組を選び直す。古い DC では `complete` は `.gdi`／`.cdi` なので今までどおり `other` だけ）。(2) 番号を指定した `resume` で、フォルダにファイルがあって `NETGD.MF` が無ければ（R228 の送りかけなど）ジョブではなく普通のファイルの道へ（`_legacy_cue_folder`、ログ `cue_plain`。別の物があれば今までどおり `exists`）。(3) 普通のファイルに戻すのは cue の名前の規則の失敗だけ（`netgd_send.manifest.CueNameError`）。ほかのマニフェストの誤り（129 行以上など）は gdi と同じくそのまま上げる。(4) そのときの `--via pc` の断りの文を「この組は普通のファイルで送る」に。(5) netgd-recv の削除の誤りの文に `.CUE`。指摘のうち `ngfs_classify` で迷子の `.cue` 1 つでも `complete` になる点は、class を使うのが GUI の `partial` の判定と表示だけなので変えない。試験 +2（R228 の送りかけのフォルダの続き、ほかのマニフェストの誤りを隠さない）と別名の形の試験に `auto` で 2 回目（選び直して送らない）。tools/netgd 282 件（1 skip）、netgd-send 111、netgd-recv 66、すべて OK。
 - 残ること・実機で見ること：(a) 実機の netgd-mgr で cue のジョブ：括弧・空白入りの長い名前の連続確保、確定で `DISC.NGP` → `DISC.CUE`、GDmenu に出て起動（R226 と同じ）。(b) 途中で netgd-mgr を起動し直して同じ `send` でチェックポイントから続く。(c) `netgd verify /NN` が cue のフォルダで通る。(d) netgd-recv（NGTP、PC の netgd-send）は型 `cue` を受けるようになったが、netgd-send の CLI はまだ `.cue` を作らない（使うのは netgd-mgr の道だけ）。
 
+### R231 普通のファイルの PUT を速く：大きいファイルを連続の 1 本に確保してセクタへ直接書く（Opus、実機未確認）
+
+- 担当：Opus（実装）、Sonnet（検証）。ブランチ `feat/put-speed`（worktree `H:\OpenGDEmu-wt-putspeed`、`build/netgd-b4` の 18e933d0 から）。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：R228 の実機で 1.1 GiB の `.bin` の `PUT /api/sd/file` が約 445 KiB/s。イメージ・ジョブ（約 635 KiB/s と聞いていた）より遅いのはなぜか、速くできるか。
+- 先に分かったこと：635 KiB/s の出どころは R219 の**普通のファイルの PUT 2 MiB**（3.2 s）で、イメージ・ジョブの値ではない。比べているのは「小さい PUT」と「大きい PUT」で、どちらも FatFs の道。PC 側は 2 つの道で同じ（16 KiB の範囲を 1 つずつ、答えを待ってから次。`CHUNK`/`PUT_RANGE` 16 KiB、KOS の受信窓 20 KiB のため。R178）。範囲ごとの CRC（X-CRC32 の照合 + 全体の CRC）はどちらも 2 回。
+- ホストで数えた（`/api/test/sim` に書き・読みのコマンド数を足した。16 KiB の範囲、1 MiB あたり）：
+  - 旧 PUT（FIL）：クラスタ 16 KiB で書き 67.1 回（データ 64 + FAT 約 3）・1 セクタの読み 3.4 回（FAT、2 回読み）。クラスタ 4 KiB では書き **268 回**（FatFs はクラスタごとに書きを分け、隣り合っても 1 本にしない）・読み 12.9 回。FAT は 1 本目と 2 本目の両方に書き、128 クラスタの境目では窓が行き来する（N→N+1→N→N+1 で 3 回ずつ）。FAT の鎖の頭からの辿り直しは無い（`f_tell == have` なので `f_lseek` しない）。
+  - イメージ・ジョブ：データ中は 64.1 回（範囲 1 つ＝1 コマンド）、FAT・ディレクトリの書きは 0（最初に連続確保 `ngfs_alloc_file` + `f_expand`、データは `ngblk_write` で直接）。
+  - 推定：実機の差は、データの書きの合間に入る FAT の 1 セクタ書き（別の場所へのランダムな小さい書き。SD カードは連続の書きの合間のランダム書きが遅い）と、大きいファイルでカードの持続の速さに落ちること。小さい 2 MiB ではそれが見えない。**実機で測っていない推定**。
+- 変えたこと（`tools/netgd-mgr/src/mgr_sd.c`）：
+  - `size` が 1 MiB 以上の PUT は、`offset=0` で `~NGTMP.$$$` を `size` の**連続した 1 本**に確保（`ngfs_alloc_file`、`ngfs_wfile_open` の FAT の確認で `base_lba`）し、データは RAM の 128 KiB（`up_buf`）にためて 256 セクタの `ngblk_write` で書く。途中で FAT・ディレクトリを書かない。最後の範囲で X-File-CRC32 を確かめ、残り（最後の半端なセクタは 0 で埋める）を書いてから名前変更。プロトコルは同じ（`have` は RAM にためた分も数える、`offset_mismatch`・`file_crc_mismatch`・201/200 も同じ）。電源断のときは今までどおり名前は変わらない（残る `~NGTMP.$$$` は全体の大きさ、次のアップロードで消える）。
+  - 確保は最初の範囲の要求の中なので、古い PC（30 s、時間切れなら offset 0 から送り直す）のために上限：FAT の 128 セクタ分（32 KiB クラスタで 512 MiB）まで、空きの探索は 1,024 セクタまで（`ngfs_find_budget`、`netgd-recv/src/ngfs.c` の `find_run`。超えたら「連続の領域なし」）。PC が `contig=1`（「待てる」）を付ければ 2,048 セクタ分まで・探索は無制限（表が古ければ FAT 全体を読み直す。イメージ・ジョブと同じ）。小さいファイル・連続の領域が無いとき・FAT の確認が通らないときは今までの FIL の道（ログ `put: ... FIL path`）。
+  - 範囲の CRC：照合済みの X-CRC32 を `ng_crc32_combine`（`netgd-recv/src/crc32.c`、zlib の crc32_combine、同じ長さが 2 回続いたら 32 列の演算子を作って以後は 32 段の積）で全体の CRC に足し、2 回目の CRC の計算をやめた（PUT と、チェックポイントで分かれないイメージの範囲）。SH4 で 16 KiB あたり約 0.8 ms と見込む。
+  - イメージ・ジョブがフォルダを空にする前に、そのフォルダへの普通のアップロードを捨てる（`mgr_sd_drop_in`。直接書きは消されたクラスタにも書いてしまうため。旧 FIL の道でもクラスタ 1 つ分は同じ危険があった）。
+  - PC（`tools/netgd/netgd/client.py`）：1 MiB 以上のファイルの最初の範囲に `contig=1` と待ち時間 180 s（`IMAGE_BEGIN_TIMEOUT`）。古い netgd-mgr は `contig` を無視する。
+  - 仕様 `docs/design/netgd-manager.md` §PUT に追記。
+- 変えた後のホストの数え（1 MiB あたり、16 KiB の範囲）：書き **8 回**（256 セクタ）、データ中の FAT の書き・読み 0（クラスタ 16 KiB：64 MiB で 4,294 → 582 回、うち確保 70。クラスタ 4 KiB：32 MiB で 8,582 → 390 回）。確保の費用は FAT のセクタ 1 つにつき 1 セクタのコマンド約 9 回（32 KiB クラスタの 1.1 GiB で FAT 282 セクタ → 約 2,500 回、最初の範囲だけ）。
+- 期待：データの書きのコマンドが 1/8、データ中のランダムな FAT の書きが 0 になるので、大きいファイルでも少なくとも小さい PUT の約 635 KiB/s、カードの書きが律速ならそれ以上（R217 の 256 セクタの書きはカードだけで 1,731 KiB/s）。上限は PC と DC の 1 往復ずつのやりとり（16 KiB の窓）。重ねて送る（パイプライン）のは KOS の受信窓を広げる必要があり、今回はしない。**数字は推定**。
+- Sonnet の検証（afb2fde2）：データを壊す道は見つからず（削除・名前変更・新しい offset 0・イメージ・ジョブ・セッションの終わり・再マウントはどれも先にアップロードを捨てる。バッファとセクタの計算、半端な範囲、1 MiB の範囲も確認）。指摘 3 点を直した（ae32e05e）：(1) 古い PC の 30 s で最初の範囲の確保が間に合わない恐れ → `contig=1` で分けた上限、(2) 長さが変わるたびに 32 列を作るのは遅い → 新しい長さは直接ずらす、(3) 表が古くなると探索の上限で FIL の道に戻る → `contig=1` なら無制限に読み直す、戻るときはログ。
+- 試験：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 473（+24 `t_crc_combine`）、store 27、fuzz 200,000 × 8、HTTP 29 件 OK（CDI を作ったので skip なし。新しい `test_03b_upload_large_direct`：3 MiB + 777 B を 512 の倍数でない範囲で、途中の `have`、全体の CRC の誤りで捨てる、読み戻し・verify、2 MiB でデータ中は 128 KiB のコマンドだけ、小さいファイルは FIL、17 MiB は `contig=1` の有無で道が変わる。`test_03c_image_job_drops_upload_in_its_folder`）。netgd-recv `py -3 test/run_tests.py` 66 件 OK。tools/netgd 283 件（1 skip、+1 最初の範囲の `contig` と待ち時間）OK。DreamSDK で `build.ps1 -Cdi`（netgd-mgr.elf・netgd-mgr.cdi、警告なし。SD には置いていない）。ゲームのデータは使っていない（模様のバイトだけ）。
+- 実機で測ること：
+  1. 新しい netgd-mgr（このブランチの `make cdi`）を単体起動し、新しい PC で 1 GiB 前後のファイルを普通の PUT で送る：`Measure-Command { py -3 -m netgd put <1GiB のファイル> /178/speed.bin --overwrite }`（R230 以降の `send X.cue` はイメージ・ジョブを使うので PUT の測りにならない）。旧 netgd-mgr（1ee48b3d）でも同じファイルで測り、KiB/s を比べる。最初の範囲の時間（確保）は netgd-mgr の画面・ログ（`put: ... FIL path` が出ないこと）で見る。
+  2. 2 MiB の PUT も測り、小さいファイル（FIL の道、変わらないはず）と大きいファイルの差が消えたか。
+  3. 古い PC（`contig` なし）で 600 MiB（上限 512 MiB を超える → FIL の道）と 400 MiB（連続の道）を送り、最初の範囲が 30 s の内に答えること。
+  4. 送ったファイルを `netgd verify`（または PC で読み戻し）でバイト一致、カードを PC で chkdsk。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
