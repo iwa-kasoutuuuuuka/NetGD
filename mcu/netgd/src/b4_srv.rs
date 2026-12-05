@@ -2404,12 +2404,17 @@ pub fn log_sum() {
     {
         use core::sync::atomic::Ordering::Relaxed;
         // B7: the window's multi-block reads (gathers' card reads, sectors,
-        // gathers read again by CMD17).
+        // gathers read again by CMD17); R239: CMD18 on now, its strikes,
+        // the times it came back.
+        let g18 = card::sd18_stats();
         info!(
-            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32}",
+            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32} on={=bool} strikes={=u8} back={=u32}",
             card::SD_NRD.load(Relaxed),
             card::SD_NSEC.load(Relaxed),
-            card::SD_FALLBACK.load(Relaxed)
+            card::SD_FALLBACK.load(Relaxed),
+            g18.on(),
+            g18.strikes,
+            g18.n_back
         );
         // B7 §2.5: file maps built, of them too fragmented to be held whole
         // (windowed), and window refills (each a short FAT walk).

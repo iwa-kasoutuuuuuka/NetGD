@@ -305,3 +305,313 @@ fn the_end_word_of_a_recovery() {
     prev_end_rec(&mut w, AB_TRIP, AB_HANG);
     assert_eq!(w[P_END], (AB_HANG as u32) << 8 | (AB_HANG as u32) << 16 | END_REC << 24);
 }
+
+// ---- R239: the multi-block gate (`Sd18`) -------------------------------------------------------------
+
+#[test]
+fn sd18_never_touched_without_errors() {
+    let mut g = Sd18::new(false);
+    assert!(g.on());
+    // While on, CMD17 sectors (a track's edge) do nothing.
+    for i in 0..10_000 {
+        assert!(!g.cmd17(true, i));
+        assert!(!g.cmd17(false, i));
+    }
+    assert_eq!(g, Sd18::new(false));
+    // NETGD_B7_SD=17: off for good, nothing brings it back.
+    let mut g = Sd18::new(true);
+    assert!(!g.on());
+    for i in 0..10_000 {
+        assert!(!g.cmd17(true, i));
+    }
+    assert_eq!(g.left, SD18_NEVER);
+}
+
+#[test]
+fn sd18_backoff_then_off_for_good() {
+    assert_eq!([1, 2, 3].map(Sd18::wait_of), [128, 512, 2048]);
+    assert_eq!(Sd18::wait_of(SD18_STRIKES), SD18_NEVER);
+    let mut g = Sd18::new(false);
+    let mut waits = vec![];
+    for strike in 1..=SD18_STRIKES {
+        g.trip(100, false);
+        assert!(!g.on());
+        assert_eq!(g.strikes, strike);
+        if g.left == SD18_NEVER {
+            break;
+        }
+        let mut n = 0;
+        while !g.cmd17(true, 100) {
+            n += 1;
+            assert!(n < 100_000);
+        }
+        waits.push(n + 1);
+        assert!(g.on());
+    }
+    assert_eq!(waits, [128, 512, 2048]);
+    assert_eq!((g.strikes, g.left, g.n_back), (SD18_STRIKES, SD18_NEVER, 3));
+    for _ in 0..100_000 {
+        assert!(!g.cmd17(true, 100));
+    }
+}
+
+#[test]
+fn sd18_cmd17_failure_restarts_the_wait() {
+    let mut g = Sd18::new(false);
+    g.trip(0, false);
+    for _ in 0..127 {
+        assert!(!g.cmd17(true, 0));
+    }
+    assert_eq!(g.left, 1);
+    assert!(!g.cmd17(false, 0));
+    assert_eq!(g.left, 128);
+    assert_eq!(g.strikes, 1);
+}
+
+#[test]
+fn sd18_slow_or_no_recovery_is_forever() {
+    let mut g = Sd18::new(false);
+    g.trip(5, true);
+    assert_eq!((g.strikes, g.left), (SD18_STRIKES, SD18_NEVER));
+    // A later trip (never with CMD18 off, but harmless) keeps it off.
+    g.trip(1_000_000, false);
+    assert_eq!(g.left, SD18_NEVER);
+}
+
+#[test]
+fn sd18_long_clean_run_forgives() {
+    let mut g = Sd18::new(false);
+    for s in 1..SD18_STRIKES {
+        g.trip(1000, false);
+        assert_eq!(g.strikes, s);
+        while !g.cmd17(true, 1000) {}
+    }
+    // Three strikes, CMD18 back at gather 1000. A 4th error right away:
+    // off for good; after SD18_FORGIVE clean gathers: strike 1 again.
+    let mut a = g;
+    a.trip(1000 + SD18_FORGIVE - 1, false);
+    assert_eq!(a.left, SD18_NEVER);
+    let mut b = g;
+    b.trip(1000 + SD18_FORGIVE, false);
+    assert_eq!((b.strikes, b.left), (1, 128));
+    // The gather counter wraps.
+    let mut c = Sd18::new(false);
+    c.trip(u32::MAX - 10, false);
+    while !c.cmd17(true, u32::MAX - 10) {}
+    c.trip(SD18_FORGIVE - 11, false);
+    assert_eq!(c.strikes, 1);
+}
+
+#[test]
+fn injection_cap() {
+    assert!(inj_due_cap(50, 50, 0, 0) && inj_due_cap(50, 50, 99, 0));
+    assert!(inj_due_cap(100, 50, 1, 2));
+    assert!(!inj_due_cap(150, 50, 2, 2));
+    assert!(!inj_due_cap(49, 50, 0, 2));
+    assert!(!inj_due_cap(50, 0, 0, 2));
+}
+
+/// The firmware's window loop (`card::win_load` + `read_sectors` +
+/// `win_load_rec`'s injection) over a card model: gathers (CMD18) fail at
+/// the given gather indices or by injection; a failed gather is read again by
+/// CMD17 at once. [`Sim::run`] checks every window's sectors (never stale or
+/// missing ones); the counts say which path read them.
+struct Sim {
+    g: Sd18,
+    off: bool,
+    rec: bool,
+    /// Gathers that worked (`SD_G_N`), CMD18 reads tried, failed.
+    g_n: u32,
+    g_try: u32,
+    g_fail: u32,
+    s17: u32,
+    /// CMD18 attempts (0-based) that fail.
+    bad: Box<dyn Fn(u32) -> bool>,
+    nload: u32,
+    ninj: u32,
+    inj_every: u32,
+    inj_max: u32,
+    sdrec: SdRec,
+    lost: u32,
+}
+impl Sim {
+    fn new(rec: bool, bad: Box<dyn Fn(u32) -> bool>) -> Sim {
+        Sim { g: Sd18::new(false), off: false, rec, g_n: 0, g_try: 0, g_fail: 0, s17: 0, bad, nload: 0, ninj: 0, inj_every: 0, inj_max: 0, sdrec: SdRec::new(), lost: 0 }
+    }
+    fn trip(&mut self, slow: bool) {
+        self.g.trip(self.g_n, slow || !self.rec);
+        self.off = true;
+    }
+    fn cmd17(&mut self, ok: bool) {
+        if self.g.cmd17(ok, self.g_n) {
+            self.off = false;
+        }
+    }
+    /// `card::win_load`: one window of `ns` sectors at `fad` (the sectors it got
+    /// appended to `out`).
+    fn load_raw(&mut self, fad: u32, ns: u32, out: &mut Vec<u32>) {
+        let mut have = 0;
+        while have < ns {
+            let f = fad + have;
+            if !self.off {
+                let k = (ns - have).min(8);
+                let t = self.g_try;
+                self.g_try += 1;
+                if (self.bad)(t) {
+                    self.g_fail += 1;
+                    self.trip(false);
+                    // CMD17 of the one sector (never stale data).
+                    out.push(f);
+                    self.s17 += 1;
+                    have += 1;
+                } else {
+                    self.g_n += 1;
+                    out.extend(f..f + k);
+                    have += k;
+                }
+            } else {
+                out.push(f);
+                self.s17 += 1;
+                self.cmd17(true);
+                have += 1;
+            }
+        }
+    }
+    /// An injected failure (`card::sd18_inj`).
+    fn inj_fail(&mut self) {
+        if self.off {
+            self.cmd17(false);
+        } else {
+            self.trip(false);
+        }
+    }
+    /// `card::win_load_rec` / `win_rec`: the load, then the injection through
+    /// the same recovery loop (`read_with_rec`: the retries and the re-init
+    /// load for real -- CMD17 sectors counting towards CMD18 -- and are then
+    /// made to fail). A lost read: the BIOS asks again (one more load).
+    fn win_load(&mut self, fad: u32, ns: u32, out: &mut Vec<u32>) {
+        let start = out.len();
+        self.load_raw(fad, ns, out);
+        self.nload += 1;
+        if !inj_due_cap(self.nload, self.inj_every, self.ninj, self.inj_max) {
+            return;
+        }
+        self.ninj += 1;
+        let mut left = inj_fails(self.ninj);
+        let mut rec = self.sdrec;
+        let ok = read_with_rec::<()>(
+            &mut rec,
+            |i| {
+                if i != 0 {
+                    out.truncate(start);
+                    self.load_raw(fad, ns, out);
+                }
+                if left != 0 {
+                    left -= 1;
+                    out.truncate(start);
+                    self.inj_fail();
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        self.sdrec = rec;
+        if !ok {
+            self.lost += 1;
+            out.truncate(start);
+            self.load_raw(fad, ns, out);
+        }
+    }
+    fn run(&mut self, windows: u32) {
+        let mut out = vec![];
+        for w in 0..windows {
+            let fad = 45_150 + w * 30;
+            out.clear();
+            self.win_load(fad, 30, &mut out);
+            assert_eq!(out, (fad..fad + 30).collect::<Vec<_>>(), "window {w}");
+        }
+    }
+}
+
+#[test]
+fn sim_no_error_is_all_cmd18() {
+    let mut s = Sim::new(true, Box::new(|_| false));
+    s.run(5000);
+    assert_eq!((s.s17, s.g_fail, s.g.n_back), (0, 0, 0));
+    assert_eq!(s.g, Sd18::new(false));
+}
+
+#[test]
+fn sim_one_transient_error_comes_back() {
+    // Before R239 (rec = false): CMD17 for the rest of the session.
+    let mut old = Sim::new(false, Box::new(|t| t == 100));
+    old.run(5000);
+    assert!(old.off && old.s17 > 140_000, "s17 {}", old.s17);
+    // R239: 128 CMD17 sectors (+ the failed gather's one), then CMD18.
+    let mut s = Sim::new(true, Box::new(|t| t == 100));
+    s.run(5000);
+    assert!(!s.off);
+    assert_eq!((s.g_fail, s.s17, s.g.n_back, s.g.strikes), (1, 129, 1, 1));
+}
+
+#[test]
+fn sim_persistent_cmd18_failure_is_bounded() {
+    // CMD18 broken for good (e.g. after a re-init): 4 failed gathers, then
+    // CMD17 only; every sector still right.
+    let mut s = Sim::new(true, Box::new(|_| true));
+    s.run(5000);
+    assert!(s.off);
+    assert_eq!((s.g_fail, s.g.strikes, s.g.n_back), (SD18_STRIKES as u32, SD18_STRIKES, 3));
+    assert_eq!(s.s17, 5000 * 30);
+}
+
+#[test]
+fn sim_rare_errors_never_stay_off() {
+    // One error every 5,000 gathers (> SD18_FORGIVE clean ones): each a
+    // first strike, CMD18 always comes back.
+    let mut s = Sim::new(true, Box::new(|t| t % 5000 == 4999));
+    s.run(20_000);
+    assert!(s.g_fail >= 10 && !s.off);
+    assert_eq!(s.g.strikes, 1);
+    assert_eq!(s.g.n_back, s.g_fail);
+}
+
+#[test]
+fn sim_injection_build() {
+    // NETGD_B7_SDERR_N=50, no cap: back after strikes 1 and 2; the 3rd
+    // wait (2,048 clean sectors, 69 windows) never ends, an injection every
+    // 50 windows (CMD17 then) starts it again.
+    let mut s = Sim::new(true, Box::new(|_| false));
+    s.inj_every = 50;
+    s.run(2000);
+    assert!(s.off);
+    assert_eq!((s.g.strikes, s.g.n_back), (3, 2));
+    // NETGD_B7_SDERR_N=100: the 3rd wait ends too; the 4th strike is final.
+    let mut s = Sim::new(true, Box::new(|_| false));
+    s.inj_every = 100;
+    s.run(2000);
+    assert!(s.off);
+    assert_eq!((s.g.strikes, s.g.n_back, s.g.left), (SD18_STRIKES, 3, SD18_NEVER));
+    // NETGD_B7_SDERR_MAX=2: two injections, then CMD18 back for the rest.
+    let mut s = Sim::new(true, Box::new(|_| false));
+    s.inj_every = 50;
+    s.inj_max = 2;
+    s.run(2000);
+    assert_eq!(s.ninj, 2);
+    assert!(!s.off);
+    assert_eq!((s.g.strikes, s.g.n_back), (2, 2));
+    // CMD17 sectors: 128 (the 1st: its retry's 30 count); the 2nd fails
+    // its two retries too (2 x 30 read by CMD17, each failure restarts the
+    // wait), then 512.
+    assert_eq!(s.s17, 128 + 2 * 30 + 512);
+    assert_eq!((s.lost, s.sdrec.n_saved, s.sdrec.n_reinit), (0, 2, 1));
+    // The same build without the recovery (NETGD_B7_SD18_REC=0): CMD17 from
+    // the first injection on.
+    let mut o = Sim::new(false, Box::new(|_| false));
+    o.inj_every = 50;
+    o.inj_max = 2;
+    o.run(2000);
+    assert!(o.off && o.s17 > 1900 * 30);
+}

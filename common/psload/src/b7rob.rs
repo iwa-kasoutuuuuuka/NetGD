@@ -205,12 +205,102 @@ pub fn read_with_rec<E>(
     }
 }
 
+// ---- R239: CMD18 back after a read error (bounded) ------------------------------------------------
+//
+// Before R239 one failed multi-block gather (`card::read_sectors`: HSMCI
+// DCRCE / DTOE / OVRE / UNRE, or a CMD18 response CRC) turned gathers off
+// until power-off (`SD18_OFF`): one transient error left the whole session
+// on CMD17 (LOG R214 T2, `docs/research/read-mode-default.md` §4.3). Now an
+// error trip is a strike: CMD18 comes back after `SD18_BACK_BASE` sectors
+// read cleanly by CMD17, 4x that after the 2nd strike, 16x after the 3rd;
+// the `SD18_STRIKES`-th strike turns it off for good (this power-on). A
+// long clean CMD18 run (`SD18_FORGIVE` gathers since CMD18 came back)
+// forgives the strikes before the next one is counted. A slow gather
+// (`b7::gather_slow`, the guard) still turns CMD18 off for good, as before.
+// The data path is not touched: a failed gather is read again by CMD17 at
+// once, and `SdRec`'s retries / re-init run as before.
+
+/// CMD17 sectors read without an error before CMD18 comes back after the
+/// first strike (then << `SD18_BACK_SHIFT` per strike: 128, 512, 2048).
+pub const SD18_BACK_BASE: u32 = 128;
+pub const SD18_BACK_SHIFT: u32 = 2;
+/// The strike that turns CMD18 off for good (this power-on).
+pub const SD18_STRIKES: u8 = 4;
+/// Clean gathers since CMD18 came back that forgive the strikes (a card
+/// with a rare transient error is not pushed to CMD17 for good).
+pub const SD18_FORGIVE: u32 = 4096;
+/// `Sd18::left`: off for good.
+pub const SD18_NEVER: u32 = u32::MAX;
+
+/// The multi-block gate. `left` == 0: CMD18 on; [`SD18_NEVER`]: off for
+/// good; else the CMD17 sectors still to read cleanly before it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sd18 {
+    pub left: u32,
+    pub strikes: u8,
+    /// The gather count (`card::SD_G_N`) when CMD18 last came back.
+    pub g_on: u32,
+    /// Times CMD18 came back.
+    pub n_back: u32,
+}
+impl Sd18 {
+    /// `off`: off for good from the start (`NETGD_B7_SD=17`).
+    pub const fn new(off: bool) -> Sd18 {
+        Sd18 { left: if off { SD18_NEVER } else { 0 }, strikes: 0, g_on: 0, n_back: 0 }
+    }
+    pub const fn on(&self) -> bool {
+        self.left == 0
+    }
+    /// The clean CMD17 sectors to wait at `strikes` (>= 1).
+    pub const fn wait_of(strikes: u8) -> u32 {
+        if strikes == 0 || strikes >= SD18_STRIKES {
+            SD18_NEVER
+        } else {
+            SD18_BACK_BASE << (SD18_BACK_SHIFT * (strikes as u32 - 1))
+        }
+    }
+    /// A gather failed (`forever` = false) or was slow / the recovery is
+    /// off (`forever`); `g` = the clean gathers so far. CMD18 is off after it.
+    pub fn trip(&mut self, g: u32, forever: bool) {
+        if self.strikes != 0 && self.strikes < SD18_STRIKES && g.wrapping_sub(self.g_on) >= SD18_FORGIVE {
+            self.strikes = 0;
+        }
+        self.strikes = if forever { SD18_STRIKES } else { self.strikes.saturating_add(1).min(SD18_STRIKES) };
+        self.left = Self::wait_of(self.strikes);
+    }
+    /// A CMD17 sector read while CMD18 is off (`ok`: without an error; a
+    /// failure starts the wait again). True: CMD18 is on again from now
+    /// (`g` = the clean gathers so far, the start of the forgive count).
+    pub fn cmd17(&mut self, ok: bool, g: u32) -> bool {
+        if self.left == 0 || self.left == SD18_NEVER {
+            return false;
+        }
+        if !ok {
+            self.left = Self::wait_of(self.strikes);
+            return false;
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            self.g_on = g;
+            self.n_back = self.n_back.saturating_add(1);
+            return true;
+        }
+        false
+    }
+}
+
 // ---- the fault injection (build-time, `NETGD_B7_SDERR_N`, `NETGD_B7_STOP_AT`) ------------------------
 
 /// Every `every`-th window load (1-based `nload`) is an injected failure
 /// (`every` = 0: off).
 pub const fn inj_due(nload: u32, every: u32) -> bool {
     every != 0 && nload != 0 && nload % every == 0
+}
+/// R239 `NETGD_B7_SDERR_MAX`: [`inj_due`] while fewer than `max` injections
+/// were made (`ninj`; `max` = 0: no cap). A capped build shows CMD18 coming
+/// back once the errors stop.
+pub const fn inj_due_cap(nload: u32, every: u32, ninj: u32, max: u32) -> bool {
+    inj_due(nload, every) && (max == 0 || ninj < max)
 }
 /// How many loads of the `k`-th injected read (1-based) fail: odd k once
 /// (a retry saves it), even k `SD_RETRIES + 1` times (only the re-init
