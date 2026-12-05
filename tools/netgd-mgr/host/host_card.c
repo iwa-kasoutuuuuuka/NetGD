@@ -150,6 +150,9 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (rq_query(rq, "caps", v, sizeof v) > 0) sim_caps = (uint8_t)atoi(v);
         if (rq_query(rq, "fw_dead", v, sizeof v) > 0) sim_fw_dead = atoi(v);
         if (rq_query(rq, "bus", v, sizeof v) > 0) sim_bus_status = (uint32_t)atoi(v);
+        /* power cut: after this many MORE sector writes every card I/O fails (the test then kills the server, as a
+           power loss would: what FatFs held in RAM is lost); -1 = never */
+        if (rq_query(rq, "cut_after", v, sizeof v) > 0) sim_cut_after = atoi(v) < 0 ? -1 : (int64_t)sim_sector_writes + atoi(v);
         j = rs_json(rs, 200);
         jw_int(j, "fw_dead", sim_fw_dead);
         jw_int(j, "recover_calls", sim_recover_calls);
@@ -167,6 +170,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_int(j, "put_fil", (int)mgr_put_fil_uploads);
         jw_u64(j, "violations", sim_violations);
         jw_int(j, "dev1_refused", sim_dev1_refused);
+        jw_int(j, "dead", sim_dead);
     } else if (!strcmp(rq->seg[2], "screen")) {
         mgr_ui_render();
         j = rs_json(rs, 200);

@@ -83,6 +83,7 @@ ng_err_t ngfs_probe(const char *dir, const ng_manifest_t *m, ng_probe_t *p);
 uint64_t ngfs_dir_bytes(const char *dir);                       /* cluster-rounded size of the plain files in dir */
 ng_err_t ngfs_delete_image(const char *dir, int remove_dir);    /* descriptor first, then the rest, then the folder */
 ng_err_t ngfs_delete_contents(const char *dir);                 /* the same, keeping the folder */
+FRESULT ngfs_unlink(const char *path);                          /* f_unlink + the free-run table (R233) */
 int ngfs_is_image_dir(const char *dir);                         /* NETGD.MF or .GDI/.CDI/.CUE/.NGP present */
 
 ng_err_t ngfs_write_mf(const char *dir, const void *text, size_t n);

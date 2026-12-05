@@ -51,7 +51,7 @@ int mgr_sd_remount_if_needed(void)
 {
     char why[96];
     if (!s_need_remount) return 0;
-    mgr_sd_drop(0);                     /* its FIL would not survive the remount */
+    mgr_sd_drop(1);                     /* its FIL would not survive the remount, nothing resumes it: remove the tmp (R233) */
     if (ngfs_mount_fast(why, sizeof why, NULL, NULL) != NG_OK) { s_mounted = 0; return -1; }
     s_need_remount = 0;
     mgr_title_flush();
@@ -152,16 +152,13 @@ static void mtime(const FILINFO *f, char *out, size_t n)
              (unsigned)(f->ftime >> 11), (f->ftime >> 5) & 63u, (f->ftime & 31u) * 2u);
 }
 
-/* unlink a FILE so that ngfs's free-run table learns about the freed clusters (its note_overwrite runs in
-   ngfs_alloc_file, which truncates the file to 0 first) */
+/* unlink a FILE so that ngfs's free-run table learns about the freed clusters.  R233: ngfs_unlink, no longer a
+   truncation to 0 first (ngfs_alloc_file(fat, 0)): a power cut between the truncation and the unlink left an EMPTY
+   file under the name, e.g. the old file of an overwriting PUT just before the rename.  A missing file is fine. */
 int sd_unlink_file(const char *fat)
 {
-    int frag = 0;
-    FRESULT r;
-    ng_err_t e = ngfs_alloc_file(fat, 0, 0, &frag);
-    if (e != NG_OK) return (int)FR_DISK_ERR;
-    r = f_unlink(fat);
-    return (int)r;
+    FRESULT r = ngfs_unlink(fat);
+    return r == FR_NO_FILE ? (int)FR_OK : (int)r;
 }
 
 uint32_t parse_hex32(const char *s, int *ok)
@@ -526,14 +523,17 @@ static int ieq_path(const char *a, const char *b)
     return *a == *b;
 }
 
+/* unlink_tmp: 1 close and remove ~NGTMP.$$$, 0 close it (it stays: a later upload / the folder's deletion removes it),
+   -1 no card I/O at all (the volume is being forgotten).  R233: 0 used to skip the f_close too: a FIL-path upload's
+   entry still said 0 bytes / no cluster (FatFs writes it at f_sync), so its whole chain was lost for good, also
+   when the tmp was deleted right after (DELETE of the tmp, an image job emptying the folder, a remount) */
 void mgr_sd_drop(int unlink_tmp)
 {
     if (!up.active) return;
     up.active = 0;
-    if (unlink_tmp && s_mounted) {
-        if (!up.direct) f_close(&up.fp);
-        sd_unlink_file(up.tmp);
-    }
+    if (unlink_tmp < 0 || !s_mounted) return;
+    if (!up.direct) f_close(&up.fp);
+    if (unlink_tmp) sd_unlink_file(up.tmp);
 }
 
 void mgr_sd_drop_in(const char *folder)
@@ -692,7 +692,9 @@ void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs)
     if (off > 0) {
         if (!up.active || !ieq_path(up.path, norm) || up.size != size || up.have != off) {
             j = rs_err(rs, 409, "offset_mismatch", "range does not continue the upload the DC holds");
-            jw_u64(j, "have", up.active && ieq_path(up.path, norm) ? up.have : 0);
+            /* R233: the held upload's have only for the same path AND size: a resume of a changed file (same name,
+               other size) used to get the other upload's have and then failed on it until its retries ran out */
+            jw_u64(j, "have", up.active && ieq_path(up.path, norm) && up.size == size ? up.have : 0);
             goto out;
         }
         if ((rc = up_write(rq->body, rq->blen, bcrc)) != 0) { sd_io_error(rs, "write failed", rc); mgr_sd_drop(1); goto out; }
