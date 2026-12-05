@@ -83,6 +83,7 @@ ng_err_t ngfs_probe(const char *dir, const ng_manifest_t *m, ng_probe_t *p);
 uint64_t ngfs_dir_bytes(const char *dir);                       /* cluster-rounded size of the plain files in dir */
 ng_err_t ngfs_delete_image(const char *dir, int remove_dir);    /* descriptor first, then the rest, then the folder */
 ng_err_t ngfs_delete_contents(const char *dir);                 /* the same, keeping the folder */
+FRESULT ngfs_unlink(const char *path);                          /* f_unlink + the free-run table (R233) */
 int ngfs_is_image_dir(const char *dir);                         /* NETGD.MF or .GDI/.CDI/.CUE/.NGP present */
 
 ng_err_t ngfs_write_mf(const char *dir, const void *text, size_t n);
@@ -95,6 +96,11 @@ int ngfs_ckp_read(const char *dir, uint32_t mf_crc, ng_ckp_t *c);
 
 /* ---- allocation and data ---- */
 ng_err_t ngfs_alloc_file(const char *path, uint32_t size, int allow_frag, int *fragmented);
+/* R231: when non-zero, the most FAT sectors the contiguous search of ONE ngfs_alloc_file may scan (lazy steps and
+   rescans) beyond what the run table answers; over it the search gives up as "no contiguous area" (NG_E_FRAG when
+   allow_frag is 0).  0 = no limit (the image job).  netgd-mgr's plain PUT sets it so that its first range never
+   waits for a whole-FAT scan (~21 s on a 128 GB card). */
+extern uint32_t ngfs_find_budget;
 
 typedef struct {
     char path[NG_PATH_BUF];

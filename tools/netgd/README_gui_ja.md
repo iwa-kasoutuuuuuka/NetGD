@@ -13,7 +13,7 @@ SD カードのゲームフォルダと VMU のセーブを、BBA で直結し�
 
 ```
 py -3 -m pip install PySide6              # 画面を出すのに必要
-py -3 -m pip install pyinstaller          # netgd.exe を作るときだけ
+py -3 -m pip install pyinstaller          # exe を作るときだけ
 ```
 
 Python 3.10 以上。PySide6 が無いと `python -m netgd.gui` は導入コマンドを表示して終了する（終了コード 2）。
@@ -97,8 +97,9 @@ netgd/gui/
   window.py        Qt の画面（受け身の View）
   i18n.py          日本語 / 英語の文字列
 packaging/
-  netgd.spec       PyInstaller（1 フォルダ、netgd.exe、コンソールなし）
-  build_exe.ps1    ビルド
+  netgd.spec       PyInstaller（1 フォルダ、netgd-gui.exe と netgd.exe）
+  build_exe.ps1    ビルドと起動の確認
+  netgd_gui_entry.py / netgd_cli_entry.py   exe の入口
 ```
 
 テスト（PySide6 不要。Qt の画面のテストだけ PySide6 があるときに動く）：
@@ -108,14 +109,14 @@ cd tools\netgd
 py -3 -m unittest discover -s tests -p "test_gui*.py"
 ```
 
-## netgd.exe を作る
+## exe を作る
 
 ```
 powershell -ExecutionPolicy Bypass -File tools\netgd\packaging\build_exe.ps1
-tools\netgd\packaging\dist\netgd\netgd.exe --demo
+tools\netgd\dist\netgd\netgd-gui.exe --demo
 ```
 
-`dist\netgd\` フォルダごと配る（1 フォルダ形式、約 160 MB）。`netgd-send`（イメージ検査・予想時間）も同梱される。
-「起動 (dc-tool-ip)」を使うなら、`netgd-mgr.elf` を `netgd.exe` と同じフォルダに置く（または環境変数 `NETGD_MGR_ELF`）。
-2026-12-04 に PySide6 6.12 + PyInstaller でビルドし、`netgd.exe --demo` が起動することを確かめた（offscreen）。
+`dist\netgd\` フォルダごと配る（1 フォルダ形式、約 61 MB。GUI の `netgd-gui.exe` とコマンドの `netgd.exe` が入る）。
+詳しくは `README_ja.md` の「exe にする」。
+「起動 (dc-tool-ip)」を使うなら、`netgd-mgr.elf`（と必要なら `dc-tool-ip.exe`）を `netgd-gui.exe` と同じフォルダに置く（または環境変数 `NETGD_MGR_ELF`・`DC_TOOL_IP`）。
 `--demo` の保存先と設定は `%TEMP%\netgd-demo`（本物のバックアップ履歴や設定には書かない）。

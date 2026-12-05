@@ -24,6 +24,8 @@ DEFAULT_RANGE = 256 * 1024   # GET ranges (the DC sends; the PC's window is larg
 PUT_RANGE = 16384             # PUT ranges: head + body fit in the DC's 20 KiB receive window (R178)
 MAX_RANGE = 1 << 20
 IMAGE_BEGIN_TIMEOUT = 180.0   # contiguous allocation may read the FAT
+PUT_CONTIG_MIN = 1 << 20      # netgd-mgr (R231) allocates a file this large in one run at its first range: give that
+                              # range IMAGE_BEGIN_TIMEOUT (an older netgd-mgr just answers sooner)
 
 
 def crc32(data, value=0):
@@ -432,6 +434,10 @@ class NetgdClient(object):
 
     def _put_range(self, path, offset, size, data, overwrite, force, file_crc, on_approval):
         q = {"path": path, "offset": offset, "size": size}
+        timeout = None
+        if offset == 0 and size >= PUT_CONTIG_MIN:
+            q["contig"] = 1         # "I wait for the allocation" (an older netgd-mgr ignores it)
+            timeout = max(self.timeout, IMAGE_BEGIN_TIMEOUT)
         if overwrite:
             q["overwrite"] = 1
         if force:
@@ -439,7 +445,7 @@ class NetgdClient(object):
         h = {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"}
         if file_crc is not None:
             h["X-File-CRC32"] = crc_hex(file_crc)
-        return self.request("PUT", "/api/sd/file", q, data, h, retry=False, on_approval=on_approval)
+        return self.request("PUT", "/api/sd/file", q, data, h, timeout=timeout, retry=False, on_approval=on_approval)
 
     def write_file(self, path, src, size, overwrite=False, force=False, progress=None, on_approval=None, file_crc=None,
                    resume=False):

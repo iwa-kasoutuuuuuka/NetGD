@@ -3432,6 +3432,113 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - Sonnet の検証（7248ac92、重大なし・危険 4・細かい 2）を受けて直した（2 つ目のコミット）：(1) 普通のファイルの道の `_choose_cue_slot` は、DC が `image_types` に cue を出すとき class `complete` のフォルダも候補にする（送り終えた組を選び直す。古い DC では `complete` は `.gdi`／`.cdi` なので今までどおり `other` だけ）。(2) 番号を指定した `resume` で、フォルダにファイルがあって `NETGD.MF` が無ければ（R228 の送りかけなど）ジョブではなく普通のファイルの道へ（`_legacy_cue_folder`、ログ `cue_plain`。別の物があれば今までどおり `exists`）。(3) 普通のファイルに戻すのは cue の名前の規則の失敗だけ（`netgd_send.manifest.CueNameError`）。ほかのマニフェストの誤り（129 行以上など）は gdi と同じくそのまま上げる。(4) そのときの `--via pc` の断りの文を「この組は普通のファイルで送る」に。(5) netgd-recv の削除の誤りの文に `.CUE`。指摘のうち `ngfs_classify` で迷子の `.cue` 1 つでも `complete` になる点は、class を使うのが GUI の `partial` の判定と表示だけなので変えない。試験 +2（R228 の送りかけのフォルダの続き、ほかのマニフェストの誤りを隠さない）と別名の形の試験に `auto` で 2 回目（選び直して送らない）。tools/netgd 282 件（1 skip）、netgd-send 111、netgd-recv 66、すべて OK。
 - 残ること・実機で見ること：(a) 実機の netgd-mgr で cue のジョブ：括弧・空白入りの長い名前の連続確保、確定で `DISC.NGP` → `DISC.CUE`、GDmenu に出て起動（R226 と同じ）。(b) 途中で netgd-mgr を起動し直して同じ `send` でチェックポイントから続く。(c) `netgd verify /NN` が cue のフォルダで通る。(d) netgd-recv（NGTP、PC の netgd-send）は型 `cue` を受けるようになったが、netgd-send の CLI はまだ `.cue` を作らない（使うのは netgd-mgr の道だけ）。
 
+### R231 普通のファイルの PUT を速く：大きいファイルを連続の 1 本に確保してセクタへ直接書く（Opus、実機未確認）
+
+- 担当：Opus（実装）、Sonnet（検証）。ブランチ `feat/put-speed`（worktree `H:\OpenGDEmu-wt-putspeed`、`build/netgd-b4` の 18e933d0 から）。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：R228 の実機で 1.1 GiB の `.bin` の `PUT /api/sd/file` が約 445 KiB/s。イメージ・ジョブ（約 635 KiB/s と聞いていた）より遅いのはなぜか、速くできるか。
+- 先に分かったこと：635 KiB/s の出どころは R219 の**普通のファイルの PUT 2 MiB**（3.2 s）で、イメージ・ジョブの値ではない。比べているのは「小さい PUT」と「大きい PUT」で、どちらも FatFs の道。PC 側は 2 つの道で同じ（16 KiB の範囲を 1 つずつ、答えを待ってから次。`CHUNK`/`PUT_RANGE` 16 KiB、KOS の受信窓 20 KiB のため。R178）。範囲ごとの CRC（X-CRC32 の照合 + 全体の CRC）はどちらも 2 回。
+- ホストで数えた（`/api/test/sim` に書き・読みのコマンド数を足した。16 KiB の範囲、1 MiB あたり）：
+  - 旧 PUT（FIL）：クラスタ 16 KiB で書き 67.1 回（データ 64 + FAT 約 3）・1 セクタの読み 3.4 回（FAT、2 回読み）。クラスタ 4 KiB では書き **268 回**（FatFs はクラスタごとに書きを分け、隣り合っても 1 本にしない）・読み 12.9 回。FAT は 1 本目と 2 本目の両方に書き、128 クラスタの境目では窓が行き来する（N→N+1→N→N+1 で 3 回ずつ）。FAT の鎖の頭からの辿り直しは無い（`f_tell == have` なので `f_lseek` しない）。
+  - イメージ・ジョブ：データ中は 64.1 回（範囲 1 つ＝1 コマンド）、FAT・ディレクトリの書きは 0（最初に連続確保 `ngfs_alloc_file` + `f_expand`、データは `ngblk_write` で直接）。
+  - 推定：実機の差は、データの書きの合間に入る FAT の 1 セクタ書き（別の場所へのランダムな小さい書き。SD カードは連続の書きの合間のランダム書きが遅い）と、大きいファイルでカードの持続の速さに落ちること。小さい 2 MiB ではそれが見えない。**実機で測っていない推定**。
+- 変えたこと（`tools/netgd-mgr/src/mgr_sd.c`）：
+  - `size` が 1 MiB 以上の PUT は、`offset=0` で `~NGTMP.$$$` を `size` の**連続した 1 本**に確保（`ngfs_alloc_file`、`ngfs_wfile_open` の FAT の確認で `base_lba`）し、データは RAM の 128 KiB（`up_buf`）にためて 256 セクタの `ngblk_write` で書く。途中で FAT・ディレクトリを書かない。最後の範囲で X-File-CRC32 を確かめ、残り（最後の半端なセクタは 0 で埋める）を書いてから名前変更。プロトコルは同じ（`have` は RAM にためた分も数える、`offset_mismatch`・`file_crc_mismatch`・201/200 も同じ）。電源断のときは今までどおり名前は変わらない（残る `~NGTMP.$$$` は全体の大きさ、次のアップロードで消える）。
+  - 確保は最初の範囲の要求の中なので、古い PC（30 s、時間切れなら offset 0 から送り直す）のために上限：FAT の 128 セクタ分（32 KiB クラスタで 512 MiB）まで、空きの探索は 1,024 セクタまで（`ngfs_find_budget`、`netgd-recv/src/ngfs.c` の `find_run`。超えたら「連続の領域なし」）。PC が `contig=1`（「待てる」）を付ければ 2,048 セクタ分まで・探索は無制限（表が古ければ FAT 全体を読み直す。イメージ・ジョブと同じ）。小さいファイル・連続の領域が無いとき・FAT の確認が通らないときは今までの FIL の道（ログ `put: ... FIL path`）。
+  - 範囲の CRC：照合済みの X-CRC32 を `ng_crc32_combine`（`netgd-recv/src/crc32.c`、zlib の crc32_combine、同じ長さが 2 回続いたら 32 列の演算子を作って以後は 32 段の積）で全体の CRC に足し、2 回目の CRC の計算をやめた（PUT と、チェックポイントで分かれないイメージの範囲）。SH4 で 16 KiB あたり約 0.8 ms と見込む。
+  - イメージ・ジョブがフォルダを空にする前に、そのフォルダへの普通のアップロードを捨てる（`mgr_sd_drop_in`。直接書きは消されたクラスタにも書いてしまうため。旧 FIL の道でもクラスタ 1 つ分は同じ危険があった）。
+  - PC（`tools/netgd/netgd/client.py`）：1 MiB 以上のファイルの最初の範囲に `contig=1` と待ち時間 180 s（`IMAGE_BEGIN_TIMEOUT`）。古い netgd-mgr は `contig` を無視する。
+  - 仕様 `docs/design/netgd-manager.md` §PUT に追記。
+- 変えた後のホストの数え（1 MiB あたり、16 KiB の範囲）：書き **8 回**（256 セクタ）、データ中の FAT の書き・読み 0（クラスタ 16 KiB：64 MiB で 4,294 → 582 回、うち確保 70。クラスタ 4 KiB：32 MiB で 8,582 → 390 回）。確保の費用は FAT のセクタ 1 つにつき 1 セクタのコマンド約 9 回（32 KiB クラスタの 1.1 GiB で FAT 282 セクタ → 約 2,500 回、最初の範囲だけ）。
+- 期待：データの書きのコマンドが 1/8、データ中のランダムな FAT の書きが 0 になるので、大きいファイルでも少なくとも小さい PUT の約 635 KiB/s、カードの書きが律速ならそれ以上（R217 の 256 セクタの書きはカードだけで 1,731 KiB/s）。上限は PC と DC の 1 往復ずつのやりとり（16 KiB の窓）。重ねて送る（パイプライン）のは KOS の受信窓を広げる必要があり、今回はしない。**数字は推定**。
+- Sonnet の検証（afb2fde2）：データを壊す道は見つからず（削除・名前変更・新しい offset 0・イメージ・ジョブ・セッションの終わり・再マウントはどれも先にアップロードを捨てる。バッファとセクタの計算、半端な範囲、1 MiB の範囲も確認）。指摘 3 点を直した（ae32e05e）：(1) 古い PC の 30 s で最初の範囲の確保が間に合わない恐れ → `contig=1` で分けた上限、(2) 長さが変わるたびに 32 列を作るのは遅い → 新しい長さは直接ずらす、(3) 表が古くなると探索の上限で FIL の道に戻る → `contig=1` なら無制限に読み直す、戻るときはログ。
+- 試験：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 473（+24 `t_crc_combine`）、store 27、fuzz 200,000 × 8、HTTP 29 件 OK（CDI を作ったので skip なし。新しい `test_03b_upload_large_direct`：3 MiB + 777 B を 512 の倍数でない範囲で、途中の `have`、全体の CRC の誤りで捨てる、読み戻し・verify、2 MiB でデータ中は 128 KiB のコマンドだけ、小さいファイルは FIL、17 MiB は `contig=1` の有無で道が変わる。`test_03c_image_job_drops_upload_in_its_folder`）。netgd-recv `py -3 test/run_tests.py` 66 件 OK。tools/netgd 283 件（1 skip、+1 最初の範囲の `contig` と待ち時間）OK。DreamSDK で `build.ps1 -Cdi`（netgd-mgr.elf・netgd-mgr.cdi、警告なし。SD には置いていない）。ゲームのデータは使っていない（模様のバイトだけ）。
+- 実機で測ること：
+  1. 新しい netgd-mgr（このブランチの `make cdi`）を単体起動し、新しい PC で 1 GiB 前後のファイルを普通の PUT で送る：`Measure-Command { py -3 -m netgd put <1GiB のファイル> /178/speed.bin --overwrite }`（R230 以降の `send X.cue` はイメージ・ジョブを使うので PUT の測りにならない）。旧 netgd-mgr（1ee48b3d）でも同じファイルで測り、KiB/s を比べる。最初の範囲の時間（確保）は netgd-mgr の画面・ログ（`put: ... FIL path` が出ないこと）で見る。
+  2. 2 MiB の PUT も測り、小さいファイル（FIL の道、変わらないはず）と大きいファイルの差が消えたか。
+  3. 古い PC（`contig` なし）で 600 MiB（上限 512 MiB を超える → FIL の道）と 400 MiB（連続の道）を送り、最初の範囲が 30 s の内に答えること。
+  4. 送ったファイルを `netgd verify`（または PC で読み戻し）でバイト一致、カードを PC で chkdsk。
+
+### R232 PC の GUI とコマンドを exe に（PyInstaller、Opus）
+
+- 担当：Opus。ブランチ `feat/gui-exe`（worktree `H:\OpenGDEmu-wt-exe`、`build/netgd-b4` の 18e933d0 から）。push していない。**実機では何も確かめていない**（疑似 DC だけ）。
+- 問い：Python の無い PC でも NetGD マネージャー（PySide6 の GUI、R228 まで）と `netgd` コマンドを使えるようにできるか。今までの `packaging/` は GUI だけを `packaging\dist\netgd\netgd.exe` に作っていた（約 160 MB）。
+- やったこと：
+  - `packaging\netgd.spec` を作り直し：`Analysis` を 2 つ（GUI と CLI）、`COLLECT` 1 つで **1 フォルダ** `tools\netgd\dist\netgd\` に `netgd-gui.exe`（コンソールなし）と `netgd.exe`（コンソール、Qt なし）。`_internal\` を共有。exe に Windows の版情報（`netgd.__version__` から）。入口は `netgd_gui_entry.py`・`netgd_cli_entry.py`。
+  - 1 ファイル形式にしない：起動のたびに Qt を `%TEMP%` に展開する（数秒、ウイルス対策ソフトも毎回）うえ、2 つの exe がそれぞれ Python と Qt を抱える。
+  - 大きさ：PySide6 は QtCore／QtGui／QtWidgets 以外のモジュールを全部外し、opengl32sw・Qt6OpenGL・Direct2D の platform プラグイン・PDF・QML・Qt の翻訳・ICO 以外の画像形式を落とす。ssl／_hashlib（HTTP だけなので libcrypto・libssl が要らない）、numpy（Pillow が引き込んでいた）、unittest など。最初の 109 MB → **61.4 MB**（exe はそれぞれ 2.6〜2.7 MB）。Pillow は残す（入っていれば NETGD.ART を JPG などから作れる）。
+  - `packaging\build_exe.ps1`（PowerShell 5.1）：出力を `tools\netgd\dist\`・作業を `tools\netgd\build\` に変え、最後に `netgd.exe --version` と `netgd-gui.exe --selftest`（offscreen）で起動を確かめる（`-NoSmoke` で省く）。`tools\netgd\.gitignore` に `dist/`・`build/`。
+  - exe で動くように：`launch.exe_dir()`（PyInstaller のときだけ exe のフォルダ）。exe の隣の `netgd-mgr.cdi`・`netgd-mgr.elf`・`dc-tool-ip.exe` を探す（環境変数の次、DreamSDK・`PATH` の前）。`ping` は `CREATE_NO_WINDOW`（窓の GUI から黒い窓が一瞬出ないように）。exe からは `.py` の dc-tool は起動できないので `no_dc_tool` で止める。GUI は `--version`、`--selftest`（疑似 DC で窓を開き 1.5 秒で閉じて 0、エラーの箱は数えて 1、ほかの箱で止まったら 10 秒後に 3）、窓だけの exe では `sys.stdout`／`stderr` が None なので null デバイスへ。題名に版（`NetGD マネージャー 0.1.0`）。
+- 確かめたこと（2026-12-05、PySide6 6.12.1・PyInstaller 6.22.3・Python 3.12.10）：`netgd.exe --help`、`netgd.exe --host 127.0.0.1 --port 9 --retries 0 info` は日本語の「つながりません」で終了 1（スクリプト版と同じ）。`tests\fake_dc.py 18089` に `netgd.exe` で `info`・`ls /`・`mkdir /EXETEST`・`put`・`ls /EXETEST`・`vmu ls`・`df`・`end` が通った。`netgd-gui.exe --selftest` は Windows の画面（qwindows）と offscreen（日本語・英語）で 0、知らない引数は 2。PE のサブシステムは GUI 2・CLI 3。tools/netgd の試験 288 件（1 skip、+6 `tests/test_packaging.py`：exe の隣の探し方、環境変数が先、`.py` の dc-tool を断る、`--version`、null の stdio）。
+- Sonnet の検証：バグなし。直したこと：`.py` の dc-tool の断りを `no_elf` とログのフォルダ作りより前に、`--selftest` に止まったときの見張り、`build_exe.ps1` の `QT_QPA_PLATFORM` を try/finally で元に戻す。
+- 入れていないもの：MCP サーバ（`netgd.mcp_server`）は exe に入れていない（MCP SDK が要る。今までどおり `py -3`）。
+- 残ること：(a) Python の入っていない別の PC で `netgd-gui.exe` を起動（VC ランタイムは `_internal\` に入っている）。(b) 実機で exe から `start`（dc-tool-ip を exe の隣に置く）と `install-mgr`（`netgd-mgr.cdi` を隣に置く）。(c) ウイルス対策ソフトの誤検知（署名なし）。
+
+### R233 実機試験の前のバグ探し：R231 の大きい PUT・R230 の cue・R232 の exe（Opus、Sonnet 検証）
+
+- 担当：Opus（調べと直し）、Sonnet（検証）。ブランチ `fix/pre-hw`（worktree `H:\OpenGDEmu-wt-debug`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：実機試験の前に、R231（大きい PUT を連続の 1 本に確保してセクタへ直接書く）・R230（cue のイメージ・ジョブ）・R232（exe）に、SD カードを壊すバグが無いか。
+- 作った試験の道具：
+  - ホストの `/api/test/sim?cut_after=N`（あと N セクタ書いたら電源断：以後カードの I/O はすべて失敗、試験はサーバを殺す＝FatFs の RAM の中身は消える）と `dead`。
+  - `tools/netgd-recv/test/fatcheck.py` に FSInfo の空き数・空きクラスタ数。netgd-mgr の HTTP 試験は**毎試験の後**にカードを fatcheck（構造の誤り・FAT 1 と 2 の違い・迷子のクラスタ 0）。
+  - 新しい `tools/netgd-mgr/test/test_powercut.py`（`make -f Makefile.host powercut`、約 40 分、`NETGD_SWEEP=full` で全部の書き）：PUT の連続の道（上書き 512 B クラスタ・新規 4 KiB クラスタ・24 個のファイルで混んだフォルダ）、FIL の道（上書き）、cue のイメージ・ジョブを、確保・最後の範囲から終わりまでは書き 1 つごと、データ中は約 12 か所で電源断 → fatcheck（構造・迷子は FatFs 自身が残す所だけ＝確保中と削除中、連続の道のデータ中は 0）・最後の名前は「無い／古いファイル全部／新しいファイル全部」のどれか・見えるイメージ（`.CUE`）は全部そろっている → 新しいサーバで同じ転送を終え、もう一度検査。ほかに、PC のクライアント（tools/netgd）で送っている途中に netgd-mgr を起動し直す試験（RAM の分は消え、`have` 0 → クライアントは最初から送り直し、結果は完全で迷子なし）と、端の大きさ（1 MiB−1 は FIL、1 MiB・1 MiB+1・128 KiB とクラスタの倍数と半端、セクタの途中で終わるファイル、512 の倍数でない範囲と短い最後の範囲。クラスタ 512 B／1 KiB／4 KiB／16 KiB）、ほぼ満杯で空きが細切れのカード（FIL の道に戻る、満杯は 507、4 GiB 以上は 400）。
+  - `test_fuzz.c` に PUT のモデル・ファズ `f_put`（25 回に 1 回）：カードの上で、範囲・続かない範囲・X-CRC32 の誤り・新しいアップロード・tmp の DELETE・フォルダの削除と名前変更・フォルダを空にするイメージ・ジョブ・セッションの終わりを混ぜ、答えをモデル（`have`・`offset_mismatch`・`complete`）と比べ、終わったファイルを読み戻し、400 歩ごとにセッションを終えて fatcheck（`NETGD_FUZZ_PY`、Makefile が渡す）。
+  - `test_unit.c` に `ng_crc32_combine` の性質試験（ランダムな分け方 3000 回、同じ長さの繰り返しと別の長さの混ぜ、4 GiB−1 の 0 のずらし）。
+  - netgd-recv `run_tests.py` に `TestCueSweep`（cue のジョブを sdw の電源断スイープに。`/pc/` は空白不可なので括弧入りで空白なしの名前。`fatcheck.visible_images` は `.cue` も数える）。
+- 見つけて直したバグ：
+  1. **（中）上書きの PUT の電源断で、最後の名前に空のファイルが残る**（`mgr_sd.c` `sd_unlink_file`、R231 より前から）。古いファイルを消すのに `ngfs_alloc_file(path, 0)`（まず 0 に切り詰めて同期）→ `f_unlink` だったので、その間で切れると古いファイルの名前に 0 バイトのファイルが見える。スイープの cut 3128/3170 で見つけた。直し：`ngfs_unlink`（`ngfs.c`：`note_overwrite` で空きの表に知らせてから `f_unlink`。FatFs の `f_unlink` はエントリを先に消して鎖を後で放すので、切れても迷子のクラスタが残るだけ）。削除・名前変更の上書き・tmp の片付けも同じ関数。
+  2. **（中）FIL の道のアップロードを tmp を残して捨てると、その鎖が全部迷子になる**（`mgr_sd_drop(0)` が `f_close` しない。FatFs は tmp のエントリの大きさと先頭クラスタを `f_sync` で初めて書く）。tmp の DELETE、フォルダを空にするイメージ・ジョブ（R231 の `mgr_sd_drop_in`）、再マウントで起きる。試験 `test_03d` で 48 クラスタの迷子を再現（直す前）。直し：`mgr_sd_drop` は 1＝閉じて消す、0＝閉じて残す、−1＝I/O なし（セッションの喪失・ARMED でない終わり）。Sonnet の指摘で再マウントのときは 1（もう誰も続けられない tmp を消す。連続の道なら最大 4 GiB の確保が残っていた）。
+  3. **（小）`offset_mismatch` の `have` が、同じ名前で大きさの違うアップロードの値を返す**。ファイルを変えて同じ名前で送り直すと、PC の再開がその `have` から始めて断られ続け、再試行が尽きて失敗した。直し：名前と大きさが両方同じときだけ `have`。
+- 調べてバグが無かったこと：直接書きと FatFs のキャッシュ（直接書くのは tmp に確保済みのクラスタだけ、確保の後 `f_sync`→`f_close` してから書く、窓に乗るのは FAT とディレクトリだけ）、DELETE・名前変更・イメージ・ジョブ・セッションの終わり・再マウントはどれも先にアップロードを捨てる（パスは印字可能な ASCII だけ・8.3 の別名での変更は断るので、名前の比べ方の抜けは無い）、バッファとセクタの計算、`ngfs_find_budget`、`ng_crc32_combine`（全部 `g_sd` の中）。R230：再起動をまたぐ cue の再開、電源断で見えるのは完全な組だけ、空白と括弧の名前、verify。R232：`tests/test_packaging.py` を含め tools/netgd 289 件 OK、`py -3 -m netgd --version`/`--help` は普通に動く。
+- 試験（2026-12-05）：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 476、store 27、fuzz 200,000 × 8 + PUT 8,000 歩、HTTP 30 件（CDI を作ったので skip なし）。fuzz 2,000,000 × 8 + PUT 80,000 歩（読み戻し 3,245・カード検査 198）OK。`test_powercut.py`：direct-ow 113 回の断（cut の後：古い 72・無い 40・新しい 1）、direct-4k 282、direct-crowd 85、fil-ow 90、cue 79（見える 5）、再起動 1、端の大きさ 2（full でクラスタ 4 種）すべて OK。netgd-recv `py -3 test/run_tests.py` 67 件 OK（+1 cue スイープ 79 回の断）。tools/netgd 289 件（1 skip）OK。DreamSDK で `build.ps1 -Cdi`（netgd-mgr.elf・.cdi、警告なし。SD には置いていない）。
+- 残ること・実機で見ること：
+  (a) 名前変更の窓：FatFs の `f_rename` は新しいエントリを書いてから古いエントリを消す。2 つが別のセクタにあり、その間で電源が切れると `~NGTMP.$$$` と最後の名前が同じ鎖を指す（交差）。次のアップロードがその `~NGTMP.$$$` を消すと、最後のファイルのクラスタが放される。R231 より前からある FatFs の性質で、スイープ（混んだフォルダを含む）では起きなかったが、無いとは言えない。イメージ・ジョブの確定は 1 セクタの拡張子の書き換えなので当たらない。
+  (b) 上書きの PUT は「古いファイルを消す → tmp の名前を変える」なので、その間で切れると最後の名前は無い（古いファイルも無い）。空のファイルよりは良い。
+  (c) FIL の道（1 MiB 未満・連続の領域が無いとき）は、データ中の電源断でそのファイルの鎖が迷子になる（エントリは最後の `f_sync` まで書かれない、前から）。連続の道はデータ中の断で迷子 0。
+  (d) ホストのカードは Windows の `fseek(long)` のため 2 GiB まで：32 KiB クラスタのカードは試せていない（コードはクラスタの大きさに依らない作り）。実機のカード（たぶん 32 KiB）で R231 の 1〜4 を見ること。
+  (e) R231 の実機の項目（速さ、最初の範囲の時間、古い PC の 30 s、`netgd verify`、PC で chkdsk）はそのまま。chkdsk で迷子・交差が出ないことを見る。
+
+### R234 まとめての実機試験の準備：キットを作るスクリプト・PC 側の手順のスクリプト・手順書（Opus）
+
+- 担当：Opus。ブランチ `feat/hwprep`（worktree `H:\OpenGDEmu-wt-hwprep`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機は使っていない**（BBA・dc-tool-ip・probe・SD カードには触れていない）。
+- 問い：実機の確認待ち（R227 maple の上限、R229、R230 cue のイメージ・ジョブ、R231 大きい PUT、R232 exe、判断メモ read-mode-default.md §7 の H1〜H5・H8、VMU の試験）を 1 回の座り作業で、リセットとファームの入れ替えを少なく片づけられるか。
+- 作ったもの：
+  - `tools/netgd/hwtest/build-hwkit.ps1`：`H:
+etgd-test\hwkit\`（リポジトリの外。中にあれば断る）に、新しい netgd-mgr の CDI／ELF、netgd-menu.elf（dcload 用）、製品の設定の v7n の OGF（`b4,resident`、`NETGD_B4_DIR=01 NETGD_B4_NOP=auto NETGD_B8_RD=v7n`、ほかの `NETGD_*` は消して既定、`DEFMT_RTT_BUFFER_SIZE=4096`、タグ `b8i7n`、fwimage `--layout 16k seal` → `build --format 3`（大きさの確認）→ `--fill`）、任意の H8 の試験ビルド、戻し用の OGF の写し（b8i-v7n・b8i-v6・b7v14）、OGF ごとの netgd-ogfput（`OGF_PATH=/pc/netgd-test/hwkit/fw/…`）、exe（`build_exe.ps1`、隣に netgd-mgr.cdi／.elf）、乱数の試験ファイル（1 GiB と 2 MiB、種つき、同じなら作り直さない）、`MANIFEST.txt`（commit・大きさ・sha256・CRC32）。何度でも走らせられる（マージの後に本流で作り直す）。
+  - `tools/netgd/hwtest/hw-session.ps1`（PowerShell 5.1）：区切り A0（旧 netgd-mgr 176 で info・カードの一覧・`NETGD.OGF` のハッシュ）→ A1（旧の PUT）→ A2（178 に install-mgr、A2 に VMU を挿して起動）→ A3（新の PUT）→ A4（`verify --crc32`、`-ReadBack` で GET）→ A5（古い PC のふり：`contig` なし・30 s で 400／600 MiB の最初の範囲だけ）→ A9（`/NGHWTEST` を消す）→ D（exe・GUI）→ E（`vmu-write-test.ps1`）→ A6（cue を 179 へ、150 s で止め、netgd-mgr を起動し直して `--json` の `resumed: true`、`verify /179`、GDmenu から起動）→ C（netgd-menu を dcload から、A2 に VMU）→ B（ハッシュが v7n なら何もしない、違えば `-AllowFlash` のときだけ netgd-ogfput）→ H（H1〜H5 を問いで記録）→ H8（任意）、R（戻す）。`-Section`／`-From` で続きから。書くのは自分で作るフォルダ（178・179・`/NGHWTEST`）だけで、A0 の時点であったフォルダと `01 150 0151 0152 160〜163 170 172〜177` は断る。消すのは `/NGHWTEST` だけ。記録は `H:
+etgd-test\hw-session-<日時>.txt` と `hwkit\session
+esults.txt`。
+  - `tools/netgd/hwtest/hwkit_util.py`：試験ファイルの生成、sha256／CRC32、カードの一覧（読むだけ：種類・題名・高密度域の音声トラック＝ CD-DA の候補・高密度域の 2352 B のデータトラック＝ MvC2 の形）、古い PC の最初の範囲。
+  - `docs/research/hw-session-2026-12.md`：ユーザー向けの順番つきの手順書（区切りごとの操作・期待する画面・合否・時間・戻し方・開いている問い）。
+- 分かったこと：
+  - **H1〜H5 にファームの入れ替えは要らない見込み**：R226 で入れた b8i-v7n（製品の設定）がそのまま判断メモ §7 の対象で、R225（44704c93）から cb9584eb までファームのコードは `pinfind.rs` の 1 行（b4 に入らない）しか変わっていない。A0 でカードの `NETGD.OGF` のハッシュを比べて決める。
+  - 作り直した v7n はイメージ **113,152 B**（上限 114,176 B、**残り 1,024 B**）、b8i-v7n と同じ大きさ。バイトは違う（51,206 B）：panic の場所に埋まるソースの絶対パス（worktree の名前）の違いで、後ろの配置がずれるだけ。パスの長さで大きさが変わりうるので、512 B の境目の近くでは注意（今は残り 1,024 B）。H8 の試験ビルド（`NETGD_B7_SDERR_N=50 NETGD_B8_RD=v7n NETGD_B4_DIAG=1 NETGD_B4_SDW=0`）は 108,032 B。
+  - netgd-mgr は `NETGD.OGF` に書けない（R219 の保護）ので、「SD の自動更新を netgd-mgr で置いて」はできない。ファームは netgd-ogfput（dcload）か、PC で SD に置くかだけ。
+  - 以前の計画の「フォルダ 150 = Crazy Taxi」は誤り：150 は gd_b0hello の細切れ（R213）、0151 が細切れの Crazy Taxi。普通の Crazy Taxi・MvC2・CD-DA のゲームの番号は A0 の一覧で決める（b7 の計画では 16・17）。
+  - netgd-menu は dcload から走らせられる（一覧と起動だけ、README）ので、フォルダ 01 を入れ替えずに C ができる。
+- 試験：キットのビルドを 1 回通した（261 s、`H:
+etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 DC（`tests/fake_dc.py`、標準入力で答え）に向けて A0・A1・A2・A3・A4・A5・A6（合成の cue/bin、8 s で止めて続き、`verify /179`）・A9・B を通し、フォルダの守り（176・0151 を断る、150 が既にあれば止まる）を確かめた。D（GUI が開く）・C・H・H8・R は実機の手順だけ。
+- 残ること：実機で手順書のとおりに行う（ユーザー）。fix/pre-hw の直しのマージの後、本流で `build-hwkit.ps1` を走らせ直す。B で書くとき・H8・R は書き込み前のレビュー（Sonnet）の後で `-AllowFlash`。
+
+### R235 まとめての実機試験（2026-12-05 夜、hw-session の手順、ファームは b8i-v7n のまま）
+
+- **A0**：旧 netgd-mgr（176）でカードの一覧とファームの確認。カードの `NETGD.OGF` = b8i-v7n（sha256 b2276f84…、判断メモ §7 の製品の設定）→ v7n の確認はファームを入れ替えずに実施。
+- **A1/A3 PUT の速さ**（合成データ、同じカード）：旧 2 MiB 422 KiB/s・512 MiB 496 KiB/s（1,056 s）→ 新（R231/R233、フォルダ 178）2 MiB 442 KiB/s・512 MiB **534 KiB/s**（982 s、+8%）。カードへの書き込みは減ったが、律速は 16 KiB ずつ返事を待つやり取り（R231 の予想どおり、パイプライン化は KOS の受信窓を広げないとできない）。
+- **A4**：4 ファイルとも DC 側の `verify --crc32` OK（512 MiB は 234 s）。**A5**：古い PC の最初の 1 区間は 400 MiB で 1.13 s、600 MiB で 0.73 s（30 s の制限に十分）。**A9**：/NGHWTEST を削除。
+- **A2**：`install-mgr --slot 178`（1 回目は A が 60 s に間に合わず時間切れ、2 回目に A で TAG）。新 netgd-mgr は cue のイメージ・ジョブに対応（`image_types` に cue）。ARM すると `self_folders ["/176","/178"]`（ARM 前の info では空：ARM のたびに探す仕様どおり）。今回 A2 の VMU は普通に答えた（以前の無応答は再現せず）ので、2 s の打ち切りそのものは試せていない。
+- **A6 cue のイメージ・ジョブ（R230）**：Crazy Taxi の cue/bin を 179 へ、2%（22.7 MiB）で PC を止め、Dreamcast をリセットして netgd-mgr を起動し直してから `--mode resume` → 19 MiB 付近（8 MiB の区切り）から再開、2,532 s で確定、`verify /179` 全ファイル OK、GDmenu から起動してタイトルまで（OK）。コミット後の名前は `DISC.CUE`（大文字。ファームは大小を区別しない）。
+- **D exe（R232）**：`netgd.exe` で info・ls・vmu ls、`netgd-gui.exe` で接続・一覧・VMU の表示（OK）。
+- **H1〜H5（v7n、判断メモ §7）**：H1 Crazy Taxi（フォルダ 16）A からタイトルまで 14 s・プレイで止まりなし、H2 MvC2 対戦 OK、H3 CDDA TEST 音の途切れなし、H4 0151・174・177 すべてタイトルまで、H5 ゲーム中のリセット 3 回 OK・基板のボタンで次のディスク → ゲームがリセットして `reset_goto = 1` で GDmenu（今までどおり）。**全部合格 → 判断メモ §8 により既定を v7n にしてよい。**
+- **C netgd-menu（R227）を dcload から**：一覧の前の画面まで止まらずに出た（A2 に VMU）。ただし「The drive did not answer 52 00」：dcload から起動すると G1 の保護が残る（netgd-mgr は e9eaaac8 で起動時に外している、netgd-menu には無い）。R227 とは別の既存の制限。
+- **E（VMU 書き込み）**：捨ててよい VMU が無いので省略。H8・H7：プローブ無しで省略。
+- 残り：netgd-menu に G1 の保護を外す処理（dcload 起動時）、既定を v7n に、PUT のパイプライン化（KOS の受信窓）、試験後のカードの chkdsk（未実施）。
+
+### R236 読みの既定を v7n に、netgd-menu の G1 の保護（Opus、Sonnet 検証）
+
+- **既定を v7n に**（判断メモ §8 の 2、R235 の H1〜H5 合格を受けて、ユーザーの了承）：`common/psload/src/b7.rs` に `Rd::DEFAULT = V7n`、未指定・空は v7n、`v6` は明示。`mcu/netgd/src/b4_srv.rs` の `RD`：未指定で `NETGD_B7_RD=v4` のときだけ v6（v4 は先読みと併用できない）。テスト（psload 34 組）更新。
+- ビルド：b4・b4+resident・v4（未指定 → v6）OK。製品の設定（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto`、b4+resident）text+data 113,072 B（上限 114,176）。`NETGD_B4_DIAG=1 NETGD_B4_SDW=0` は v7n・v6 とも入る。DIAG+SDW は v6 でも入らない（もとからの制限、R218）。
+- **netgd-menu**：`main()` の先頭（画面・BIOS フォントより前、ほかのスレッドが無いうち）で `fw_bus_enable()`。dcload から起動したとき「The drive did not answer 52 00」（R235）だったのは G1 の保護が残っていたため（netgd-mgr は e9eaaac8 で同じ処理）。保護がもう外れていれば何もしない（GDmenu のフォルダ 01 から起動したとき）。ELF に `_fw_bus_enable` を確認。実機未確認。
+- Sonnet の検証：問題なし。指摘（任意）：保護を外しても 3 にならなかったときの表示、古い文書の「既定 v6」→ 追記で対応（`read-mode-default.md`・`read-speed-r223.md`）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3531,3 +3638,5 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |
 | 2026-12-05 | PC の `send` は Redump の GD-ROM の cue/bin を**普通のファイル**として送る（`.bin` は cue の名前のまま、`.cue` は `disc.cue` で最後）。netgd-mgr のイメージ・ジョブ（マニフェストの型）は変えない。MCP の `sd_install_mgr` は空き番号をプレビューで決めて確定に渡す（R228） | DC 側の C を変えると KOS の作り直しと実機が要る。最後に `.cue` を置けば、ファームが途中のフォルダをイメージと見ない。プレビューと実行の行き先を同じにする | Opus（実機未確認） |
 | 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |
+| 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
+| 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |

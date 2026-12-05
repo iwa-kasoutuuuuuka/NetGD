@@ -3,6 +3,7 @@
 #   make -f Makefile.host              build/netgd-mgr-host(.exe) and build/test_unit(.exe)
 #   make -f Makefile.host test         C unit tests + the parser fuzzer (test/test_fuzz.c) + the Python HTTP test
 #                                      (test/test_http.py)
+#   make -f Makefile.host powercut     power-cut sweeps + edge sizes (test/test_powercut.py, long)
 ifeq ($(origin CC),default)
   CC = gcc
 endif
@@ -57,10 +58,15 @@ $(FUZZ): $(MGR) $(RECVS) test/test_fuzz.c $(HDRS)
 test: all
 	./$(UNIT)
 	./$(STORE)
-	./$(FUZZ) $(FUZZ_N)
+	NETGD_FUZZ_PY="$(PYTHON)" ./$(FUZZ) $(FUZZ_N)
 	$(PYTHON) test/test_http.py
+
+# LOG R233: power-cut sweeps of the plain PUT (one-run and FIL paths) and the cue image job, a restart in the middle of
+# an upload, the edge sizes on cards of several cluster sizes (~40 min; NETGD_SWEEP=full: every write)
+powercut: $(SERVER)
+	$(PYTHON) test/test_powercut.py
 
 clean:
 	rm -rf build
 
-.PHONY: all test clean
+.PHONY: all test powercut clean

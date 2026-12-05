@@ -51,7 +51,7 @@ int mgr_sd_remount_if_needed(void)
 {
     char why[96];
     if (!s_need_remount) return 0;
-    mgr_sd_drop(0);                     /* its FIL would not survive the remount */
+    mgr_sd_drop(1);                     /* its FIL would not survive the remount, nothing resumes it: remove the tmp (R233) */
     if (ngfs_mount_fast(why, sizeof why, NULL, NULL) != NG_OK) { s_mounted = 0; return -1; }
     s_need_remount = 0;
     mgr_title_flush();
@@ -152,16 +152,13 @@ static void mtime(const FILINFO *f, char *out, size_t n)
              (unsigned)(f->ftime >> 11), (f->ftime >> 5) & 63u, (f->ftime & 31u) * 2u);
 }
 
-/* unlink a FILE so that ngfs's free-run table learns about the freed clusters (its note_overwrite runs in
-   ngfs_alloc_file, which truncates the file to 0 first) */
+/* unlink a FILE so that ngfs's free-run table learns about the freed clusters.  R233: ngfs_unlink, no longer a
+   truncation to 0 first (ngfs_alloc_file(fat, 0)): a power cut between the truncation and the unlink left an EMPTY
+   file under the name, e.g. the old file of an overwriting PUT just before the rename.  A missing file is fine. */
 int sd_unlink_file(const char *fat)
 {
-    int frag = 0;
-    FRESULT r;
-    ng_err_t e = ngfs_alloc_file(fat, 0, 0, &frag);
-    if (e != NG_OK) return (int)FR_DISK_ERR;
-    r = f_unlink(fat);
-    return (int)r;
+    FRESULT r = ngfs_unlink(fat);
+    return r == FR_NO_FILE ? (int)FR_OK : (int)r;
 }
 
 uint32_t parse_hex32(const char *s, int *ok)
@@ -481,6 +478,24 @@ out:
 
 /* ------------------------------------------------------------------ range upload */
 
+/* R231: a large upload (size >= MGR_PUT_CONTIG_MIN) gets its whole size as ONE run of clusters at offset 0, as the image
+   job's files do (ngfs_alloc_file + ngfs_wfile_open's FAT check), and its data goes straight to the card's sectors,
+   gathered in up_buf into MGR_PUT_BUF commands.  The FIL path grew the file cluster by cluster: FAT sectors (both
+   copies) written and read back between the data writes, and one write command per cluster (FatFs never joins
+   clusters), i.e. 4 per 16 KiB range on a 4 KiB-cluster card.  Without a contiguous area (or with a small file) the
+   FIL path is kept.  Either way the file is ~NGTMP.$$$ until it is complete and its CRC matches; gathered data that is
+   not yet on the card is lost with the RAM upload state, exactly like the upload itself (it never survived a restart). */
+#define MGR_PUT_CONTIG_MIN     (1024u * 1024u)
+#define MGR_PUT_BUF            (128u * 1024u)       /* 256 sectors = one LBA28 write command (ngblk_write) */
+/* The allocation runs inside the first range's request: f_expand + the FAT check cost ~9 one-sector commands per FAT
+   sector of the file (128 clusters).  A client that says it waits for it (contig=1: netgd >= R231 gives that range
+   180 s) gets up to MGR_PUT_MAX_FATSEC_WAIT and an unlimited search (a whole-FAT rescan when the run table is stale,
+   ~21 s on a 128 GB card, as the image job does); any other client (30 s, retries offset 0 on a timeout) only up to
+   MGR_PUT_MAX_FATSEC (512 MiB on 32 KiB clusters) and MGR_PUT_FIND_BUDGET FAT sectors of search. */
+#define MGR_PUT_MAX_FATSEC     128u
+#define MGR_PUT_FIND_BUDGET    1024u
+#define MGR_PUT_MAX_FATSEC_WAIT 2048u
+
 static struct {
     int active;
     char path[NG_PATH_BUF];     /* normalized target */
@@ -489,7 +504,13 @@ static struct {
     uint64_t size, have;
     uint32_t crc;
     FIL fp;
+    int direct;                 /* 1: contiguous, written by sector (base_lba); fp is not open */
+    uint32_t base_lba;
+    uint32_t done;              /* bytes on the card (direct): have - done are in up_buf */
 } up;
+
+static uint8_t up_buf[MGR_PUT_BUF] __attribute__((aligned(32)));
+uint32_t mgr_put_direct_uploads, mgr_put_fil_uploads;    /* which path the uploads took (host tests) */
 
 static int ieq_path(const char *a, const char *b)
 {
@@ -502,14 +523,22 @@ static int ieq_path(const char *a, const char *b)
     return *a == *b;
 }
 
+/* unlink_tmp: 1 close and remove ~NGTMP.$$$, 0 close it (it stays: a later upload / the folder's deletion removes it),
+   -1 no card I/O at all (the volume is being forgotten).  R233: 0 used to skip the f_close too: a FIL-path upload's
+   entry still said 0 bytes / no cluster (FatFs writes it at f_sync), so its whole chain was lost for good, also
+   when the tmp was deleted right after (DELETE of the tmp, an image job emptying the folder, a remount) */
 void mgr_sd_drop(int unlink_tmp)
 {
     if (!up.active) return;
     up.active = 0;
-    if (unlink_tmp && s_mounted) {
-        f_close(&up.fp);
-        sd_unlink_file(up.tmp);
-    }
+    if (unlink_tmp < 0 || !s_mounted) return;
+    if (!up.direct) f_close(&up.fp);
+    if (unlink_tmp) sd_unlink_file(up.tmp);
+}
+
+void mgr_sd_drop_in(const char *folder)
+{
+    if (up.active && mgr_path_under(up.path, folder)) mgr_sd_drop(0);
 }
 
 /* the tmp path of the folder of norm */
@@ -521,17 +550,76 @@ static void tmp_of(const char *norm, char *out, size_t n)
     snprintf(out, n, "%s%s%s", pf, strcmp(parent, "/") ? "/" : "", MGR_TMP_NAME);
 }
 
-static int up_write(const uint8_t *b, uint32_t n)
+/* direct: up_buf to the card.  final: also the last partial sector, zero padded (the rest of the cluster is the file's) */
+static int up_flush(int final)
+{
+    uint32_t n = up.have - up.done, secs;
+    if (!n) return 0;
+    if (!final && n < MGR_PUT_BUF) return 0;
+    secs = (n + 511) / 512;
+    if (n & 511) memset(up_buf + n, 0, secs * 512 - n);
+    if (ngblk_write(up.base_lba + up.done / 512, secs, up_buf)) return (int)FR_DISK_ERR;
+    up.done += n;
+    return 0;
+}
+
+/* bcrc: ng_crc32 of the n bytes (the range's X-CRC32, already checked): folded into the file CRC without a 2nd pass */
+static int up_write(const uint8_t *b, uint32_t n, uint32_t bcrc)
 {
     UINT bw = 0;
     FRESULT r = FR_OK;
     if (!n) return 0;
-    if (f_tell(&up.fp) != up.have) r = f_lseek(&up.fp, (FSIZE_t)up.have);
-    if (r == FR_OK) r = f_write(&up.fp, b, n, &bw);
-    if (r == FR_OK && bw != n) r = FR_DENIED;
-    if (r != FR_OK) return (int)r;
-    up.have += n;
-    up.crc = ng_crc32(up.crc, b, n);
+    if (up.direct) {
+        uint32_t left = n;
+        const uint8_t *p = b;
+        while (left) {
+            uint32_t at = (uint32_t)(up.have - up.done), c = MGR_PUT_BUF - at;
+            int rc;
+            if (c > left) c = left;
+            memcpy(up_buf + at, p, c);
+            up.have += c;
+            p += c;
+            left -= c;
+            if ((rc = up_flush(0)) != 0) return rc;
+        }
+    } else {
+        if (f_tell(&up.fp) != up.have) r = f_lseek(&up.fp, (FSIZE_t)up.have);
+        if (r == FR_OK) r = f_write(&up.fp, b, n, &bw);
+        if (r == FR_OK && bw != n) r = FR_DENIED;
+        if (r != FR_OK) return (int)r;
+        up.have += n;
+    }
+    up.crc = ng_crc32_combine(up.crc, bcrc, n);
+    return 0;
+}
+
+/* offset 0 of a large file: ~NGTMP.$$$ as one run of `size` bytes.  0 = direct path ready, 1 = use the FIL path (no
+   contiguous area within the budget, or the FAT check refused it), < 0 = I/O error (FatFs code negated) */
+static int up_open_direct(int wait)
+{
+    static ng_wfile_t w;                        /* g_sd held; a FIL is too big for the worker's stack */
+    uint64_t ncl = s_cluster ? (up.size + s_cluster - 1) / s_cluster : 0;
+    ng_err_t e;
+    int frag = 0;
+    if (up.size < MGR_PUT_CONTIG_MIN || !ncl || ncl / 128 + 1 > (wait ? MGR_PUT_MAX_FATSEC_WAIT : MGR_PUT_MAX_FATSEC)) {
+        if (up.size >= MGR_PUT_CONTIG_MIN) mgr_log("put: %s too large to allocate in one request: FIL path", up.path);
+        return 1;
+    }
+    ngfs_find_budget = wait ? 0 : MGR_PUT_FIND_BUDGET;
+    e = ngfs_alloc_file(up.tmp, (uint32_t)up.size, 0, &frag);
+    ngfs_find_budget = 0;
+    if (e == NG_E_FRAG) { mgr_log("put: %s no contiguous area found: FIL path", up.path); return 1; }
+    if (e != NG_OK) return -(int)FR_DISK_ERR;
+    e = ngfs_wfile_open(&w, up.tmp, (uint32_t)up.size, 1);
+    if (e != NG_OK) return -(int)FR_DISK_ERR;
+    if (!w.contig) {                            /* the FAT does not show one run after all */
+        ngfs_wfile_close(&w);
+        mgr_log("put: %s not contiguous (%s): FIL path", up.path, w.note ? w.note : "?");
+        return sd_unlink_file(up.tmp) == FR_OK ? 1 : -(int)FR_DISK_ERR;    /* give the run back (run table) */
+    }
+    up.direct = 1;
+    up.base_lba = w.base_lba;
+    up.done = 0;
     return 0;
 }
 
@@ -552,9 +640,15 @@ static void up_finish(mgr_req_t *rq, mgr_resp_t *rs)
             return;
         }
     }
-    r = f_sync(&up.fp);
-    f_close(&up.fp);
-    if (r != FR_OK) { sd_io_error(rs, "sync failed", r); mgr_sd_drop(1); return; }
+    if (up.direct) {
+        /* the file's size and clusters were synced by ngfs_alloc_file at offset 0: only the gathered tail is left */
+        r = (FRESULT)up_flush(1);
+        if (r != FR_OK) { sd_io_error(rs, "write failed", r); mgr_sd_drop(1); return; }
+    } else {
+        r = f_sync(&up.fp);
+        f_close(&up.fp);
+        if (r != FR_OK) { sd_io_error(rs, "sync failed", r); mgr_sd_drop(1); return; }
+    }
     existed = f_stat(up.fat, &fno) == FR_OK;
     if (existed && (fno.fattrib & AM_DIR)) {    /* made after this upload's offset 0 */
         jw_str(rs_err(rs, 409, "is_a_dir", "path is a folder"), "path", up.path);
@@ -581,6 +675,7 @@ void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs)
     char norm[NG_PATH_BUF], parent[NG_PATH_BUF];
     uint64_t off = 0, size = 0;
     int hs, cfg = 0, k, rc;
+    uint32_t bcrc;
     FILINFO fno;
     jw_t *j;
     if (sd_path(rq, rs, "path", norm, sizeof norm)) return;
@@ -592,14 +687,17 @@ void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs)
     if (rq->blen > MGR_MAX_RANGE) { jw_u64(rs_err(rs, 413, "too_large", "range larger than 1 MiB"), "max", MGR_MAX_RANGE); return; }
     if (off + rq->blen > size) { jw_str(rs_err(rs, 400, "bad_param", "offset + body length beyond size"), "param", "offset"); return; }
     if (sd_body_crc(rq, rs)) return;
+    bcrc = parse_hex32(rq->xcrc, &k);          /* = ng_crc32 of the body (sd_body_crc compared them) */
     if (sd_begin(rs)) return;
     if (off > 0) {
         if (!up.active || !ieq_path(up.path, norm) || up.size != size || up.have != off) {
             j = rs_err(rs, 409, "offset_mismatch", "range does not continue the upload the DC holds");
-            jw_u64(j, "have", up.active && ieq_path(up.path, norm) ? up.have : 0);
+            /* R233: the held upload's have only for the same path AND size: a resume of a changed file (same name,
+               other size) used to get the other upload's have and then failed on it until its retries ran out */
+            jw_u64(j, "have", up.active && ieq_path(up.path, norm) && up.size == size ? up.have : 0);
             goto out;
         }
-        if ((rc = up_write(rq->body, rq->blen)) != 0) { sd_io_error(rs, "write failed", rc); mgr_sd_drop(1); goto out; }
+        if ((rc = up_write(rq->body, rq->blen, bcrc)) != 0) { sd_io_error(rs, "write failed", rc); mgr_sd_drop(1); goto out; }
         mgr_session_note_write();
         goto done;
     }
@@ -634,12 +732,19 @@ void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs)
         FILINFO t;
         FRESULT r;
         if (f_stat(up.tmp, &t) == FR_OK) sd_unlink_file(up.tmp);      /* a leftover of an earlier upload */
-        r = f_open(&up.fp, up.tmp, FA_CREATE_ALWAYS | FA_WRITE);
-        if (r != FR_OK) { sd_io_error(rs, "cannot create ~NGTMP.$$$", r); goto out; }
+        mgr_session_note_write();
+        rc = up_open_direct(rq_flag(rq, "contig"));
+        if (rc < 0) { sd_io_error(rs, "cannot create ~NGTMP.$$$", -rc); sd_unlink_file(up.tmp); goto out; }
+        if (rc > 0) {
+            r = f_open(&up.fp, up.tmp, FA_CREATE_ALWAYS | FA_WRITE);
+            if (r != FR_OK) { sd_io_error(rs, "cannot create ~NGTMP.$$$", r); goto out; }
+            mgr_put_fil_uploads++;
+        } else {
+            mgr_put_direct_uploads++;
+        }
     }
     up.active = 1;
-    mgr_session_note_write();
-    if ((rc = up_write(rq->body, rq->blen)) != 0) { sd_io_error(rs, "write failed", rc); mgr_sd_drop(1); goto out; }
+    if ((rc = up_write(rq->body, rq->blen, bcrc)) != 0) { sd_io_error(rs, "write failed", rc); mgr_sd_drop(1); goto out; }
 done:
     if (up.have == up.size) { up_finish(rq, rs); goto out; }
     j = rs_json(rs, 200);
