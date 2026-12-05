@@ -1073,6 +1073,77 @@ class HttpTest(unittest.TestCase):
         st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
         self.assertEqual(st, 200, b)
 
+    def test_17c_pipelined_framing(self):
+        """LOG R241: the request framing with pipelined PUTs: whole requests (head + small body) arriving in one recv
+        behind another (the next request's start and body sit in the head buffer), a stream cut into 1..7-byte
+        pieces (heads split anywhere), a bad range with a range and a GET behind it in the same send (the stream stays
+        in step: the body of the bad range is read before its answer), and the file read back."""
+        st, b = self.s.req("POST", "/api/session/arm")
+        self.assertEqual(st, 200, b)
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/39")[0], 201)
+        R = 700
+        data = pattern(9 * R + 33, 41)
+        path = "/39/frame.bin"
+
+        def put(off, bad=False):
+            chunk = data[off:off + R]
+            c = crc(chunk) ^ (1 if bad else 0)
+            fc = "X-File-CRC32: %s\r\n" % hx(crc(data)) if off + len(chunk) == len(data) else ""
+            return ("PUT /api/sd/file?path=%s&offset=%d&size=%d HTTP/1.1\r\nHost: 127.0.0.1\r\nX-CRC32: %s\r\n%s"
+                    "Content-Length: %d\r\n\r\n" % (quote(path), off, len(data), hx(c), fc, len(chunk))).encode() + chunk
+
+        def answers(sock, n):
+            rf = sock.makefile("rb")
+            out = []
+            for _ in range(n):
+                line = rf.readline()
+                self.assertTrue(line.startswith(b"HTTP/1.1 "), line)
+                ln = 0
+                while True:
+                    h = rf.readline()
+                    if h in (b"\r\n", b""):
+                        break
+                    k, _, v = h.decode().partition(":")
+                    if k.lower() == "content-length":
+                        ln = int(v)
+                out.append((int(line.split()[1]), json.loads(rf.read(ln).decode())))
+            rf.close()
+            return out
+
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+        try:
+            s.sendall(put(0))
+            self.assertEqual(answers(s, 1)[0][1]["have"], R)
+            s.sendall(put(R) + put(2 * R) + put(3 * R))         # three whole requests in one send
+            got = answers(s, 3)
+            self.assertEqual([(a, b["have"]) for a, b in got], [(200, 2 * R), (200, 3 * R), (200, 4 * R)])
+            msg = put(4 * R) + put(5 * R)                       # in 1..7-byte pieces: heads split anywhere
+            i, k = 0, 0
+            while i < len(msg):
+                n = 1 + k % 7
+                s.sendall(msg[i:i + n])
+                i += n
+                k += 1
+                if k % 50 == 0:
+                    time.sleep(0.002)
+            got = answers(s, 2)
+            self.assertEqual([(a, b["have"]) for a, b in got], [(200, 5 * R), (200, 6 * R)])
+            s.sendall(put(6 * R, bad=True) + put(7 * R) + b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            got = answers(s, 3)
+            self.assertEqual((got[0][0], got[0][1]["error"]), (422, "crc_mismatch"))
+            self.assertEqual((got[1][0], got[1][1]["error"], got[1][1]["have"]), (409, "offset_mismatch", 6 * R))
+            self.assertEqual(got[2][0], 200)
+            s.sendall(put(6 * R) + put(7 * R) + put(8 * R) + put(9 * R))
+            got = answers(s, 4)
+            self.assertEqual([a for a, _ in got], [200, 200, 200, 201], got)
+            self.assertEqual(got[3][1]["crc32"], hx(crc(data)))
+        finally:
+            s.close()
+        st, body, h = self.s.req("GET", "/api/sd/file?path=%s&offset=0&length=%d" % (quote(path), len(data)), raw=True)
+        self.assertEqual((st, body), (200, data))
+        st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
+        self.assertEqual(st, 200, b)
+
     def test_99_screen_width(self):
         # nothing drawn by any of the tests above was wider than the Dreamcast screen (50 columns of 12 pixels)
         st, scr = self.s.req("GET", "/api/test/screen")

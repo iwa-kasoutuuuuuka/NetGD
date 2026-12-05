@@ -1092,11 +1092,21 @@ static void t_crc_slices(void)
     uint32_t x = 99;
     int bad = 0;
     for (size_t i = 0; i < sizeof buf; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; buf[i] = (uint8_t)x; }
+    /* R241: every alignment 0..7 and every length 0..1024, three start values */
     for (size_t a = 0; a < 8; a++)
-        for (size_t n = 0; n <= 40; n++) {
+        for (size_t n = 0; n <= 1024; n++) {
             if (ng_crc32(0, buf + a, n) != crc_bitwise(0, buf + a, n)) bad++;
             if (ng_crc32(0xDEADBEEFu, buf + a, n) != crc_bitwise(0xDEADBEEFu, buf + a, n)) bad++;
+            if (ng_crc32(0xFFFFFFFFu, buf + a, n) != crc_bitwise(0xFFFFFFFFu, buf + a, n)) bad++;
         }
+    /* R241: random chains (random start, length and split point) against one bitwise pass */
+    for (int t = 0; t < 2000; t++) {
+        size_t o, n, s;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5; o = x % 64;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5; n = x % (sizeof buf - 64);
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5; s = x % (n + 1);
+        if (ng_crc32(ng_crc32(0, buf + o, s), buf + o + s, n - s) != crc_bitwise(0, buf + o, n)) bad++;
+    }
     for (size_t a = 0; a < 4; a++) {
         if (ng_crc32(0, buf + a, 16384) != crc_bitwise(0, buf + a, 16384)) bad++;
         if (ng_crc32(ng_crc32(0, buf + a, 4097), buf + a + 4097, 16384 - 4097) != crc_bitwise(0, buf + a, 16384)) bad++;
