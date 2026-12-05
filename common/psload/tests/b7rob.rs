@@ -431,10 +431,12 @@ struct Sim {
     ninj: u32,
     inj_every: u32,
     inj_max: u32,
+    sdrec: SdRec,
+    lost: u32,
 }
 impl Sim {
     fn new(rec: bool, bad: Box<dyn Fn(u32) -> bool>) -> Sim {
-        Sim { g: Sd18::new(false), off: false, rec, g_n: 0, g_try: 0, g_fail: 0, s17: 0, bad, nload: 0, ninj: 0, inj_every: 0, inj_max: 0 }
+        Sim { g: Sd18::new(false), off: false, rec, g_n: 0, g_try: 0, g_fail: 0, s17: 0, bad, nload: 0, ninj: 0, inj_every: 0, inj_max: 0, sdrec: SdRec::new(), lost: 0 }
     }
     fn trip(&mut self, slow: bool) {
         self.g.trip(self.g_n, slow || !self.rec);
@@ -445,8 +447,9 @@ impl Sim {
             self.off = false;
         }
     }
-    /// One window of `ns` sectors at `fad`: the sectors it got.
-    fn win_load(&mut self, fad: u32, ns: u32, out: &mut Vec<u32>) {
+    /// `card::win_load`: one window of `ns` sectors at `fad` (the sectors it got
+    /// appended to `out`).
+    fn load_raw(&mut self, fad: u32, ns: u32, out: &mut Vec<u32>) {
         let mut have = 0;
         while have < ns {
             let f = fad + have;
@@ -473,26 +476,53 @@ impl Sim {
                 have += 1;
             }
         }
-        // `win_load_rec`'s injection: the window "failed", read again.
-        self.nload += 1;
-        if inj_due_cap(self.nload, self.inj_every, self.ninj, self.inj_max) {
-            self.ninj += 1;
-            if self.off {
-                self.cmd17(false);
-            } else {
-                self.trip(false);
-            }
-            out.truncate(out.len() - ns as usize);
-            let n = self.nload;
-            self.inj_every_skip(|s| s.win_load(fad, ns, out));
-            self.nload = n;
+    }
+    /// An injected failure (`card::sd18_inj`).
+    fn inj_fail(&mut self) {
+        if self.off {
+            self.cmd17(false);
+        } else {
+            self.trip(false);
         }
     }
-    fn inj_every_skip(&mut self, f: impl FnOnce(&mut Sim)) {
-        let e = self.inj_every;
-        self.inj_every = 0;
-        f(self);
-        self.inj_every = e;
+    /// `card::win_load_rec` / `win_rec`: the load, then the injection through
+    /// the same recovery loop (`read_with_rec`: the retries and the re-init
+    /// load for real -- CMD17 sectors counting towards CMD18 -- and are then
+    /// made to fail). A lost read: the BIOS asks again (one more load).
+    fn win_load(&mut self, fad: u32, ns: u32, out: &mut Vec<u32>) {
+        let start = out.len();
+        self.load_raw(fad, ns, out);
+        self.nload += 1;
+        if !inj_due_cap(self.nload, self.inj_every, self.ninj, self.inj_max) {
+            return;
+        }
+        self.ninj += 1;
+        let mut left = inj_fails(self.ninj);
+        let mut rec = self.sdrec;
+        let ok = read_with_rec::<()>(
+            &mut rec,
+            |i| {
+                if i != 0 {
+                    out.truncate(start);
+                    self.load_raw(fad, ns, out);
+                }
+                if left != 0 {
+                    left -= 1;
+                    out.truncate(start);
+                    self.inj_fail();
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        self.sdrec = rec;
+        if !ok {
+            self.lost += 1;
+            out.truncate(start);
+            self.load_raw(fad, ns, out);
+        }
     }
     fn run(&mut self, windows: u32) {
         let mut out = vec![];
@@ -572,7 +602,11 @@ fn sim_injection_build() {
     assert_eq!(s.ninj, 2);
     assert!(!s.off);
     assert_eq!((s.g.strikes, s.g.n_back), (2, 2));
-    assert_eq!(s.s17, 128 + 512);
+    // CMD17 sectors: 128 (the 1st: its retry's 30 count); the 2nd fails
+    // its two retries too (2 x 30 read by CMD17, each failure restarts the
+    // wait), then 512.
+    assert_eq!(s.s17, 128 + 2 * 30 + 512);
+    assert_eq!((s.lost, s.sdrec.n_saved, s.sdrec.n_reinit), (0, 2, 1));
     // The same build without the recovery (NETGD_B7_SD18_REC=0): CMD17 from
     // the first injection on.
     let mut o = Sim::new(false, Box::new(|_| false));

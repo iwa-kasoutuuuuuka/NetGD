@@ -1394,6 +1394,15 @@ fn sd18_trip(slow: bool) {
     SD_TRIP.fetch_add(1, Relaxed);
     error!("PF b4 sdm off strikes={=u8} wait={=u32} back={=u32}", g.strikes, g.left, g.n_back);
 }
+/// R239 (injection builds): an injected load failure.
+#[inline(never)]
+fn sd18_inj() {
+    if SD18_OFF.load(Relaxed) {
+        sd18_cmd17(false);
+    } else {
+        sd18_trip(false);
+    }
+}
 /// R239: a CMD17 sector of the window while CMD18 is off: counts towards
 /// CMD18 coming back (a failure starts the count again). Auto mode only.
 #[inline(never)]
@@ -1648,8 +1657,9 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
             }
             _ => {
                 let ok = read_sector_t(fad, &mut w[a..a + h::SECTOR_WORDS as usize]);
-                // R239: CMD18 back after enough clean CMD17 sectors.
-                if SD_MODE == 0 {
+                // R239: CMD18 back after enough clean CMD17 sectors (a
+                // sector in no track is not the card's failure).
+                if SD_MODE == 0 && (ok || h::locate(disc(), fad).is_some()) {
                     sd18_cmd17(ok);
                 }
                 ok.then_some(1)
@@ -1841,15 +1851,6 @@ fn win_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>, ok0: bo
     if inj != 0 {
         // As a real failure leaves it: the window empty.
         win_reset();
-        // R239: and as a real CMD18 error (or, CMD18 off, a CMD17 one) trips
-        // the multi-block gate.
-        if SD_MODE == 0 {
-            if SD18_OFF.load(Relaxed) {
-                sd18_cmd17(false);
-            } else {
-                sd18_trip(false);
-            }
-        }
     }
     let t0 = super::ms();
     let rec = unsafe { &mut *core::ptr::addr_of_mut!(REC) };
@@ -1869,6 +1870,14 @@ fn win_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>, ok0: bo
             let ok = if left != 0 {
                 left -= 1;
                 win_reset();
+                // R239: each injected failure acts on the multi-block gate as
+                // a real one would (CMD18 on: a gather error; off: a CMD17
+                // error, the wait starts again -- the clean CMD17 sectors this
+                // load just read do not count). Not for a raw-sector read
+                // (`var_load` gathers outside the gate).
+                if SD_MODE == 0 && var().is_none() {
+                    sd18_inj();
+                }
                 false
             } else {
                 ok
