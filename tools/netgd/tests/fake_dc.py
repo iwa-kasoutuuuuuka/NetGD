@@ -11,7 +11,8 @@ Test hooks (all thread-safe):
   session:          dc.lose_arm(reason), dc.lose_arm_after_bytes = N (image data), dc.fw_sdw = False
   wire faults:      dc.corrupt_puts = N (flip a byte of the next N PUT bodies), dc.drop_responses = N (do the work but
                     close without answering the next N requests), dc.fragmented = True,
-                    dc.cut_puts_after = N (read N more PUT bodies, then close at the next one without doing it)
+                    dc.cut_puts_after = N (read N more PUT bodies, then close at the next one without doing it),
+                    dc.swallow_answers = N (do the next N requests, answer none of them, keep the connection)
   keep-alive (R238): dc.keep_alive = True keeps connections open (pipelined requests are read and answered in order,
                     as netgd-mgr does) and says limits.keep_alive; dc.put_inflight = N adds limits.put_inflight
   card:             dc.add_file(path, data), dc.read(path), dc.exists(path), dc.corrupt(path)
@@ -185,6 +186,7 @@ class FakeDC(object):
         self.corrupt_puts = self.drop_responses = 0
         self.cut_puts_after = None
         self.cut_every_put = False
+        self.swallow_answers = 0
         self.keep_alive, self.put_inflight = False, None
         self.fragmented = False
         self.lose_arm_after_bytes = None
@@ -1521,6 +1523,10 @@ class _Handler(BaseHTTPRequestHandler):
         with dc.lock:
             if dc.drop_responses > 0:
                 dc.drop_responses -= 1
+                return
+            if dc.swallow_answers > 0:      # done, no answer, the connection stays (for the next pipelined one)
+                dc.swallow_answers -= 1
+                self.close_connection = not dc.keep_alive
                 return
         status, payload = res[0], res[1]
         extra = res[2] if len(res) > 2 else {}

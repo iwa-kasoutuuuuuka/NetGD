@@ -36,6 +36,7 @@ PUT_CONTIG_MIN = 1 << 20      # netgd-mgr (R231) allocates a file this large in 
 PUT_INFLIGHT = 2              # R238: PUT ranges in flight when the DC's limits do not say (keep_alive builds read
                               # pipelined requests in order; the 20 KiB window holds one range, see netgd-mgr mgr.h)
 PUT_INFLIGHT_MAX = 4
+PIPE_DRAIN_S = 5.0            # the answers behind an error are waited for this long each
 PIPE_IDLE_S = 2.0             # a pipeline connection idle longer is not used again (the DC closes after 5 s)
 
 
@@ -558,7 +559,10 @@ class NetgdClient(object):
                                         on_approval)
             except OffsetMismatch as e:
                 have = int(e.body.get("have", 0))
-                if have == 0 and last and off > 0 and self._already_there(path, size, file_crc, read):
+                # the DC holds no upload: the file may be complete with the answer lost.  Pipelined, that lost
+                # answer may be one of the ranges before the last (the last one went in behind it)
+                near_end = last or (pipe is not None and off + pipe.depth * self.upload_bytes >= size)
+                if have == 0 and near_end and off > 0 and self._already_there(path, size, file_crc, read):
                     return {"path": path, "size": size, "complete": True}
                 fails += 1
                 if fails > self.retries + 2:
@@ -839,40 +843,59 @@ class PutPipeline(object):
             if self.inflight:
                 self.close()
             self.key = key
+        # a kept connection with nothing in flight that the DC has closed meanwhile (idle, or its handler given to a
+        # waiting connection) is opened again once without an error, as _once does
+        reused = False
         if not self.inflight:
             self.next_off = off
             if self.conn is not None and time.monotonic() - self.idle_at > PIPE_IDLE_S:
                 self.close()        # the DC drops a connection idle for 5 s (MGR_KEEPALIVE_IDLE_MS): a new one
-        try:
-            while len(self.inflight) < self.depth and self.next_off < end:
-                o = self.next_off
-                path, q, h, body = make(o)
-                if not body:
-                    break
-                if self.conn is None:
-                    self.conn = _PipeConn(c.host, c.port, c.timeout)
-                hdrs = {"Connection": "keep-alive", "User-Agent": "netgd/" + __version__}
-                hdrs.update(h)
-                self.conn.send("PUT", path + "?" + urlencode(q), hdrs, body)
-                self.inflight.append((o, len(body), path))
-                self.next_off = o + len(body)
-                self.most = max(self.most, len(self.inflight))
-            if not self.inflight:
-                raise NetgdError("nothing to send at %d" % off)
-            path = self.inflight.pop(0)[2]
-            r, closing = self.conn.read()
-        except (OSError, ValueError) as e:
-            self.close()
-            raise ConnectError("%s:%d PUT (pipelined): %s" % (c.host, c.port, e or type(e).__name__))
-        except BaseException:
-            self.close()
-            raise
+            reused = self.conn is not None
+        while True:
+            try:
+                while len(self.inflight) < self.depth and self.next_off < end:
+                    o = self.next_off
+                    path, q, h, body = make(o)
+                    if not body:
+                        break
+                    if self.conn is None:
+                        self.conn = _PipeConn(c.host, c.port, c.timeout)
+                    hdrs = {"Connection": "keep-alive", "User-Agent": "netgd/" + __version__}
+                    hdrs.update(h)
+                    self.conn.send("PUT", path + "?" + urlencode(q), hdrs, body)
+                    self.inflight.append((o, len(body), path))
+                    self.next_off = o + len(body)
+                    self.most = max(self.most, len(self.inflight))
+                if not self.inflight:
+                    raise NetgdError("nothing to send at %d" % off)
+                path = self.inflight.pop(0)[2]
+                r, closing = self.conn.read()
+                break
+            except (ConnectionError, EOFError) as e:
+                self.close()
+                if reused:
+                    # nothing answered on the old connection: the DC took none of it, or (closed after taking a
+                    # range) answers the resend with offset_mismatch and its have
+                    reused = False
+                    self.next_off = off
+                    continue
+                raise ConnectError("%s:%d PUT (pipelined): %s" % (c.host, c.port, e or type(e).__name__))
+            except (OSError, ValueError) as e:
+                self.close()
+                raise ConnectError("%s:%d PUT (pipelined): %s" % (c.host, c.port, e or type(e).__name__))
+            except BaseException:
+                self.close()
+                raise
         if r.status not in (200, 201) and not closing:
             # the answers to the ranges behind it: the DC may have taken one of them (the range it asked for after
             # an error, or the next one after a lost answer).  The last success among them is where the DC is; with
             # none, this range's error stands.  Throwing them away unread made every resend after a lost answer
             # meet its own "behind" range (offset_mismatch, again and again).
             later = None
+            try:
+                self.conn.sock.settimeout(min(c.timeout, PIPE_DRAIN_S))   # a DC that never answers them
+            except OSError:
+                pass
             while self.inflight:
                 o = self.inflight.pop(0)
                 try:

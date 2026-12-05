@@ -131,6 +131,44 @@ class PipelineTest(DcTest):
         self.c.write_file("/Z.BIN", data, len(data), progress=self._hook_at(8 * 4096, drop))
         self.assertEqual(self.dc.read("/Z.BIN"), data)
 
+    def test_answers_to_the_last_two_lost(self):
+        # review of R238: the range before the last and the last both taken, both answers lost (the connection
+        # dropped): the resend of the one before the last finds no upload (have 0) and must find the file complete,
+        # not start again from 0 (Exists without overwrite)
+        data = pattern(8 * 4096 + 10, 12)
+        orig = self.dc.dispatch
+        once = set()
+
+        def dispatch(method, path, q, h, b):
+            for o, what in ((7 * 4096, "swallow_answers"), (8 * 4096, "drop_responses")):
+                if method == "PUT" and q.get("offset") == str(o) and o not in once:
+                    once.add(o)
+                    setattr(self.dc, what, 1)
+            return orig(method, path, q, h, b)
+        self.dc.dispatch = dispatch
+        r = self.c.write_file("/T.BIN", data, len(data), file_crc=cl.crc32(data))
+        self.assertTrue(r["complete"])
+        self.assertEqual(self.dc.read("/T.BIN"), data)
+
+    def test_reused_idle_connection_closed_by_the_dc(self):
+        img_like = pattern(12 * 4096, 13)
+        self.c.write_file("/I1.BIN", img_like, len(img_like))
+        pipe = self.c.put_pipeline()
+        self.addCleanup(pipe.close)
+        key = ("/I2.BIN", len(img_like))
+
+        def make(o):
+            d = img_like[o:o + 4096]
+            q, h, _ = self.c._put_query("/I2.BIN", o, len(img_like), d, False, False, None)
+            return "/api/sd/file", q, h, d
+        self.c._put_range("/I2.BIN", 0, len(img_like), img_like[:4096], False, False, None, None)
+        pipe.result(key, 4096, 3 * 4096, make)          # the window [4096, 12288): two ranges, then nothing in flight
+        pipe.result(key, 8192, 3 * 4096, make)
+        self.assertEqual(pipe.inflight, [])
+        pipe.conn.sock.shutdown(2)                      # as if the DC had closed it
+        r = pipe.result(key, 12288, len(img_like), make)    # no ConnectError: opened again once
+        self.assertEqual(r["have"], 16384)
+
     def test_whole_file_crc_mismatch_restarts_a_resume(self):
         good = pattern(12 * 4096, 9)
         bad = bytearray(good)
