@@ -3519,6 +3519,19 @@ esults.txt`。
 etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 DC（`tests/fake_dc.py`、標準入力で答え）に向けて A0・A1・A2・A3・A4・A5・A6（合成の cue/bin、8 s で止めて続き、`verify /179`）・A9・B を通し、フォルダの守り（176・0151 を断る、150 が既にあれば止まる）を確かめた。D（GUI が開く）・C・H・H8・R は実機の手順だけ。
 - 残ること：実機で手順書のとおりに行う（ユーザー）。fix/pre-hw の直しのマージの後、本流で `build-hwkit.ps1` を走らせ直す。B で書くとき・H8・R は書き込み前のレビュー（Sonnet）の後で `-AllowFlash`。
 
+### R235 まとめての実機試験（2026-12-05 夜、hw-session の手順、ファームは b8i-v7n のまま）
+
+- **A0**：旧 netgd-mgr（176）でカードの一覧とファームの確認。カードの `NETGD.OGF` = b8i-v7n（sha256 b2276f84…、判断メモ §7 の製品の設定）→ v7n の確認はファームを入れ替えずに実施。
+- **A1/A3 PUT の速さ**（合成データ、同じカード）：旧 2 MiB 422 KiB/s・512 MiB 496 KiB/s（1,056 s）→ 新（R231/R233、フォルダ 178）2 MiB 442 KiB/s・512 MiB **534 KiB/s**（982 s、+8%）。カードへの書き込みは減ったが、律速は 16 KiB ずつ返事を待つやり取り（R231 の予想どおり、パイプライン化は KOS の受信窓を広げないとできない）。
+- **A4**：4 ファイルとも DC 側の `verify --crc32` OK（512 MiB は 234 s）。**A5**：古い PC の最初の 1 区間は 400 MiB で 1.13 s、600 MiB で 0.73 s（30 s の制限に十分）。**A9**：/NGHWTEST を削除。
+- **A2**：`install-mgr --slot 178`（1 回目は A が 60 s に間に合わず時間切れ、2 回目に A で TAG）。新 netgd-mgr は cue のイメージ・ジョブに対応（`image_types` に cue）。ARM すると `self_folders ["/176","/178"]`（ARM 前の info では空：ARM のたびに探す仕様どおり）。今回 A2 の VMU は普通に答えた（以前の無応答は再現せず）ので、2 s の打ち切りそのものは試せていない。
+- **A6 cue のイメージ・ジョブ（R230）**：Crazy Taxi の cue/bin を 179 へ、2%（22.7 MiB）で PC を止め、Dreamcast をリセットして netgd-mgr を起動し直してから `--mode resume` → 19 MiB 付近（8 MiB の区切り）から再開、2,532 s で確定、`verify /179` 全ファイル OK、GDmenu から起動してタイトルまで（OK）。コミット後の名前は `DISC.CUE`（大文字。ファームは大小を区別しない）。
+- **D exe（R232）**：`netgd.exe` で info・ls・vmu ls、`netgd-gui.exe` で接続・一覧・VMU の表示（OK）。
+- **H1〜H5（v7n、判断メモ §7）**：H1 Crazy Taxi（フォルダ 16）A からタイトルまで 14 s・プレイで止まりなし、H2 MvC2 対戦 OK、H3 CDDA TEST 音の途切れなし、H4 0151・174・177 すべてタイトルまで、H5 ゲーム中のリセット 3 回 OK・基板のボタンで次のディスク → ゲームがリセットして `reset_goto = 1` で GDmenu（今までどおり）。**全部合格 → 判断メモ §8 により既定を v7n にしてよい。**
+- **C netgd-menu（R227）を dcload から**：一覧の前の画面まで止まらずに出た（A2 に VMU）。ただし「The drive did not answer 52 00」：dcload から起動すると G1 の保護が残る（netgd-mgr は e9eaaac8 で起動時に外している、netgd-menu には無い）。R227 とは別の既存の制限。
+- **E（VMU 書き込み）**：捨ててよい VMU が無いので省略。H8・H7：プローブ無しで省略。
+- 残り：netgd-menu に G1 の保護を外す処理（dcload 起動時）、既定を v7n に、PUT のパイプライン化（KOS の受信窓）、試験後のカードの chkdsk（未実施）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
