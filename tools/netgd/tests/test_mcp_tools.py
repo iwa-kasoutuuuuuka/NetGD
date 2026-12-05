@@ -476,7 +476,8 @@ class TestInstallMgr(Base):
         self.assertCode("expect_mismatch", self.t.sd_install_mgr, cdi, slot=6, confirm=True, expect=p["expect"])
         self.assertNotIn("/06/NETGD-MGR.TAG", self.b.sd)
         # guard, PC roots, file type
-        self.assertCode("protected", self.t.sd_install_mgr, cdi, slot=1)
+        e = self.assertCode("protected", self.t.sd_install_mgr, cdi, slot=1)
+        self.assertIn("02..9999", e.message)                                      # refused up front, explained
         self.assertCode("protected", self.t.sd_install_mgr, cdi, slot=3)          # mounted
         with open(os.path.join(self.outside, "netgd-mgr.cdi"), "wb") as f:
             f.write(b"x")
@@ -498,6 +499,35 @@ class TestInstallMgr(Base):
         self.b.guard_info["protected"].append("/09")
         p = self.t.sd_install_mgr(cdi, slot=9)
         self.assertTrue(p["own_folder"])
+        # a DC that keeps several own folders reports a list (MGR_SELF_MAX)
+        self.b.guard_info["self"] = ["/10", "/09"]
+        self.assertTrue(self.t.sd_install_mgr(cdi, slot=9)["own_folder"])
+        self.b.guard_info["self"] = None
+        self.b.guard_info["self_folders"] = ["/11"]
+        self.b.guard_info["protected"].append("/11")
+        self.assertTrue(self.t.sd_install_mgr(cdi, slot=11)["own_folder"])
+        self.assertFalse(self.t.sd_install_mgr(cdi, slot=12)["own_folder"])
+
+    def test_overwrite_preview_follows_the_track_files(self):
+        """an overwrite preview of a .cue / .gdi does not confirm a send after its track files changed"""
+        self.pc("t.bin", b"t" * 2352 * 2)
+        cue = self.pc("game.cue", b'REM HIGH-DENSITY AREA\nFILE "t.bin" BINARY\n TRACK 03 MODE1/2352\n'
+                                  b' INDEX 01 00:00:00\n')
+        p = self.t.sd_send_image(cue, slot=2, mode="overwrite")
+        self.assertEqual(p["expect"], ["/02"])
+        with open(os.path.join(self.root, "t.bin"), "ab") as f:
+            f.write(b"u" * 2352)
+        self.assertCode("preview_required", self.t.sd_send_image, cue, slot=2, mode="overwrite", confirm=True,
+                        expect=["/02"])
+        img = self.pc("g.gdi", b"1\n1 0 4 2352 tr.bin 0\n")
+        self.pc("tr.bin", b"r" * 2352)
+        p = self.t.sd_send_image(img, slot=2, mode="overwrite")
+        self.pc("tr.bin", b"s" * 2352 * 2)
+        self.assertCode("preview_required", self.t.sd_send_image, img, slot=2, mode="overwrite", confirm=True,
+                        expect=["/02"])
+        p = self.t.sd_send_image(img, slot=2, mode="overwrite")
+        r = self.t.sd_send_image(img, slot=2, mode="overwrite", confirm=True, expect=p["expect"], wait_s=5)
+        self.assertEqual(r["status"], "done")
 
 
 class TestVmu(Base):

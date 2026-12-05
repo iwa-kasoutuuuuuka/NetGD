@@ -225,23 +225,75 @@ class CueSendTest(DcTest):
         r = ops.send_image(self.c, self.make("other", name="Other"), slot="auto")
         self.assertNotIn(r["folder"], ("/01", "/15"))
 
-    def test_changed_bin_takes_the_cue_away_first(self):
+    def test_changed_bin_is_not_replaced_without_overwrite(self):
         p = self.make()
         ops.send_image(self.c, p, slot=16)
         with open(self.path("cueset", "Game (Track 1).bin"), "r+b") as f:
             f.write(b"\xaa\xbb")
-        deleted = []
-        real = self.c.delete
-
-        def spy(path, *a, **kw):
-            deleted.append(path)
-            return real(path, *a, **kw)
-        self.c.delete = spy
-        r = ops.send_image(self.c, p, slot=16)
-        self.assertEqual(deleted, ["/16/disc.cue"])
-        self.assertEqual(r["sent_files"], 2)
+        before = self.dc.read("/16/Game (Track 1).bin")
+        with self.assertRaises(cl.Exists) as e:
+            ops.send_image(self.c, p, slot=16)
+        self.assertEqual(e.exception.body["detail"], "different_disc")
+        self.assertIn("--mode overwrite", str(e.exception))
+        self.assertEqual(self.dc.read("/16/Game (Track 1).bin"), before)
+        self.assertTrue(self.dc.exists("/16/disc.cue"))
+        ops.send_image(self.c, p, slot=16, mode="overwrite")
         with open(self.path("cueset", "Game (Track 1).bin"), "rb") as f:
             self.assertEqual(self.dc.read("/16/Game (Track 1).bin"), f.read())
+
+    def generic_disc(self, sub, seed):
+        """a disc whose files have generic names (track01.bin ...) and its own bytes"""
+        root = self.path(sub)
+        os.makedirs(root)
+        text = REDUMP.replace('"{n} (Track 1).bin"', "track01.bin").replace('"{n} (Track 2).bin"', "track02.bin") \
+                     .replace('"{n} (Track 3).bin"', "track03.bin")
+        for i, n in enumerate((20, 160, 30), 1):
+            with open(os.path.join(root, "track%02d.bin" % i), "wb") as f:
+                f.write(pattern(n * SS, seed * 7 + i))
+        p = os.path.join(root, "disc.cue")
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def test_two_discs_with_generic_bin_names(self):
+        a, b = self.generic_disc("a", 1), self.generic_disc("b", 2)
+        ops.send_image(self.c, a, slot=20)
+        before = {n: self.dc.read("/20/" + n) for n in ("track01.bin", "track02.bin", "track03.bin")}
+        # an explicit folder in resume mode: refused, nothing of disc A touched
+        with self.assertRaises(cl.Exists) as e:
+            ops.send_image(self.c, b, slot=20)
+        self.assertEqual(e.exception.body["detail"], "different_disc")
+        self.assertEqual({n: self.dc.read("/20/" + n) for n in before}, before)
+        # auto: disc A's finished folder is not taken for disc B, although the two disc.cue are the same text
+        r = ops.send_image(self.c, b, slot="auto")
+        self.assertNotEqual(r["folder"], "/20")
+        self.assertEqual({n: self.dc.read("/20/" + n) for n in before}, before)
+        # an unfinished folder of disc A (no disc.cue) is not taken for disc B either: B finds its own finished one
+        self.c.delete("/20/disc.cue")
+        r2 = ops.send_image(self.c, b, slot="auto")
+        self.assertEqual((r2["folder"], r2["sent_files"]), (r["folder"], 0))
+        self.assertEqual({n: self.dc.read("/20/" + n) for n in before}, before)
+        # but disc A finds its own unfinished folder again and sends only what is missing
+        r3 = ops.send_image(self.c, a, slot="auto")
+        self.assertEqual((r3["folder"], r3["sent_files"]), ("/20", 1))
+
+    def test_resumed_upload_with_a_bad_whole_file_crc_starts_over(self):
+        data = pattern(50000, 3)
+        c = self.c
+        # the DC holds an upload of /big.bin whose received data does not add up to this file
+        c._put_range("/big.bin", 0, len(data), data[:4096], False, False, None, None)
+        self.dc.upload["crc"] ^= 1
+        offsets = []
+        real = c._put_range
+
+        def spy(path, offset, *a, **kw):
+            offsets.append(offset)
+            return real(path, offset, *a, **kw)
+        c._put_range = spy
+        c.write_file("/big.bin", data, len(data), file_crc=__import__("zlib").crc32(data), resume=True)
+        self.assertEqual(self.dc.read("/big.bin"), data)
+        self.assertEqual(offsets[:2], [1, 4096])        # probe, then on from the DC's position ...
+        self.assertIn(0, offsets[2:])                   # ... and once more from the start after the CRC failure
 
     def test_guard_and_via_pc(self):
         p = self.make()

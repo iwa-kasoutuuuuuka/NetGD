@@ -256,6 +256,38 @@ class TestInstallMgrAndCue(Base):
         self.assertCode("outside_roots", self.t.sd_send_image, cue, slot=7)
         self.assertFalse(self.dc.exists("/07"))
 
+    def test_cue_bin_that_links_outside_the_root_is_refused(self):
+        """a .bin inside the root that is a symlink to a file outside it is not read or sent"""
+        from test_cue import write_set
+        outside = os.path.join(self.tmp, "outside")
+        write_set(outside)
+        game = os.path.join(self.root, "game")
+        cue = write_set(game)
+        link = os.path.join(game, "Game (Track 3).bin")
+        os.remove(link)
+        try:
+            os.symlink(os.path.join(outside, "Game (Track 3).bin"), link)
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("cannot create a file symlink here (Windows without the symlink right)")
+        n = len(self.dc.requests)
+        self.assertCode("outside_roots", self.t.sd_send_image, cue, slot=7)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/07"))
+
+    def test_install_mgr_name_txt_outside_the_roots_is_refused(self):
+        """install-mgr reads a name.txt next to the CDI: the backend checks it against the roots too"""
+        from test_install_mgr import make_cdi
+        from netgd.mcp.paths import PcRoots as Roots
+        cdi = self.pc("mgr/netgd-mgr.cdi", make_cdi("NETGD MANAGER"))
+        self.pc("mgr/name.txt", b"netgd-mgr\n")
+        t = NetgdTools(self.backend, Roots([cdi]), approval_wait_s=1.0, tick_s=0.05)    # the CDI only
+        p = t.sd_install_mgr(cdi, slot=8)
+        n = len(self.dc.requests)
+        e = self.assertCode("outside_roots", t.sd_install_mgr, cdi, slot=8, confirm=True, expect=p["expect"])
+        self.assertIn("name.txt", e.message)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/08"))
+
 
 class TestVmu(Base):
     def setUp(self):

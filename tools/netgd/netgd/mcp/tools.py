@@ -117,6 +117,19 @@ def _dci_name(data: bytes) -> str:
     return data[4:16].split(b"\0", 1)[0].decode("ascii", "replace").rstrip()
 
 
+def _self_folders(guard: Dict[str, Any]) -> List[str]:
+    """netgd-mgr's own folders from /api/info `guard`: "self" (a path, or a list on a DC that keeps several,
+    MGR_SELF_MAX) and "self_folders"; lower-cased"""
+    out: List[str] = []
+    for v in (guard.get("self"), guard.get("self_folders")):
+        if isinstance(v, str):
+            v = [v]
+        for p in v or []:
+            if isinstance(p, str) and p:
+                out.append(p.lower())
+    return out
+
+
 def _file_stamp(path: str):
     st = os.stat(path)
     return (os.path.normcase(path), st.st_size, st.st_mtime_ns)
@@ -531,7 +544,7 @@ class NetgdTools(object):
             st = self._stat(folder)
             if st:
                 actual = [folder]
-                key = (_file_stamp(src), folder, name)
+                key = (_file_stamp(src), folder, name, self._image_stamps(src))
                 if not confirm:
                     contents = [e.get("name") for e in self._call(self.b.sd_list, folder)]
                     self._remember("sd_send_image", key)
@@ -593,6 +606,27 @@ class NetgdTools(object):
             except BackendError as e:
                 raise _wrap(e)
 
+    @staticmethod
+    def _image_stamps(src: str):
+        """the stamps of the files an image send reads besides the descriptor (a .cue's .bin files, a .gdi's
+        tracks), so that an overwrite preview does not confirm a send of changed tracks"""
+        out = []
+        try:
+            low = src.lower()
+            if low.endswith(".cue"):
+                from netgd import cue as cuemod
+                out = [_file_stamp(f.path) for f in cuemod.read_cue(src).files]
+            elif low.endswith(".gdi"):
+                from netgd import ops
+                base = os.path.dirname(src)
+                for row in ops.imgmod._read_gdi(src)[1]:
+                    p = os.path.normpath(os.path.join(base, str(row[4]).replace("\\", os.sep)))
+                    if os.path.isfile(p):
+                        out.append(_file_stamp(p))
+        except Exception:          # noqa: BLE001 - no core / unreadable: the send itself reports it
+            return ()
+        return tuple(out)
+
     def _install_target(self, slot: Optional[int]):
         """sd_install_mgr's folder: /NN for slot, else the first free numbered folder from /02 (fixed here so that
         the preview and the confirm name the same folder; the backend is then given it explicitly)."""
@@ -601,7 +635,10 @@ class NetgdTools(object):
                 slot = int(slot)
             except (TypeError, ValueError):
                 raise ToolError("bad_param", "slot must be a number 2..9999")
-            if not 1 <= slot <= 9999:
+            if slot == 1:
+                raise ToolError("protected", "/01 is the menu folder (GDmenu); netgd-mgr goes into a numbered folder "
+                                             "02..9999 (01 はメニューのフォルダ)")
+            if not 2 <= slot <= 9999:
                 raise ToolError("bad_param", "slot must be 2..9999")
             return slot
         used = set()
@@ -627,7 +664,7 @@ class NetgdTools(object):
         n = self._install_target(slot)
         folder = "/%02d" % n
         g = self._guard()
-        own = bool(g.get("self")) and str(g.get("self")).lower() == folder.lower()
+        own = folder.lower() in _self_folders(g)
         if not own:                # netgd-mgr's own folder is guarded; installing there again only checks the mark
             self._check(folder, "write", guard=g)
         st = self._stat(folder)

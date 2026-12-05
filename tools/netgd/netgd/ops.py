@@ -202,17 +202,38 @@ def _choose_cue_slot(client, plan):
             used.add(int(e["name"]))
             if e.get("class", "other") == "other" and int(e["name"]) >= 2:
                 cand.append(e["name"])
-    mine = {f.name.lower() for f in plan.files}
-    bins = {f.name.lower() for f in plan.files if f.path and f.name != CUE_DESCRIPTOR}
+    want = {f.name.lower(): f for f in plan.files}
     for nm in sorted(cand, key=int):
+        folder = "/" + nm
         try:
-            names = {e["name"].lower() for e in client.ls("/" + nm) if e.get("type") != "dir"}
+            ents = [e for e in client.ls(folder)]
         except cl.NetgdError:
             continue
-        names.discard(paths.TMP_NAME.lower())
-        if names and names <= mine and names & bins:
+        have = {e["name"].lower(): e for e in ents if e["name"].lower() != paths.TMP_NAME.lower()}
+        if not have or any(k not in want or e.get("type") == "dir" for k, e in have.items()):
+            continue
+        # a finished set or an unfinished one (a half-written file is only ~NGTMP.$$$): every file there must be
+        # exactly ours -- disc.cue too, but an identical disc.cue alone is not enough (cue sheets with generic
+        # names like track01.bin are the same text for different discs).  The disc.cue (small) is compared first.
+        hard = sorted((k for k in have if k not in _SOFT_NAMES), key=lambda k: k != CUE_DESCRIPTOR.lower())
+        if hard and all(_same_file(client, folder, want[k], have[k]) for k in hard):
+            plan.verified = set(hard)
             return nm, True
     return imgmod.slot_folder(pushmod.first_free_slot(used)), False
+
+
+# files of a cue folder that belong to NetGD, not to the disc: replaced freely when they differ
+_SOFT_NAMES = ("name.txt", "netgd.art")
+
+
+def _same_file(client, folder, f, e):
+    """is the card file (listing entry e in folder) exactly the planned file f: same size and CRC32 (read on the DC)"""
+    if e is None or e.get("type") == "dir" or int(e.get("size", -1)) != f.size:
+        return False
+    try:
+        return bool(client.verify(paths.join(folder, f.name), crc32=f.crc).get("ok"))
+    except cl.NetgdError:
+        return False
 
 
 def default_pc_drive(default=None):
@@ -395,18 +416,25 @@ def _send_cue_once(client, plan, folder_path, mode, verify, progress, log, total
           pc_files=0)
     if st is None:
         client.mkdir(folder_path)
-    # which files are already there, complete
-    todo = []
+    # which files are already there, complete.  A file under its own name is always a finished one (the DC writes
+    # an upload as ~NGTMP.$$$ and renames it only when it is complete), so one that differs belongs to another disc
+    # (generic names like track01.bin) or to an older dump: never replaced in resume mode.
+    verified = getattr(plan, "verified", None) or set()
+    todo, differ = [], []
     for f in plan.files:
-        e = have.get(f.name.lower())
-        ok = False
-        if e is not None and int(e.get("size", -1)) == f.size and e.get("type") != "dir":
-            try:
-                ok = bool(client.verify(paths.join(folder_path, f.name), crc32=f.crc).get("ok"))
-            except cl.NetgdError:
-                ok = False
-        if not ok:
-            todo.append(f)
+        k = f.name.lower()
+        e = have.get(k)
+        if e is not None and (k in verified and int(e.get("size", -1)) == f.size
+                              or _same_file(client, folder_path, f, e)):
+            continue
+        if e is not None and k not in _SOFT_NAMES:
+            differ.append(e["name"])
+        todo.append(f)
+    if differ:
+        raise cl.Exists("%s holds a different disc: %s differ from this set; nothing was written. Choose another "
+                        "folder, or replace the folder with --mode overwrite" % (folder_path, ", ".join(differ[:4])),
+                        409, "exists", {"error": "exists", "path": folder_path, "detail": "different_disc",
+                                        "names": differ[:16]})
     desc = want[CUE_DESCRIPTOR.lower()]
     if todo and desc not in todo and any(f is not desc for f in todo):
         todo.append(desc)               # a .bin changes: the .cue goes away first and comes back last
@@ -445,7 +473,7 @@ def _send_cue_once(client, plan, folder_path, mode, verify, progress, log, total
             "job": None, "kind": "cue", "sent_files": len(todo)}
 
 
-def install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=None, log=None):
+def install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=None, log=None, plan=None):
     """Put netgd-mgr itself on the SD card so that GDmenu can start it, and have the Dreamcast mark the folder as its
     own (NETGD-MGR.TAG, spec 9.3): send `cdi` like any image (resumable; nothing is sent when the folder already
     holds it), then POST /api/sd/selftag, which the Dreamcast asks its A button for.  The DC refuses the mark unless
@@ -456,7 +484,7 @@ def install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=
         raise ImageError("install-mgr takes netgd-mgr.cdi, not %s" % os.path.basename(str(cdi)))
     sent = None
     try:
-        sent = send_image(client, cdi, slot=slot, name=name, progress=progress, log=log)
+        sent = send_image(client, cdi, slot=slot, name=name, progress=progress, log=log, plan=plan)
         folder = sent["folder"]
     except cl.Protected as e:
         # only "this very folder is netgd-mgr's own already" goes on to the (idempotent) mark
