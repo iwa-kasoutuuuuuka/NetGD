@@ -3473,6 +3473,30 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 入れていないもの：MCP サーバ（`netgd.mcp_server`）は exe に入れていない（MCP SDK が要る。今までどおり `py -3`）。
 - 残ること：(a) Python の入っていない別の PC で `netgd-gui.exe` を起動（VC ランタイムは `_internal\` に入っている）。(b) 実機で exe から `start`（dc-tool-ip を exe の隣に置く）と `install-mgr`（`netgd-mgr.cdi` を隣に置く）。(c) ウイルス対策ソフトの誤検知（署名なし）。
 
+### R233 実機試験の前のバグ探し：R231 の大きい PUT・R230 の cue・R232 の exe（Opus、Sonnet 検証）
+
+- 担当：Opus（調べと直し）、Sonnet（検証）。ブランチ `fix/pre-hw`（worktree `H:\OpenGDEmu-wt-debug`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：実機試験の前に、R231（大きい PUT を連続の 1 本に確保してセクタへ直接書く）・R230（cue のイメージ・ジョブ）・R232（exe）に、SD カードを壊すバグが無いか。
+- 作った試験の道具：
+  - ホストの `/api/test/sim?cut_after=N`（あと N セクタ書いたら電源断：以後カードの I/O はすべて失敗、試験はサーバを殺す＝FatFs の RAM の中身は消える）と `dead`。
+  - `tools/netgd-recv/test/fatcheck.py` に FSInfo の空き数・空きクラスタ数。netgd-mgr の HTTP 試験は**毎試験の後**にカードを fatcheck（構造の誤り・FAT 1 と 2 の違い・迷子のクラスタ 0）。
+  - 新しい `tools/netgd-mgr/test/test_powercut.py`（`make -f Makefile.host powercut`、約 40 分、`NETGD_SWEEP=full` で全部の書き）：PUT の連続の道（上書き 512 B クラスタ・新規 4 KiB クラスタ・24 個のファイルで混んだフォルダ）、FIL の道（上書き）、cue のイメージ・ジョブを、確保・最後の範囲から終わりまでは書き 1 つごと、データ中は約 12 か所で電源断 → fatcheck（構造・迷子は FatFs 自身が残す所だけ＝確保中と削除中、連続の道のデータ中は 0）・最後の名前は「無い／古いファイル全部／新しいファイル全部」のどれか・見えるイメージ（`.CUE`）は全部そろっている → 新しいサーバで同じ転送を終え、もう一度検査。ほかに、PC のクライアント（tools/netgd）で送っている途中に netgd-mgr を起動し直す試験（RAM の分は消え、`have` 0 → クライアントは最初から送り直し、結果は完全で迷子なし）と、端の大きさ（1 MiB−1 は FIL、1 MiB・1 MiB+1・128 KiB とクラスタの倍数と半端、セクタの途中で終わるファイル、512 の倍数でない範囲と短い最後の範囲。クラスタ 512 B／1 KiB／4 KiB／16 KiB）、ほぼ満杯で空きが細切れのカード（FIL の道に戻る、満杯は 507、4 GiB 以上は 400）。
+  - `test_fuzz.c` に PUT のモデル・ファズ `f_put`（25 回に 1 回）：カードの上で、範囲・続かない範囲・X-CRC32 の誤り・新しいアップロード・tmp の DELETE・フォルダの削除と名前変更・フォルダを空にするイメージ・ジョブ・セッションの終わりを混ぜ、答えをモデル（`have`・`offset_mismatch`・`complete`）と比べ、終わったファイルを読み戻し、400 歩ごとにセッションを終えて fatcheck（`NETGD_FUZZ_PY`、Makefile が渡す）。
+  - `test_unit.c` に `ng_crc32_combine` の性質試験（ランダムな分け方 3000 回、同じ長さの繰り返しと別の長さの混ぜ、4 GiB−1 の 0 のずらし）。
+  - netgd-recv `run_tests.py` に `TestCueSweep`（cue のジョブを sdw の電源断スイープに。`/pc/` は空白不可なので括弧入りで空白なしの名前。`fatcheck.visible_images` は `.cue` も数える）。
+- 見つけて直したバグ：
+  1. **（中）上書きの PUT の電源断で、最後の名前に空のファイルが残る**（`mgr_sd.c` `sd_unlink_file`、R231 より前から）。古いファイルを消すのに `ngfs_alloc_file(path, 0)`（まず 0 に切り詰めて同期）→ `f_unlink` だったので、その間で切れると古いファイルの名前に 0 バイトのファイルが見える。スイープの cut 3128/3170 で見つけた。直し：`ngfs_unlink`（`ngfs.c`：`note_overwrite` で空きの表に知らせてから `f_unlink`。FatFs の `f_unlink` はエントリを先に消して鎖を後で放すので、切れても迷子のクラスタが残るだけ）。削除・名前変更の上書き・tmp の片付けも同じ関数。
+  2. **（中）FIL の道のアップロードを tmp を残して捨てると、その鎖が全部迷子になる**（`mgr_sd_drop(0)` が `f_close` しない。FatFs は tmp のエントリの大きさと先頭クラスタを `f_sync` で初めて書く）。tmp の DELETE、フォルダを空にするイメージ・ジョブ（R231 の `mgr_sd_drop_in`）、再マウントで起きる。試験 `test_03d` で 48 クラスタの迷子を再現（直す前）。直し：`mgr_sd_drop` は 1＝閉じて消す、0＝閉じて残す、−1＝I/O なし（セッションの喪失・ARMED でない終わり）。Sonnet の指摘で再マウントのときは 1（もう誰も続けられない tmp を消す。連続の道なら最大 4 GiB の確保が残っていた）。
+  3. **（小）`offset_mismatch` の `have` が、同じ名前で大きさの違うアップロードの値を返す**。ファイルを変えて同じ名前で送り直すと、PC の再開がその `have` から始めて断られ続け、再試行が尽きて失敗した。直し：名前と大きさが両方同じときだけ `have`。
+- 調べてバグが無かったこと：直接書きと FatFs のキャッシュ（直接書くのは tmp に確保済みのクラスタだけ、確保の後 `f_sync`→`f_close` してから書く、窓に乗るのは FAT とディレクトリだけ）、DELETE・名前変更・イメージ・ジョブ・セッションの終わり・再マウントはどれも先にアップロードを捨てる（パスは印字可能な ASCII だけ・8.3 の別名での変更は断るので、名前の比べ方の抜けは無い）、バッファとセクタの計算、`ngfs_find_budget`、`ng_crc32_combine`（全部 `g_sd` の中）。R230：再起動をまたぐ cue の再開、電源断で見えるのは完全な組だけ、空白と括弧の名前、verify。R232：`tests/test_packaging.py` を含め tools/netgd 289 件 OK、`py -3 -m netgd --version`/`--help` は普通に動く。
+- 試験（2026-12-05）：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 476、store 27、fuzz 200,000 × 8 + PUT 8,000 歩、HTTP 30 件（CDI を作ったので skip なし）。fuzz 2,000,000 × 8 + PUT 80,000 歩（読み戻し 3,245・カード検査 198）OK。`test_powercut.py`：direct-ow 113 回の断（cut の後：古い 72・無い 40・新しい 1）、direct-4k 282、direct-crowd 85、fil-ow 90、cue 79（見える 5）、再起動 1、端の大きさ 2（full でクラスタ 4 種）すべて OK。netgd-recv `py -3 test/run_tests.py` 67 件 OK（+1 cue スイープ 79 回の断）。tools/netgd 289 件（1 skip）OK。DreamSDK で `build.ps1 -Cdi`（netgd-mgr.elf・.cdi、警告なし。SD には置いていない）。
+- 残ること・実機で見ること：
+  (a) 名前変更の窓：FatFs の `f_rename` は新しいエントリを書いてから古いエントリを消す。2 つが別のセクタにあり、その間で電源が切れると `~NGTMP.$$$` と最後の名前が同じ鎖を指す（交差）。次のアップロードがその `~NGTMP.$$$` を消すと、最後のファイルのクラスタが放される。R231 より前からある FatFs の性質で、スイープ（混んだフォルダを含む）では起きなかったが、無いとは言えない。イメージ・ジョブの確定は 1 セクタの拡張子の書き換えなので当たらない。
+  (b) 上書きの PUT は「古いファイルを消す → tmp の名前を変える」なので、その間で切れると最後の名前は無い（古いファイルも無い）。空のファイルよりは良い。
+  (c) FIL の道（1 MiB 未満・連続の領域が無いとき）は、データ中の電源断でそのファイルの鎖が迷子になる（エントリは最後の `f_sync` まで書かれない、前から）。連続の道はデータ中の断で迷子 0。
+  (d) ホストのカードは Windows の `fseek(long)` のため 2 GiB まで：32 KiB クラスタのカードは試せていない（コードはクラスタの大きさに依らない作り）。実機のカード（たぶん 32 KiB）で R231 の 1〜4 を見ること。
+  (e) R231 の実機の項目（速さ、最初の範囲の時間、古い PC の 30 s、`netgd verify`、PC で chkdsk）はそのまま。chkdsk で迷子・交差が出ないことを見る。
+
 ### R234 まとめての実機試験の準備：キットを作るスクリプト・PC 側の手順のスクリプト・手順書（Opus）
 
 - 担当：Opus。ブランチ `feat/hwprep`（worktree `H:\OpenGDEmu-wt-hwprep`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機は使っていない**（BBA・dc-tool-ip・probe・SD カードには触れていない）。
@@ -3481,7 +3505,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
   - `tools/netgd/hwtest/build-hwkit.ps1`：`H:
 etgd-test\hwkit\`（リポジトリの外。中にあれば断る）に、新しい netgd-mgr の CDI／ELF、netgd-menu.elf（dcload 用）、製品の設定の v7n の OGF（`b4,resident`、`NETGD_B4_DIR=01 NETGD_B4_NOP=auto NETGD_B8_RD=v7n`、ほかの `NETGD_*` は消して既定、`DEFMT_RTT_BUFFER_SIZE=4096`、タグ `b8i7n`、fwimage `--layout 16k seal` → `build --format 3`（大きさの確認）→ `--fill`）、任意の H8 の試験ビルド、戻し用の OGF の写し（b8i-v7n・b8i-v6・b7v14）、OGF ごとの netgd-ogfput（`OGF_PATH=/pc/netgd-test/hwkit/fw/…`）、exe（`build_exe.ps1`、隣に netgd-mgr.cdi／.elf）、乱数の試験ファイル（1 GiB と 2 MiB、種つき、同じなら作り直さない）、`MANIFEST.txt`（commit・大きさ・sha256・CRC32）。何度でも走らせられる（マージの後に本流で作り直す）。
   - `tools/netgd/hwtest/hw-session.ps1`（PowerShell 5.1）：区切り A0（旧 netgd-mgr 176 で info・カードの一覧・`NETGD.OGF` のハッシュ）→ A1（旧の PUT）→ A2（178 に install-mgr、A2 に VMU を挿して起動）→ A3（新の PUT）→ A4（`verify --crc32`、`-ReadBack` で GET）→ A5（古い PC のふり：`contig` なし・30 s で 400／600 MiB の最初の範囲だけ）→ A9（`/NGHWTEST` を消す）→ D（exe・GUI）→ E（`vmu-write-test.ps1`）→ A6（cue を 179 へ、150 s で止め、netgd-mgr を起動し直して `--json` の `resumed: true`、`verify /179`、GDmenu から起動）→ C（netgd-menu を dcload から、A2 に VMU）→ B（ハッシュが v7n なら何もしない、違えば `-AllowFlash` のときだけ netgd-ogfput）→ H（H1〜H5 を問いで記録）→ H8（任意）、R（戻す）。`-Section`／`-From` で続きから。書くのは自分で作るフォルダ（178・179・`/NGHWTEST`）だけで、A0 の時点であったフォルダと `01 150 0151 0152 160〜163 170 172〜177` は断る。消すのは `/NGHWTEST` だけ。記録は `H:
-etgd-test\hw-session-<日時>.txt` と `hwkit\sessionesults.txt`。
+etgd-test\hw-session-<日時>.txt` と `hwkit\session
+esults.txt`。
   - `tools/netgd/hwtest/hwkit_util.py`：試験ファイルの生成、sha256／CRC32、カードの一覧（読むだけ：種類・題名・高密度域の音声トラック＝ CD-DA の候補・高密度域の 2352 B のデータトラック＝ MvC2 の形）、古い PC の最初の範囲。
   - `docs/research/hw-session-2026-12.md`：ユーザー向けの順番つきの手順書（区切りごとの操作・期待する画面・合否・時間・戻し方・開いている問い）。
 - 分かったこと：

@@ -106,7 +106,7 @@ void mgr_session_lost(const char *reason)
 {
     if (s_state != SES_ARMED) return;
     mgr_log("session lost: %s", reason);
-    mgr_sd_drop(0);
+    mgr_sd_drop(-1);                            /* no I/O: device 1 no longer answers */
     mgr_image_lost();
     forget_volume();
     set_state(SES_LOST, reason);
@@ -415,7 +415,7 @@ int mgr_session_end(mgr_resp_t *rs)
 {
     (void)rs;
     if (s_state == SES_IDLE) return 0;
-    mgr_sd_drop(s_state == SES_ARMED);          /* the unfinished upload's ~NGTMP.$$$ */
+    mgr_sd_drop(s_state == SES_ARMED ? 1 : -1); /* the unfinished upload's ~NGTMP.$$$ */
     if (s_state == SES_ARMED) {
         ngfs_unmount();                         /* f_mount(NULL) + flush: device 1 still answers */
         mgr_sd_set_mounted(0);

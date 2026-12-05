@@ -22,6 +22,8 @@ TOOL = os.path.dirname(HERE)
 REPO = os.path.dirname(os.path.dirname(TOOL))
 EXE = os.path.join(TOOL, "build", "netgd-mgr-host" + (".exe" if os.name == "nt" else ""))
 MKSD = os.path.join(REPO, "tools", "mksdcard", "mksdcard.py")
+sys.path.insert(0, os.path.join(REPO, "tools", "netgd-recv", "test"))
+import fatcheck   # noqa: E402  (LOG R233: the card is checked after every test)
 
 
 def crc(b, v=0):
@@ -131,6 +133,14 @@ class HttpTest(unittest.TestCase):
             cls.proc.wait()
             cls.log.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def tearDown(self):
+        """LOG R233: after every test the card (as the server left it on disk) passes an independent FAT check: no
+        structural error, both FAT copies equal, no lost clusters.  Tests that leave an upload in flight end it."""
+        fc = fatcheck.Fat32(self.img)
+        self.assertEqual(fc.errors, [], "FAT check after %s" % self.id())
+        self.assertEqual(fc.fat_mismatch(), 0, "FAT copies differ after %s" % self.id())
+        self.assertEqual(fc.lost_clusters(), 0, "lost clusters after %s" % self.id())
 
     # the tests run in name order on one server and one card
 
@@ -356,6 +366,38 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 0))
         self.s.req("DELETE", "/api/jobs/%s" % j["job"])
         self.assertEqual(self.s.req("DELETE", "/api/sd/file?path=/31&recursive=1")[0], 200)
+
+    def test_03d_dropped_fil_upload_loses_no_clusters(self):
+        """LOG R233: a FIL-path upload (below 1 MiB) that is dropped without its tmp being removed at once (DELETE of
+        the tmp itself, an image job emptying the folder) is closed first: FatFs writes the tmp's entry (size, first
+        cluster) only at f_sync, so its chain was lost for good (tearDown's FAT check counts lost clusters)"""
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/33")[0], 201)
+        data = pattern(500 * 1024, 7)
+        for off in (0, 16384, 32768):
+            st, b = self._put("/33/x.bin", data, off, 16384)
+            self.assertEqual(st, 200, b)
+        # R233: the resume answer of the same name with another size is 0 (a changed file starts over)
+        st, b = self.s.put_range("/api/sd/file?path=/33/x.bin&offset=1&size=%d" % (len(data) + 1), b"z")
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 0))
+        st, b = self.s.put_range("/api/sd/file?path=/33/x.bin&offset=1&size=%d" % len(data), b"z")
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 49152))
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/33/~NGTMP.$$$")
+        self.assertEqual(st, 200, b)
+        st, b = self._put("/33/x.bin", data, 49152, 16384)
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 0))
+        fc = fatcheck.Fat32(self.img)
+        self.assertEqual(fc.lost_clusters(), 0)
+        for off in (0, 16384, 32768):
+            st, b = self._put("/33/x.bin", data, off, 16384)
+            self.assertEqual(st, 200, b)
+        files = [("disc.cdi", pattern(4096, 1))]
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("33", files, "disc.cdi", "cdi"),
+                                                     "mode": "overwrite"})
+        self.assertIn(st, (200, 201), j)
+        self.s.req("DELETE", "/api/jobs/%s" % j["job"])
+        fc = fatcheck.Fat32(self.img)
+        self.assertEqual(fc.lost_clusters(), 0)
+        self.assertEqual(self.s.req("DELETE", "/api/sd/file?path=/33&recursive=1")[0], 200)
 
     def test_04_mkdir_rename_delete(self):
         self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/w/x/y&parents=1")[0], 201)

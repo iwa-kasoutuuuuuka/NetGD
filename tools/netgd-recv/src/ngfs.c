@@ -921,6 +921,15 @@ static void note_overwrite(const char *path)
     if (f_stat(path, &fno) == FR_OK && (fno.fsize || (fno.fattrib & AM_DIR))) runs_stale();
 }
 
+/* R233: f_unlink with the run table told.  f_unlink removes the entry BEFORE it frees the chain, so a power cut in
+   between leaves lost clusters, never a visible file of the wrong size (truncating first through ngfs_alloc_file(path,
+   0) left an empty file under the name, e.g. the old file of an overwrite) */
+FRESULT ngfs_unlink(const char *path)
+{
+    note_overwrite(path);
+    return f_unlink(path);
+}
+
 ng_err_t ngfs_alloc_file(const char *path, uint32_t size, int allow_frag, int *fragmented)
 {
     FIL fp;
