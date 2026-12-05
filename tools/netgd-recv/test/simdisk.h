@@ -63,6 +63,7 @@ extern int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
 extern uint32_t sim_verify_bytes;
 void sim_sdw_timeout(void);         /* the firmware ends the armed session by itself (its idle timeout: INFO end = 2) */
 extern int sim_info_calls;          /* INFO (E0 13) packets seen */
+extern int sim_fw_list[256];        /* b4: positional 52 82 over these folder numbers (0-terminated; empty = by number) */
 
 /* platform (plat_host.c) */
 extern char sim_pc_root[260];       /* what "/pc" maps to */
