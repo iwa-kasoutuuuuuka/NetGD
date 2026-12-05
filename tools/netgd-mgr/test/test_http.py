@@ -244,6 +244,119 @@ class HttpTest(unittest.TestCase):
         st, b = self.s.put_range("/api/sd/file?path=/03/c.bin&offset=0&size=4", b"abcd", **{"X-CRC32": "00000000"})
         self.assertEqual((st, b["error"]), (422, "crc_mismatch"))
 
+    def _put(self, path, data, off, n, **hdr):
+        return self.s.put_range("/api/sd/file?path=%s&offset=%d&size=%d&overwrite=1" % (quote(path), off, len(data)),
+                                data[off:off + n], **hdr)
+
+    def test_03b_upload_large_direct(self):
+        """LOG R231: a file of 1 MiB or more is allocated as one run at its first range and written by sector, the
+        ranges gathered into 128 KiB card writes.  Ranges of any size (not multiples of 512), the resume answer, the
+        X-File-CRC32 check and the ~NGTMP.$$$ rename work as on the FIL path; a smaller file still takes the FIL path."""
+        st, _ = self.s.req("POST", "/api/sd/mkdir?path=/30")
+        self.assertEqual(st, 201)
+        data = pattern(3 * 1024 * 1024 + 777, 9)
+        path = "/30/Some Game (Japan) (Track 3).bin"
+        st, sim0 = self.s.req("GET", "/api/test/sim")
+        sizes = [16384, 10000, 70001, 131072 + 5, 512, 1 << 20]
+        off, k, mismatch_done = 0, 0, False
+        while off < len(data):
+            n = min(sizes[k % len(sizes)], len(data) - off)
+            k += 1
+            last = off + n == len(data)
+            if last and not mismatch_done:
+                # a wrong whole-file CRC drops the upload: nothing is renamed, the next range is told to start over
+                st, b = self._put(path, data, off, n, **{"X-File-CRC32": hx(crc(data) ^ 1)})
+                self.assertEqual((st, b["error"]), (422, "file_crc_mismatch"), b)
+                self.assertEqual(self.s.req("GET", "/api/sd/stat?path=%s" % quote(path))[0], 404)
+                st, b = self._put(path, data, off, n)
+                self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 0))
+                mismatch_done, off, k = True, 0, 0
+                continue
+            hdr = {"X-File-CRC32": hx(crc(data))} if last else {}
+            st, b = self._put(path, data, off, n, **hdr)
+            self.assertIn(st, (200, 201), b)
+            off += n
+            if k == 3 and not mismatch_done:
+                st, sim = self.s.req("GET", "/api/test/sim")
+                self.assertEqual(sim["put_direct"], sim0["put_direct"] + 1, sim)
+                # the target does not exist until the last range (ls never lists ~NGTMP.$$$)
+                st, ls = self.s.req("GET", "/api/sd/ls?path=/30")
+                self.assertEqual(ls["entries"], [])
+                # the resume answer counts what is gathered in RAM too
+                st, b2 = self._put(path, data, 512, 1)
+                self.assertEqual((st, b2["error"], b2["have"]), (409, "offset_mismatch", off))
+        self.assertEqual(st, 201, b)
+        self.assertEqual((b["crc32"], b["size"]), (hx(crc(data)), len(data)))
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/30")
+        self.assertEqual([e["name"] for e in ls["entries"]], ["Some Game (Japan) (Track 3).bin"])
+        got = b""
+        while len(got) < len(data):
+            st, body, h = self.s.req("GET", "/api/sd/file?path=%s&offset=%d&length=%d" % (quote(path), len(got), 1 << 20),
+                                     raw=True)
+            self.assertEqual(st, 200)
+            got += body
+        self.assertEqual(got, data)
+        st, r = self.s.req("POST", "/api/sd/verify", {"path": path, "crc32": hx(crc(data))})
+        self.assertEqual(st, 202, r)
+        v = self.s.wait_job(r["job"])
+        self.assertTrue(v["result"]["ok"], v)
+        # 16 KiB ranges of a 2 MiB file: after the first range (the allocation) only data sectors are written, in
+        # 128 KiB commands, until the rename
+        data2 = pattern(2 * 1024 * 1024, 4)
+        st, sim0 = self.s.req("GET", "/api/test/sim")
+        st, b = self._put("/30/b.bin", data2, 0, 16384)
+        st, sim1 = self.s.req("GET", "/api/test/sim")
+        for off in range(16384, len(data2) - 16384, 16384):
+            st, b = self._put("/30/b.bin", data2, off, 16384)
+            self.assertEqual(st, 200, b)
+        st, sim2 = self.s.req("GET", "/api/test/sim")
+        self.assertEqual(sim1["put_direct"], sim0["put_direct"] + 1)
+        self.assertEqual(sim2["sector_writes"] - sim1["sector_writes"], (len(data2) - 128 * 1024) // 512)
+        self.assertEqual(sim2["cmd_writes"] - sim1["cmd_writes"], len(data2) // (128 * 1024) - 1)
+        st, b = self._put("/30/b.bin", data2, len(data2) - 16384, 16384, **{"X-File-CRC32": hx(crc(data2))})
+        self.assertEqual(st, 201, b)
+        # a file below 1 MiB keeps the FIL path
+        small = pattern(300000, 5)
+        st, b = self._put("/30/small.bin", small, 0, len(small), **{"X-File-CRC32": hx(crc(small))})
+        self.assertEqual(st, 201, b)
+        st, sim3 = self.s.req("GET", "/api/test/sim")
+        self.assertEqual((sim3["put_fil"], sim3["put_direct"]), (sim2["put_fil"] + 1, sim2["put_direct"]))
+        # a file spanning more than 128 FAT sectors (16 MiB on this card's 1 KiB clusters) is allocated in one run only
+        # for a client that says it waits for the allocation (contig=1); otherwise the FIL path
+        big = pattern(17 * 1024 * 1024 + 3, 2)
+        for flag, path_used in (("", "put_fil"), ("&contig=1", "put_direct")):
+            st, s0 = self.s.req("GET", "/api/test/sim")
+            off = 0
+            while off < len(big):
+                n = min(1 << 20, len(big) - off)
+                hdr = {"X-File-CRC32": hx(crc(big))} if off + n == len(big) else {}
+                st, b = self.s.put_range("/api/sd/file?path=/30/big.bin&offset=%d&size=%d&overwrite=1%s"
+                                         % (off, len(big), flag if off == 0 else ""), big[off:off + n], **hdr)
+                self.assertIn(st, (200, 201), b)
+                off += n
+            self.assertEqual(b["crc32"], hx(crc(big)))
+            st, s1 = self.s.req("GET", "/api/test/sim")
+            self.assertEqual(s1[path_used], s0[path_used] + 1, (flag, s0, s1))
+        st, r = self.s.req("POST", "/api/sd/verify", {"path": "/30/big.bin", "crc32": hx(crc(big))})
+        self.assertTrue(self.s.wait_job(r["job"])["result"]["ok"])
+        self.assertEqual(self.s.req("DELETE", "/api/sd/file?path=/30&recursive=1")[0], 200)
+
+    def test_03c_image_job_drops_upload_in_its_folder(self):
+        """an image job that empties a folder forgets a plain upload into it first (its ~NGTMP.$$$ is written by
+        sector: the freed clusters must not be written afterwards)"""
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/31")[0], 201)
+        data = pattern(1536 * 1024, 6)
+        st, b = self._put("/31/x.bin", data, 0, 16384)
+        self.assertEqual(st, 200, b)
+        files = [("disc.cdi", pattern(4096, 1))]
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("31", files, "disc.cdi", "cdi"),
+                                                     "mode": "overwrite"})
+        self.assertIn(st, (200, 201), j)
+        st, b = self._put("/31/x.bin", data, 16384, 16384)
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 0))
+        self.s.req("DELETE", "/api/jobs/%s" % j["job"])
+        self.assertEqual(self.s.req("DELETE", "/api/sd/file?path=/31&recursive=1")[0], 200)
+
     def test_04_mkdir_rename_delete(self):
         self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/w/x/y&parents=1")[0], 201)
         self.assertEqual(self.s.put_range("/api/sd/file?path=/w/x/f.txt&offset=0&size=3", b"abc")[0], 201)
