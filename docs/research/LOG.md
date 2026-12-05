@@ -3372,6 +3372,16 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - CD_READ の変種（b8i-v7n を SD の自動更新で、cdvar をフォルダ 172 / 173（GDmenu の 25 / 26 番目）に対して）：1 回目は DMA の 17 件が `len=0` で FAIL だったが、cdvar が受信量を G1_ATA_DMA_LENGTH の残りから数えていたため（実機ではこのレジスタは減らない）。6016fff3 で直して **57 件すべて PASS**。埋めのある DMA 4 件は `ext` が 32 B に切り上げた値（2,352→2,368、16,464→16,480、6,972→6,976、48→64）で止まりなく、純正 R191 と同じ形。ファームの止まり・ab なし、stk_free 2,792 B。
 - cue/bin：利用者自身の Redump の cue と bin 3 本を変換せずにフォルダ 174 へ（4 ファイルともバイト一致）。GDmenu の最後に CRAZY TAXI が出てタイトルまで進んだ。
 
+### R227 起動前の maple の待ちに上限：netgd-mgr の直し（R221）を他の KOS プログラムと savemgr 本体へ（Opus）
+
+- **背景**：R221 の実機で、答えない VMU を A2 に挿すと netgd-mgr が `main()` の前で止まった（KOS 2.3 の `maple_wait_scan` が無期限、`vbl_autodet_callback` は unit > 0 の無応答で `scan_ready_mask` を立てない）。1ee48b3d は netgd-mgr だけを直し、netgd-menu・netgd-recv・savemgr が同じ待ちを持つことが「残ること」にあった。
+- **直したこと**：`tools/netgd-recv/src/ng_maple_wait.h`（ヘッダだけ、`ng_btnguard.h` の隣）に 2 秒で終わる `ng_maple_wait_scan`（netgd-mgr の `mgr_maple_wait_scan` と同じ中身：`thd_poll` で `scan_ready_mask == 0xf` を最大 2000 ms）。`KOS_INIT_FLAGS` のある 1 ファイルで `#define maple_wait_scan ng_maple_wait_scan` → `KOS_INIT_FLAGS(...)` → `#undef`。初期化フラグはどれも変えていない（`INIT_DEFAULT & ~INIT_CDROM` のまま）。
+  - 対象：netgd-mgr（自前の関数をこのヘッダに置き換え）、netgd-menu、netgd-t2、netgd-recv、netgd-fwupd、netgd-ogfput、gdprobe、cdvar、g2bench（`g2bench.elf` と `g2netbench.elf`。`main_net.c` は tcpfix 版も同じファイル）。`-I ../netgd-recv/src` の無いもの（fwupd・ogfput・gdprobe・cdvar・g2bench）は相対パスで include。
+  - savemgr 本体（vmu-workbench `dc/savemgr/main.c`、ブランチ `feat/maple-wait`、350884d）：`KOS_INIT_FLAGS` を持たず KOS の弱い既定（`init_flags_default.c` の `INIT_DEFAULT`）だったので、`KOS_INIT_FLAGS(INIT_DEFAULT)` を明示して `smgr_maple_wait_scan` を指させた（同じ中身をコピー。別リポジトリなので共有ヘッダは使わない）。netgd-mgr の vendored `third_party/savemgr` は store.c などだけで main.c を含まないので、取り込み直しは要らない。
+- **確かめたこと**：DreamSDK のシェルで全部ビルド（警告なし。OpenGDEmu の tools は DreamSDK の KOS と gcc 13.2.0、savemgr は `H:\DC\KallistiOS` と gcc 15.2.0）。10 個の ELF と savemgr.elf のすべてで、`sh-elf-nm` の `_maple_wait_scan_weak` の中身（`objdump -s`）が新しい関数の番地と一致し、KOS の `_maple_wait_scan` はリンクされていない。ホストのテスト：netgd-recv `run_tests.py`（quick）OK、netgd-menu `selftest` OK、netgd-mgr `make -f Makefile.host test` 26 OK（変えたファイルはどれもホスト版に入らない）。
+- **残ること**：実機では未確認。答えない VMU は KOS から見えないまま（起動を止めないだけ）。待ちが 2 秒を超えるのは maple の探索が終わらないときだけで、普通の起動は今までどおり。
+- 担当：Opus（ブランチ `feat/maple-wait`、ワークツリー `H:\OpenGDEmu-wt-maple`、`build/netgd-b4` の bb72c115 から）。push していない。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
