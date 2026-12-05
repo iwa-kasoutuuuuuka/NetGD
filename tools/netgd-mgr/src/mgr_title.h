@@ -15,8 +15,8 @@ typedef struct {
     char date[9];               /* 0x50 (8), "YYYYMMDD" */
     char region[9];             /* 0x30 area symbols (8), e.g. "JUE" */
     char name_txt[129];         /* name.txt's first line ("" none) */
-    char image[NG_FNAME_BUF];   /* the .gdi / .cdi looked at ("" none) */
-    const char *kind;           /* "gdi" / "cdi" / NULL */
+    char image[NG_FNAME_BUF];   /* the .gdi / .cdi / .cue looked at ("" none) */
+    const char *kind;           /* "gdi" / "cdi" / "cue" / NULL */
 } mgr_title_t;
 
 /* the title to show: IP.BIN's, else name.txt's, else NULL; and where it came from ("ip.bin" / "name.txt" / NULL) */
@@ -37,5 +37,6 @@ void mgr_title_json(jw_t *j, const mgr_title_t *t);
 int mgr_ipbin_parse(const uint8_t *sec, size_t n, mgr_title_t *t);
 int mgr_cdi_boot(FIL *fp, uint32_t *off, uint32_t *ssz);
 int mgr_gdi_boot_track(const char *data, size_t n, char *fname, size_t fnamen, unsigned *ssz);
+int mgr_cue_boot_track(const char *data, size_t n, char *fname, size_t fnamen, unsigned *ssz, uint32_t *off);
 
 #endif

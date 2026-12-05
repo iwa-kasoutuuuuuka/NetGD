@@ -229,6 +229,17 @@ pub(crate) const SDW: bool = OGFW
         },
         None => true,
     };
+/// R222: `NETGD_B4_CUE=1|0` at build time. Unset / 1: a folder with no
+/// `.GDI` and no `.CDI` is served from its Redump `.CUE` (`discimg::cue`).
+/// 0: as before R222 (about 2.1 KB of flash back).
+pub(crate) const CUE: bool = match option_env!("NETGD_B4_CUE") {
+    None => true,
+    Some(v) => match v.as_bytes() {
+        b"" | b"1" => true,
+        b"0" => false,
+        _ => panic!("NETGD_B4_CUE: 1 or 0"),
+    },
+};
 /// R218: `NETGD_B4_DIAG=1|0` at build time. Unset / 0 (the product): the
 /// `diag!` lines are compiled out. 1: they are logged as in b7v13 / b8sdw2
 /// (bench builds; with the SD write session on the image may not fit).
@@ -912,7 +923,7 @@ pub async fn run() -> ! {
     cfg.t2 |= DEFAULT_T2;
     // R218: one banner (was `PF b4 v5`, `PF b4 b7 v13` and `PF b4 sdw build`).
     info!(
-        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} tag={=str} rec_n={=u8} rec_max={=u8} sderr_n={=u32} stop_at={=u32} stop_all={=bool} sdw={=bool} diag={=bool}",
+        "PF b4 v5 nop_def={=str} autoq_s={=u32} flash=0x{=u32:08x} tag={=str} rec_n={=u8} rec_max={=u8} sderr_n={=u32} stop_at={=u32} stop_all={=bool} sdw={=bool} diag={=bool} rd={=str}",
         nop_name(DEFAULT_NOP),
         AUTOQ_S,
         t::FLASH_REC_ADDR,
@@ -923,7 +934,8 @@ pub async fn run() -> ! {
         STOP_AT,
         STOP_ALL,
         SDW,
-        DIAG
+        DIAG,
+        srv::rd_name()
     );
     diag!(
         "PF b4 b7 v4 btn={=str} long_ms={=u32} open_env={=?} detect_env={=?} rst_goto={=bool} (window: build > GDEMU.INI > 500/250)",
@@ -934,8 +946,8 @@ pub async fn run() -> ! {
         RESET_GOTO
     );
     diag!(
-        "PF b4 b7 v5 rd={=str} sd_hz={=u32} (rd: v5 = table CRC in the drain wait, v4 = b7v4's serial bit-wise CRC; PF b4 rt / tp)",
-        if srv::RD_V4 { "v4" } else { "v5" },
+        "PF b4 b7 v5 rd={=str} sd_hz={=u32} (rd: v6 = table CRC in the drain wait (b7v5 / b7v6 logged v5), v4 = b7v4's serial bit-wise CRC, v7 = SD read-ahead under the drain + CRC under the push, v7n = v7 without the DMA CRC; PF b4 rt / tp)",
+        srv::rd_name(),
         card::SD_HZ
     );
     diag!(

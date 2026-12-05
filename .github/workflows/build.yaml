@@ -199,6 +199,11 @@ jobs:
           - tool: fragcopy
             dir: tools/mksdcard
             cmd: python tests/test_fragcopy.py
+          # LOG R224. Builds common/psload's example cdvar_sim when cargo is
+          # there (the runner has it); skips that one test otherwise.
+          - tool: cdvar
+            dir: tools/mksdcard
+            cmd: python tests/test_cdvar.py
           - tool: netgd-send
             dir: tools/netgd-send
             cmd: python -m unittest discover -s tests -v

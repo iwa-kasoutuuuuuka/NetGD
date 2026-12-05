@@ -915,7 +915,7 @@ static int count_tree(const char *fat, int depth, cnt_t *c)
 static int is_desc(const char *n)
 {
     const char *e = strrchr(n, '.');
-    return e && (ieq_path(e, ".GDI") || ieq_path(e, ".CDI") || ieq_path(e, ".NGP"));
+    return e && (ieq_path(e, ".GDI") || ieq_path(e, ".CDI") || ieq_path(e, ".CUE") || ieq_path(e, ".NGP"));
 }
 
 /* pass 0: image descriptors, 1: other files, 2: folders */

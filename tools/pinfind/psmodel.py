@@ -7356,7 +7356,11 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
     late = [x.get("k") for x in lg["x"] if x.get("irq") == 0xFFFF]
     if late:
         info("completions whose INTRQ waited > 50 ms (host Status read late)", str(late))
-    # The DMA reads.
+    # The DMA reads. R223: a `NETGD_B8_RD=v7n` build computes no CRC for
+    # them (the record's word is 0): nothing to compare.
+    no_crc = any(tg in ("v5", "b7", "tp") and re.search(r"\brd=v7n\b", rest) for tg, rest in lg["other"])
+    if no_crc:
+        info("DMA read CRCs", "rd=v7n: not computed by this build (check the data with a v7 build)")
     served_1st = False
     for q in lg["r"]:
         w = q.get("w") or []
@@ -7371,7 +7375,7 @@ def check_b4(t, t3, lg, gdi_dir=None, rbf=None):
                 f"first word {w[R['FIRST_US']]} us, empty {w[R['EMPTY_US']]} us, {w[R['TEND']] - w[R['T']]} ms")
             if fad >= 450000:
                 served_1st = True
-            if trk is not None:
+            if trk is not None and not no_crc:
                 data = gdi_sectors_b3(trk, fad, cnt)
                 if data is None:
                     add(tag + ": in the local GDI", False)
