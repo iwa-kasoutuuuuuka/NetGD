@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSplitter, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .. import __version__
 from . import i18n
 from . import models as m
 from .backend import VMU_SLOTS
@@ -128,7 +129,7 @@ class MainWindow(QMainWindow, View):
         st = self.style()
         self._dir_icon = st.standardIcon(QStyle.SP_DirIcon)
         self._file_icon = st.standardIcon(QStyle.SP_FileIcon)
-        self.setWindowTitle(tr("app.title"))
+        self.setWindowTitle("%s %s" % (tr("app.title"), __version__))
         self.resize(1180, 720)
         self._build()
 

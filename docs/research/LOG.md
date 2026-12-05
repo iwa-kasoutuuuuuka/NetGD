@@ -3432,6 +3432,21 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - Sonnet の検証（7248ac92、重大なし・危険 4・細かい 2）を受けて直した（2 つ目のコミット）：(1) 普通のファイルの道の `_choose_cue_slot` は、DC が `image_types` に cue を出すとき class `complete` のフォルダも候補にする（送り終えた組を選び直す。古い DC では `complete` は `.gdi`／`.cdi` なので今までどおり `other` だけ）。(2) 番号を指定した `resume` で、フォルダにファイルがあって `NETGD.MF` が無ければ（R228 の送りかけなど）ジョブではなく普通のファイルの道へ（`_legacy_cue_folder`、ログ `cue_plain`。別の物があれば今までどおり `exists`）。(3) 普通のファイルに戻すのは cue の名前の規則の失敗だけ（`netgd_send.manifest.CueNameError`）。ほかのマニフェストの誤り（129 行以上など）は gdi と同じくそのまま上げる。(4) そのときの `--via pc` の断りの文を「この組は普通のファイルで送る」に。(5) netgd-recv の削除の誤りの文に `.CUE`。指摘のうち `ngfs_classify` で迷子の `.cue` 1 つでも `complete` になる点は、class を使うのが GUI の `partial` の判定と表示だけなので変えない。試験 +2（R228 の送りかけのフォルダの続き、ほかのマニフェストの誤りを隠さない）と別名の形の試験に `auto` で 2 回目（選び直して送らない）。tools/netgd 282 件（1 skip）、netgd-send 111、netgd-recv 66、すべて OK。
 - 残ること・実機で見ること：(a) 実機の netgd-mgr で cue のジョブ：括弧・空白入りの長い名前の連続確保、確定で `DISC.NGP` → `DISC.CUE`、GDmenu に出て起動（R226 と同じ）。(b) 途中で netgd-mgr を起動し直して同じ `send` でチェックポイントから続く。(c) `netgd verify /NN` が cue のフォルダで通る。(d) netgd-recv（NGTP、PC の netgd-send）は型 `cue` を受けるようになったが、netgd-send の CLI はまだ `.cue` を作らない（使うのは netgd-mgr の道だけ）。
 
+### R232 PC の GUI とコマンドを exe に（PyInstaller、Opus）
+
+- 担当：Opus。ブランチ `feat/gui-exe`（worktree `H:\OpenGDEmu-wt-exe`、`build/netgd-b4` の 18e933d0 から）。push していない。**実機では何も確かめていない**（疑似 DC だけ）。
+- 問い：Python の無い PC でも NetGD マネージャー（PySide6 の GUI、R228 まで）と `netgd` コマンドを使えるようにできるか。今までの `packaging/` は GUI だけを `packaging\dist\netgd\netgd.exe` に作っていた（約 160 MB）。
+- やったこと：
+  - `packaging\netgd.spec` を作り直し：`Analysis` を 2 つ（GUI と CLI）、`COLLECT` 1 つで **1 フォルダ** `tools\netgd\dist\netgd\` に `netgd-gui.exe`（コンソールなし）と `netgd.exe`（コンソール、Qt なし）。`_internal\` を共有。exe に Windows の版情報（`netgd.__version__` から）。入口は `netgd_gui_entry.py`・`netgd_cli_entry.py`。
+  - 1 ファイル形式にしない：起動のたびに Qt を `%TEMP%` に展開する（数秒、ウイルス対策ソフトも毎回）うえ、2 つの exe がそれぞれ Python と Qt を抱える。
+  - 大きさ：PySide6 は QtCore／QtGui／QtWidgets 以外のモジュールを全部外し、opengl32sw・Qt6OpenGL・Direct2D の platform プラグイン・PDF・QML・Qt の翻訳・ICO 以外の画像形式を落とす。ssl／_hashlib（HTTP だけなので libcrypto・libssl が要らない）、numpy（Pillow が引き込んでいた）、unittest など。最初の 109 MB → **61.4 MB**（exe はそれぞれ 2.6〜2.7 MB）。Pillow は残す（入っていれば NETGD.ART を JPG などから作れる）。
+  - `packaging\build_exe.ps1`（PowerShell 5.1）：出力を `tools\netgd\dist\`・作業を `tools\netgd\build\` に変え、最後に `netgd.exe --version` と `netgd-gui.exe --selftest`（offscreen）で起動を確かめる（`-NoSmoke` で省く）。`tools\netgd\.gitignore` に `dist/`・`build/`。
+  - exe で動くように：`launch.exe_dir()`（PyInstaller のときだけ exe のフォルダ）。exe の隣の `netgd-mgr.cdi`・`netgd-mgr.elf`・`dc-tool-ip.exe` を探す（環境変数の次、DreamSDK・`PATH` の前）。`ping` は `CREATE_NO_WINDOW`（窓の GUI から黒い窓が一瞬出ないように）。exe からは `.py` の dc-tool は起動できないので `no_dc_tool` で止める。GUI は `--version`、`--selftest`（疑似 DC で窓を開き 1.5 秒で閉じて 0、エラーの箱は数えて 1、ほかの箱で止まったら 10 秒後に 3）、窓だけの exe では `sys.stdout`／`stderr` が None なので null デバイスへ。題名に版（`NetGD マネージャー 0.1.0`）。
+- 確かめたこと（2026-12-05、PySide6 6.12.1・PyInstaller 6.22.3・Python 3.12.10）：`netgd.exe --help`、`netgd.exe --host 127.0.0.1 --port 9 --retries 0 info` は日本語の「つながりません」で終了 1（スクリプト版と同じ）。`tests\fake_dc.py 18089` に `netgd.exe` で `info`・`ls /`・`mkdir /EXETEST`・`put`・`ls /EXETEST`・`vmu ls`・`df`・`end` が通った。`netgd-gui.exe --selftest` は Windows の画面（qwindows）と offscreen（日本語・英語）で 0、知らない引数は 2。PE のサブシステムは GUI 2・CLI 3。tools/netgd の試験 288 件（1 skip、+6 `tests/test_packaging.py`：exe の隣の探し方、環境変数が先、`.py` の dc-tool を断る、`--version`、null の stdio）。
+- Sonnet の検証：バグなし。直したこと：`.py` の dc-tool の断りを `no_elf` とログのフォルダ作りより前に、`--selftest` に止まったときの見張り、`build_exe.ps1` の `QT_QPA_PLATFORM` を try/finally で元に戻す。
+- 入れていないもの：MCP サーバ（`netgd.mcp_server`）は exe に入れていない（MCP SDK が要る。今までどおり `py -3`）。
+- 残ること：(a) Python の入っていない別の PC で `netgd-gui.exe` を起動（VC ランタイムは `_internal\` に入っている）。(b) 実機で exe から `start`（dc-tool-ip を exe の隣に置く）と `install-mgr`（`netgd-mgr.cdi` を隣に置く）。(c) ウイルス対策ソフトの誤検知（署名なし）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3531,3 +3546,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |
 | 2026-12-05 | PC の `send` は Redump の GD-ROM の cue/bin を**普通のファイル**として送る（`.bin` は cue の名前のまま、`.cue` は `disc.cue` で最後）。netgd-mgr のイメージ・ジョブ（マニフェストの型）は変えない。MCP の `sd_install_mgr` は空き番号をプレビューで決めて確定に渡す（R228） | DC 側の C を変えると KOS の作り直しと実機が要る。最後に `.cue` を置けば、ファームが途中のフォルダをイメージと見ない。プレビューと実行の行き先を同じにする | Opus（実機未確認） |
 | 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |
+| 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
