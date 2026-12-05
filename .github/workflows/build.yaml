@@ -115,10 +115,14 @@ jobs:
       # WDT_MR / GPBR2..7 / SGPB / CGPB literal).
       - name: Build netgd (b4)
         working-directory: mcu/netgd
+        env:
+          DEFMT_RTT_BUFFER_SIZE: "4096"   # build.rs: ps-b1 (in b4) needs >= 4096
         run: cargo build --release --no-default-features --features b4
 
       - name: Build netgd (b4 behind the 16 KB resident)
         working-directory: mcu/netgd
+        env:
+          DEFMT_RTT_BUFFER_SIZE: "4096"   # build.rs: ps-b1 (in b4) needs >= 4096
         run: cargo build --release --no-default-features --features b4,resident
 
       - name: Build the resident (6.0, development)

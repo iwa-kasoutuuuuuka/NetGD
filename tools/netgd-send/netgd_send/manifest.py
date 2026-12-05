@@ -19,6 +19,10 @@ class ManifestError(ValueError):
     pass
 
 
+class CueNameError(ManifestError):
+    """a file name the cue rules refuse (a second descriptor, a FAT short-alias shape; LOG R230)"""
+
+
 def crc32(data, value=0):
     """zlib-compatible CRC32 (poly 0xEDB88320, init/xorout 0xFFFFFFFF); chainable."""
     return zlib.crc32(data, value) & 0xFFFFFFFF
@@ -45,6 +49,26 @@ def validate_name(name, what="name"):
             raise ManifestError("%s %r contains the forbidden character %r" % (what, name, ch))
     if name != name.strip(" ") or name in (".", "..") or name.endswith("."):
         raise ManifestError("%s %r has a leading/trailing space or dot" % (what, name))
+
+
+def _alias_shaped(name):
+    """"TRACK0~1.BIN": a '~', no space, at most 8 base and 3 extension characters (one dot at most)"""
+    if "~" not in name or " " in name:
+        return False
+    base, dot, ext = name.partition(".")
+    return 0 < len(base) <= 8 and (not dot or ("." not in ext and len(ext) <= 3))
+
+
+def _validate_cue_names(files, descriptor):
+    """the extra rules of a cue set, as netgd-recv's manifest.c (cue_names_ok, LOG R230): the .cue is the only
+    descriptor (no other .gdi/.cdi/.cue/.ngp: the firmware would take a .gdi or .cdi first), and no file name shaped
+    like a FAT short alias (the firmware looks a cue FILE name up as an 8.3 name first)"""
+    for f in files:
+        low = f.name.lower()
+        if low != descriptor.lower() and low.rsplit(".", 1)[-1] in ("gdi", "cdi", "cue", "ngp") and "." in low:
+            raise CueNameError("cue set: file %s would be a second disc descriptor" % f.name)
+        if _alias_shaped(f.name):
+            raise CueNameError("cue set: file name %s looks like a FAT short alias" % f.name)
 
 
 def validate_image_path(path):
@@ -82,8 +106,8 @@ class Manifest(object):
 
     def validate(self):
         validate_image_path(self.image)
-        if self.type not in ("gdi", "cdi"):
-            raise ManifestError("type must be gdi or cdi, not %r" % self.type)
+        if self.type not in ("gdi", "cdi", "cue"):
+            raise ManifestError("type must be gdi, cdi or cue, not %r" % self.type)
         if not self.files:
             raise ManifestError("no files")
         if len(self.files) > MAX_FILES:
@@ -103,6 +127,8 @@ class Manifest(object):
             raise ManifestError("descriptor %s is not one of the file lines" % self.descriptor)
         if not self.descriptor.lower().endswith("." + self.type):
             raise ManifestError("descriptor %s does not end in .%s" % (self.descriptor, self.type))
+        if self.type == "cue":
+            _validate_cue_names(self.files, self.descriptor)
 
     def total_bytes(self):
         return sum(f.size for f in self.files)

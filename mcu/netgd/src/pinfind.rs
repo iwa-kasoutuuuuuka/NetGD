@@ -4476,7 +4476,7 @@ fn got_frame(i: usize, p: &mut Pin, f: Frame, clock: &mut Option<Frame>, last: &
 #[cfg(feature = "ps-run5")]
 #[path = "pinfind_run5.rs"]
 mod r5;
-#[cfg(not(any(feature = "ps-run5", feature = "ps-run6")))]
+#[cfg(all(feature = "ps-run4", not(any(feature = "ps-run5", feature = "ps-run6"))))]
 use r4 as rx;
 #[cfg(feature = "ps-run5")]
 use r5 as rx;

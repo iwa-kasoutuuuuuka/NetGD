@@ -258,8 +258,8 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(b["deleted"], {"files": 1, "dirs": 3})
         self.assertEqual(self.s.req("GET", "/api/sd/stat?path=/w")[0], 404)
 
-    def _send_image(self, folder, files, desc, sources=None, mode="resume", stop_after=None):
-        m = manifest(folder, files, desc)
+    def _send_image(self, folder, files, desc, sources=None, mode="resume", stop_after=None, typ="gdi"):
+        m = manifest(folder, files, desc, typ)
         body = {"manifest": m, "mode": mode}
         if sources:
             body["sources"] = sources
@@ -317,6 +317,47 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((st, j["state"]), (200, "complete"))
         st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("20", files, "disc.gdi"), "mode": "new"})
         self.assertEqual((st, j["error"]), (409, "exists"))
+
+    def test_05c_image_cue(self):
+        """a Redump cue/bin set as an image job (LOG R230): long .bin names kept, the .cue written as DISC.NGP and
+        renamed to DISC.CUE only at the commit, NETGD.MF for resume and the folder verify"""
+        st, i = self.s.req("GET", "/api/info")
+        self.assertIn("cue", i["image_types"])
+        t1, t2 = "Game (Japan) (Track 1).bin", "Game (Japan) (Track 2).bin"
+        cue = ('FILE "%s" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n'
+               'FILE "%s" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 01 00:00:00\r\n' % (t1, t2)).encode("ascii")
+        files = [(t1, pattern(2352 * 100, 7)), (t2, pattern(2352 * 60, 8)), ("name.txt", b"Game\n"), ("disc.cue", cue)]
+        jid, j = self._send_image("22", files, "disc.cue", typ="cue", stop_after=2)
+        self.assertEqual(j["state"], "transfer", j)
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/22")
+        names = sorted(e["name"] for e in ls["entries"])
+        self.assertIn("DISC.NGP", names)
+        self.assertNotIn("DISC.CUE", names)         # the firmware sees no image while the set is incomplete
+        st, j2 = self.s.req("DELETE", "/api/jobs/" + jid)
+        st, p = self.s.req("GET", "/api/sd/probe?path=/22")
+        self.assertEqual((p["class"], p["has_mf"]), ("partial", True))
+        jid, j = self._send_image("22", files, "disc.cue", typ="cue")
+        self.assertEqual(j["state"], "complete", j)
+        self.assertTrue(j["resumed"])
+        self.assertTrue(j["result"]["verified"])
+        st, ls = self.s.req("GET", "/api/sd/ls?path=/22")
+        names = sorted(e["name"] for e in ls["entries"])
+        self.assertEqual(names, sorted(["DISC.CUE", t1, t2, "NETGD.MF", "name.txt"]))
+        st, body, h = self.s.req("GET", "/api/sd/file?path=/22/DISC.CUE", raw=True)
+        self.assertEqual(body, cue)
+        st, p = self.s.req("GET", "/api/sd/probe?path=/22")
+        self.assertEqual((p["class"], p["has_mf"], p["ckp"]), ("complete", True, None))
+        st, r = self.s.req("POST", "/api/sd/verify", {"path": "/22"})
+        v = self.s.wait_job(r["job"])
+        self.assertTrue(v["result"]["ok"], v)
+        st, t = self.s.req("GET", "/api/sd/title?path=/22")
+        self.assertEqual(t["kind"], "cue", t)
+        # the same set again: already complete; a manifest with an alias-shaped name is refused
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("22", files, "disc.cue", "cue")})
+        self.assertEqual((st, j["state"]), (200, "complete"))
+        bad = files[:1] + [("TRACK0~1.BIN", b"x")] + files[3:]
+        st, j = self.s.req("POST", "/api/sd/image", {"manifest": manifest("23", bad, "disc.cue", "cue")})
+        self.assertEqual((st, j["error"]), (422, "bad_manifest"))
 
     def test_06_image_pc_and_resume(self):
         a, b = pattern(500000, 5), pattern(200000, 6)

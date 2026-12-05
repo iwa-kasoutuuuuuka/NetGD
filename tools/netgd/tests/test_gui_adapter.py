@@ -370,7 +370,7 @@ class FakeDcEndToEnd(unittest.TestCase):
         self.assertTrue(self.ctl.drop([cue], None))
         self.assertEqual(self.view.errors, [])
         self.assertTrue(self.view.finished[-1][0], self.view.finished)
-        self.assertIsNotNone(self.ctl.tree.find("02/disc.cue"))
+        self.assertIsNotNone(self.ctl.tree.find("02/DISC.CUE"))     # a cue image job (LOG R230)
         self.assertIsNotNone(self.ctl.tree.find("02/Game (Track 3).bin"))
 
     def test_end_session(self):
