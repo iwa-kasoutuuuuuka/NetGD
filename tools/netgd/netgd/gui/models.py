@@ -10,7 +10,8 @@ import sys
 import time
 
 from . import backend as b
-from .i18n import language, tr
+from . import theme
+from .i18n import TABLES, language, tr
 
 IMAGE_EXTS = (".gdi", ".cdi", ".cue")
 MULTI_FILE_EXTS = (".gdi", ".cue")     # an image that may come with its track files selected too
@@ -71,6 +72,7 @@ class Settings(object):
     DEFAULTS = {
         "host": "192.168.10.2",
         "language": "ja",
+        "theme": "system",          # system | light | dark (theme.py)
         "dc_tool": "",
         "history_dir": "",
         "download_dir": "",
@@ -98,6 +100,11 @@ class Settings(object):
                 self.values.update({k: v for k, v in data.items() if isinstance(v, str)})
         except (OSError, ValueError):
             pass
+        # an older gui.json has no "theme" (the default stays); a value from a newer / hand-edited file that this
+        # version does not know falls back to the default instead of reaching the window
+        self.values["theme"] = theme.normalize(self.values.get("theme"))
+        if self.values.get("language") not in TABLES:
+            self.values["language"] = self.DEFAULTS["language"]
         return self
 
     def save(self):
@@ -143,6 +150,10 @@ def _folder_key(name):
     return (0, int(name), name) if name.isdigit() else (1, 0, name.lower())
 
 
+def sd_tooltip(entry):
+    return tr("sd.locked") if entry.protected else entry.path
+
+
 class SdRow(object):
     __slots__ = ("entry", "name", "title", "size", "size_text", "locked", "is_dir", "children", "tooltip")
 
@@ -154,7 +165,7 @@ class SdRow(object):
         self.size = entry.total_size()
         self.size_text = fmt_size(self.size) if (self.size or not entry.is_dir) else ""
         self.locked = bool(entry.protected)
-        self.tooltip = tr("sd.locked") if self.locked else entry.path
+        self.tooltip = sd_tooltip(entry)
         kids = sorted(entry.children, key=lambda e: (not e.is_dir, _folder_key(e.name)))
         self.children = [SdRow(c) for c in kids]
 
@@ -164,12 +175,22 @@ class SdTree(object):
         self.listing = listing
         top = sorted(listing.root, key=lambda e: (not e.is_dir, _folder_key(e.name)))
         self.rows = [SdRow(e) for e in top]
-        self.free_text = tr("sd.free", free=fmt_size(listing.free), total=fmt_size(listing.total))
+        self.free_text = ""
+        self.retranslate()
         self._index = {}
         stack = list(self.rows)
         while stack:
             r = stack.pop()
             self._index[r.entry.path] = r.entry
+            stack.extend(r.children)
+
+    def retranslate(self):
+        """the UI language changed: redo the texts (the listing is not fetched again)"""
+        self.free_text = tr("sd.free", free=fmt_size(self.listing.free), total=fmt_size(self.listing.total))
+        stack = list(self.rows)
+        while stack:
+            r = stack.pop()
+            r.tooltip = sd_tooltip(r.entry)
             stack.extend(r.children)
 
     def find(self, path):

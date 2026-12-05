@@ -2,7 +2,8 @@
 
 `tools/netgd` の PC 側 API（`docs/design/netgd-manager.md` §14）を使う Windows 向けのデスクトップアプリ。
 SD カードのゲームフォルダと VMU のセーブを、BBA で直結した Dreamcast（`netgd-mgr`）に対して操作する。
-画面は日本語が既定（メニューの「言語」で English に切り替え。次回起動から有効）。
+画面は日本語が既定（メニューの「言語」で English に切り替え。再起動なしですぐ切り替わる）。
+配色はライト / ダーク / システムに合わせる（既定）から選べる（メニュー「表示」）。
 
 > 状態（2026-12-04）：GUI のロジックは疑似 Dreamcast（メモリ内）で単体テスト済み。**Qt の画面は PySide6 未導入のため
 > まだ一度も表示していない。実機では何も確かめていない。**
@@ -25,10 +26,29 @@ cd tools\netgd
 py -3 -m netgd.gui                 # 実機（Dreamcast 192.168.10.2）
 py -3 -m netgd.gui --demo          # 疑似 Dreamcast（ネットワーク不要。画面の確認用）
 py -3 -m netgd.gui --lang en --host 192.168.10.2
+py -3 -m netgd.gui --theme dark    # この起動だけの配色（system / light / dark）
 ```
 
-設定は `%APPDATA%\netgd\gui.json`（IP、言語、dc-tool-ip のパス、VMU バックアップの保存先、ダウンロード先、
+設定は `%APPDATA%\netgd\gui.json`（IP、言語、テーマ、dc-tool-ip のパス、VMU バックアップの保存先、ダウンロード先、
 VMU Workbench のフォルダと URL）。メニュー「ファイル → 設定...」で変更できる。
+`--lang` / `--theme`（環境変数 `NETGD_LANG` / `NETGD_THEME` も同じ）はその起動だけで、gui.json は書き換えない。
+
+### 言語とテーマ
+
+- **言語**（メニュー「言語」、または設定）：日本語 / English。選んだ瞬間にメニュー・ボタン・見出し・列名・
+  状態表示・ツールチップ・ドロップの案内が切り替わり、gui.json に保存される。SD の一覧や VMU の内容は読み直さない
+  （開いたフォルダや選択もそのまま）。転送中に切り替えても転送は続き、次の進捗表示から新しい言語になる。
+  開いている確認ダイアログの本文と、下のステータスバーに出ている実行中の操作名は、出たときの言語のまま。
+- **テーマ**（メニュー「表示」、または設定）：
+  - **システムに合わせる**（既定）：Windows の「アプリ モード」（ライト / ダーク）に従う。Qt 6.5 以上は
+    `QStyleHints.colorScheme()` で判定し、Windows 側の切り替えにもその場で追従する。判定できないときはレジストリ
+    `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` の `AppsUseLightTheme` を読む
+    （このときは自動追従せず、テーマを選び直したときに読み直す）。
+  - **ダーク**：Fusion スタイルと暗いパレット（交互行、無効な文字、リンク、ツールチップも暗色向け）。
+  - **ライト**：Windows がライトなら Qt 標準のスタイル（windows11）のまま。Windows がダークのときは Fusion と明るいパレット。
+  - 状態表示の色（赤＝リセットしてください、黄＝案内・ARM 不可、緑＝ARM 書き込み可、灰＝保護された項目と
+    ドロップの案内）はテーマごとに読みやすい色に変わる。切り替えはすぐ反映され、gui.json の `"theme"` に保存される
+    （古い gui.json に `"theme"` が無ければ `system`）。
 
 ## 画面
 
@@ -95,7 +115,8 @@ netgd/gui/
   controller.py    画面の操作 → 作業スレッドで backend → 結果を画面へ（Qt なし、テスト対象）
   workers.py       Qt の作業スレッド（QThreadPool、結果は UI スレッドへシグナルで）
   window.py        Qt の画面（受け身の View）
-  i18n.py          日本語 / 英語の文字列
+  i18n.py          日本語 / 英語の文字列（実行中に切り替え可。キーは両方の表に必ずある：テストで確認）
+  theme.py         ライト / ダーク / システム（判定ロジックは Qt なしでテスト済み）
 packaging/
   netgd.spec       PyInstaller（1 フォルダ、netgd-gui.exe と netgd.exe）
   build_exe.ps1    ビルドと起動の確認

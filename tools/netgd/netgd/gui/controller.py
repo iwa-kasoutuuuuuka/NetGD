@@ -33,6 +33,7 @@ class View(object):
     def open_url(self, url): pass
     def reset_notice(self, text): self.info(text)
     def show_title(self, path, title): pass
+    def retranslate_sd(self, tree): self.show_sd(tree)
 
 
 class SyncRunner(object):
@@ -92,6 +93,17 @@ class Controller(object):
 
     def _refresh_conn(self):
         self.view.show_connection(self._conn_view())
+
+    def retranslate(self):
+        """the UI language changed (i18n.set_language): hand the view freshly translated view-models.  Nothing is
+        fetched again and a running operation goes on (its progress texts use the new language from now on)."""
+        if self.tree is not None:
+            self.tree.retranslate()
+            self.view.retranslate_sd(self.tree)
+        if self.vmus:
+            self.vmus = [m.VmuView(v.slot) for v in self.vmus]
+            self.view.show_vmu(self.vmus)
+        self._refresh_conn()
 
     def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None, quiet=False):
         """run fn() on the runner; False when another operation is running.  quiet: no error dialog"""

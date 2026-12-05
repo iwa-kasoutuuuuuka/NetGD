@@ -1,4 +1,7 @@
-"""UI strings, Japanese (default) and English.  `tr(key, **fmt)`; unknown keys fall back to English, then the key."""
+"""UI strings, Japanese (default) and English.  `tr(key, **fmt)`; unknown keys fall back to English, then the key.
+
+The language can change while the app runs: after set_language() the window calls its retranslate(), so a text
+must be looked up with tr() when it is shown, never kept translated in a module-level constant."""
 
 JA = {
     "app.title": "NetGD マネージャー",
@@ -10,7 +13,10 @@ JA = {
     "menu.language": "言語",
     "menu.help": "ヘルプ",
     "menu.about": "NetGD マネージャーについて",
-    "lang.restart": "言語の変更は次回の起動から有効になります。",
+    "menu.view": "表示",
+    "theme.system": "テーマ: システムに合わせる",
+    "theme.light": "テーマ: ライト",
+    "theme.dark": "テーマ: ダーク",
 
     # connection bar
     "conn.ip": "Dreamcast の IP:",
@@ -120,6 +126,10 @@ JA = {
     "set.workbench_url": "VMU Workbench の URL",
     "set.download": "ダウンロード先",
     "set.language": "言語",
+    "set.theme": "テーマ",
+    "set.theme.system": "システムに合わせる",
+    "set.theme.light": "ライト",
+    "set.theme.dark": "ダーク",
 
     # errors
     "err.title": "エラー",
@@ -152,7 +162,10 @@ EN = {
     "menu.language": "Language",
     "menu.help": "Help",
     "menu.about": "About NetGD Manager",
-    "lang.restart": "The language change takes effect the next time the app starts.",
+    "menu.view": "View",
+    "theme.system": "Theme: follow the system",
+    "theme.light": "Theme: light",
+    "theme.dark": "Theme: dark",
 
     "conn.ip": "Dreamcast IP:",
     "conn.connect": "Connect",
@@ -257,6 +270,10 @@ EN = {
     "set.workbench_url": "VMU Workbench URL",
     "set.download": "Download folder",
     "set.language": "Language",
+    "set.theme": "Theme",
+    "set.theme.system": "Follow the system",
+    "set.theme.light": "Light",
+    "set.theme.dark": "Dark",
 
     "err.title": "Error",
     "err.generic": "The operation failed: {detail}",

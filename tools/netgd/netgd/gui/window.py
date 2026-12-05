@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from . import i18n
 from . import models as m
+from . import theme
 from .backend import VMU_SLOTS
 from .controller import View
 from .i18n import tr
@@ -106,6 +107,11 @@ class SettingsDialog(QDialog):
         self.lang.addItem(tr("lang.en"), "en")
         self.lang.setCurrentIndex(0 if settings["language"] != "en" else 1)
         form.addRow(tr("set.language"), self.lang)
+        self.theme = QComboBox()
+        for code in theme.THEMES:
+            self.theme.addItem(tr("set.theme." + code), code)
+        self.theme.setCurrentIndex(theme.THEMES.index(theme.normalize(settings["theme"])))
+        form.addRow(tr("set.theme"), self.theme)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -115,6 +121,7 @@ class SettingsDialog(QDialog):
         for k, e in self.edits.items():
             self.settings[k] = e.text().strip()
         self.settings["language"] = self.lang.currentData()
+        self.settings["theme"] = self.theme.currentData()
 
 
 class MainWindow(QMainWindow, View):
@@ -125,6 +132,10 @@ class MainWindow(QMainWindow, View):
         self.tree_model = None
         self.vmu_views = []
         self._approval = None
+        self._tracker = None            # the running transfer (its label is redone on a language change)
+        self._xfer_idle = True          # lbl_xfer shows the "idle" text
+        self._binds = []                # (setter, key, fmt): texts redone by retranslate()
+        self._colors = theme.colors()
         self._lock = lock_icon()
         st = self.style()
         self._dir_icon = st.standardIcon(QStyle.SP_DirIcon)
@@ -132,6 +143,7 @@ class MainWindow(QMainWindow, View):
         self.setWindowTitle("%s %s" % (tr("app.title"), __version__))
         self.resize(1180, 720)
         self._build()
+        theme.add_listener(self._theme_changed)     # "system" and the OS switched between light and dark
 
     def attach(self, ctl):
         self.ctl = ctl
@@ -141,6 +153,11 @@ class MainWindow(QMainWindow, View):
         self.timer.start(3000)
 
     # ------------------------------------------------------------------------------------------------ layout
+    def _bind(self, setter, key, fmt=None):
+        """set a widget text now and again after every language change"""
+        self._binds.append((setter, key, fmt))
+        setter(fmt % tr(key) if fmt else tr(key))
+
     def _build(self):
         self._build_menu()
         central = QWidget()
@@ -148,15 +165,20 @@ class MainWindow(QMainWindow, View):
 
         # connection bar
         bar = QHBoxLayout()
-        bar.addWidget(QLabel(tr("conn.ip")))
+        lbl_ip = QLabel()
+        self._bind(lbl_ip.setText, "conn.ip")
+        bar.addWidget(lbl_ip)
         self.ip = QLineEdit(self.settings["host"])
         self.ip.setFixedWidth(130)
         bar.addWidget(self.ip)
-        self.btn_connect = QPushButton(tr("conn.connect"))
-        self.btn_start = QPushButton(tr("conn.start"))
+        self.btn_connect = QPushButton()
+        self._bind(self.btn_connect.setText, "conn.connect")
+        self.btn_start = QPushButton()
+        self._bind(self.btn_start.setText, "conn.start")
         self.lbl_status = _plain(QLabel(tr("conn.state.offline")))
         self.lbl_arm = _plain(QLabel(tr("conn.arm.unknown")))
-        self.btn_end = QPushButton(tr("conn.end"))
+        self.btn_end = QPushButton()
+        self._bind(self.btn_end.setText, "conn.end")
         for w in (self.btn_connect, self.btn_start):
             bar.addWidget(w)
         bar.addSpacing(12)
@@ -183,8 +205,10 @@ class MainWindow(QMainWindow, View):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.btn_cancel = QPushButton(tr("xfer.cancel"))
-        self.btn_resume = QPushButton(tr("xfer.resume"))
+        self.btn_cancel = QPushButton()
+        self._bind(self.btn_cancel.setText, "xfer.cancel")
+        self.btn_resume = QPushButton()
+        self._bind(self.btn_resume.setText, "xfer.resume")
         self.btn_cancel.setEnabled(False)
         self.btn_resume.setEnabled(False)
         self.btn_cancel.clicked.connect(lambda: self.ctl.cancel())
@@ -198,45 +222,70 @@ class MainWindow(QMainWindow, View):
 
     def _build_menu(self):
         mb = self.menuBar()
-        mf = mb.addMenu(tr("menu.file"))
-        a = QAction(tr("menu.settings"), self)
+        mf = mb.addMenu("")
+        self._bind(mf.setTitle, "menu.file")
+        a = QAction(self)
+        self._bind(a.setText, "menu.settings")
         a.triggered.connect(self._settings)
         mf.addAction(a)
-        self.act_install_mgr = QAction(tr("mgr.install"), self)
+        self.act_install_mgr = QAction(self)
+        self._bind(self.act_install_mgr.setText, "mgr.install")
         self.act_install_mgr.triggered.connect(self._install_mgr)
         self.act_install_mgr.setEnabled(False)
         mf.addAction(self.act_install_mgr)
         mf.addSeparator()
-        a = QAction(tr("menu.quit"), self)
+        a = QAction(self)
+        self._bind(a.setText, "menu.quit")
         a.triggered.connect(self.close)
         mf.addAction(a)
-        ml = mb.addMenu(tr("menu.language"))
+        mv = mb.addMenu("")
+        self._bind(mv.setTitle, "menu.view")
         group = QActionGroup(self)
         group.setExclusive(True)
+        self.theme_actions = {}
+        for code in theme.THEMES:
+            a = QAction(self, checkable=True)
+            self._bind(a.setText, "theme." + code)
+            group.addAction(a)
+            a.setChecked(theme.current() == code)
+            a.triggered.connect(lambda _c=False, code=code: self.set_theme(code))
+            mv.addAction(a)
+            self.theme_actions[code] = a
+        ml = mb.addMenu("")
+        self._bind(ml.setTitle, "menu.language")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self.lang_actions = {}
         for code in ("ja", "en"):
-            a = QAction(tr("lang." + code), self, checkable=True)
+            a = QAction(tr("lang." + code), self, checkable=True)      # each language's own name: never changes
             group.addAction(a)
             a.setChecked(i18n.language() == code)
-            a.triggered.connect(lambda _c=False, code=code: self._set_language(code))
+            a.triggered.connect(lambda _c=False, code=code: self.set_language(code))
             ml.addAction(a)
+            self.lang_actions[code] = a
 
     def _build_sd(self):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
-        top.addWidget(QLabel("<b>%s</b>" % tr("sd.title")))
+        lbl = QLabel()
+        self._bind(lbl.setText, "sd.title", "<b>%s</b>")
+        top.addWidget(lbl)
         self.lbl_free = _plain(QLabel(""))
         top.addWidget(self.lbl_free)
         top.addStretch(1)
-        self.btn_send = QPushButton(tr("sd.send"))
-        self.btn_sd_refresh = QPushButton(tr("sd.refresh"))
+        self.btn_send = QPushButton()
+        self._bind(self.btn_send.setText, "sd.send")
+        self.btn_sd_refresh = QPushButton()
+        self._bind(self.btn_sd_refresh.setText, "sd.refresh")
         top.addWidget(self.btn_send)
         top.addWidget(self.btn_sd_refresh)
         v.addLayout(top)
         self.sd = SdTreeWidget()
         self.sd.setColumnCount(3)
-        self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.title"), tr("sd.col.size")])
+        self._bind(lambda _t: self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.title"), tr("sd.col.size")]),
+                   "sd.col.name")
         self.sd.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.sd.setContextMenuPolicy(Qt.CustomContextMenu)
         self.sd.customContextMenuRequested.connect(self._sd_menu)
@@ -244,8 +293,9 @@ class MainWindow(QMainWindow, View):
         self.sd.header().setSectionResizeMode(1, QHeaderView.Stretch)
         self.sd.setIconSize(QSize(16, 16))
         v.addWidget(self.sd, 1)
-        hint = QLabel(tr("sd.drop.hint"))
-        hint.setStyleSheet("color: gray")
+        self.lbl_hint = hint = QLabel()
+        self._bind(hint.setText, "sd.drop.hint")
+        hint.setStyleSheet("color: %s" % self._colors["muted"])
         hint.setWordWrap(True)
         v.addWidget(hint)
         self.btn_sd_refresh.clicked.connect(lambda: self.ctl.refresh_sd())
@@ -257,9 +307,12 @@ class MainWindow(QMainWindow, View):
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
-        top.addWidget(QLabel("<b>%s</b>" % tr("vmu.title")))
+        lbl = QLabel()
+        self._bind(lbl.setText, "vmu.title", "<b>%s</b>")
+        top.addWidget(lbl)
         top.addStretch(1)
-        self.btn_vmu_refresh = QPushButton(tr("vmu.refresh"))
+        self.btn_vmu_refresh = QPushButton()
+        self._bind(self.btn_vmu_refresh.setText, "vmu.refresh")
         top.addWidget(self.btn_vmu_refresh)
         v.addLayout(top)
         h = QHBoxLayout()
@@ -271,19 +324,23 @@ class MainWindow(QMainWindow, View):
         h.addWidget(self.slots)
         self.vmu_files = QTreeWidget()
         self.vmu_files.setColumnCount(3)
-        self.vmu_files.setHeaderLabels([tr("vmu.col.name"), tr("vmu.col.blocks"), tr("vmu.col.protect")])
+        self._bind(lambda _t: self.vmu_files.setHeaderLabels(
+            [tr("vmu.col.name"), tr("vmu.col.blocks"), tr("vmu.col.protect")]), "vmu.col.name")
         self.vmu_files.setRootIsDecorated(False)
         h.addWidget(self.vmu_files, 1)
         v.addLayout(h, 1)
         btns = QHBoxLayout()
-        self.btn_backup = QPushButton(tr("vmu.backup"))
-        self.btn_restore = QPushButton(tr("vmu.restore"))
-        self.btn_push = QPushButton(tr("vmu.push"))
-        self.btn_vdel = QPushButton(tr("vmu.delete"))
-        for b_ in (self.btn_backup, self.btn_restore, self.btn_push, self.btn_vdel):
+        self.btn_backup = QPushButton()
+        self.btn_restore = QPushButton()
+        self.btn_push = QPushButton()
+        self.btn_vdel = QPushButton()
+        for b_, key in ((self.btn_backup, "vmu.backup"), (self.btn_restore, "vmu.restore"),
+                        (self.btn_push, "vmu.push"), (self.btn_vdel, "vmu.delete")):
+            self._bind(b_.setText, key)
             btns.addWidget(b_)
         v.addLayout(btns)
-        self.btn_workbench = QPushButton(tr("vmu.workbench"))
+        self.btn_workbench = QPushButton()
+        self._bind(self.btn_workbench.setText, "vmu.workbench")
         v.addWidget(self.btn_workbench)
         self.btn_vmu_refresh.clicked.connect(lambda: self.ctl.refresh_vmu())
         self.btn_backup.clicked.connect(lambda: self.ctl.vmu_backup(self._slot()))
@@ -393,18 +450,82 @@ class MainWindow(QMainWindow, View):
     def _settings(self):
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec() == QDialog.Accepted:
-            old_lang = self.settings["language"]
             dlg.apply()
             self.ip.setText(self.settings["host"])
             self._save_settings()
-            if self.settings["language"] != old_lang:
-                self.info(tr("lang.restart"))
+            # both apply at once; compared with what is shown (a --lang / --theme of this run may differ from
+            # the saved value)
+            if self.settings["language"] != i18n.language():
+                self._apply_language(self.settings["language"])
+            if self.settings["theme"] != theme.current():
+                self._apply_theme(self.settings["theme"])
 
-    def _set_language(self, code):
+    def set_language(self, code):
+        """menu Language: switch now and remember it"""
         if code != self.settings["language"]:
             self.settings["language"] = code
             self._save_settings()
-            self.info(tr("lang.restart"))
+        if code != i18n.language():
+            self._apply_language(code)
+
+    def _apply_language(self, code):
+        i18n.set_language(code)
+        self.retranslate()
+
+    def set_theme(self, code):
+        """menu View: switch now and remember it"""
+        code = theme.normalize(code)
+        if code != self.settings["theme"]:
+            self.settings["theme"] = code
+            self._save_settings()
+        self._apply_theme(code)
+
+    def _apply_theme(self, code):
+        theme.apply(code)
+        self._theme_changed(theme.effective())
+
+    def _theme_changed(self, _effective=None):
+        """the palette changed (menu, settings, or the OS while on "system"): redo the colors set in code"""
+        self._colors = theme.colors()
+        for c, a in self.theme_actions.items():
+            a.setChecked(c == theme.current())
+        self.lbl_hint.setStyleSheet("color: %s" % self._colors["muted"])
+        self.show_connection(self.ctl._conn_view() if self.ctl else m.ConnectionView())
+        locked = QColor(self._colors["locked"])
+        for it in self._all_sd_items():
+            e = it.data(0, ROLE_ENTRY)
+            if e is not None and e.protected:
+                for c in range(3):
+                    it.setForeground(c, locked)
+
+    def retranslate(self):
+        """the language changed (i18n.set_language): redo every text the window shows.  A running transfer or
+        an open dialog is left alone; their next update uses the new language."""
+        self.setWindowTitle("%s %s" % (tr("app.title"), __version__))
+        for setter, key, fmt in self._binds:
+            setter(fmt % tr(key) if fmt else tr(key))
+        for c, a in self.lang_actions.items():
+            a.setChecked(c == i18n.language())
+        if self._tracker is not None:
+            self.lbl_xfer.setText(self._tracker.label())
+        elif self._xfer_idle:
+            self.lbl_xfer.setText(tr("xfer.idle"))
+        if self._approval is not None:
+            self._approval.setWindowTitle(tr("vmu.approve.title"))
+            self._approval.button(QMessageBox.Cancel).setText(tr("cancel"))
+        if self.ctl is not None:
+            self.ctl.retranslate()          # status / ARM labels, SD tree tool tips and free space, VMU texts
+        else:
+            self.show_connection(m.ConnectionView())
+            for i, s in enumerate(VMU_SLOTS):
+                self.slots.item(i).setText("%s  %s" % (s, tr("vmu.empty")))
+
+    def _all_sd_items(self):
+        stack = [self.sd.topLevelItem(i) for i in range(self.sd.topLevelItemCount())]
+        while stack:
+            it = stack.pop()
+            yield it
+            stack.extend(it.child(i) for i in range(it.childCount()))
 
     def _save_settings(self):
         try:
@@ -420,6 +541,7 @@ class MainWindow(QMainWindow, View):
             pass
         if self.ctl is not None and self.ctl.busy:
             self.ctl.cancel()
+        theme.remove_listener(self._theme_changed)
         QMainWindow.closeEvent(self, ev)
 
     # ------------------------------------------------------------------------------------------------ View
@@ -453,10 +575,13 @@ class MainWindow(QMainWindow, View):
 
     def show_connection(self, cv):
         self.lbl_status.setText(cv.status)
-        self.lbl_status.setStyleSheet("color: #cf222e; font-weight: bold" if getattr(cv, "hint", None) == "reset"
-                                      else ("color: #9a6700" if getattr(cv, "hint", None) else ""))
+        col = self._colors
+        hint = getattr(cv, "hint", None)
+        self.lbl_status.setStyleSheet(("color: %s; font-weight: bold" % col["error"]) if hint == "reset"
+                                      else (("color: %s" % col["warn"]) if hint else ""))
         self.lbl_arm.setText(cv.arm)
-        self.lbl_arm.setStyleSheet("color: #1a7f37; font-weight: bold" if cv.armed else "color: #9a6700")
+        self.lbl_arm.setStyleSheet(("color: %s; font-weight: bold" % col["ok"]) if cv.armed
+                                   else ("color: %s" % col["warn"]))
         self.btn_connect.setEnabled(cv.can_connect)
         self.btn_start.setEnabled(cv.can_start)
         self.btn_end.setEnabled(cv.can_end)
@@ -475,7 +600,7 @@ class MainWindow(QMainWindow, View):
         if row.locked:
             it.setIcon(0, self._lock)
             for c in range(3):
-                it.setForeground(c, QColor(140, 140, 140))
+                it.setForeground(c, QColor(self._colors["locked"]))
         else:
             it.setIcon(0, self._dir_icon if row.is_dir else self._file_icon)
         for ch in row.children:
@@ -490,6 +615,16 @@ class MainWindow(QMainWindow, View):
         self.lbl_free.setText(tree.free_text)
         for c in (0, 2):
             self.sd.resizeColumnToContents(c)
+
+    def retranslate_sd(self, tree):
+        """language change: the free space and the tool tips; the tree itself (expanded folders, selection,
+        titles fetched so far) stays"""
+        self.tree_model = tree
+        self.lbl_free.setText(tree.free_text)
+        for it in self._all_sd_items():
+            e = it.data(0, ROLE_ENTRY)
+            if e is not None:
+                it.setToolTip(0, plain_tip(m.sd_tooltip(e)))
 
     def show_title(self, path, title):
         """a folder's game title arrived (fetched in the background after the listing)"""
@@ -513,6 +648,7 @@ class MainWindow(QMainWindow, View):
             self.statusBar().clearMessage()
 
     def transfer_started(self, tracker):
+        self._tracker, self._xfer_idle = tracker, False
         self.progress.setValue(0)
         self.lbl_xfer.setText(tracker.label())
         self.btn_cancel.setEnabled(True)
@@ -525,6 +661,7 @@ class MainWindow(QMainWindow, View):
     def transfer_finished(self, ok, text, resumable):
         if ok:
             self.progress.setValue(100)
+        self._tracker, self._xfer_idle = None, not text
         self.lbl_xfer.setText(text or (tr("xfer.idle")))
         self.btn_cancel.setEnabled(False)
         self.btn_resume.setEnabled(resumable)

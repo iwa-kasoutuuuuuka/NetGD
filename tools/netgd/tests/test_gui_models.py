@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from netgd.gui import backend as b                      # noqa: E402
 from netgd.gui import i18n                              # noqa: E402
 from netgd.gui import models as m                       # noqa: E402
+from netgd.gui import theme                             # noqa: E402
 from netgd.gui.controller import Controller, View        # noqa: E402
 from netgd.gui.fake_backend import FakeBackend           # noqa: E402
 
@@ -128,6 +129,18 @@ class I18nTest(unittest.TestCase):
         self.assertEqual(set(i18n.JA) - set(i18n.EN), set())
         self.assertEqual(set(i18n.EN) - set(i18n.JA), set())
 
+    def test_restart_notice_gone_theme_keys_present(self):
+        for table in (i18n.JA, i18n.EN):
+            self.assertNotIn("lang.restart", table)       # the language switches at once now
+            for code in theme.THEMES:
+                self.assertTrue(table["theme." + code])
+                self.assertTrue(table["set.theme." + code])
+
+    def test_no_empty_strings(self):
+        for name, table in i18n.TABLES.items():
+            for k, v in table.items():
+                self.assertTrue(v.strip(), "%s %s" % (name, k))
+
     def test_switch_and_fallback(self):
         i18n.set_language("en")
         self.assertEqual(i18n.tr("conn.connect"), "Connect")
@@ -177,6 +190,115 @@ class SettingsTest(Base):
         with open(self.settings.path, "w") as f:
             f.write("{not json")
         self.assertEqual(m.Settings(self.settings.path).load()["host"], "192.168.10.2")
+
+
+class SettingsThemeTest(Base):
+    def test_defaults(self):
+        s = m.Settings(os.path.join(self.tmp, "none.json")).load()
+        self.assertEqual(s["theme"], "system")
+        self.assertEqual(s["language"], "ja")
+
+    def test_old_file_without_theme(self):
+        import json
+        with open(self.settings.path, "w", encoding="utf-8") as f:     # gui.json written before "theme" existed
+            json.dump({"host": "10.0.0.7", "language": "en", "dc_tool": r"C:\dc\dc-tool-ip.exe"}, f)
+        s = m.Settings(self.settings.path).load()
+        self.assertEqual(s["theme"], "system")
+        self.assertEqual((s["host"], s["language"]), ("10.0.0.7", "en"))
+        s["theme"] = "dark"
+        s.save()
+        self.assertEqual(m.Settings(self.settings.path).load()["theme"], "dark")
+
+    def test_unknown_values_fall_back(self):
+        import json
+        with open(self.settings.path, "w", encoding="utf-8") as f:
+            json.dump({"theme": "solarized", "language": "fr"}, f)
+        s = m.Settings(self.settings.path).load()
+        self.assertEqual((s["theme"], s["language"]), ("system", "ja"))
+
+
+class ThemeLogicTest(unittest.TestCase):
+    def test_explicit_setting_wins(self):
+        for qt in ("dark", "light", None):
+            for reg in (True, False, None):
+                self.assertEqual(theme.resolve("dark", qt, reg), "dark")
+                self.assertEqual(theme.resolve("light", qt, reg), "light")
+
+    def test_system_follows_qt_then_registry(self):
+        self.assertEqual(theme.resolve("system", "dark", False), "dark")      # Qt 6.5+ answer first
+        self.assertEqual(theme.resolve("system", "light", True), "light")
+        self.assertEqual(theme.resolve("system", None, True), "dark")         # Qt unknown: the registry
+        self.assertEqual(theme.resolve("system", None, False), "light")
+        self.assertEqual(theme.resolve("system", None, None), "light")        # nothing known: light
+
+    def test_normalize(self):
+        self.assertEqual(theme.normalize("dark"), "dark")
+        self.assertEqual(theme.normalize("bogus"), "system")
+        self.assertEqual(theme.normalize(None), "system")
+        self.assertEqual(theme.resolve("bogus", "dark"), "dark")              # treated as "system"
+
+    def test_tables_complete(self):
+        self.assertEqual(set(theme.COLORS["light"]), set(theme.COLORS["dark"]))
+        self.assertEqual(set(theme.PALETTES["light"]), set(theme.PALETTES["dark"]))
+        self.assertEqual(set(theme.DISABLED["light"]), set(theme.DISABLED["dark"]))
+        for role in ("AlternateBase", "ToolTipBase", "ToolTipText", "Link", "PlaceholderText"):
+            self.assertIn(role, theme.PALETTES["dark"])
+        self.assertIn("Text", theme.DISABLED["dark"])
+
+    def test_dark_colors_are_light_enough(self):
+        def lum(hexcolor):
+            r, g, b_ = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+            return 0.299 * r + 0.587 * g + 0.114 * b_
+        base_dark = lum(theme.PALETTES["dark"]["Window"])
+        base_light = lum(theme.PALETTES["light"]["Window"])
+        for k, c in theme.COLORS["dark"].items():
+            self.assertGreater(lum(c) - base_dark, 70, k)
+        for k, c in theme.COLORS["light"].items():
+            self.assertGreater(base_light - lum(c), 70, k)
+
+    def test_registry_read_does_not_raise(self):
+        self.assertIn(theme.registry_dark(), (True, False, None))
+
+    def test_theme_cli_flag(self):
+        import contextlib
+        import io
+        from netgd.gui import app
+        self.assertEqual(app._parse(["--theme", "dark"]).theme, "dark")
+        self.assertIsNone(app._parse([]).theme)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            app._parse(["--theme", "purple"])
+
+
+class RetranslateTest(Base):
+    def test_language_switch_redoes_texts(self):
+        self.connect()
+        self.ctl.refresh_vmu()
+        self.assertIn("空き", self.view.tree.free_text)
+        self.assertIn("接続中", self.view.conn.status)
+        tree = self.view.tree
+        i18n.set_language("en")
+        try:
+            self.ctl.retranslate()
+            self.assertIs(self.view.tree, tree)                 # same listing, nothing fetched again
+            self.assertIn("free of", self.view.tree.free_text)
+            self.assertTrue(self.view.conn.status.startswith("Connected"))
+            self.assertTrue(self.view.conn.arm.startswith("ARM: "))
+            self.assertIn("blocks free", self.view.vmus[0].header)
+            locked = [r for r in tree.rows if r.locked]
+            self.assertTrue(locked)
+            self.assertEqual(locked[0].tooltip, "Protected (cannot be changed)")
+        finally:
+            i18n.set_language("ja")
+        self.ctl.retranslate()
+        self.assertIn("空き", self.view.tree.free_text)
+
+    def test_retranslate_offline(self):
+        i18n.set_language("en")
+        try:
+            self.ctl.retranslate()
+            self.assertEqual(self.view.conn.status, "Offline")
+        finally:
+            i18n.set_language("ja")
 
 
 class SdTreeTest(Base):

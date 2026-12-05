@@ -84,6 +84,113 @@ class WindowSmoke(unittest.TestCase):
         runner.wait()
         win.close()
 
+    def test_language_switches_without_restart(self):
+        from netgd.gui import i18n
+        win, ctl, _be, errors = self.make()
+        infos = []
+        win.info = infos.append
+        ctl.connect("192.168.10.2")
+        self.assertEqual(win.btn_connect.text(), "接続")
+        tip_ja = win.sd.topLevelItem(0).toolTip(0)
+        try:
+            win.lang_actions["en"].trigger()
+            self.assertEqual(i18n.language(), "en")
+            self.assertEqual(infos, [])                              # no "restart the app" notice any more
+            self.assertEqual(win.settings["language"], "en")
+            self.assertEqual(win.btn_connect.text(), "Connect")
+            self.assertEqual(win.btn_backup.text(), "Back up to PC")
+            self.assertEqual(win.sd.headerItem().text(1), "Game")
+            self.assertEqual(win.vmu_files.headerItem().text(2), "Copy protect")
+            self.assertEqual(win.menuBar().actions()[0].text(), "File")
+            self.assertEqual(win.menuBar().actions()[1].text(), "View")
+            self.assertTrue(win.windowTitle().startswith("NetGD Manager"))
+            self.assertTrue(win.lbl_status.text().startswith("Connected"))
+            self.assertIn("free of", win.lbl_free.text())
+            self.assertIn("blocks free", win.slots.item(0).text())
+            self.assertIn("Drag & drop", win.lbl_hint.text())
+            self.assertEqual(win.lbl_xfer.text(), "Idle")
+            self.assertEqual(win.sd.topLevelItem(1).text(1), "CRAZY TAXI")   # tree kept, titles kept
+            self.assertTrue(win.lang_actions["en"].isChecked())
+            win.set_language("ja")
+            self.assertEqual(win.btn_connect.text(), "接続")
+            self.assertEqual(win.sd.topLevelItem(0).toolTip(0), tip_ja)
+        finally:
+            i18n.set_language("ja")
+        self.assertEqual(errors, [])
+        win.close()
+
+    def test_language_switch_during_transfer(self):
+        from netgd.gui import i18n
+        from netgd.gui.models import TransferTracker
+        win, _ctl, _be, _errors = self.make()
+        tracker = TransferTracker("01", model_eta=100)
+        tracker.update(50, 100)
+        win.transfer_started(tracker)
+        try:
+            win.set_language("en")
+            self.assertIn("left", win.lbl_xfer.text())               # the tracker's label, now in English
+            self.assertTrue(win.btn_cancel.isEnabled())             # the running job is untouched
+            win.transfer_finished(True, "Done: 01", False)
+            win.set_language("ja")
+            self.assertEqual(win.lbl_xfer.text(), "Done: 01")        # a result text is not replaced
+        finally:
+            i18n.set_language("ja")
+        win.close()
+
+    def test_theme_switch(self):
+        from netgd.gui import theme
+        from netgd.gui.models import Settings
+        win, ctl, _be, errors = self.make()
+        ctl.connect("192.168.10.2")
+        try:
+            win.theme_actions["dark"].trigger()
+            self.assertEqual(theme.current(), "dark")
+            self.assertEqual(win.settings["theme"], "dark")
+            self.assertEqual(Settings(win.settings.path).load()["theme"], "dark")   # saved at once
+            pal = self.app.palette()
+            self.assertLess(pal.window().color().lightness(), 100)
+            self.assertGreater(pal.text().color().lightness(), 180)
+            self.assertEqual(self.app.style().name().lower(), "fusion")
+            self.assertIn(theme.COLORS["dark"]["ok"], win.lbl_arm.styleSheet())
+            self.assertIn(theme.COLORS["dark"]["muted"], win.lbl_hint.styleSheet())
+            from netgd.gui.window import ROLE_ENTRY
+            locked = [it for it in win._all_sd_items()
+                      if it.data(0, ROLE_ENTRY) is not None and it.data(0, ROLE_ENTRY).protected]
+            self.assertTrue(locked)
+            self.assertEqual(locked[0].foreground(0).color().name(), theme.COLORS["dark"]["locked"])
+            win.set_theme("light")
+            self.assertGreater(self.app.palette().window().color().lightness(), 200)
+            self.assertIn(theme.COLORS["light"]["ok"], win.lbl_arm.styleSheet())
+            self.assertTrue(win.theme_actions["light"].isChecked())
+            win.set_theme("system")
+            self.assertIn(theme.effective(), ("light", "dark"))
+        finally:
+            theme.apply("light")
+        self.assertEqual(errors, [])
+        win.close()
+
+    def test_settings_dialog_has_theme_and_applies_at_once(self):
+        from netgd.gui import i18n, theme
+        from netgd.gui.window import SettingsDialog
+        win, _ctl, _be, _errors = self.make()
+        dlg = SettingsDialog(win.settings, win)
+        self.assertEqual(dlg.theme.currentData(), "system")
+        dlg.theme.setCurrentIndex(theme.THEMES.index("dark"))
+        dlg.lang.setCurrentIndex(1)
+        dlg.apply()
+        self.assertEqual((win.settings["theme"], win.settings["language"]), ("dark", "en"))
+        try:
+            win._settings = lambda: None
+            win._apply_language(win.settings["language"])
+            win._apply_theme(win.settings["theme"])
+            self.assertEqual(win.btn_start.text(), "Start (dc-tool-ip)")
+            self.assertTrue(win.theme_actions["dark"].isChecked())
+        finally:
+            i18n.set_language("ja")
+            theme.apply("light")
+        dlg.deleteLater()
+        win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
