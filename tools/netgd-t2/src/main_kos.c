@@ -12,7 +12,12 @@
 #include "t2_app.h"
 #include "nm_net.h"
 
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 #ifndef T2_TCPFIX
 #define T2_TCPFIX 0                 /* 1: the patched net_tcp.c is linked (make TCPFIX=1) */

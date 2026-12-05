@@ -84,7 +84,8 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 | `sd_delete`* | 削除（フォルダは `recursive=true`）。プレビューに消える全パスが出る |
 | `sd_get` | SD → PC |
 | `sd_put`* | PC → SD（範囲ごとの CRC、再開可）。`/GDEMU.INI`・`/GDEMU.CFG` は `force=true` + DC の A |
-| `sd_send_image` | `.gdi` / `.cdi` を番号フォルダに書き込む（連続確保・CRC 検証・原子的な確定）。`job_id` を返す。`name` はメニューに出る題名（`name.txt`）。`.gdi` が指すトラックのファイルも `NETGD_MCP_ROOTS` の中であること。`mode=overwrite` は * 扱い |
+| `sd_install_mgr`* | netgd-mgr の `.cdi` を番号フォルダに入れ、DC の A のあとで自身の目印 `NETGD-MGR.TAG` を付ける。`slot` を省くとプレビューが最初の空き番号を決める（確定のときはその `slot` を渡す）。A 待ちは `pending_approval` → `vmu_event_status` |
+| `sd_send_image` | `.gdi` / `.cdi`、または Redump の GD-ROM の `.cue`（`.bin` は cue の名前のまま、`.cue` は最後。`.bin` も `NETGD_MCP_ROOTS` の中）を番号フォルダに書き込む（連続確保・CRC 検証・原子的な確定）。`job_id` を返す。`name` はメニューに出る題名（`name.txt`）。`.gdi` が指すトラックのファイルも `NETGD_MCP_ROOTS` の中であること。`mode=overwrite` は * 扱い |
 | `sd_verify` | SD のファイルを PC のファイルと CRC で比べる。イメージのフォルダは `NETGD.MF` と比べる |
 | `vmu_slots` / `vmu_list` | VMU のスロット A1〜D2 / 1 つの VMU のファイル一覧と etag |
 | `vmu_backup` / `vmu_pull_file` | VMU 丸ごと（128 KiB）/ 1 ファイル（DCI か raw）を PC に保存 |

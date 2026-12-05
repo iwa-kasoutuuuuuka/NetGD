@@ -19,7 +19,12 @@
  * between our commands). INIT_DEFAULT includes INIT_CDROM via
  * INIT_DEFAULT_ARCH (kos/init.h:141, arch/init_flags.h:79,90). /pc/ (dcload)
  * does not need it. */
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "../netgd-recv/src/ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 /* Folder on the PC as seen through dc-tool-ip's /pc/ (the build tooling sets
  * HOST_DIR_RAW, e.g. /pc/work/OpenGDEmu/tools/gdprobe/host). No spaces. */

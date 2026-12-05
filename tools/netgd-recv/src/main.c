@@ -14,7 +14,12 @@
 
 /* No INIT_NET, no INIT_NO_DCLOAD: dcload-ip keeps the BBA (design 3.3).  No INIT_CDROM:
    nothing may talk to the GD-ROM while the firmware has it ejected for the write session. */
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 #define LINE_H 24
 static int ui_ready;

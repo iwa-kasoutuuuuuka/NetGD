@@ -8,7 +8,12 @@
 /* No INIT_CDROM: the firmware serves the GD-ROM side itself, and the menu talks to it with raw ATAPI
    packets (fwxfer_kos.c), as netgd-recv does.  No INIT_NET: the network is started on demand (design D12), by hand with a
    static IP and no DHCP (net_kos.c, shared with netgd-t2; make NM_IP=0x...). */
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 static nm_ui_t ui;
 

@@ -258,11 +258,27 @@ class FakeBackend(b.Backend):
 
     def send_image(self, image_path, folder, progress=None, resume=False):
         self.calls.append(("send_image", image_path, folder, resume))
-        if not image_path.lower().endswith((".gdi", ".cdi")):
-            raise b.BackendError("not a GDI/CDI image: %s" % image_path)
+        if not image_path.lower().endswith((".gdi", ".cdi", ".cue")):
+            raise b.BackendError("not a GDI/CDI/CUE image: %s" % image_path)
         files = self._local_files(image_path)
         title = os.path.splitext(os.path.basename(image_path))[0].upper()
         self._send(files, folder, progress, resume, title)
+
+    def install_mgr(self, cdi_path, folder, progress=None):
+        self.calls.append(("install_mgr", cdi_path, folder))
+        self._need_online()
+        if not cdi_path.lower().endswith(".cdi"):
+            raise b.BackendError("not a .cdi: %s" % cdi_path)
+        tag = folder + "/NETGD-MGR.TAG"
+        if tag in self._files:
+            return {"folder": folder, "tagged": True, "changed": False}
+        self._send([os.path.abspath(cdi_path)], folder, progress, False, "NETGD MANAGER")
+        if any(p.startswith(folder + "/") and p != folder + "/" + os.path.basename(cdi_path)
+               and not p.lower().endswith("name.txt") for p in self._files):
+            raise b.BackendError("not_mgr: %s holds something else" % folder)
+        self._approve(progress, "Protect /%s as netgd-mgr's own folder (NETGD-MGR.TAG)?" % folder)
+        self._files[tag] = 0
+        return {"folder": folder, "tagged": True, "changed": True}
 
     def send_files(self, paths, folder, progress=None, resume=False):
         self.calls.append(("send_files", tuple(paths), folder, resume))

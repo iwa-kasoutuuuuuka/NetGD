@@ -52,6 +52,23 @@ class WindowSmoke(unittest.TestCase):
         self.assertFalse(win.btn_start.isEnabled())
         win.close()
 
+    def test_install_mgr_action(self):
+        import tempfile
+        win, ctl, be, errors = self.make()
+        self.assertFalse(win.act_install_mgr.isEnabled())
+        ctl.connect("192.168.10.2")
+        self.assertTrue(win.act_install_mgr.isEnabled())
+        cdi = os.path.join(tempfile.mkdtemp(), "netgd-mgr.cdi")
+        with open(cdi, "wb") as f:
+            f.write(b"c" * 1000)
+        win.ask_text = lambda prompt, default="": default
+        ctl.install_mgr(cdi)
+        self.assertEqual(errors, [])
+        self.assertEqual(be.calls[-1][:3], ("install_mgr", cdi, "04"))
+        self.assertIsNone(win._approval)                 # the "press A" box is gone again
+        self.assertEqual(win.progress.value(), 100)
+        win.close()
+
     def test_qt_runner_delivers_on_ui_thread(self):
         from netgd.gui.workers import QtRunner
         runner = QtRunner()

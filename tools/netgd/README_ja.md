@@ -43,7 +43,7 @@ py -3 -m netgd info
 |----------|------|
 | `start` | netgd-mgr を探す／dcload の下で起動する |
 | `info` | 版、SD 書き込みセッションの状態、マウント中のイメージ、空き、保護されているもの、VMU |
-| `send IMAGE [--slot auto\|N \| --name 名前] [--title 題名] [--art 絵] [--mode resume\|new\|overwrite] [--via auto\|http\|pc] [--no-verify] [--allow-fragmented]` | `.gdi` / `.cdi` を SD に書く。**途中で止まっても同じコマンドで続きから**（`NETGD.CKP`） |
+| `send IMAGE [--slot auto\|N \| --name 名前] [--title 題名] [--art 絵] [--mode resume\|new\|overwrite] [--via auto\|http\|pc] [--no-verify] [--allow-fragmented]` | `.gdi` / `.cdi`、または Redump の GD-ROM の `.cue`（と全部の `.bin`）を SD に書く。**途中で止まっても同じコマンドで続きから**（`NETGD.CKP`。cue は下の「cue/bin を送る」） |
 | `install-mgr [netgd-mgr.cdi] [--slot auto\|N \| --name 名前]` | **netgd-mgr 自身を SD に入れる**：CDI を送り（`send` と同じ。既にあれば送らない）、そのフォルダに自身の目印 `NETGD-MGR.TAG` を付ける（**Dreamcast で A**）。CDI の既定は `NETGD_MGR_CDI`、無ければ `tools/netgd-mgr/netgd-mgr.cdi`。下の「netgd-mgr を SD に入れる」 |
 | `install-mgr --untag /NN` | そのフォルダの目印を外す（Dreamcast で A）。外すと普通のフォルダとして消せる |
 | `ls [PATH] [-l]` | 一覧（`-l`：大きさ、日時、イメージの状態 complete/partial/other、保護） |
@@ -71,6 +71,7 @@ py -3 -m netgd info
 py -3 -m netgd start --pc-dir H:\games
 py -3 -m netgd send "H:\games\Crazy Taxi\Crazy Taxi.gdi"            # 空いている番号フォルダ（02 から）へ
 py -3 -m netgd send H:\games\skies.cdi --name SHMUP/SKIES --title "Skies"
+py -3 -m netgd send "H:\redump\Game (Japan)\Game (Japan).cue" --slot 20   # cue/bin を変換せずに
 py -3 -m netgd ls / -l
 py -3 -m netgd ls / --titles      # フォルダのゲーム名（IP.BIN、無ければ name.txt。DC が各イメージを読むので遅い）
 py -3 -m netgd verify /02
@@ -79,6 +80,16 @@ py -3 -m netgd vmu backup
 py -3 -m netgd vmu push a1 SONICADV.dci
 py -3 -m netgd end
 ```
+
+### cue/bin を送る（`send X.cue`、LOG R228）
+
+ファーム（b4、LOG R222）は番号フォルダの Redump の GD-ROM の cue/bin をそのまま出せるので、PC で GDI に変換しなくてよい。
+
+- `.bin` は **cue の `FILE` 行の名前のまま**送る（ファームはフォルダの中をその名前で探す：8.3、無ければ長い名前）。`.cue` は `disc.cue` という名前で、中身は変えずに**最後に**送る（全部そろうまでファームはそのフォルダをイメージと見ない）。`name.txt` は `.gdi` と同じ（高密度領域の最初のデータトラックの IP.BIN の題名、無ければファイル名）。
+- 送る前に断るもの（ファームの `common/discimg/src/cue.rs` と同じ）：`REM HIGH-DENSITY AREA` の無い CD の cue、`MODE2/*` などのモード、`WAVE` などの種類、`POSTGAP`、`INDEX 01` の無いトラック、ファイルに収まらないトラック、無い `.bin`、11,760 B を超える `.cue`。名前は ASCII の普通のファイル名だけ（フォルダ部分・`\ / : * ? " < > |`・`name.txt` などは不可）。
+- netgd-mgr のイメージ・ジョブは gdi/cdi のマニフェストしか受けないので、cue は**普通のファイルとして**（`put` と同じ範囲ごとの CRC）送る。経路はいつも HTTP（`--via pc` は不可）、`NETGD.MF` は作らない（`verify /NN` のフォルダ検査は使えない。送った後に各ファイルを読み戻して CRC を比べる）、連続確保もしない（b4 は断片化を読める、R213）。
+- 再開：同じコマンドで、カードに同じ大きさ・同じ CRC であるファイルは送らない。途中のファイルは DC が持っている位置から続ける（netgd-mgr を起動し直したらそのファイルは頭から）。名前は同じで中身の違うファイル（`track01.bin` のような名前の別のディスク、古いダンプ）があれば**何も書かずに断る**（`exists`、`different_disc`。置き換えるなら `--mode overwrite`）。`--slot auto` は、入っているファイルがすべてこの cue のものと大きさ・CRC まで同じ番号フォルダ（途中・完了）だけを選び直す（`disc.cue` が同じ文でも `.bin` が違えば選ばない）。`--mode new` は空のフォルダだけ、`--mode overwrite` はフォルダを消してから。
+- 実機は未確認（2026-12-05）。
 
 ### netgd-mgr を SD に入れる（`install-mgr`）
 
@@ -93,6 +104,7 @@ py -3 -m netgd end                          # → Dreamcast をリセット → 
 
 - Dreamcast は、そのフォルダが **netgd-mgr の CDI（IP.BIN の題名 `NETGD MANAGER`）1 つと `name.txt`・`NETGD.MF` だけ**のときにしか目印を付けない。ゲームのフォルダ、ほかのファイルがあるフォルダ、`/01`、マウント中のフォルダは A を出す前に断る（`not_mgr`／`protected`）。B か 60 秒の無回答なら何も書かない。「この起動中は全部許可」でも A は省略されない。
 - 既に目印があれば何も変えない（A も出ない）。単体起動中の自分のフォルダは守られているので、**netgd-mgr を新しい版に入れ替えるときは dcload から起動して** `install-mgr --slot 同じ番号`（dcload の下では自分のフォルダを守らない）、または `install-mgr --untag /170`（A）→ `rm -r /170` → 入れ直す。
+- GUI では「ファイル」メニューか SD の右クリックの「netgd-mgr を SD に入れる...」（CDI と番号フォルダを選ぶ → 確認 → 送信 → 「Dreamcast で A を押してください」）。MCP では `sd_install_mgr`（プレビュー → 了承 → `confirm=true` と `expect` → `pending_approval` なら `vmu_event_status`）。
 - 仕様：`docs/design/netgd-manager.md` §9.3。
 
 ### VMU 書き込みの実機試験（`hwtest\vmu-write-test.ps1`）
@@ -170,6 +182,7 @@ py -3 -m unittest discover -s tests
 | `tests/test_ops.py` | イメージ送信（HTTP、`/pc/`、slot auto、中断からの再開、ARM 切れ、化け、空き・断片化・保護） |
 | `tests/test_vmu.py` | VMU のファイルシステム、バックアップ先行、ETag、拒否、コピー禁止 |
 | `tests/test_install_mgr.py` | `install-mgr`／`selftag`（A のあとだけ目印、B・ゲームのフォルダ・余分なファイルは拒否、A の後の再検査、`--untag`）、`vmu copy`、書かなかった `end` |
+| `tests/test_cue.py` | cue の検査（Redump の並び、単一 bin・`PREGAP`、断る形・CD の cue・大きさ）、IP.BIN の題名、cue/bin の送信（名前どおり・`.cue` が最後・中断からの再開・ほかの中身のフォルダ・`.bin` が変わったとき・CLI）。合成のデータだけ |
 | `tests/test_cli_launch.py` | CLI（日本語／英語、終了コード、確認）、`launch.start`（偽の dc-tool-ip） |
 
 GUI・MCP のテスト（`test_gui_*`、`test_mcp_*`）も同じフォルダにある（PySide6・MCP SDK が無ければ一部は飛ばされる）。

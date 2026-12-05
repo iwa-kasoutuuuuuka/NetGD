@@ -334,6 +334,23 @@ class CoreBackend(b.Backend):
             raise
 
     @_guarded
+    def install_mgr(self, cdi_path, folder, progress=None):
+        ops = _core("ops")
+        if ops is None:
+            raise b.BackendError("netgd.ops is not available")
+        kw = {"slot": int(folder)} if folder.isdigit() else {"slot": None, "name": folder}
+        try:
+            r = ops.install_mgr(self._c(), cdi_path, on_approval=_approval_cb(progress),
+                                progress=_bytes_cb(progress, folder), **kw)
+        except cl.Conflict as e:
+            body = e.body or {}
+            if e.code != "not_mgr":
+                raise
+            raise b.BackendError(tr("mgr.not_mgr", folder=_rel(body.get("path") or folder),
+                                    why=body.get("why") or "")) from e
+        return {"folder": _rel(r["folder"]), "tagged": r["tagged"], "changed": r["changed"]}
+
+    @_guarded
     def send_files(self, paths, folder, progress=None, resume=False):
         c = self._c()
         c.mkdir(_abs(folder), parents=True)

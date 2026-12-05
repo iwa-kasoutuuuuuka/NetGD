@@ -201,6 +201,10 @@ class MainWindow(QMainWindow, View):
         a = QAction(tr("menu.settings"), self)
         a.triggered.connect(self._settings)
         mf.addAction(a)
+        self.act_install_mgr = QAction(tr("mgr.install"), self)
+        self.act_install_mgr.triggered.connect(self._install_mgr)
+        self.act_install_mgr.setEnabled(False)
+        mf.addAction(self.act_install_mgr)
         mf.addSeparator()
         a = QAction(tr("menu.quit"), self)
         a.triggered.connect(self.close)
@@ -310,6 +314,9 @@ class MainWindow(QMainWindow, View):
         a.setEnabled(entry is not None)
         a = menu.addAction(tr("sd.verify"), lambda: self.ctl.verify(entry))
         a.setEnabled(entry is not None)
+        menu.addSeparator()
+        a = menu.addAction(tr("mgr.install"), self._install_mgr)
+        a.setEnabled(writable)
         if entry is not None and entry.protected:
             menu.addSeparator()
             info = menu.addAction(self._lock, tr("sd.locked"))
@@ -321,9 +328,20 @@ class MainWindow(QMainWindow, View):
         if d:
             self.ctl.download(entry, d)
 
+    def _install_mgr(self):
+        start = ""
+        try:
+            from netgd import launch
+            start = launch.find_mgr_cdi() or ""
+        except Exception:       # noqa: BLE001 - only the dialog's starting point
+            pass
+        path, _f = QFileDialog.getOpenFileName(self, tr("mgr.pick"), start, "netgd-mgr (*.cdi);;All files (*.*)")
+        if path:
+            self.ctl.install_mgr(path)
+
     def _send_dialog(self):
         paths, _f = QFileDialog.getOpenFileNames(self, tr("sd.send"), "",
-                                                 "GD-ROM images (*.gdi *.cdi);;All files (*.*)")
+                                                 "GD-ROM images (*.gdi *.cdi *.cue);;All files (*.*)")
         if paths:
             sel = self._selected_entries()
             self.ctl.drop(paths, sel[0] if sel else None)
@@ -442,6 +460,7 @@ class MainWindow(QMainWindow, View):
         self.btn_start.setEnabled(cv.can_start)
         self.btn_end.setEnabled(cv.can_end)
         self.btn_send.setEnabled(cv.can_write)
+        self.act_install_mgr.setEnabled(cv.can_write)
         self.btn_sd_refresh.setEnabled(cv.can_read)
         self.btn_vmu_refresh.setEnabled(cv.can_read)
         self.sd.setAcceptDrops(cv.can_write)

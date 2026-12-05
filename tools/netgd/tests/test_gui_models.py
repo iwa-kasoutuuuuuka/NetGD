@@ -241,6 +241,17 @@ class DropTest(Base):
                            b.SdEntry("02/disc.gdi", False, 1), lambda: "04")
         self.assertEqual((plan.kind, plan.folder), ("image", "02"))
 
+    def test_cue_with_its_bins_selected(self):
+        d = os.path.join(self.tmp, "redump")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_cue import write_set
+        cue = write_set(d)
+        bins = [os.path.join(d, "Game (Track %d).bin" % i) for i in (1, 2, 3)]
+        plan = m.plan_drop([cue] + bins, None, lambda: "04")
+        self.assertEqual((plan.kind, plan.folder, plan.image), ("image", "04", cue))
+        self.assertEqual(plan.nfiles, 4)
+        self.assertEqual(plan.total, os.path.getsize(cue) + sum(os.path.getsize(p) for p in bins))
+
     def test_files_into_folder_and_protected_target(self):
         a = os.path.join(self.tmp, "a.txt")
         with open(a, "wb") as f:
@@ -433,6 +444,58 @@ class ControllerSendTest(Base):
         self.ctl.drop([self.make_image()], None)
         self.assertEqual(self.view.finished[-1][2], False)
         self.assertIn("空き容量", self.view.errors[-1])
+
+
+class ControllerInstallMgrTest(Base):
+    def cdi(self, name="netgd-mgr.cdi"):
+        p = os.path.join(self.tmp, name)
+        with open(p, "wb") as f:
+            f.write(b"c" * 300000)
+        return p
+
+    def test_install_asks_folder_confirms_and_waits_for_a(self):
+        self.connect()
+        self.view.texts = ["07"]
+        self.assertTrue(self.ctl.install_mgr(self.cdi()))
+        asks = [x for x in self.view.log if x[0] == "ask"]
+        self.assertEqual(asks[-1][2], "04")                         # the first free folder is offered
+        conf = [x for x in self.view.log if x[0] == "confirm"][-1]
+        self.assertIn("07", conf[2])
+        self.assertIn("NETGD-MGR.TAG", conf[2])
+        self.assertEqual(self.be.calls[-1][0], "install_mgr")
+        self.assertEqual(self.view.approvals, 1)                    # "press A on the Dreamcast"
+        self.assertTrue(self.view.finished[-1][0])
+        self.assertIn("07", self.view.infos[-1])
+        self.assertIsNotNone(self.view.tree.find("07/NETGD-MGR.TAG"))
+        # again: nothing changes, nothing asked on the Dreamcast
+        self.view.texts = ["07"]
+        self.ctl.install_mgr(self.cdi())
+        self.assertEqual(self.view.approvals, 1)
+        self.assertEqual(self.view.infos[-1], i18n.tr("mgr.already", folder="07"))
+
+    def test_declined_bad_folder_and_not_a_cdi(self):
+        self.connect()
+        self.view.texts = ["07"]
+        self.view.confirms = [False]
+        self.assertFalse(self.ctl.install_mgr(self.cdi()))
+        self.view.texts = ["01x"]
+        self.assertFalse(self.ctl.install_mgr(self.cdi()))
+        self.assertEqual(self.view.errors[-1], i18n.tr("mgr.folder.bad"))
+        self.view.texts = ["01"]
+        self.assertFalse(self.ctl.install_mgr(self.cdi()))           # 01 is the menu
+        self.assertFalse(self.ctl.install_mgr(self.cdi("game.gdi"), "07"))
+        self.assertIn("game.gdi", self.view.errors[-1])
+        self.view.texts = []
+        self.assertFalse(self.ctl.install_mgr(self.cdi()))           # the folder dialog was cancelled
+        self.assertNotIn("install_mgr", [c[0] for c in self.be.calls])
+
+    def test_b_on_the_dreamcast(self):
+        self.connect()
+        self.be.approval = "deny"
+        self.ctl.install_mgr(self.cdi(), "08")
+        self.assertFalse(self.view.finished[-1][0])
+        self.assertIn("取り消されました", self.view.errors[-1])
+        self.assertIsNone(self.view.tree.find("08/NETGD-MGR.TAG") if self.view.tree else None)
 
 
 class ControllerVmuTest(Base):

@@ -17,17 +17,10 @@
 
 /* No INIT_NET: it would wait up to 60 s for DHCP (nm_net does the bring-up).  No INIT_CDROM: nothing may talk to the
    GD-ROM behind NetGD's back. */
-/* KOS waits for the first maple scan before main() (maple_wait_scan), for ever.  A port is "scanned" when its last
-   sub-device answered its device info - and KOS 2.3 never marks it when a sub-device the controller reports does NOT
-   answer (maple_irq.c, vbl_autodet_callback: MAPLE_RESPONSE_NONE on a unit > 0 only detaches).  HW 2026-12-05: a VMU in
-   A2 that says nothing kept netgd-mgr on a black screen for ever (no network either: main() never ran).  So the wait
-   is ours, with an end: the macro makes KOS's init flags point maple_wait_scan_weak at mgr_maple_wait_scan.  A device
-   that answers later is attached by KOS's periodic scan as always. */
-#define MGR_MAPLE_SCAN_MS 2000
-static int maple_scanned(void *st) { return ((maple_state_t *)st)->scan_ready_mask == 0xf; }
-void mgr_maple_wait_scan(void);
-void mgr_maple_wait_scan(void) { thd_poll(maple_scanned, &maple_state, MGR_MAPLE_SCAN_MS); }
-#define maple_wait_scan mgr_maple_wait_scan
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple (HW 2026-12-05, A2) no longer
+   hangs the start (ng_maple_wait.h, LOG R221/R227) */
+#include "ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
 #undef maple_wait_scan
 

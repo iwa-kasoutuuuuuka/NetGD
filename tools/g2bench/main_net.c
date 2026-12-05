@@ -41,7 +41,12 @@
 #include "g2x_core.h"
 #include "../netgd-recv/src/crc32.h"
 
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "../netgd-recv/src/ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 #define WAIT_PC_MS     600000     /* wait this long for the PC sender to connect */
 #define NET_INIT_MS    30000      /* net_init() (link-up wait included) must finish within this */
