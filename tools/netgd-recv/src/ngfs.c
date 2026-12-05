@@ -609,7 +609,7 @@ ng_err_t ngfs_write_mf(const char *dir, const void *text, size_t n)
 static int is_image_ext(const char *name)
 {
     const char *e = ext_of(name);
-    return ieq(e, "GDI") || ieq(e, "CDI") || ieq(e, "NGP");
+    return ieq(e, "GDI") || ieq(e, "CDI") || ieq(e, "CUE") || ieq(e, "NGP");
 }
 
 int ngfs_is_image_dir(const char *dir)
@@ -766,7 +766,7 @@ const char *ngfs_classify(const char *dir)
         if (fno.fattrib & AM_DIR) continue;
         if (ieq(fno.fname, "NETGD.CKP")) ckp = 1;
         else if (ieq(ext_of(fno.fname), "NGP")) ngp = 1;
-        else if (ieq(ext_of(fno.fname), "GDI") || ieq(ext_of(fno.fname), "CDI")) fin = 1;
+        else if (ieq(ext_of(fno.fname), "GDI") || ieq(ext_of(fno.fname), "CDI") || ieq(ext_of(fno.fname), "CUE")) fin = 1;
     }
     f_closedir(&d);
     if (ngp || ckp) return "partial";

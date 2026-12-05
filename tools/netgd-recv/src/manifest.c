@@ -79,6 +79,38 @@ static int descriptor_ok(const char *name, char *err, size_t en)
     return 0;
 }
 
+/* "XXXXXX~N.EXT"-shaped: at most 8 base characters, at most one dot and 3 extension characters, a '~', no space */
+static int alias_shaped(const char *s)
+{
+    const char *dot = strchr(s, '.');
+    size_t base = dot ? (size_t)(dot - s) : strlen(s);
+    if (!strchr(s, '~') || strchr(s, ' ') || base == 0 || base > 8) return 0;
+    return !dot || (!strchr(dot + 1, '.') && strlen(dot + 1) <= 3);
+}
+
+/* Extra rules of a cue set (the firmware's cue loader, common/discimg/src/cue.rs and the folder scan):
+   - the .cue is the only descriptor: no other .gdi/.cdi/.cue (the firmware takes .gdi, then .cdi, then .cue, so
+     another one would hide or replace this disc) and no other .ngp;
+   - the .bin names are kept exactly as the cue writes them, and the firmware looks a FILE name up as an 8.3 name
+     first, then as a long name.  A name shaped like a FAT short alias ("TRACK0~1.BIN") could then match the alias
+     FatFs gives another, long-named file of the set, so it is refused. */
+static int cue_names_ok(const ng_manifest_t *m, char *err, size_t en)
+{
+    for (int i = 0; i < m->nfiles; i++) {
+        const char *n = m->files[i].name, *dot = strrchr(n, '.');
+        if (i != m->descriptor && dot &&
+            (ieq(dot, ".gdi") || ieq(dot, ".cdi") || ieq(dot, ".cue") || ieq(dot, ".ngp"))) {
+            seterr(err, en, "cue set: file %s would be a second disc descriptor", n);
+            return -1;
+        }
+        if (alias_shaped(n)) {
+            seterr(err, en, "cue set: file name %s looks like a FAT short alias", n);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int parse_u32(const char *s, size_t n, uint32_t *out)
 {
     uint64_t v = 0;
@@ -176,9 +208,10 @@ int ng_manifest_parse(const char *text, size_t len, ng_manifest_t *m, char *err,
     }
     if (!ended) { seterr(err, errn, "manifest is incomplete (no 'end')"); return -1; }
     if (!have_image || !have_type || !have_desc) { seterr(err, errn, "manifest lacks image/type/descriptor"); return -1; }
-    if (!strcmp(type, "gdi")) m->is_cdi = 0;
-    else if (!strcmp(type, "cdi")) m->is_cdi = 1;
-    else { seterr(err, errn, "type must be gdi or cdi"); return -1; }
+    if (!strcmp(type, "gdi")) m->type = NG_IMG_GDI;
+    else if (!strcmp(type, "cdi")) m->type = NG_IMG_CDI;
+    else if (!strcmp(type, "cue")) m->type = NG_IMG_CUE;
+    else { seterr(err, errn, "type must be gdi, cdi or cue"); return -1; }
     if (ng_path_ok(m->image, err, errn)) return -1;
     if (m->nfiles < 1) { seterr(err, errn, "no files"); return -1; }
     for (int i = 0; i < m->nfiles; i++) {
@@ -198,12 +231,13 @@ int ng_manifest_parse(const char *text, size_t len, ng_manifest_t *m, char *err,
     if (m->descriptor < 0) { seterr(err, errn, "descriptor %s is not one of the file lines", desc); return -1; }
     {
         const char *dot = strrchr(desc, '.');
-        if (!dot || !ieq(dot + 1, m->is_cdi ? "cdi" : "gdi")) {
-            seterr(err, errn, "descriptor %s does not end in .%s", desc, m->is_cdi ? "cdi" : "gdi");
+        if (!dot || !ieq(dot + 1, ng_manifest_ext(m))) {
+            seterr(err, errn, "descriptor %s does not end in .%s", desc, ng_manifest_ext(m));
             return -1;
         }
     }
     if (descriptor_ok(m->files[m->descriptor].name, err, errn)) return -1;
+    if (m->type == NG_IMG_CUE && cue_names_ok(m, err, errn)) return -1;
     {
         /* no data file may carry the name of the descriptor's .NGP placeholder (it would be the same
            directory entry while the image is being written) */
@@ -229,5 +263,11 @@ void ng_manifest_ngp_name(const ng_manifest_t *m, char *ngp, char *final)
         ngp[i] = final[i] = c;
     }
     strcpy(ngp + base, ".NGP");
-    strcpy(final + base, m->is_cdi ? ".CDI" : ".GDI");
+    final[base] = '.';
+    strcpy(final + base + 1, ng_manifest_ext(m));
+}
+
+const char *ng_manifest_ext(const ng_manifest_t *m)
+{
+    return m->type == NG_IMG_CDI ? "CDI" : m->type == NG_IMG_CUE ? "CUE" : "GDI";
 }

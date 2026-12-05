@@ -1,6 +1,7 @@
-"""Redump GD-ROM .cue + .bin sets on the PC side (LOG R228): the cue checks of netgd/cue.py (the firmware's
-common/discimg/src/cue.rs rules), the IP.BIN title, and `send` of a cue set against the fake DC (plain files, the
-.cue last, resumable).  Synthetic cue sheets and patterned bytes only: no game data."""
+"""Redump GD-ROM .cue + .bin sets on the PC side (LOG R228/R230): the cue checks of netgd/cue.py (the firmware's
+common/discimg/src/cue.rs rules), the IP.BIN title, and `send` of a cue set against the fake DC: an image job of type
+cue when the DC lists it in image_types (R230), else plain files, the .cue last, resumable (R228).  Synthetic cue
+sheets and patterned bytes only: no game data."""
 
 import io
 import os
@@ -142,6 +143,9 @@ class CueParseTest(unittest.TestCase):
 
 
 class CueSendTest(DcTest):
+    """an older netgd-mgr (no image_types in /api/info, LOG R228): the set goes up as plain files"""
+    dc_kwargs = {"image_types": None}
+
     def make(self, sub="cueset", **kw):
         return write_set(self.path(sub), **kw)
 
@@ -322,6 +326,95 @@ class CueSendTest(DcTest):
         self.assertEqual(code, 1)
         self.assertIn("HIGH-DENSITY", err.getvalue())
         self.assertFalse(self.dc.exists("/19"))
+
+
+class CueJobTest(DcTest):
+    """a netgd-mgr that takes cue manifests (/api/info image_types, LOG R230): the set is one image job"""
+
+    def make(self, sub="cueset", **kw):
+        return write_set(self.path(sub), **kw)
+
+    def folder_names(self, folder):
+        return sorted(e["name"] for e in self.c.ls(folder))
+
+    def test_send_is_an_image_job(self):
+        p = self.make()
+        r = ops.send_image(self.c, p, slot=12)
+        self.assertEqual((r["folder"], r["kind"], r["files"], r["via"]), ("/12", "cue", 5, "http"))
+        self.assertIsNotNone(r["job"])
+        self.assertFalse(any(m == "PUT" and "/api/sd/file" in u for m, u in self.dc.requests))
+        self.assertEqual(self.folder_names("/12"), sorted(["Game (Track 1).bin", "Game (Track 2).bin",
+                                                           "Game (Track 3).bin", "DISC.CUE", "name.txt", "NETGD.MF"]))
+        with open(p, "rb") as f:
+            self.assertEqual(self.dc.read("/12/DISC.CUE"), f.read())
+        with open(self.path("cueset", "Game (Track 3).bin"), "rb") as f:
+            self.assertEqual(self.dc.read("/12/Game (Track 3).bin"), f.read())
+        self.assertTrue(self.c.verify("/12")["ok"])         # folder-level verify through NETGD.MF
+        mf = self.dc.read("/12/NETGD.MF").decode("ascii")
+        self.assertIn("type cue\n", mf)
+        self.assertIn("descriptor disc.cue\n", mf)
+        # again: the job finds the image complete, nothing is sent
+        n = len(self.dc.requests)
+        r = ops.send_image(self.c, p, slot=12)
+        self.assertTrue(r["resumed"])
+        self.assertFalse(any(m == "PUT" for m, _u in self.dc.requests[n:]))
+
+    def test_no_cue_until_the_commit_and_resume(self):
+        p = self.make()
+
+        def stop(done, total, name):
+            self.assertFalse(self.dc.exists("/14/DISC.CUE"))
+            if done > 40 * SS:                          # inside Track 2 (Track 1 is 20 sectors)
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            ops.send_image(self.c, p, slot=14, progress=stop)
+        self.assertTrue(self.dc.exists("/14/DISC.NGP"))
+        self.assertEqual(self.c.probe("/14")["class"], "partial")
+        r = ops.send_image(self.c, p, slot="auto")         # the unfinished job folder is found by its manifest
+        self.assertEqual((r["folder"], r["resumed"]), ("/14", True))
+        self.assertTrue(self.dc.exists("/14/DISC.CUE"))
+        self.assertFalse(self.dc.exists("/14/DISC.NGP"))
+        with open(self.path("cueset", "Game (Track 2).bin"), "rb") as f:
+            self.assertEqual(self.dc.read("/14/Game (Track 2).bin"), f.read())
+
+    def test_auto_slot_skips_a_finished_cue_folder(self):
+        ops.send_image(self.c, self.make(), slot=2)
+        self.assertEqual(self.c.probe("/02")["class"], "complete")
+        r = ops.send_image(self.c, self.make("other", name="Other"), slot="auto")
+        self.assertEqual(r["folder"], "/03")
+
+    def test_names_the_dc_would_refuse_go_as_plain_files(self):
+        root = self.path("alias")
+        os.makedirs(root)
+        text = REDUMP.replace('"{n} (Track 1).bin"', "TRACK0~1.BIN").format(n="Game")
+        p = write_set(root, text=text)
+        os.rename(os.path.join(root, "Game (Track 1).bin"), os.path.join(root, "TRACK0~1.BIN"))
+        log = []
+        r = ops.send_image(self.c, p, slot=21, log=lambda k, kw: log.append(k))
+        self.assertIn("cue_plain", log)
+        self.assertIsNone(r["job"])
+        self.assertTrue(self.dc.exists("/21/disc.cue"))
+
+    def test_via_pc_under_dcload(self):
+        self.dc.mode = "dcload"
+        p = self.make()
+        r = ops.send_image(self.c, p, slot=17, via="http")
+        self.assertEqual((r["via"], r["kind"]), ("http", "cue"))
+        # a cue job may pull from /pc/ (here the names have spaces, so every file still goes over HTTP)
+        r = ops.send_image(self.c, self.make("pcset", name="Pc"), slot=18, via="pc",
+                           pc_drive=os.path.splitdrive(p)[0])
+        self.assertEqual(r["via"], "pc")
+        self.assertTrue(self.dc.exists("/18/DISC.CUE"))
+
+    def test_manifest_rules(self):
+        from netgd_send.manifest import FileEntry, Manifest, ManifestError
+        ok = Manifest("02", "cue", [FileEntry(1, 0, "Game (Track 1).bin"), FileEntry(1, 0, "disc.cue")], "disc.cue")
+        ok.validate()
+        for files in (["x.gdi"], ["other.cue"], ["TRACK0~1.BIN"], ["a.NGP"]):
+            m = Manifest("02", "cue", [FileEntry(1, 0, n) for n in files + ["disc.cue"]], "disc.cue")
+            with self.assertRaises(ManifestError):
+                m.validate()
+        Manifest("02", "gdi", [FileEntry(1, 0, "TRACK0~1.BIN"), FileEntry(1, 0, "disc.gdi")], "disc.gdi").validate()
 
 
 if __name__ == "__main__":

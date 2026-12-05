@@ -17,9 +17,13 @@ typedef struct {
     char name[NG_NAME_MAX + 1];
 } ng_mfile_t;
 
+/* image types (the manifest's "type" line and the descriptor's extension).  cue: a Redump cue/bin set (LOG R230):
+   the .bin files under the very names the .cue gives them, the .cue as the descriptor, committed last like a .gdi */
+enum { NG_IMG_GDI = 0, NG_IMG_CDI = 1, NG_IMG_CUE = 2 };
+
 typedef struct {
     char image[NG_PATH_MAX + 1];
-    int is_cdi;
+    int type;                   /* NG_IMG_* */
     int nfiles;
     int descriptor;             /* index into files[] */
     uint32_t crc;               /* CRC32 of the manifest bytes exactly as read (NETGD.CKP offset 8) */
@@ -36,7 +40,10 @@ int ng_path_ok(const char *path, char *err, size_t errn);
 int ng_manifest_parse(const char *text, size_t len, ng_manifest_t *m, char *err, size_t errn);
 
 /* 8.3 name of the .NGP placeholder of the descriptor ("DISC.NGP"), and the final
-   name with the real extension ("DISC.GDI"). Both buffers: at least 13 bytes. */
+   name with the real extension ("DISC.GDI", "DISC.CDI", "DISC.CUE"). Both buffers: at least 13 bytes. */
 void ng_manifest_ngp_name(const ng_manifest_t *m, char *ngp, char *final);
+
+/* the descriptor's real extension without the dot, upper case: "GDI", "CDI" or "CUE" (for ngfs_commit_ext) */
+const char *ng_manifest_ext(const ng_manifest_t *m);
 
 #endif

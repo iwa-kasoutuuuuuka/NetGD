@@ -245,7 +245,7 @@ class TestInstallMgrAndCue(Base):
         self.assertEqual(r["status"], "done", r)
         self.assertEqual(r["result"]["kind"], "cue")
         names = sorted(e["name"] for e in self.t.sd_list("/06")["entries"])
-        self.assertIn("disc.cue", names)
+        self.assertIn("DISC.CUE", names)                 # a cue image job (LOG R230)
         self.assertIn("Game (Track 3).bin", names)
         self.assertEqual(self.dc.read("/06/name.txt"), b"SYNTH GAME\n")
 

@@ -710,7 +710,7 @@ static ng_err_t put_body(const ng_sink_t *sk, const char *tag, const ng_manifest
     {
         uint32_t sz;
         if (ngfs_stat_size(path, &sz) == 0) {
-            e = ngfs_commit_ext(path, "NGP", m->is_cdi ? "CDI" : "GDI");
+            e = ngfs_commit_ext(path, "NGP", ng_manifest_ext(m));
             if (e) { ng_emit_error(sk, tag, e, 0, 0, "finalize failed"); return e; }
         }
     }

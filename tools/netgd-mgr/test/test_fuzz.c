@@ -60,7 +60,7 @@ static const char *const dict[] = {
     "127.0.0.1", "[::1]", "192.168.10.2", "evil.example", ":80", ":", "null", "&", "=", "path=", "offset=", "size=",
     "{", "}", "[", "]", ",", "\\u0000", "\\u00e9", "\\ud800", "\\n", "\\", "true", "false", "\"from\"", "\"to\"",
     "\"path\"", "\"manifest\"", "\"sources\"", "\"mode\"", "pc:/pc/", "http", "1e999", "\x80", "\xff", "\x01", "\x7f",
-    "NETGD-MANIFEST 1\n", "image ", "type gdi\n", "type cdi\n", "descriptor ", "file ", "end\n", "DEADBEEF ",
+    "NETGD-MANIFEST 1\n", "image ", "type gdi\n", "type cdi\n", "type cue\n", "descriptor ", "file ", "end\n", "DEADBEEF ",
 };
 #define NDICT (sizeof dict / sizeof dict[0])
 

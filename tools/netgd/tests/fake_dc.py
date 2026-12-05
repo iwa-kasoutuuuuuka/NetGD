@@ -155,10 +155,13 @@ class VerifyJob(object):
 class FakeDC(object):
     def __init__(self, mode="standalone", total_bytes=256 * MIB, cluster=4096, mounted=None, self_folder=None,
                  ckp_bytes=8 * MIB, space_margin=MIB, approval="approve", approval_delay=0.02, pc_root=None,
-                 vmus=("a1",), clock=time.monotonic, pc_sources=None):
+                 vmus=("a1",), clock=time.monotonic, pc_sources=None, image_types=("gdi", "cdi", "cue")):
         self.mode, self.total_bytes, self.cluster = mode, total_bytes, cluster
         # /api/info pc_sources: None = the field is left out (an older DC build)
         self.pc_sources = pc_sources
+        # /api/info image_types (LOG R230): None = left out, as a netgd-mgr before R230: gdi/cdi image jobs only, and a
+        # folder with a .cue is class "other"
+        self.image_types = image_types
         self.mounted, self.self_folder = mounted, self_folder
         self.ckp_bytes, self.space_margin = ckp_bytes, space_margin
         self.approval, self.approval_delay, self.allow_all = approval, approval_delay, False
@@ -439,6 +442,7 @@ class FakeDC(object):
         return 200, {"app": "netgd-mgr", "version": "0.1.0-fake", "api": 1, "mode": self.mode, "ip": "192.168.10.2",
                      "mac": "00:d0:f1:00:00:01",
                      **({} if self.pc_sources is None else {"pc_sources": self.pc_sources}),
+                     **({} if self.image_types is None else {"image_types": list(self.image_types)}),
                      "firmware": {"netgd": True, "proto": 1, "caps": 0x20 if self.fw_sdw else 0, "fwstr": "fake",
                                   "sdw": self.fw_sdw},
                      "session": self._session(), "sd": self._statfs() if self.state == "armed" else None,
@@ -514,12 +518,12 @@ class FakeDC(object):
             e["title"] = folder_title(n)["title"]
         return e
 
-    @staticmethod
-    def _classify(n):
+    def _classify(self, n):
         names = [k.upper() for k in n.kids]
         if any(x.endswith(".NGP") or x == "NETGD.CKP" for x in names):
             return "partial"
-        if any(x.endswith(".GDI") or x.endswith(".CDI") for x in names):
+        exts = (".GDI", ".CDI") + ((".CUE",) if self.image_types and "cue" in self.image_types else ())
+        if any(x.endswith(exts) for x in names):
             return "complete"
         return "other"
 
@@ -891,6 +895,8 @@ class FakeDC(object):
             m.validate()
         except (ManifestError, TypeError, AttributeError, ValueError) as e:
             raise ApiError(422, "bad_manifest", str(e))
+        if m.type not in (self.image_types or ("gdi", "cdi")):
+            raise ApiError(422, "bad_manifest", "type must be gdi or cdi")
         if crc32(text.encode("utf-8")) != m.crc():
             raise ApiError(422, "bad_manifest", "the manifest is not in its canonical form")
         sources = o.get("sources") or ["http"] * len(m.files)

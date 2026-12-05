@@ -32,8 +32,9 @@ __all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put",
 class ImagePlan(object):
     """What goes onto the card: kind ("gdi"/"cdi"/"cue"), descriptor name and the netgd_send.push.PushFile list
     (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART).
-    A "cue" plan has no manifest (netgd-mgr's image job takes gdi/cdi only): its files go up as plain files, the
-    .cue last (_send_cue)."""
+    A "cue" plan goes up as an image job of type cue when the DC lists "cue" in /api/info image_types (LOG R230:
+    NETGD.MF, 8 MiB checkpoints, the .cue committed last as DISC.CUE); an older netgd-mgr gets its files as plain
+    files, the .cue last (_send_cue)."""
 
     def __init__(self, image, kind, descriptor, files, folder=None):
         self.image, self.kind, self.descriptor, self.files, self.folder = image, kind, descriptor, files, folder
@@ -144,8 +145,9 @@ CUE_DESCRIPTOR = "disc.cue"
 
 def plan_cue(image, title=None, art=None):
     """A Redump GD-ROM .cue: (kind "cue", descriptor, [PushFile]) in upload order -- every .bin under the very name the
-    cue gives it (the firmware looks the FILE names up in the folder), name.txt, NETGD.ART, then the .cue itself as
-    disc.cue, unchanged, last (so the firmware sees an image only when every file is there)."""
+    cue gives it (the firmware looks the FILE names up in the folder, 8.3 first, then the long name), name.txt,
+    NETGD.ART, then the .cue itself as disc.cue, unchanged, last (so the firmware sees an image only when every file is
+    there: as an image job the .cue is DISC.NGP until the commit renames it DISC.CUE)."""
     try:
         sheet = cuemod.read_cue(image)
     except cuemod.CueError as e:
@@ -167,10 +169,16 @@ def plan_cue(image, title=None, art=None):
     return "cue", CUE_DESCRIPTOR, files
 
 
-def choose_slot(client, plan):
+def cue_jobs(info):
+    """does this netgd-mgr take cue manifests in POST /api/sd/image (/api/info image_types, LOG R230)"""
+    return "cue" in (info.get("image_types") or ())
+
+
+def choose_slot(client, plan, cue_job=False):
     """--slot auto: an unfinished numbered folder holding this same manifest is resumed first, otherwise the lowest
-    free number from 02 (01 is the menu).  Returns (folder, resuming)."""
-    if plan.kind == "cue":
+    free number from 02 (01 is the menu).  Returns (folder, resuming).  A cue plan sent as plain files (cue_job
+    False: an older netgd-mgr) has no manifest: _choose_cue_slot."""
+    if plan.kind == "cue" and not cue_job:
         return _choose_cue_slot(client, plan)
     entries = client.ls("/", classify=True)
     used = set()
@@ -266,8 +274,9 @@ def _emit(log, key, **kw):
 
 def send_image(client, image, slot="auto", name=None, title=None, art=None, mode="resume", via="auto",
                allow_fragmented=False, verify=True, pc_drive=None, progress=None, log=None, plan=None):
-    """Write a .gdi/.cdi to the SD card (spec 11.3), or a Redump GD-ROM .cue with its .bin files (_send_cue, LOG
-    R228).  Resumable: running it again continues.
+    """Write a .gdi/.cdi to the SD card (spec 11.3), or a Redump GD-ROM .cue with its .bin files: an image job of
+    type cue when the DC takes one (cue_jobs, LOG R230), else plain files (_send_cue, LOG R228).  Resumable: running
+    it again continues.
 
     via: "http" (the PC sends everything), "pc" (files on the /pc/ drive are pulled by the DC under dcload;
     in-memory files still go over HTTP), "auto" (pc under dcload unless /api/info says pc_sources: false, else http).
@@ -279,11 +288,19 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     elif slot is None and name is None:
         slot = "auto"
     plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
-    if plan.kind == "cue" and via == "pc":
-        raise ImageError("a .cue set is sent over HTTP only (use --via http or auto)")
     info = client.info()
     if plan.kind == "cue":
-        return _send_cue(client, plan, info, mode, verify, progress, log, t0)
+        job = cue_jobs(info)
+        if job:
+            try:
+                plan.manifest(plan.folder or "02")      # names the DC's cue rules refuse: plain files, as before
+            except ManifestError as e:
+                job = False
+                _emit(log, "cue_plain", reason=str(e))
+        if not job:
+            if via == "pc":
+                raise ImageError("this netgd-mgr takes a .cue set over HTTP only (use --via http or auto)")
+            return _send_cue(client, plan, info, mode, verify, progress, log, t0)
     dcload = info.get("mode") == "dcload"
     # pc_sources false: started from dcload-ip, but KOS networking owns the BBA, so the DC cannot read /pc/
     # (netgd-mgr 2026-12-04); an older DC build has no such field
@@ -296,7 +313,7 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
         raise cl.NoDcload("netgd-mgr is not running under dcload: use --via http", 409, "no_dcload")
     resuming = False
     if plan.folder is None:
-        folder, resuming = choose_slot(client, plan)
+        folder, resuming = choose_slot(client, plan, cue_job=True)
         plan.folder = folder
     m = plan.manifest()
     folder_path = paths.norm_path("/" + m.image)
@@ -335,7 +352,7 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             resumed = bool(j.get("resumed")) or resuming
             j = _drive_job(client, j, plan, total, progress, verify, log)
             return {"folder": folder_path, "files": len(plan.files), "bytes": total, "resumed": resumed, "via": via,
-                    "seconds": round(time.monotonic() - t0, 2), "job": j.get("job")}
+                    "seconds": round(time.monotonic() - t0, 2), "job": j.get("job"), "kind": plan.kind}
         except cl.RearmNeeded:
             rearms += 1
             if rearms > 1:
@@ -346,8 +363,8 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
 
 
 def _send_cue(client, plan, info, mode, verify, progress, log, t0):
-    """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range): netgd-mgr's image job takes only
-    gdi/cdi manifests.  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
+    """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range), for a netgd-mgr whose image job
+    takes only gdi/cdi manifests (no "cue" in /api/info image_types).  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
     folder only once every file is there.  Resumable: a file already on the card with the same size and CRC32
     (POST /api/sd/verify) is not sent again, and a file the Dreamcast still holds half-written goes on from there.
     mode: "resume" (the folder may hold only files of this set), "new" (the folder must be missing or empty),

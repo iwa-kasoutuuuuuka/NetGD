@@ -647,7 +647,7 @@ static int commit_run(mgr_job_t *jb)
     {
         FILINFO fno;
         if (f_stat(path, &fno) == FR_OK) {
-            e = ngfs_commit_ext(path, "NGP", im.m.is_cdi ? "CDI" : "GDI");
+            e = ngfs_commit_ext(path, "NGP", ng_manifest_ext(&im.m));
             if (e) { fail("failed", "io_error", "commit (extension rewrite) failed"); goto out; }
         }
     }
