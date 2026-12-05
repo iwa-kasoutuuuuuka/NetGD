@@ -321,6 +321,24 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(st, 201, b)
         st, sim3 = self.s.req("GET", "/api/test/sim")
         self.assertEqual((sim3["put_fil"], sim3["put_direct"]), (sim2["put_fil"] + 1, sim2["put_direct"]))
+        # a file spanning more than 128 FAT sectors (16 MiB on this card's 1 KiB clusters) is allocated in one run only
+        # for a client that says it waits for the allocation (contig=1); otherwise the FIL path
+        big = pattern(17 * 1024 * 1024 + 3, 2)
+        for flag, path_used in (("", "put_fil"), ("&contig=1", "put_direct")):
+            st, s0 = self.s.req("GET", "/api/test/sim")
+            off = 0
+            while off < len(big):
+                n = min(1 << 20, len(big) - off)
+                hdr = {"X-File-CRC32": hx(crc(big))} if off + n == len(big) else {}
+                st, b = self.s.put_range("/api/sd/file?path=/30/big.bin&offset=%d&size=%d&overwrite=1%s"
+                                         % (off, len(big), flag if off == 0 else ""), big[off:off + n], **hdr)
+                self.assertIn(st, (200, 201), b)
+                off += n
+            self.assertEqual(b["crc32"], hx(crc(big)))
+            st, s1 = self.s.req("GET", "/api/test/sim")
+            self.assertEqual(s1[path_used], s0[path_used] + 1, (flag, s0, s1))
+        st, r = self.s.req("POST", "/api/sd/verify", {"path": "/30/big.bin", "crc32": hx(crc(big))})
+        self.assertTrue(self.s.wait_job(r["job"])["result"]["ok"])
         self.assertEqual(self.s.req("DELETE", "/api/sd/file?path=/30&recursive=1")[0], 200)
 
     def test_03c_image_job_drops_upload_in_its_folder(self):

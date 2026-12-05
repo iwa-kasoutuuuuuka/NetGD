@@ -490,8 +490,14 @@ out:
    not yet on the card is lost with the RAM upload state, exactly like the upload itself (it never survived a restart). */
 #define MGR_PUT_CONTIG_MIN     (1024u * 1024u)
 #define MGR_PUT_BUF            (128u * 1024u)       /* 256 sectors = one LBA28 write command (ngblk_write) */
-#define MGR_PUT_MAX_FATSEC     384u                 /* f_expand + the FAT check: ~9 one-sector commands per FAT sector */
-#define MGR_PUT_FIND_BUDGET    2048u                /* FAT sectors the contiguous search may scan (2 x 1 MiB read) */
+/* The allocation runs inside the first range's request: f_expand + the FAT check cost ~9 one-sector commands per FAT
+   sector of the file (128 clusters).  A client that says it waits for it (contig=1: netgd >= R231 gives that range
+   180 s) gets up to MGR_PUT_MAX_FATSEC_WAIT and an unlimited search (a whole-FAT rescan when the run table is stale,
+   ~21 s on a 128 GB card, as the image job does); any other client (30 s, retries offset 0 on a timeout) only up to
+   MGR_PUT_MAX_FATSEC (512 MiB on 32 KiB clusters) and MGR_PUT_FIND_BUDGET FAT sectors of search. */
+#define MGR_PUT_MAX_FATSEC     128u
+#define MGR_PUT_FIND_BUDGET    1024u
+#define MGR_PUT_MAX_FATSEC_WAIT 2048u
 
 static struct {
     int active;
@@ -589,17 +595,20 @@ static int up_write(const uint8_t *b, uint32_t n, uint32_t bcrc)
 
 /* offset 0 of a large file: ~NGTMP.$$$ as one run of `size` bytes.  0 = direct path ready, 1 = use the FIL path (no
    contiguous area within the budget, or the FAT check refused it), < 0 = I/O error (FatFs code negated) */
-static int up_open_direct(void)
+static int up_open_direct(int wait)
 {
     static ng_wfile_t w;                        /* g_sd held; a FIL is too big for the worker's stack */
     uint64_t ncl = s_cluster ? (up.size + s_cluster - 1) / s_cluster : 0;
     ng_err_t e;
     int frag = 0;
-    if (up.size < MGR_PUT_CONTIG_MIN || !ncl || ncl / 128 + 1 > MGR_PUT_MAX_FATSEC) return 1;
-    ngfs_find_budget = MGR_PUT_FIND_BUDGET;
+    if (up.size < MGR_PUT_CONTIG_MIN || !ncl || ncl / 128 + 1 > (wait ? MGR_PUT_MAX_FATSEC_WAIT : MGR_PUT_MAX_FATSEC)) {
+        if (up.size >= MGR_PUT_CONTIG_MIN) mgr_log("put: %s too large to allocate in one request: FIL path", up.path);
+        return 1;
+    }
+    ngfs_find_budget = wait ? 0 : MGR_PUT_FIND_BUDGET;
     e = ngfs_alloc_file(up.tmp, (uint32_t)up.size, 0, &frag);
     ngfs_find_budget = 0;
-    if (e == NG_E_FRAG) return 1;
+    if (e == NG_E_FRAG) { mgr_log("put: %s no contiguous area found: FIL path", up.path); return 1; }
     if (e != NG_OK) return -(int)FR_DISK_ERR;
     e = ngfs_wfile_open(&w, up.tmp, (uint32_t)up.size, 1);
     if (e != NG_OK) return -(int)FR_DISK_ERR;
@@ -722,7 +731,7 @@ void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs)
         FRESULT r;
         if (f_stat(up.tmp, &t) == FR_OK) sd_unlink_file(up.tmp);      /* a leftover of an earlier upload */
         mgr_session_note_write();
-        rc = up_open_direct();
+        rc = up_open_direct(rq_flag(rq, "contig"));
         if (rc < 0) { sd_io_error(rs, "cannot create ~NGTMP.$$$", -rc); sd_unlink_file(up.tmp); goto out; }
         if (rc > 0) {
             r = f_open(&up.fp, up.tmp, FA_CREATE_ALWAYS | FA_WRITE);

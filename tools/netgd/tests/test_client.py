@@ -77,15 +77,15 @@ class FileTest(DcTest):
 
         def spy(method, path, query=None, body=None, headers=None, json_body=None, timeout=None, **kw):
             if method == "PUT":
-                seen.append((query["offset"], query["size"], timeout))
+                seen.append((query["offset"], query["size"], timeout, query.get("contig")))
             return real(method, path, query, body, headers, json_body, timeout, **kw)
         self.c.request = spy
         big = pattern(cl.PUT_CONTIG_MIN + 5000, 4)
         self.c.write_file("/BIG.BIN", big, len(big))
         self.c.write_file("/SMALL.BIN", big[:9000], 9000)
         self.assertEqual(self.dc.read("/BIG.BIN"), big)
-        self.assertEqual(seen[0], (0, len(big), max(self.c.timeout, cl.IMAGE_BEGIN_TIMEOUT)))
-        self.assertTrue(all(t is None for o, s, t in seen[1:]), seen)
+        self.assertEqual(seen[0], (0, len(big), max(self.c.timeout, cl.IMAGE_BEGIN_TIMEOUT), 1))
+        self.assertTrue(all(t is None and c is None for o, s, t, c in seen[1:]), seen)
 
     def test_empty_and_overwrite(self):
         self.c.write_file("/E.TXT", b"", 0)

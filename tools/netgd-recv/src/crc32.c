@@ -71,15 +71,16 @@ static uint32_t shift_zeros(uint32_t crc1, uint64_t len2)
     return crc1;
 }
 
-/* The operator "append len zero bytes" is linear: kept as 32 columns for the last length asked (the PUT ranges are
-   all 16 KiB but the last), so a repeated length costs one 32-step product.  Not thread-safe: netgd-mgr calls it
-   with g_sd held. */
+/* The operator "append len zero bytes" is linear: built as 32 columns once a length comes twice in a row (the PUT
+   ranges are all 16 KiB but the last), so a repeated length costs one 32-step product; any other length is shifted
+   directly (~2 log2(len) matrix squares).  Not thread-safe: netgd-mgr calls it with g_sd held. */
 uint32_t ng_crc32_combine(uint32_t crc1, uint32_t crc2, uint64_t len2)
 {
-    static uint64_t op_len;
+    static uint64_t op_len, last_len;
     static uint32_t op[32];
     if (!len2) return crc1;
     if (op_len != len2) {
+        if (last_len != len2) { last_len = len2; return shift_zeros(crc1, len2) ^ crc2; }
         for (int n = 0; n < 32; n++) op[n] = shift_zeros(1u << n, len2);
         op_len = len2;
     }

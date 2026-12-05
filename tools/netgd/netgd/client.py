@@ -434,7 +434,10 @@ class NetgdClient(object):
 
     def _put_range(self, path, offset, size, data, overwrite, force, file_crc, on_approval):
         q = {"path": path, "offset": offset, "size": size}
-        timeout = max(self.timeout, IMAGE_BEGIN_TIMEOUT) if offset == 0 and size >= PUT_CONTIG_MIN else None
+        timeout = None
+        if offset == 0 and size >= PUT_CONTIG_MIN:
+            q["contig"] = 1         # "I wait for the allocation" (an older netgd-mgr ignores it)
+            timeout = max(self.timeout, IMAGE_BEGIN_TIMEOUT)
         if overwrite:
             q["overwrite"] = 1
         if force:
