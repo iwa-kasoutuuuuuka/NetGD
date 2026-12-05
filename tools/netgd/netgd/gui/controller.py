@@ -528,6 +528,46 @@ class Controller(object):
             return False
         return self.start_send(self.last_send[0], resume=True)
 
+    def install_mgr(self, cdi_path, folder=None):
+        """put netgd-mgr.cdi on the card (`netgd install-mgr`): pick the folder, confirm, send as a background
+        transfer, then the Dreamcast asks for A before it marks the folder (NETGD-MGR.TAG)"""
+        if not cdi_path:
+            return False
+        if not cdi_path.lower().endswith(".cdi") or not os.path.isfile(cdi_path):
+            self.view.error(tr("mgr.not_cdi", path=cdi_path))
+            return False
+        if folder is None:
+            folder = self.view.ask_text(tr("mgr.folder.prompt"), self.backend_next_free())
+            if not folder:
+                return False
+        folder = folder.strip()
+        if not folder.isdigit() or not 2 <= len(folder) <= 4 or int(folder) < 2:
+            self.view.error(tr("mgr.folder.bad"))
+            return False
+        if not self.view.confirm(tr("mgr.install"), tr("mgr.confirm", name=os.path.basename(cdi_path), folder=folder,
+                                                       size=m.fmt_size(os.path.getsize(cdi_path)))):
+            return False
+        tracker = m.TransferTracker(folder, model_eta=m.estimate_seconds(os.path.getsize(cdi_path), 1))
+        p = self._make_progress(tracker)
+        self.view.transfer_started(tracker)
+
+        def work():
+            r = self.backend.install_mgr(cdi_path, folder, p)
+            return r, self.backend.list_sd()
+
+        def done(rr):
+            r, listing = rr
+            self._show_sd(listing)
+            text = tr("mgr.installed" if r.get("changed") else "mgr.already", folder=r.get("folder", folder))
+            self.view.transfer_finished(True, text, False)
+            self.view.info(text)
+
+        def failed(e):
+            text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
+            self.view.transfer_finished(False, text, False)
+
+        return self._run(work, done, progress=p, on_err=failed)
+
     # ------------------------------------------------------------------------------------------------ VMU
     def _show_vmu(self, slots):
         self.vmus = [m.VmuView(s) for s in slots]

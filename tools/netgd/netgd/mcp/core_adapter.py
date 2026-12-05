@@ -165,6 +165,18 @@ class CoreBackend(object):
                               plan=plan)
 
     @_guarded
+    def sd_install_mgr(self, cdi_path, slot="auto", progress: Progress = None, on_approval: OnApproval = None,
+                       pc_check=None):
+        from netgd import ops
+        if pc_check is not None:
+            pc_check(cdi_path)
+        r = ops.install_mgr(self.c, cdi_path, slot=slot, on_approval=on_approval, progress=progress)
+        sent = r.get("sent")
+        return {"folder": r["folder"], "tagged": r["tagged"], "changed": r["changed"],
+                "sent": None if sent is None else {k: sent.get(k) for k in ("folder", "files", "bytes", "resumed",
+                                                                             "seconds")}}
+
+    @_guarded
     def sd_verify(self, path, crc32=None, progress: Progress = None):
         cb = None
         if progress:

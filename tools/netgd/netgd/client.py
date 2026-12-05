@@ -441,11 +441,26 @@ class NetgdClient(object):
             h["X-File-CRC32"] = crc_hex(file_crc)
         return self.request("PUT", "/api/sd/file", q, data, h, retry=False, on_approval=on_approval)
 
-    def write_file(self, path, src, size, overwrite=False, force=False, progress=None, on_approval=None, file_crc=None):
+    def write_file(self, path, src, size, overwrite=False, force=False, progress=None, on_approval=None, file_crc=None,
+                   resume=False):
         """Upload `size` bytes from src (bytes or a seekable binary file) to the SD path, resumable range by range.
-        Returns the final JSON ({"path","size","crc32","complete": true})."""
+        resume: first ask where an upload of this same path and size that the Dreamcast still holds stopped (one
+        1-byte range at offset 1: the DC answers offset_mismatch with its `have`, 0 when it holds none) and go on
+        from there.  Returns the final JSON ({"path","size","crc32","complete": true})."""
         read = _source_reader(src)
         off, fails = 0, 0
+        if resume and size > self.upload_bytes:
+            try:
+                r = self._put_range(path, 1, size, read(1, 1), overwrite, force, None, on_approval)
+                off = int(r.get("have", 0))
+            except OffsetMismatch as e:
+                off = int(e.body.get("have", 0))
+            except (CrcMismatch, ConnectError):
+                off = 0
+            if not 0 <= off < size:
+                off = 0
+            if off and progress:
+                progress(off, size)
         while True:
             n = min(self.upload_bytes, size - off)
             data = read(off, n)

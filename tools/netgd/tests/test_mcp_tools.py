@@ -150,6 +150,21 @@ class MemBackend(object):
         self.sd[folder + "/disc.gdi"] = {"type": "file", "data": b"gdi"}
         return {"folder": folder, "files": 1, "bytes": total}
 
+    def sd_install_mgr(self, cdi_path, slot="auto", progress=None, on_approval=None, pc_check=None):
+        if pc_check:
+            pc_check(cdi_path)
+        folder = "/%02d" % slot
+        with open(cdi_path, "rb") as f:
+            data = f.read()
+        self.sent.append((cdi_path, slot, "install_mgr", None))
+        if progress:
+            progress(len(data), len(data), "disc.cdi")
+        self.sd.setdefault(folder, {"type": "dir"})
+        self.sd[folder + "/disc.cdi"] = {"type": "file", "data": data}
+        self._approval(on_approval, "sd.selftag")
+        self.sd[folder + "/NETGD-MGR.TAG"] = {"type": "file", "data": b""}
+        return {"folder": folder, "tagged": True, "changed": True, "sent": {"folder": folder}}
+
     def sd_verify(self, path, crc32=None, progress=None):
         data = self.sd[path]["data"]
         got = "%08X" % (zlib.crc32(data) & 0xFFFFFFFF)
@@ -389,6 +404,14 @@ class TestSd(Base):
         self.assertEqual(r["result"]["folder"], "/04")
         self.assertEqual(ticks[-1], 4 * 1024 * 1024)
         self.assertCode("bad_param", self.t.sd_send_image, self.pc("x.iso", b"x"))
+        # a .cue is an image too; its FILE names must stay inside the roots
+        self.pc("t.bin", b"t" * 2352 * 2)
+        cue = self.pc("game.cue", b'REM HIGH-DENSITY AREA\nFILE "t.bin" BINARY\n TRACK 03 MODE1/2352\n'
+                                  b' INDEX 01 00:00:00\n')
+        r = self.t.sd_send_image(cue, slot=9, wait_s=5)
+        self.assertEqual(r["status"], "done")
+        cd = self.pc("cd.cue", b'FILE "t.bin" BINARY\n TRACK 01 MODE1/2352\n INDEX 01 00:00:00\n')
+        self.assertCode("bad_image", self.t.sd_send_image, cd)
 
     def test_send_image_overwrite_is_destructive(self):
         img = self.pc("game.cdi", b"cdi")
@@ -417,6 +440,64 @@ class TestSd(Base):
         self.assertTrue(out["reset_required"])
         self.assertEqual(out["stopped_jobs"], [r["job_id"]])
         self.b.hold.set()
+
+
+class TestInstallMgr(Base):
+    def test_preview_then_confirm_then_a(self):
+        cdi = self.pc("netgd-mgr.cdi", b"cdi" * 100)
+        p = self.t.sd_install_mgr(cdi)
+        self.assertTrue(p["dry_run"])
+        self.assertEqual((p["folder"], p["slot"], p["expect"]), ("/04", 4, ["/04"]))   # first free (02, 03 used)
+        self.assertNotIn(("put", "/04/disc.cdi"), self.b.calls)
+        self.assertNotIn("/04", self.b.sd)
+        self.assertIn("A button", p["approval"])
+        self.b.approve = threading.Event()
+        r = self.t.sd_install_mgr(cdi, slot=p["slot"], confirm=True, expect=p["expect"], wait_s=1.0)
+        self.assertEqual(r["status"], "pending_approval")
+        self.assertEqual(r["approval"]["op"], "sd.selftag")
+        self.assertIn("vmu_event_status", r["next"])
+        self.b.approve.set()
+        d = self.t.vmu_event_status(r["event_id"], wait_s=2)
+        self.assertEqual(d["status"], "done")
+        self.assertEqual(d["result"]["folder"], "/04")
+        self.assertIn("/04/NETGD-MGR.TAG", self.b.sd)
+
+    def test_rules(self):
+        cdi = self.pc("netgd-mgr.cdi", b"cdi" * 100)
+        # confirm without its own preview / with another expect / for another slot
+        self.assertCode("preview_required", self.t.sd_install_mgr, cdi, slot=6, confirm=True, expect=["/06"])
+        p = self.t.sd_install_mgr(cdi, slot=6)
+        self.assertCode("expect_mismatch", self.t.sd_install_mgr, cdi, slot=6, confirm=True, expect=["/07"])
+        self.assertCode("expect_required", self.t.sd_install_mgr, cdi, slot=6, confirm=True)
+        self.assertCode("preview_required", self.t.sd_install_mgr, cdi, slot=7, confirm=True, expect=["/07"])
+        # the folder changed after the preview
+        self.b.sd["/06"] = {"type": "dir"}
+        self.b.sd["/06/x.bin"] = {"type": "file", "data": b"x"}
+        self.assertCode("expect_mismatch", self.t.sd_install_mgr, cdi, slot=6, confirm=True, expect=p["expect"])
+        self.assertNotIn("/06/NETGD-MGR.TAG", self.b.sd)
+        # guard, PC roots, file type
+        self.assertCode("protected", self.t.sd_install_mgr, cdi, slot=1)
+        self.assertCode("protected", self.t.sd_install_mgr, cdi, slot=3)          # mounted
+        with open(os.path.join(self.outside, "netgd-mgr.cdi"), "wb") as f:
+            f.write(b"x")
+        self.assertCode("outside_roots", self.t.sd_install_mgr, os.path.join(self.outside, "netgd-mgr.cdi"))
+        self.assertCode("bad_param", self.t.sd_install_mgr, self.pc("x.gdi", b"x"))
+        self.assertCode("bad_param", self.t.sd_install_mgr, cdi, slot=0)
+        self.assertEqual([s for s in self.b.sent if s[2] == "install_mgr"], [])
+
+    def test_denied(self):
+        cdi = self.pc("netgd-mgr.cdi", b"cdi")
+        self.b.approve = "deny"
+        p = self.t.sd_install_mgr(cdi, slot=8)
+        self.assertCode("denied", self.t.sd_install_mgr, cdi, slot=8, confirm=True, expect=p["expect"])
+        self.assertNotIn("/08/NETGD-MGR.TAG", self.b.sd)
+
+    def test_own_folder_can_be_checked_again(self):
+        cdi = self.pc("netgd-mgr.cdi", b"cdi")
+        self.b.guard_info["self"] = "/09"
+        self.b.guard_info["protected"].append("/09")
+        p = self.t.sd_install_mgr(cdi, slot=9)
+        self.assertTrue(p["own_folder"])
 
 
 class TestVmu(Base):

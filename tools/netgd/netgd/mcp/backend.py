@@ -75,11 +75,18 @@ class Backend(Protocol):
                       mode: str = "resume", progress: Progress = None, title: Optional[str] = None,
                       pc_check: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
         """ops.send_image: plan, begin, transfer (pull from /pc/ under dcload, else HTTP), commit with verify.
+        A Redump GD-ROM .cue goes up as plain files (its .bin files under their cue names, the .cue last).
         name: ASCII folder name (instead of a slot); title: the text of name.txt (what the menu shows).
         pc_check(path) is called for every PC file the plan reads (the tracks a .gdi names, name.txt) before
         anything is sent; it raises BackendError for a file outside the allowed folders."""
 
     def sd_verify(self, path: str, crc32: Optional[str] = None, progress: Progress = None) -> Dict[str, Any]: ...
+
+    def sd_install_mgr(self, cdi_path: str, slot: Any = "auto", progress: Progress = None,
+                       on_approval: OnApproval = None,
+                       pc_check: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
+        """ops.install_mgr: send netgd-mgr.cdi into the folder (resumable; nothing is sent when it is there), then
+        POST /api/sd/selftag, which the Dreamcast asks its A button for.  {"folder", "sent", "tagged", "changed"}."""
 
     # --- VMU --------------------------------------------------------------------------------------------------
     def vmu_slots(self) -> List[Dict[str, Any]]: ...

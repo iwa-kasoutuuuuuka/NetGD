@@ -1,8 +1,8 @@
 """The NetGD MCP tools as plain synchronous functions (`NetgdTools`).  mcp_server.py registers them with FastMCP;
 the tests call them directly.
 
-Safety rules carried by every destructive tool (sd_rename, sd_delete, sd_put, vmu_restore, vmu_push_file,
-vmu_delete_file, and sd_send_image with mode=overwrite):
+Safety rules carried by every destructive tool (sd_rename, sd_delete, sd_put, sd_install_mgr, vmu_restore,
+vmu_push_file, vmu_delete_file, and sd_send_image with mode=overwrite):
 - Without confirm=true the tool changes nothing and returns a dry-run preview that includes `expect`.
 - With confirm=true the tool also needs `expect`: the exact SD path list from the preview, or the VMU etag.  The
   tool recomputes it and refuses (`expect_mismatch` / `etag_mismatch`) if the card or VMU changed meanwhile.
@@ -16,7 +16,8 @@ vmu_delete_file, and sd_send_image with mode=overwrite):
   once: a preview of one target cannot confirm another (`preview_required`).
 - Strings that come from the card, the VMU or the Dreamcast are cleaned and marked as data (sanitize.py).
 - netgd_start only talks to the configured Dreamcast address (NETGD_HOST) or one listed in NETGD_MCP_HOSTS.
-- Operations the Dreamcast must approve (VMU writes, deleting > 64 files, GDEMU.ini with force) wait up to
+- Operations the Dreamcast must approve (VMU writes, deleting > 64 files, GDEMU.ini with force, the NETGD-MGR.TAG of
+  sd_install_mgr) wait up to
   approval_wait_s (60 s, the DC's own timeout) and otherwise return {"status": "pending_approval", "event_id"};
   vmu_event_status / job_status poll it.
 """
@@ -510,8 +511,8 @@ class NetgdTools(object):
                       mode: str = "resume", confirm: bool = False, expect: Optional[List[str]] = None,
                       wait_s: float = 30.0, tick: Tick = None) -> Dict[str, Any]:
         src = self._pc_in(image_path)
-        if not src.lower().endswith((".gdi", ".cdi")):
-            raise ToolError("bad_param", "image must be a .gdi or .cdi file: %s" % image_path)
+        if not src.lower().endswith((".gdi", ".cdi", ".cue")):
+            raise ToolError("bad_param", "image must be a .gdi, .cdi or Redump GD-ROM .cue file: %s" % image_path)
         if mode not in ("new", "resume", "overwrite"):
             raise ToolError("bad_param", "mode must be new, resume or overwrite")
         if name is not None:
@@ -555,10 +556,26 @@ class NetgdTools(object):
                                % ("NETGD_MCP_ROOTS", clean_str(str(path), 300), e.message))
 
     def _image_sources(self, src: str) -> None:
-        """Before anything is read or hashed: every file the .gdi names must be inside the roots.  A .gdi is
+        """Before anything is read or hashed: every file the .gdi / .cue names must be inside the roots.  A .gdi is
         text from anywhere; `1 0 4 2048 ..\\..\\secret.bin 0` would otherwise copy that file to the card.
         (The backend checks the files it really opens again, through pc_check.)"""
-        if not src.lower().endswith(".gdi"):
+        low = src.lower()
+        if low.endswith(".cue"):
+            try:
+                from netgd import cue as cuemod
+            except ImportError:    # a backend without the core (tests): its own pc_check call is the check
+                return
+            try:
+                sheet = cuemod.read_cue(src)
+            except cuemod.CueError as e:
+                raise ToolError("bad_image", clean_str(str(e)))
+            for f in sheet.files:
+                try:
+                    self._pc_source(f.path)
+                except BackendError as e:
+                    raise _wrap(e)
+            return
+        if not low.endswith(".gdi"):
             return
         try:
             from netgd import ops
@@ -575,6 +592,67 @@ class NetgdTools(object):
                 self._pc_source(os.path.normpath(os.path.join(base, fname.replace("\\", os.sep))))
             except BackendError as e:
                 raise _wrap(e)
+
+    def _install_target(self, slot: Optional[int]):
+        """sd_install_mgr's folder: /NN for slot, else the first free numbered folder from /02 (fixed here so that
+        the preview and the confirm name the same folder; the backend is then given it explicitly)."""
+        if slot is not None:
+            try:
+                slot = int(slot)
+            except (TypeError, ValueError):
+                raise ToolError("bad_param", "slot must be a number 2..9999")
+            if not 1 <= slot <= 9999:
+                raise ToolError("bad_param", "slot must be 2..9999")
+            return slot
+        used = set()
+        for e in self._call(self.b.sd_list, "/"):
+            n = str(e.get("name") or "")
+            if e.get("type") == "dir" and n.isdigit() and 2 <= len(n) <= 4:
+                used.add(int(n))
+        n = 2
+        while n in used:
+            n += 1
+        if n > 9999:
+            raise ToolError("no_space", "no free numbered folder")
+        return n
+
+    def sd_install_mgr(self, cdi_path: str, slot: Optional[int] = None, confirm: bool = False,
+                       expect: Optional[List[str]] = None, wait_s: Optional[float] = None,
+                       tick: Tick = None) -> Dict[str, Any]:
+        """Put netgd-mgr.cdi into a numbered SD folder and have the Dreamcast mark it as netgd-mgr's own
+        (NETGD-MGR.TAG, after the A button).  DESTRUCTIVE: dry-run first, then confirm + expect."""
+        src = self._pc_in(cdi_path)
+        if not src.lower().endswith(".cdi"):
+            raise ToolError("bad_param", "cdi_path must be netgd-mgr's .cdi: %s" % cdi_path)
+        n = self._install_target(slot)
+        folder = "/%02d" % n
+        g = self._guard()
+        own = bool(g.get("self")) and str(g.get("self")).lower() == folder.lower()
+        if not own:                # netgd-mgr's own folder is guarded; installing there again only checks the mark
+            self._check(folder, "write", guard=g)
+        st = self._stat(folder)
+        if st and st.get("type") != "dir":
+            raise ToolError("exists", "%s is a file" % folder)
+        contents = [e.get("name") for e in self._call(self.b.sd_list, folder)] if st else []
+        actual = [folder]
+        key = (_file_stamp(src), folder)
+        state = tuple(sorted(str(c).lower() for c in contents))
+        if not confirm:
+            self._remember("sd_install_mgr", key, state)
+            return {"dry_run": True, "action": "install_mgr", "cdi": src, "folder": folder, "slot": n,
+                    "bytes": os.path.getsize(src), "folder_exists": bool(st), "contents": contents,
+                    "own_folder": own, "expect": actual, "data_note": DATA_NOTE,
+                    "approval": "after the copy the Dreamcast asks for the A button to mark the folder as "
+                                "netgd-mgr's own (NETGD-MGR.TAG); it refuses unless the folder holds netgd-mgr "
+                                "alone",
+                    "next": "show this to the user; after their OK call sd_install_mgr again with confirm=true, "
+                            "slot=%d and expect=%s; then ask them to press A on the Dreamcast "
+                            "(ユーザーの了承後に実行、DC で A ボタン)" % (n, actual)}
+        self._check_expect(expect, actual)
+        self._use_preview("sd_install_mgr", key, state)
+        return self._op("sd_install_mgr", {"cdi": src, "folder": folder},
+                        lambda j: self.b.sd_install_mgr(src, slot=n, progress=j.progress, on_approval=j.on_approval,
+                                                        pc_check=self._pc_source), wait_s, tick)
 
     # --- VMU --------------------------------------------------------------------------------------------------
 

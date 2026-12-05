@@ -10,6 +10,7 @@ import sys
 import time
 
 from . import client as cl
+from . import cue as cuemod
 from . import paths
 
 _SEND_DIR = os.environ.get("NETGD_SEND_PATH") or os.path.join(
@@ -29,8 +30,10 @@ __all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put",
 
 
 class ImagePlan(object):
-    """What goes onto the card: kind ("gdi"/"cdi"), descriptor name and the netgd_send.push.PushFile list
-    (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART)."""
+    """What goes onto the card: kind ("gdi"/"cdi"/"cue"), descriptor name and the netgd_send.push.PushFile list
+    (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART).
+    A "cue" plan has no manifest (netgd-mgr's image job takes gdi/cdi only): its files go up as plain files, the
+    .cue last (_send_cue)."""
 
     def __init__(self, image, kind, descriptor, files, folder=None):
         self.image, self.kind, self.descriptor, self.files, self.folder = image, kind, descriptor, files, folder
@@ -52,28 +55,44 @@ GENERIC_STEMS = ("disc", "disk", "image", "gdrom", "gd-rom", "cd", "cdrom", "dc"
 
 def ip_bin_title(image):
     """The game title from IP.BIN, read on the PC: sector 0 of the data track at LBA 45000 (the start of the
-    high-density area; else track 3 or later, else the first data track) of a .gdi, offset 0x80.  None for a .cdi, when the track cannot be read or is not a
-    Dreamcast IP.BIN."""
-    if not image.lower().endswith(".gdi"):
+    high-density area; else track 3 or later, else the first data track) of a .gdi, or of a Redump .cue's first data
+    track after REM HIGH-DENSITY AREA (at its INDEX 01), offset 0x80.  None for a .cdi, when the track cannot be read
+    or is not a Dreamcast IP.BIN."""
+    low = image.lower()
+    if low.endswith(".cue"):
+        try:
+            where = cuemod.boot_sector(cuemod.read_cue(image))
+        except (cuemod.CueError, OSError):
+            return None
+        if where is None:
+            return None
+        path, off, sector = where
+    elif low.endswith(".gdi"):
+        try:
+            gdi = imgmod.check_gdi(image)
+        except (ImageError, OSError):
+            return None
+        data = [t for t in gdi.tracks if t.ctrl == 4]     # like netgd-mgr: the data track at LBA 45000 (the start
+        data = ([t for t in data if t.lba == 45000]        # of the high-density area), else track 3 or later,
+                or [t for t in data if t.number >= 3] or data)    # else the first data track
+        if not data:
+            return None
+        path, off, sector = data[0].path, 0, data[0].sector
+    else:
         return None
     try:
-        gdi = imgmod.check_gdi(image)
-    except (ImageError, OSError):
-        return None
-    data = [t for t in gdi.tracks if t.ctrl == 4]     # like netgd-mgr: the data track at LBA 45000 (the start
-    data = ([t for t in data if t.lba == 45000]        # of the high-density area), else track 3 or later,
-            or [t for t in data if t.number >= 3] or data)    # else the first data track
-    if not data:
-        return None
-    t = data[0]
-    try:
-        with open(t.path, "rb") as f:
-            raw = f.read(t.sector)
+        with open(path, "rb") as f:
+            f.seek(off)
+            raw = f.read(sector)
     except OSError:
         return None
-    if t.sector == 2048:
+    return _ip_bin_text(raw, sector)
+
+
+def _ip_bin_text(raw, sector):
+    if sector == 2048:
         user = raw
-    elif t.sector == 2336:      # mode 2 without sync + header: 8-byte subheader, then the data
+    elif sector == 2336:      # mode 2 without sync + header: 8-byte subheader, then the data
         user = raw[8:]
     else:                       # raw 2352: sync + header, then mode 1 data at 16, mode 2 (form 1) at 24
         user = raw[24:] if len(raw) > 15 and raw[15] == 2 else raw[16:]
@@ -108,7 +127,10 @@ def plan_image(image, slot=None, name=None, title=None, art=None):
         art_bytes = artmod.make_art(art)
     if title is None and not pushmod.sibling_name_txt(image) and os.path.isfile(image):
         title = default_title(image)
-    kind, desc, files = pushmod.plan_push(image, title=title, art=art_bytes)
+    if str(image).lower().endswith(".cue"):
+        kind, desc, files = plan_cue(image, title=title, art=art_bytes)
+    else:
+        kind, desc, files = pushmod.plan_push(image, title=title, art=art_bytes)
     folder = None
     if slot != "auto":
         folder = imgmod.folder_name(slot, name, image)
@@ -117,9 +139,39 @@ def plan_image(image, slot=None, name=None, title=None, art=None):
     return ImagePlan(os.path.abspath(image), kind, desc, files, folder)
 
 
+CUE_DESCRIPTOR = "disc.cue"
+
+
+def plan_cue(image, title=None, art=None):
+    """A Redump GD-ROM .cue: (kind "cue", descriptor, [PushFile]) in upload order -- every .bin under the very name the
+    cue gives it (the firmware looks the FILE names up in the folder), name.txt, NETGD.ART, then the .cue itself as
+    disc.cue, unchanged, last (so the firmware sees an image only when every file is there)."""
+    try:
+        sheet = cuemod.read_cue(image)
+    except cuemod.CueError as e:
+        raise ImageError(str(e))
+    files = [pushmod.PushFile(f.name, f.path, None) for f in sheet.files]
+    if art is not None:
+        from netgd_send import art as artmod
+        files.append(pushmod.PushFile(artmod.FILE_NAME, None, art))
+    if title is not None:
+        files.append(pushmod.PushFile(pushmod.NAME_TXT, None, (pushmod.ascii_title(title) + "\n").encode("ascii")))
+    else:
+        own = pushmod.sibling_name_txt(image)
+        if own:
+            files.append(pushmod.PushFile(pushmod.NAME_TXT, own, None))
+        else:
+            stem = os.path.splitext(os.path.basename(image))[0]
+            files.append(pushmod.PushFile(pushmod.NAME_TXT, None, (pushmod.ascii_title(stem) + "\n").encode("ascii")))
+    files.append(pushmod.PushFile(CUE_DESCRIPTOR, os.path.abspath(image), None))
+    return "cue", CUE_DESCRIPTOR, files
+
+
 def choose_slot(client, plan):
     """--slot auto: an unfinished numbered folder holding this same manifest is resumed first, otherwise the lowest
     free number from 02 (01 is the menu).  Returns (folder, resuming)."""
+    if plan.kind == "cue":
+        return _choose_cue_slot(client, plan)
     entries = client.ls("/", classify=True)
     used = set()
     partial = []
@@ -135,6 +187,30 @@ def choose_slot(client, plan):
             continue
         mf = pr.get("mf_crc")
         if mf and int(mf, 16) == plan.manifest(nm).crc():
+            return nm, True
+    return imgmod.slot_folder(pushmod.first_free_slot(used)), False
+
+
+def _choose_cue_slot(client, plan):
+    """--slot auto for a cue set: a numbered folder (class "other": no .gdi/.cdi, no unfinished image job) that holds
+    nothing but files of this very set -- an earlier send that stopped, or a finished one -- is used again; otherwise
+    the lowest free number from 02."""
+    entries = client.ls("/", classify=True)
+    used, cand = set(), []
+    for e in entries:
+        if e.get("type") == "dir" and re.fullmatch(r"\d{2,4}", e["name"]) and int(e["name"]) >= 1:
+            used.add(int(e["name"]))
+            if e.get("class", "other") == "other" and int(e["name"]) >= 2:
+                cand.append(e["name"])
+    mine = {f.name.lower() for f in plan.files}
+    bins = {f.name.lower() for f in plan.files if f.path and f.name != CUE_DESCRIPTOR}
+    for nm in sorted(cand, key=int):
+        try:
+            names = {e["name"].lower() for e in client.ls("/" + nm) if e.get("type") != "dir"}
+        except cl.NetgdError:
+            continue
+        names.discard(paths.TMP_NAME.lower())
+        if names and names <= mine and names & bins:
             return nm, True
     return imgmod.slot_folder(pushmod.first_free_slot(used)), False
 
@@ -169,7 +245,8 @@ def _emit(log, key, **kw):
 
 def send_image(client, image, slot="auto", name=None, title=None, art=None, mode="resume", via="auto",
                allow_fragmented=False, verify=True, pc_drive=None, progress=None, log=None, plan=None):
-    """Write a .gdi/.cdi to the SD card (spec 11.3).  Resumable: running it again continues.
+    """Write a .gdi/.cdi to the SD card (spec 11.3), or a Redump GD-ROM .cue with its .bin files (_send_cue, LOG
+    R228).  Resumable: running it again continues.
 
     via: "http" (the PC sends everything), "pc" (files on the /pc/ drive are pulled by the DC under dcload;
     in-memory files still go over HTTP), "auto" (pc under dcload unless /api/info says pc_sources: false, else http).
@@ -181,7 +258,11 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     elif slot is None and name is None:
         slot = "auto"
     plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
+    if plan.kind == "cue" and via == "pc":
+        raise ImageError("a .cue set is sent over HTTP only (use --via http or auto)")
     info = client.info()
+    if plan.kind == "cue":
+        return _send_cue(client, plan, info, mode, verify, progress, log, t0)
     dcload = info.get("mode") == "dcload"
     # pc_sources false: started from dcload-ip, but KOS networking owns the BBA, so the DC cannot read /pc/
     # (netgd-mgr 2026-12-04); an older DC build has no such field
@@ -241,6 +322,127 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             _emit(log, "rearm")
             client.session_arm()
             mode = "resume"
+
+
+def _send_cue(client, plan, info, mode, verify, progress, log, t0):
+    """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range): netgd-mgr's image job takes only
+    gdi/cdi manifests.  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
+    folder only once every file is there.  Resumable: a file already on the card with the same size and CRC32
+    (POST /api/sd/verify) is not sent again, and a file the Dreamcast still holds half-written goes on from there.
+    mode: "resume" (the folder may hold only files of this set), "new" (the folder must be missing or empty),
+    "overwrite" (the folder is deleted first).  verify: read every written file back and compare its CRC32."""
+    resuming = False
+    if plan.folder is None:
+        if mode == "resume":
+            plan.folder, resuming = _choose_cue_slot(client, plan)
+        else:
+            used = set()
+            for e in client.ls("/"):
+                if e.get("type") == "dir" and re.fullmatch(r"\d{2,4}", e["name"]) and int(e["name"]) >= 1:
+                    used.add(int(e["name"]))
+            plan.folder = imgmod.slot_folder(pushmod.first_free_slot(used))
+    imgmod.validate_image_path(plan.folder)
+    folder_path = paths.norm_path("/" + plan.folder)
+    g = info.get("guard") or {}
+    hit = paths.guard(folder_path, "write", g.get("mounted"), g.get("self"))
+    if hit and hit[0] == "protected":
+        raise cl.Protected("%s is protected (%s)" % (folder_path, hit[1]), 403, "protected",
+                           {"error": "protected", "path": folder_path, "reason": hit[1]})
+    total = plan.total_bytes()
+    rearms = 0
+    while True:
+        try:
+            r = _send_cue_once(client, plan, folder_path, mode, verify, progress, log, total, resuming)
+            r["seconds"] = round(time.monotonic() - t0, 2)
+            return r
+        except cl.RearmNeeded:
+            rearms += 1
+            if rearms > 1:
+                raise
+            _emit(log, "rearm")
+            client.session_arm()
+            mode = "resume"
+            resuming = True
+
+
+def _send_cue_once(client, plan, folder_path, mode, verify, progress, log, total, resuming):
+    want = {f.name.lower(): f for f in plan.files}
+    have = {}
+    try:
+        st = client.stat(folder_path)
+    except cl.NotFound:
+        st = None
+    if st is not None and st.get("type") != "dir":
+        raise cl.Exists("%s is a file" % folder_path, 409, "exists", {"error": "exists", "path": folder_path})
+    if st is not None:
+        for e in client.ls(folder_path):
+            have[e["name"].lower()] = e
+        have.pop(paths.TMP_NAME.lower(), None)
+        foreign = sorted(e["name"] for k, e in have.items() if k not in want or e.get("type") == "dir")
+        if have and mode == "overwrite":
+            _emit(log, "cue_clear", folder=folder_path)
+            client.delete(folder_path, recursive=True)
+            st, have = None, {}
+        elif have and mode == "new":
+            raise cl.Exists("%s is not empty" % folder_path, 409, "exists",
+                            {"error": "exists", "path": folder_path, "detail": "not_empty"})
+        elif foreign:
+            raise cl.Exists("%s already holds something else (%s)" % (folder_path, ", ".join(foreign[:4])), 409,
+                            "exists", {"error": "exists", "path": folder_path, "detail": "foreign",
+                                       "names": foreign[:16]})
+    resumed = resuming or bool(have)
+    _emit(log, "send_plan", folder=folder_path, files=len(plan.files), bytes=total, via="http", resuming=resumed,
+          pc_files=0)
+    if st is None:
+        client.mkdir(folder_path)
+    # which files are already there, complete
+    todo = []
+    for f in plan.files:
+        e = have.get(f.name.lower())
+        ok = False
+        if e is not None and int(e.get("size", -1)) == f.size and e.get("type") != "dir":
+            try:
+                ok = bool(client.verify(paths.join(folder_path, f.name), crc32=f.crc).get("ok"))
+            except cl.NetgdError:
+                ok = False
+        if not ok:
+            todo.append(f)
+    desc = want[CUE_DESCRIPTOR.lower()]
+    if todo and desc not in todo and any(f is not desc for f in todo):
+        todo.append(desc)               # a .bin changes: the .cue goes away first and comes back last
+    if desc in todo and CUE_DESCRIPTOR.lower() in have:
+        client.delete(paths.join(folder_path, have[CUE_DESCRIPTOR.lower()]["name"]))
+    todo_set = set(id(f) for f in todo)
+    done = sum(f.size for f in plan.files if id(f) not in todo_set)
+    if progress:
+        progress(done, total, None)
+    for f in plan.files:
+        if id(f) not in todo_set:
+            continue
+        target = paths.join(folder_path, f.name)
+        start = done
+
+        def cb(d, _t, start=start, name=f.name):
+            if progress:
+                progress(start + d, total, name)
+        src = f.data if f.data is not None else open(f.path, "rb")
+        try:
+            client.write_file(target, src, f.size, overwrite=True, progress=cb, file_crc=f.crc, resume=True)
+        finally:
+            if f.data is None:
+                src.close()
+        done += f.size
+    if verify and todo:
+        _emit(log, "commit", verify=True)
+        for f in todo:
+            r = client.verify(paths.join(folder_path, f.name), crc32=f.crc)
+            if not r.get("ok"):
+                raise cl.FileCrcMismatch("%s: CRC32 on the card differs" % f.name, 422, "file_crc_mismatch",
+                                         {"error": "file_crc_mismatch", "path": paths.join(folder_path, f.name)})
+    if progress:
+        progress(total, total, None)
+    return {"folder": folder_path, "files": len(plan.files), "bytes": total, "resumed": resumed, "via": "http",
+            "job": None, "kind": "cue", "sent_files": len(todo)}
 
 
 def install_mgr(client, cdi, slot="auto", name=None, on_approval=None, progress=None, log=None):

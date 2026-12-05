@@ -345,6 +345,34 @@ class FakeDcEndToEnd(unittest.TestCase):
         self.ctl.vmu_backup("A1")
         self.assertRegex(self.view.infos[-1], r"_a1(_\d+)?\.bin$")
 
+    def test_install_mgr_and_a_refusal(self):
+        from test_install_mgr import make_cdi
+        cdi = os.path.join(self.tmp, "netgd-mgr.cdi")
+        with open(cdi, "wb") as f:
+            f.write(make_cdi("NETGD MANAGER"))
+        self.view.texts = ["09"]
+        self.assertTrue(self.ctl.install_mgr(cdi))
+        self.assertEqual(self.view.errors, [])
+        self.assertGreaterEqual(self.view.approvals, 1)              # the A-button wait was shown
+        self.assertTrue(self.dc.exists("/09/NETGD-MGR.TAG"))
+        self.assertEqual(self.view.infos[-1], __import__("netgd.gui.i18n", fromlist=["tr"]).tr(
+            "mgr.installed", folder="09"))
+        game = os.path.join(self.tmp, "game.cdi")
+        with open(game, "wb") as f:
+            f.write(make_cdi("SOME GAME"))
+        self.ctl.install_mgr(game, "10")
+        self.assertIn("netgd-mgr", self.view.errors[-1])
+        self.assertFalse(self.dc.exists("/10/NETGD-MGR.TAG"))
+
+    def test_drop_a_cue_set(self):
+        from test_cue import write_set
+        cue = write_set(os.path.join(self.tmp, "redump"))
+        self.assertTrue(self.ctl.drop([cue], None))
+        self.assertEqual(self.view.errors, [])
+        self.assertTrue(self.view.finished[-1][0], self.view.finished)
+        self.assertIsNotNone(self.ctl.tree.find("02/disc.cue"))
+        self.assertIsNotNone(self.ctl.tree.find("02/Game (Track 3).bin"))
+
     def test_end_session(self):
         self.assertTrue(self.ctl.end_session())
         self.assertIn("リセット", self.view.infos[-1])
