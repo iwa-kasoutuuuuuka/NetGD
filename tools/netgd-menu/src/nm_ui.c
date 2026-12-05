@@ -172,9 +172,9 @@ static void draw_info(nm_ui_t *ui)
     nm_screen_clear(&ui->scr);
     draw_frame(ui, ng_btnguard_stuck(&ui->bguard) ? "A:Switch hand-off  START:Back (B is stuck)" : "A:Switch hand-off  B:Back", "");
     nm_screen_printf(&ui->scr, 2, 1, NM_ATTR_NORMAL, "Firmware      %.24s", ui->fw.fwstr);
-    nm_screen_printf(&ui->scr, 3, 1, NM_ATTR_NORMAL, "Protocol      OGDM %u  features 0x%02X%s%s%s", ui->fw.proto, ui->fw.caps,
+    nm_screen_printf(&ui->scr, 3, 1, NM_ATTR_NORMAL, "Protocol      OGDM %u  features 0x%02X%s%s%s%s", ui->fw.proto, ui->fw.caps,
                      (ui->fw.caps & FW_CAP_SESSION) ? " session" : "", (ui->fw.caps & FW_CAP_CHECKSUM) ? " checksum" : "",
-                     (ui->fw.caps & FW_CAP_DMA) ? " dma" : "");
+                     (ui->fw.caps & FW_CAP_DMA) ? " dma" : "", (ui->fw.caps & FW_CAP_SDW) ? " sdw" : "");
     nm_ui_reset_text(ui->ini.reset_goto, reset, sizeof reset);
     nm_screen_printf(&ui->scr, 4, 1, NM_ATTR_NORMAL, "%s", reset);
     nm_screen_printf(&ui->scr, 5, 1, NM_ATTR_NORMAL, "GDEMU.INI      %s", ui->scan.have_ini ? "found" : "not found");
@@ -281,10 +281,31 @@ static void boot_work(nm_ui_t *ui)
         ui->state = NM_S_NOFW;
         return;
     }
-    if (ngdev_init() != 0) { to_nosd(ui, "no disk"); return; }
-    if (ngfs_mount_light(why, sizeof why) != NG_OK) { to_nosd(ui, why); return; }
+    nm_sd_init(&ui->sd, &ui->fw);
+    if (nm_sd_open(&ui->sd, nm_plat_millis(), why, sizeof why) != 0) { to_nosd(ui, why); return; }
+    if (ngfs_mount_light(why, sizeof why) != NG_OK) { nm_sd_end(&ui->sd); to_nosd(ui, why); return; }
     ui->sd_mounted = 1;
     start_scan(ui);
+}
+
+/* The light mount goes and the card is given back (b4: DISARM), without I/O to the card: before a launch, the BIOS, the
+   network screen.  The menu never wrote, so the firmware's view of the card is still right (no reset needed). */
+static void sd_release(nm_ui_t *ui)
+{
+    nm_art_cancel(&ui->art);
+    if (ui->sd_mounted) { ngfs_unmount(); ui->sd_mounted = 0; }
+    nm_sd_end(&ui->sd);
+}
+
+/* the light mount again (after a dialog / the network screen): b4 ARMs again first */
+static int sd_remount(nm_ui_t *ui)
+{
+    char why[96];
+    if (ui->sd_mounted) return 0;
+    if (nm_sd_open(&ui->sd, nm_plat_millis(), why, sizeof why) != 0) { to_nosd(ui, why); return -1; }
+    if (ngfs_mount_light(why, sizeof why) != NG_OK) { nm_sd_end(&ui->sd); to_nosd(ui, why); return -1; }
+    ui->sd_mounted = 1;
+    return 0;
 }
 
 /* ---- launching ---- */
@@ -327,17 +348,14 @@ static void begin_launch(nm_ui_t *ui)
     nm_art_cancel(&ui->art);                                        /* its file must be closed before the volume goes */
     nm_launch_begin(&ui->launch, g->number, g->folder, nm_ini_ready_limit_ms(&ui->ini));
     ui->sd_mounted = 0;
+    nm_sd_end(&ui->sd);                                             /* b4 refuses a disc switch while the SD session is armed */
     ui->state = NM_S_LAUNCH;
 }
 
 /* back to the list after a dialog: the light mount comes back (the menu's own image is still the mounted one) */
 static void back_to_list(nm_ui_t *ui)
 {
-    char why[96];
-    if (!ui->sd_mounted) {
-        if (ngfs_mount_light(why, sizeof why) != NG_OK) { to_nosd(ui, why); return; }
-        ui->sd_mounted = 1;
-    }
+    if (sd_remount(ui) != 0) return;
     ui->state = NM_S_LIST;
 }
 
@@ -415,6 +433,10 @@ static void draw_state(nm_ui_t *ui)
         break;
     case NM_S_NOSD: {
         char w[120];
+        if (!strncmp(ui->why, "SD card", 7)) {                     /* b4: the ARM (nm_sd.c) */
+            draw_text_screen(ui, ui->why, "NetGD did not open the SD card for reading.", "Reset the console to try again.", NULL, NULL);
+            break;
+        }
         snprintf(w, sizeof w, "SD card: %s", ui->why);
         draw_text_screen(ui, w, "The menu needs a FAT32 card (first partition)", "in the NetGD board's SD slot.", NULL, NULL);
         break;
@@ -545,8 +567,7 @@ static uint32_t hk_millis(void *ctx) { (void)ctx; return nm_plat_millis(); }
 static void hk_before_session(void *ctx)
 {
     nm_ui_t *ui = (nm_ui_t *)ctx;
-    nm_art_cancel(&ui->art);
-    if (ui->sd_mounted) { ngfs_unmount(); ui->sd_mounted = 0; }
+    sd_release(ui);                     /* net_start did it already; b4: netgd-recv's session ARMs by itself */
 }
 
 /* The PC asked for force on a protected folder: A released and then held for a second allows it, B or 30 s refuses (design 8.3).
@@ -631,8 +652,8 @@ static void net_start(nm_ui_t *ui)
     if (r != 0) { set_msg(ui, why[0] ? why : "No IP address", 6000); return; }
     if (nm_net_listen(NGTP_PORT) != 0) { set_msg(ui, "Cannot listen on the port", 3000); return; }
     nm_net_udp_listen(NGTP_PORT);                                   /* discovery is optional: no message when it fails */
-    nm_art_cancel(&ui->art);
-    if (ui->sd_mounted) { ngfs_unmount(); ui->sd_mounted = 0; }     /* the light mount and a write session never coexist */
+    sd_release(ui);                                                 /* the light mount and a write session never coexist; b4:
+                                                                       netgd-recv's session ARMs by itself */
     ui->code = nm_ui_code_from_seed(nm_plat_entropy());
     memset(&hk, 0, sizeof hk);
     hk.ctx = ui; hk.line = hk_line; hk.progress = hk_progress; hk.stop = hk_stop; hk.confirm = hk_confirm;
@@ -648,7 +669,6 @@ static void net_start(nm_ui_t *ui)
 /* Leave the transfer screen: close the session if it is open, stop the network, read the card again. */
 static void net_close(nm_ui_t *ui)
 {
-    char why[96];
     int closed_anyway = 0;
     ng_err_t e = ngtp_srv_end(&ui->srv, 1);
     nm_net_close_client();
@@ -665,8 +685,7 @@ static void net_close(nm_ui_t *ui)
         }
         closed_anyway = 1;
     }
-    if (ngfs_mount_light(why, sizeof why) != NG_OK) { to_nosd(ui, why); return; }
-    ui->sd_mounted = 1;
+    if (sd_remount(ui) != 0) return;
     ui->msg[0] = 0;
     start_scan(ui);
     if (closed_anyway) set_msg(ui, "The end command failed, but the session is closed", 6000);
@@ -719,6 +738,17 @@ void nm_ui_step(nm_ui_t *ui)
     if (ui->b_wait_release) {           /* B stopped an operation: the press that did it must not count as a new B (R104 D) */
         if (ui->in.held & NM_BTN_B) ui->events &= ~(uint32_t)NM_BTN_B;
         else ui->b_wait_release = 0;
+    }
+
+    /* b4: the SD session must still be armed before this frame reads the card (scan, box art) */
+    if (ui->sd_mounted) {
+        char why[96];
+        if (nm_sd_keepalive(&ui->sd, ui->now, why, sizeof why) != 0) {
+            nm_art_cancel(&ui->art);                                /* no I/O: device 1 no longer answers */
+            ngfs_unmount();                                         /* read-only: no flush */
+            ui->sd_mounted = 0;
+            to_nosd(ui, why);
+        }
     }
 
     switch (ui->state) {
@@ -777,8 +807,7 @@ void nm_ui_step(nm_ui_t *ui)
 
     case NM_S_CONFIRM_BIOS:
         if (ui->events & NM_BTN_A) {
-            nm_art_cancel(&ui->art);
-            if (ui->sd_mounted) { ngfs_unmount(); ui->sd_mounted = 0; }
+            sd_release(ui);
             enter_handoff(ui, "Returning to the BIOS menu ...", NM_HANDOFF_BIOS);
         } else if ((ui->events & NM_BTN_B) || stuck_back(ui)) {
             ui->state = NM_S_LIST;
@@ -796,7 +825,7 @@ void nm_ui_step(nm_ui_t *ui)
 
     case NM_S_NOFW:
     case NM_S_NOSD:
-        if (ui->events & NM_BTN_START) nm_plat_handoff(NM_HANDOFF_BIOS);
+        if (ui->events & NM_BTN_START) { sd_release(ui); nm_plat_handoff(NM_HANDOFF_BIOS); }
         break;
 
     default:

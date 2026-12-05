@@ -9,6 +9,7 @@
 #include "nm_scan.h"
 #include "nm_launch.h"
 #include "nm_art.h"
+#include "nm_sd.h"
 #include "ngtp_srv.h"
 #include "fwctl.h"
 #include "ng_btnguard.h"
@@ -93,6 +94,7 @@ typedef struct {
     uint32_t confirm_max_ms;            /* no answer: refused after this long */
 
     int sd_mounted;                     /* the light mount is active */
+    nm_sd_t sd;                         /* how the card is opened for reading (b4: the keyed ARM, nm_sd.h) */
     nm_art_t art;                       /* the box art of the game under the cursor (step 11) */
     int art_layout;                     /* a picture has been shown: the list rows keep clear of the art block from now on */
     nm_launch_t launch;
