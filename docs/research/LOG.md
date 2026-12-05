@@ -3401,6 +3401,7 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 試験：`tools/netgd` 274 件（1 件 skip：シンボリックリンクを作れない Windows。最初のコミットで 242 → 269：`tests/test_cue.py` 12、`test_mcp_tools.py` +4（`TestInstallMgr`）と cue の 1 か所、`test_mcp_fake_dc.py` +4、`test_gui_models.py` +4、`test_gui_adapter.py` +2、`test_gui_qt.py` +1。直しで +5：別のディスクの同じ名前、CRC の失敗からの頭からの送り直し、overwrite のプレビューとトラック、シンボリックリンク、install-mgr の `name.txt`。offscreen）、`tools/netgd-send` 111 件、すべて成功。cue は合成の cue と模様のバイトだけ（ゲームのデータは使っていない）。
 - 残る危険・未確認：(1) 実機の netgd-mgr で、括弧・空白入りの長い名前の PUT と、オフセット 1 の 1 バイトの範囲の答え（仕様 §PUT では `offset_mismatch {"have"}`、疑似 DC では確認）。(2) netgd-mgr を起動し直すと途中のファイルは頭から（RAM の 1 本だけ）。(3) cue のフォルダは `verify /NN`（`NETGD.MF`）で検査できない。(4) 純正 6.0 は cue を受けない（R222）ので、このフォルダは NetGD のファーム専用。
 - 実機で見ること：(a) GUI と MCP の install-mgr で A の窓が出て目印が付く、B で付かない。(b) `netgd send X.cue --slot N` → GDmenu に出て起動（R226 と同じ確認）、途中で止めて同じコマンドで続きから、`ls --titles` に題名。
+- **実機（2026-12-05、netgd-mgr 1ee48b3d をフォルダ 176 から単体起動、PC は a645c7e1）**：利用者自身の Redump の cue/bin（空白と括弧入りの長い名前、bin 3 本で 1.1 GiB）を `netgd send <cue> --slot 177` で送信。4%（45 MiB、Track 1・2 は書き終わり、Track 3 の途中）で PC のプロセスを止め、同じコマンドで「途中から再開」→ 検証して確定まで完了（3,304 秒、再開後の送信は約 445 KiB/s）。カードの 177 は bin 3 本・name.txt・disc.cue（最後）。`netgd end` → リセット → GDmenu から 177 を選んでタイトル画面まで（OK）。長い名前の PUT は netgd-mgr で問題なし。Track 3 が先頭から送り直されたか続きからかは、ログが無く確かめていない。
 
 ## 判断の記録（Decisions）
 
