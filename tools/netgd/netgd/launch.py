@@ -55,12 +55,23 @@ def _write_state(d):
         json.dump(d, f, indent=1)
 
 
+def exe_dir():
+    """The folder of netgd.exe / netgd-gui.exe when frozen by PyInstaller, else None."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return None
+
+
 def find_dc_tool_ip():
-    """Like dc-bba-tools scripts/_common.ps1: $env:DC_TOOL_IP, then DreamSDK ($env:DREAMSDK_HOME or C:\\DreamSDK)
-    opt\\toolchains\\dc\\bin\\dc-tool-ip.exe, then PATH.  None if not found."""
+    """Like dc-bba-tools scripts/_common.ps1: $env:DC_TOOL_IP, then (frozen exe only) dc-tool-ip.exe next to the
+    program, then DreamSDK ($env:DREAMSDK_HOME or C:\\DreamSDK) opt\\toolchains\\dc\\bin\\dc-tool-ip.exe, then PATH.
+    None if not found."""
     env = os.environ.get("DC_TOOL_IP")
     if env:
         return env if os.path.exists(env) else None
+    d = exe_dir()
+    if d and os.path.isfile(os.path.join(d, "dc-tool-ip.exe")):
+        return os.path.join(d, "dc-tool-ip.exe")
     sdk = os.environ.get("DREAMSDK_HOME") or r"C:\DreamSDK"
     p = os.path.join(sdk, "opt", "toolchains", "dc", "bin", "dc-tool-ip.exe")
     if os.path.exists(p):
@@ -105,8 +116,8 @@ def find_mgr_elf():
     if env:
         return env if os.path.exists(env) else None
     cands = [os.path.join(REPO_TOOLS, "netgd-mgr", "netgd-mgr.elf")]
-    if getattr(sys, "frozen", False):       # netgd.exe (PyInstaller): netgd-mgr.elf next to the program
-        cands.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "netgd-mgr.elf"))
+    if exe_dir():       # netgd.exe / netgd-gui.exe (PyInstaller): netgd-mgr.elf next to the program
+        cands.insert(0, os.path.join(exe_dir(), "netgd-mgr.elf"))
     for p in cands:
         if os.path.exists(p):
             return p
@@ -119,8 +130,8 @@ def find_mgr_cdi():
     if env:
         return env if os.path.exists(env) else None
     cands = [os.path.join(REPO_TOOLS, "netgd-mgr", "netgd-mgr.cdi")]
-    if getattr(sys, "frozen", False):       # netgd.exe (PyInstaller): netgd-mgr.cdi next to the program
-        cands.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "netgd-mgr.cdi"))
+    if exe_dir():       # netgd.exe / netgd-gui.exe (PyInstaller): netgd-mgr.cdi next to the program
+        cands.insert(0, os.path.join(exe_dir(), "netgd-mgr.cdi"))
     for p in cands:
         if os.path.exists(p):
             return p
@@ -134,7 +145,9 @@ def ping(host, timeout=1.0):
     else:
         cmd = ["ping", "-c", "1", "-W", str(max(1, int(timeout))), host]
     try:
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout + 5)
+        # CREATE_NO_WINDOW: from the windowed netgd-gui.exe a console ping would flash a black window
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout + 5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Windows ping returns 0 for "Destination host unreachable" replies from the PC itself: look for a TTL
@@ -176,6 +189,9 @@ def start(host=DEFAULT_HOST, port=DEFAULT_PORT, elf=None, dc_tool=None, wait_s=2
     tool = dc_tool or find_dc_tool_ip()
     if not tool or not os.path.exists(tool):
         raise LaunchError("no_dc_tool", "dc-tool-ip not found (set DC_TOOL_IP or DREAMSDK_HOME)")
+    if tool.lower().endswith(".py") and exe_dir():
+        # frozen: sys.executable is netgd.exe, not a Python that could run the script
+        raise LaunchError("no_dc_tool", "a .py dc-tool needs Python; use dc-tool-ip.exe with netgd.exe")
     elf = elf or find_mgr_elf()
     if not elf or not os.path.exists(elf):
         raise LaunchError("no_elf", "netgd-mgr.elf not found (set NETGD_MGR_ELF or build tools/netgd-mgr)")
