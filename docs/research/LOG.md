@@ -3473,6 +3473,27 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 入れていないもの：MCP サーバ（`netgd.mcp_server`）は exe に入れていない（MCP SDK が要る。今までどおり `py -3`）。
 - 残ること：(a) Python の入っていない別の PC で `netgd-gui.exe` を起動（VC ランタイムは `_internal\` に入っている）。(b) 実機で exe から `start`（dc-tool-ip を exe の隣に置く）と `install-mgr`（`netgd-mgr.cdi` を隣に置く）。(c) ウイルス対策ソフトの誤検知（署名なし）。
 
+### R234 まとめての実機試験の準備：キットを作るスクリプト・PC 側の手順のスクリプト・手順書（Opus）
+
+- 担当：Opus。ブランチ `feat/hwprep`（worktree `H:\OpenGDEmu-wt-hwprep`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機は使っていない**（BBA・dc-tool-ip・probe・SD カードには触れていない）。
+- 問い：実機の確認待ち（R227 maple の上限、R229、R230 cue のイメージ・ジョブ、R231 大きい PUT、R232 exe、判断メモ read-mode-default.md §7 の H1〜H5・H8、VMU の試験）を 1 回の座り作業で、リセットとファームの入れ替えを少なく片づけられるか。
+- 作ったもの：
+  - `tools/netgd/hwtest/build-hwkit.ps1`：`H:
+etgd-test\hwkit\`（リポジトリの外。中にあれば断る）に、新しい netgd-mgr の CDI／ELF、netgd-menu.elf（dcload 用）、製品の設定の v7n の OGF（`b4,resident`、`NETGD_B4_DIR=01 NETGD_B4_NOP=auto NETGD_B8_RD=v7n`、ほかの `NETGD_*` は消して既定、`DEFMT_RTT_BUFFER_SIZE=4096`、タグ `b8i7n`、fwimage `--layout 16k seal` → `build --format 3`（大きさの確認）→ `--fill`）、任意の H8 の試験ビルド、戻し用の OGF の写し（b8i-v7n・b8i-v6・b7v14）、OGF ごとの netgd-ogfput（`OGF_PATH=/pc/netgd-test/hwkit/fw/…`）、exe（`build_exe.ps1`、隣に netgd-mgr.cdi／.elf）、乱数の試験ファイル（1 GiB と 2 MiB、種つき、同じなら作り直さない）、`MANIFEST.txt`（commit・大きさ・sha256・CRC32）。何度でも走らせられる（マージの後に本流で作り直す）。
+  - `tools/netgd/hwtest/hw-session.ps1`（PowerShell 5.1）：区切り A0（旧 netgd-mgr 176 で info・カードの一覧・`NETGD.OGF` のハッシュ）→ A1（旧の PUT）→ A2（178 に install-mgr、A2 に VMU を挿して起動）→ A3（新の PUT）→ A4（`verify --crc32`、`-ReadBack` で GET）→ A5（古い PC のふり：`contig` なし・30 s で 400／600 MiB の最初の範囲だけ）→ A9（`/NGHWTEST` を消す）→ D（exe・GUI）→ E（`vmu-write-test.ps1`）→ A6（cue を 179 へ、150 s で止め、netgd-mgr を起動し直して `--json` の `resumed: true`、`verify /179`、GDmenu から起動）→ C（netgd-menu を dcload から、A2 に VMU）→ B（ハッシュが v7n なら何もしない、違えば `-AllowFlash` のときだけ netgd-ogfput）→ H（H1〜H5 を問いで記録）→ H8（任意）、R（戻す）。`-Section`／`-From` で続きから。書くのは自分で作るフォルダ（178・179・`/NGHWTEST`）だけで、A0 の時点であったフォルダと `01 150 0151 0152 160〜163 170 172〜177` は断る。消すのは `/NGHWTEST` だけ。記録は `H:
+etgd-test\hw-session-<日時>.txt` と `hwkit\sessionesults.txt`。
+  - `tools/netgd/hwtest/hwkit_util.py`：試験ファイルの生成、sha256／CRC32、カードの一覧（読むだけ：種類・題名・高密度域の音声トラック＝ CD-DA の候補・高密度域の 2352 B のデータトラック＝ MvC2 の形）、古い PC の最初の範囲。
+  - `docs/research/hw-session-2026-12.md`：ユーザー向けの順番つきの手順書（区切りごとの操作・期待する画面・合否・時間・戻し方・開いている問い）。
+- 分かったこと：
+  - **H1〜H5 にファームの入れ替えは要らない見込み**：R226 で入れた b8i-v7n（製品の設定）がそのまま判断メモ §7 の対象で、R225（44704c93）から cb9584eb までファームのコードは `pinfind.rs` の 1 行（b4 に入らない）しか変わっていない。A0 でカードの `NETGD.OGF` のハッシュを比べて決める。
+  - 作り直した v7n はイメージ **113,152 B**（上限 114,176 B、**残り 1,024 B**）、b8i-v7n と同じ大きさ。バイトは違う（51,206 B）：panic の場所に埋まるソースの絶対パス（worktree の名前）の違いで、後ろの配置がずれるだけ。パスの長さで大きさが変わりうるので、512 B の境目の近くでは注意（今は残り 1,024 B）。H8 の試験ビルド（`NETGD_B7_SDERR_N=50 NETGD_B8_RD=v7n NETGD_B4_DIAG=1 NETGD_B4_SDW=0`）は 108,032 B。
+  - netgd-mgr は `NETGD.OGF` に書けない（R219 の保護）ので、「SD の自動更新を netgd-mgr で置いて」はできない。ファームは netgd-ogfput（dcload）か、PC で SD に置くかだけ。
+  - 以前の計画の「フォルダ 150 = Crazy Taxi」は誤り：150 は gd_b0hello の細切れ（R213）、0151 が細切れの Crazy Taxi。普通の Crazy Taxi・MvC2・CD-DA のゲームの番号は A0 の一覧で決める（b7 の計画では 16・17）。
+  - netgd-menu は dcload から走らせられる（一覧と起動だけ、README）ので、フォルダ 01 を入れ替えずに C ができる。
+- 試験：キットのビルドを 1 回通した（261 s、`H:
+etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 DC（`tests/fake_dc.py`、標準入力で答え）に向けて A0・A1・A2・A3・A4・A5・A6（合成の cue/bin、8 s で止めて続き、`verify /179`）・A9・B を通し、フォルダの守り（176・0151 を断る、150 が既にあれば止まる）を確かめた。D（GUI が開く）・C・H・H8・R は実機の手順だけ。
+- 残ること：実機で手順書のとおりに行う（ユーザー）。fix/pre-hw の直しのマージの後、本流で `build-hwkit.ps1` を走らせ直す。B で書くとき・H8・R は書き込み前のレビュー（Sonnet）の後で `-AllowFlash`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
