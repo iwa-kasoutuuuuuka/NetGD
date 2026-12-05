@@ -78,8 +78,10 @@ def protected_roots(mounted=None, self_folder=None):
     out = [(p, "system_file") for p in SYSTEM_FILES] + [(MENU_FOLDER, "menu")]
     if mounted and mounted != "/":
         out.append((mounted, "mounted"))
-    if self_folder and self_folder != "/":
-        out.append((self_folder, "self"))
+    # self_folder: netgd-mgr's own folder, or a list of them (a DC that keeps several)
+    for sf in ([self_folder] if isinstance(self_folder, str) else list(self_folder or [])):
+        if isinstance(sf, str) and sf and sf != "/":
+            out.append((sf, "self"))
     return out
 
 

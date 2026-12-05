@@ -394,7 +394,8 @@ def build_parser():
     p = sub.add_parser("info", help="version, session, mounted image, free space, VMUs")
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("send", help="write a .gdi/.cdi to the SD card (resumable)")
+    p = sub.add_parser("send", help="write a .gdi/.cdi, or a Redump GD-ROM .cue with its .bin files, to the SD card "
+                                    "(resumable)")
     p.add_argument("image")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--slot", type=_slot_arg, help="numbered folder N, or auto (default when no --name)")
@@ -403,7 +404,7 @@ def build_parser():
     p.add_argument("--art", metavar="PICTURE", help="box art (PNG or NETGD.ART) sent as NETGD.ART")
     p.add_argument("--mode", choices=("new", "resume", "overwrite"), default="resume")
     p.add_argument("--via", choices=("auto", "http", "pc"), default="auto",
-                   help="auto: /pc/ under dcload, else HTTP")
+                   help="auto: /pc/ under dcload, else HTTP (a .cue set always goes over HTTP)")
     p.add_argument("--allow-fragmented", action="store_true")
     p.add_argument("--no-verify", action="store_true", help="skip the read-back before the commit")
     p.set_defaults(func=cmd_send)

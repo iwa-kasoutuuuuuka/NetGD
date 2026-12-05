@@ -7,7 +7,7 @@
      flaky     every block fails twice, then answers
      other     a sub-device that is no memory card
      readonly  reads fine, every write fails
-   What cannot be tested here: KOS's own maple scan (see main_kos.c, mgr_maple_wait_scan). */
+   What cannot be tested here: KOS's own maple scan (see main_kos.c and ng_maple_wait.h, ng_maple_wait_scan). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

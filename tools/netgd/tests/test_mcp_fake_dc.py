@@ -209,6 +209,86 @@ class TestStatusAndSd(Base):
         self.assertFalse(self.dc.exists("/07"))
 
 
+class TestInstallMgrAndCue(Base):
+    """sd_install_mgr and a .cue through sd_send_image, end to end (LOG R228)"""
+
+    def test_install_mgr_preview_confirm_a(self):
+        from test_install_mgr import make_cdi
+        self.dc.approval = "manual"
+        cdi = self.pc("mgr/netgd-mgr.cdi", make_cdi("NETGD MANAGER"))
+        p = self.t.sd_install_mgr(cdi)
+        self.assertEqual(p["expect"], ["/02"])
+        self.assertFalse(self.dc.exists("/02"))
+        r = self.t.sd_install_mgr(cdi, slot=p["slot"], confirm=True, expect=p["expect"], wait_s=1)
+        self.assertEqual(r["status"], "pending_approval", r)
+        self.assertEqual(r["approval"]["op"], "sd.selftag")
+        self.assertTrue(self.dc.exists("/02/DISC.CDI"))
+        self.assertFalse(self.dc.exists("/02/NETGD-MGR.TAG"))
+        self.dc.press_a()
+        d = self.t.vmu_event_status(r["event_id"], wait_s=10)
+        self.assertEqual(d["status"], "done", d)
+        self.assertEqual((d["result"]["folder"], d["result"]["tagged"]), ("/02", True))
+        self.assertTrue(self.dc.exists("/02/NETGD-MGR.TAG"))
+
+    def test_install_mgr_refused_for_a_game(self):
+        from test_install_mgr import make_cdi
+        cdi = self.pc("g/game.cdi", make_cdi("SOME GAME"))
+        p = self.t.sd_install_mgr(cdi, slot=9)
+        e = self.assertCode("not_mgr", self.t.sd_install_mgr, cdi, slot=9, confirm=True, expect=p["expect"])
+        self.assertEqual(e.detail.get("why"), "title")
+        self.assertFalse(self.dc.exists("/09/NETGD-MGR.TAG"))
+
+    def test_send_cue(self):
+        from test_cue import write_set
+        cue = write_set(os.path.join(self.root, "redump"))
+        r = self.t.sd_send_image(cue, slot=6, wait_s=30)
+        self.assertEqual(r["status"], "done", r)
+        self.assertEqual(r["result"]["kind"], "cue")
+        names = sorted(e["name"] for e in self.t.sd_list("/06")["entries"])
+        self.assertIn("disc.cue", names)
+        self.assertIn("Game (Track 3).bin", names)
+        self.assertEqual(self.dc.read("/06/name.txt"), b"SYNTH GAME\n")
+
+    def test_cue_names_outside_the_roots_are_refused(self):
+        from test_cue import write_set
+        outside = os.path.join(self.tmp, "outside")
+        cue = write_set(outside)
+        self.assertCode("outside_roots", self.t.sd_send_image, cue, slot=7)
+        self.assertFalse(self.dc.exists("/07"))
+
+    def test_cue_bin_that_links_outside_the_root_is_refused(self):
+        """a .bin inside the root that is a symlink to a file outside it is not read or sent"""
+        from test_cue import write_set
+        outside = os.path.join(self.tmp, "outside")
+        write_set(outside)
+        game = os.path.join(self.root, "game")
+        cue = write_set(game)
+        link = os.path.join(game, "Game (Track 3).bin")
+        os.remove(link)
+        try:
+            os.symlink(os.path.join(outside, "Game (Track 3).bin"), link)
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest("cannot create a file symlink here (Windows without the symlink right)")
+        n = len(self.dc.requests)
+        self.assertCode("outside_roots", self.t.sd_send_image, cue, slot=7)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/07"))
+
+    def test_install_mgr_name_txt_outside_the_roots_is_refused(self):
+        """install-mgr reads a name.txt next to the CDI: the backend checks it against the roots too"""
+        from test_install_mgr import make_cdi
+        from netgd.mcp.paths import PcRoots as Roots
+        cdi = self.pc("mgr/netgd-mgr.cdi", make_cdi("NETGD MANAGER"))
+        self.pc("mgr/name.txt", b"netgd-mgr\n")
+        t = NetgdTools(self.backend, Roots([cdi]), approval_wait_s=1.0, tick_s=0.05)    # the CDI only
+        p = t.sd_install_mgr(cdi, slot=8)
+        n = len(self.dc.requests)
+        e = self.assertCode("outside_roots", t.sd_install_mgr, cdi, slot=8, confirm=True, expect=p["expect"])
+        self.assertIn("name.txt", e.message)
+        self.assertFalse(any(m != "GET" for m, _ in self.dc.requests[n:]))
+        self.assertFalse(self.dc.exists("/08"))
+
+
 class TestVmu(Base):
     def setUp(self):
         Base.setUp(self)

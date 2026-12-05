@@ -51,7 +51,7 @@ JA = {
     "sd.delete.head": "次の {n} 件（合計 {size}）を SD カードから削除します。元に戻せません。",
     "sd.delete.locked": "保護されているため削除しない項目:",
     "sd.delete.none": "削除できる項目がありません（すべて保護されています）。",
-    "sd.drop.hint": "GDI / CDI イメージやファイルをここにドラッグ＆ドロップすると SD カードに送れます",
+    "sd.drop.hint": "GDI / CDI / CUE イメージやファイルをここにドラッグ＆ドロップすると SD カードに送れます",
     "sd.drop.confirm": "{what} を SD のフォルダ {folder} に送ります。\n{size}、予想時間 約 {eta}。",
     "sd.drop.image": "イメージ {name}",
     "sd.drop.files": "{n} 個のファイル",
@@ -62,6 +62,17 @@ JA = {
     "sd.verify.file": "サイズ {size}、CRC-32 {crc}",
     "sd.drop.overwrite": "注意: 次のファイルは SD に既にあり、上書きされます:",
     "sd.invalid_name": "使えない名前です（ASCII の英数字と - _ . のみ、1〜64 文字）。",
+    "mgr.install": "netgd-mgr を SD に入れる...",
+    "mgr.pick": "netgd-mgr.cdi を選ぶ",
+    "mgr.folder.prompt": "入れる番号フォルダ（例 02）:",
+    "mgr.folder.bad": "番号フォルダ（02〜9999 の数字）を指定してください。",
+    "mgr.not_cdi": "netgd-mgr の .cdi を選んでください: {path}",
+    "mgr.confirm": "{name} を SD のフォルダ {folder} に書き込み、netgd-mgr 自身のフォルダとして目印（NETGD-MGR.TAG）を付けます。\n"
+                   "{size}。書き込みのあと Dreamcast に確認が出るので A を押してください（B で取り消し）。\n"
+                   "フォルダに netgd-mgr 以外のものがあると Dreamcast が断ります。",
+    "mgr.installed": "netgd-mgr を {folder} に入れ、目印を付けました。GDmenu から起動できます。",
+    "mgr.already": "{folder} は既に netgd-mgr のフォルダです（何も変えていません）。",
+    "mgr.not_mgr": "Dreamcast が目印を断りました: {folder} には netgd-mgr の CDI だけが入っている必要があります（{why}）。",
 
     # transfers
     "xfer.title": "転送",
@@ -180,7 +191,7 @@ EN = {
     "sd.delete.head": "Delete these {n} item(s) ({size} in total) from the SD card? This cannot be undone.",
     "sd.delete.locked": "Protected, will not be deleted:",
     "sd.delete.none": "Nothing can be deleted (everything selected is protected).",
-    "sd.drop.hint": "Drag & drop GDI / CDI images or files here to send them to the SD card",
+    "sd.drop.hint": "Drag & drop GDI / CDI / CUE images or files here to send them to the SD card",
     "sd.drop.confirm": "Send {what} to SD folder {folder}?\n{size}, about {eta}.",
     "sd.drop.image": "image {name}",
     "sd.drop.files": "{n} file(s)",
@@ -191,6 +202,17 @@ EN = {
     "sd.verify.file": "size {size}, CRC-32 {crc}",
     "sd.drop.overwrite": "Note: these files are already on the SD card and will be replaced:",
     "sd.invalid_name": "Invalid name (ASCII letters, digits and - _ . only, 1 to 64 characters).",
+    "mgr.install": "Install netgd-mgr on the SD card...",
+    "mgr.pick": "Choose netgd-mgr.cdi",
+    "mgr.folder.prompt": "Numbered folder to put it in (e.g. 02):",
+    "mgr.folder.bad": "Give a numbered folder (02 to 9999).",
+    "mgr.not_cdi": "Choose netgd-mgr's .cdi: {path}",
+    "mgr.confirm": "Write {name} to SD folder {folder} and mark it as netgd-mgr's own folder (NETGD-MGR.TAG)?\n"
+                   "{size}. After the copy the Dreamcast asks for confirmation: press A (B cancels).\n"
+                   "The Dreamcast refuses when the folder holds anything but netgd-mgr.",
+    "mgr.installed": "netgd-mgr is in {folder} and marked. Start it from GDmenu.",
+    "mgr.already": "{folder} already is netgd-mgr's folder (nothing changed).",
+    "mgr.not_mgr": "The Dreamcast refused the mark: {folder} must hold netgd-mgr's CDI alone ({why}).",
 
     "xfer.title": "Transfer",
     "xfer.cancel": "Cancel",

@@ -23,7 +23,12 @@
 
 /* No INIT_CDROM: KOS must not send its own commands to the drive (as netgd-fwupd / gdprobe).
  * dcload-ip provides /pc/. */
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "../../netgd-recv/src/ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 #define STR_(x) #x
 #define STR(x)  STR_(x)
