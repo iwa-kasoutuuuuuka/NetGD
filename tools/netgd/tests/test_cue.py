@@ -390,10 +390,45 @@ class CueJobTest(DcTest):
         p = write_set(root, text=text)
         os.rename(os.path.join(root, "Game (Track 1).bin"), os.path.join(root, "TRACK0~1.BIN"))
         log = []
-        r = ops.send_image(self.c, p, slot=21, log=lambda k, kw: log.append(k))
+        r = ops.send_image(self.c, p, slot="auto", log=lambda k, kw: log.append(k))
         self.assertIn("cue_plain", log)
         self.assertIsNone(r["job"])
-        self.assertTrue(self.dc.exists("/21/disc.cue"))
+        self.assertTrue(self.dc.exists(r["folder"] + "/disc.cue"))
+        self.assertEqual(self.c.probe(r["folder"])["class"], "complete")
+        # again with auto: the finished plain-file folder (class "complete" on this DC) is found, nothing is sent
+        r2 = ops.send_image(self.c, p, slot="auto")
+        self.assertEqual((r2["folder"], r2["sent_files"]), (r["folder"], 0))
+        with self.assertRaises(ops.ImageError) as e:
+            ops.send_image(self.c, p, slot=22, via="pc")
+        self.assertIn("plain files", str(e.exception))
+
+    def test_folder_started_as_plain_files_goes_on_as_plain_files(self):
+        p = self.make()
+        with open(self.path("cueset", "Game (Track 1).bin"), "rb") as f:
+            t1 = f.read()
+        self.c.mkdir("/15")                                 # what an interrupted R228 send leaves: a .bin, no NETGD.MF
+        self.c.write_file("/15/Game (Track 1).bin", t1, len(t1))
+        log = []
+        r = ops.send_image(self.c, p, slot=15, log=lambda k, kw: log.append(k))
+        self.assertIn("cue_plain", log)
+        self.assertEqual((r["job"], r["sent_files"]), (None, 4))
+        self.assertTrue(self.dc.exists("/15/disc.cue"))
+        self.assertFalse(self.dc.exists("/15/NETGD.MF"))
+        # a folder of something else: still refused, nothing written
+        self.c.mkdir("/16")
+        self.c.write_file("/16/x.gdi", b"1\n", 2)
+        with self.assertRaises(cl.Exists):
+            ops.send_image(self.c, p, slot=16)
+        self.assertEqual(self.folder_names("/16"), ["x.gdi"])
+
+    def test_other_manifest_errors_are_not_hidden(self):
+        p = self.make()
+        plan = ops.plan_image(p, slot=12)
+        plan.files = plan.files * 30                        # more than 128 file lines (and duplicates)
+        with self.assertRaises(ops.ManifestError) as e:
+            ops.send_image(self.c, p, slot=12, plan=plan)
+        self.assertNotIsInstance(e.exception, ops.CueNameError)
+        self.assertFalse(self.dc.exists("/12"))
 
     def test_via_pc_under_dcload(self):
         self.dc.mode = "dcload"

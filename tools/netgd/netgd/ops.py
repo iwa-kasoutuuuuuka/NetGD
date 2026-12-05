@@ -22,7 +22,7 @@ from netgd_send import estimate as estmod  # noqa: E402
 from netgd_send import image as imgmod  # noqa: E402
 from netgd_send import job as jobmod  # noqa: E402
 from netgd_send import push as pushmod  # noqa: E402
-from netgd_send.manifest import FileEntry, Manifest, ManifestError  # noqa: E402
+from netgd_send.manifest import CueNameError, FileEntry, Manifest, ManifestError  # noqa: E402
 
 ImageError = imgmod.ImageError
 __all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put", "estimate_lines", "ImageError",
@@ -199,16 +199,18 @@ def choose_slot(client, plan, cue_job=False):
     return imgmod.slot_folder(pushmod.first_free_slot(used)), False
 
 
-def _choose_cue_slot(client, plan):
+def _choose_cue_slot(client, plan, cue_complete=False):
     """--slot auto for a cue set: a numbered folder (class "other": no .gdi/.cdi, no unfinished image job) that holds
     nothing but files of this very set -- an earlier send that stopped, or a finished one -- is used again; otherwise
-    the lowest free number from 02."""
+    the lowest free number from 02.  cue_complete: the DC classes a folder with a .cue "complete" (R230), so finished
+    sets are looked for there too (an older DC classes them "other"; its "complete" folders hold a .gdi/.cdi)."""
     entries = client.ls("/", classify=True)
     used, cand = set(), []
+    classes = ("other", "complete") if cue_complete else ("other",)
     for e in entries:
         if e.get("type") == "dir" and re.fullmatch(r"\d{2,4}", e["name"]) and int(e["name"]) >= 1:
             used.add(int(e["name"]))
-            if e.get("class", "other") == "other" and int(e["name"]) >= 2:
+            if e.get("class", "other") in classes and int(e["name"]) >= 2:
                 cand.append(e["name"])
     want = {f.name.lower(): f for f in plan.files}
     for nm in sorted(cand, key=int):
@@ -291,15 +293,21 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     info = client.info()
     if plan.kind == "cue":
         job = cue_jobs(info)
+        why = "this netgd-mgr takes a .cue set over HTTP only (use --via http or auto)"
         if job:
             try:
                 plan.manifest(plan.folder or "02")      # names the DC's cue rules refuse: plain files, as before
-            except ManifestError as e:
+            except CueNameError as e:                   # (any other manifest error is raised as for a .gdi)
                 job = False
+                why = "%s: this cue set goes as plain files, over HTTP only (use --via http or auto)" % e
                 _emit(log, "cue_plain", reason=str(e))
+        if job and plan.folder is not None and mode == "resume" and _legacy_cue_folder(client, plan.folder):
+            job = False                                 # a folder an R228 send filled with plain files: go on so
+            why = "/%s was started as plain files: it goes on over HTTP only (use --via http or auto)" % plan.folder
+            _emit(log, "cue_plain", reason="plain-file folder")
         if not job:
             if via == "pc":
-                raise ImageError("this netgd-mgr takes a .cue set over HTTP only (use --via http or auto)")
+                raise ImageError(why)
             return _send_cue(client, plan, info, mode, verify, progress, log, t0)
     dcload = info.get("mode") == "dcload"
     # pc_sources false: started from dcload-ip, but KOS networking owns the BBA, so the DC cannot read /pc/
@@ -362,6 +370,17 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             mode = "resume"
 
 
+def _legacy_cue_folder(client, folder):
+    """does the folder hold files but no NETGD.MF (a cue set sent as plain files before R230, or anything else):
+    the image job would refuse it in resume mode, _send_cue goes on with it or names what is foreign"""
+    try:
+        pr = client.probe(paths.norm_path("/" + folder))
+    except cl.NetgdError:
+        return False
+    return bool(pr.get("exists")) and int(pr.get("nfiles") or 0) > 0 and not pr.get("has_mf") \
+        and not pr.get("has_subdir")
+
+
 def _send_cue(client, plan, info, mode, verify, progress, log, t0):
     """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range), for a netgd-mgr whose image job
     takes only gdi/cdi manifests (no "cue" in /api/info image_types).  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
@@ -372,7 +391,7 @@ def _send_cue(client, plan, info, mode, verify, progress, log, t0):
     resuming = False
     if plan.folder is None:
         if mode == "resume":
-            plan.folder, resuming = _choose_cue_slot(client, plan)
+            plan.folder, resuming = _choose_cue_slot(client, plan, cue_complete=cue_jobs(info))
         else:
             used = set()
             for e in client.ls("/"):

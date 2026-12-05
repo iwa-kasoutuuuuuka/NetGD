@@ -813,7 +813,7 @@ ng_err_t ng_delete(const ng_sink_t *sk, const char *folder)
     if (e) return e;
     ngfs_dirpath(folder, dir, sizeof dir);
     if (!ngfs_is_image_dir(dir)) {
-        ng_emit_error(sk, "delete", NG_E_PROTECTED, 0, 0, "not an image folder (no NETGD.MF/.GDI/.CDI/.NGP)");
+        ng_emit_error(sk, "delete", NG_E_PROTECTED, 0, 0, "not an image folder (no NETGD.MF/.GDI/.CDI/.CUE/.NGP)");
         return NG_E_PROTECTED;
     }
     if (ngfs_protected(folder) && !ng_cfg.force) {

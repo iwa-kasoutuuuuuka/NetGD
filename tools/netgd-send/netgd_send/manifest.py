@@ -19,6 +19,10 @@ class ManifestError(ValueError):
     pass
 
 
+class CueNameError(ManifestError):
+    """a file name the cue rules refuse (a second descriptor, a FAT short-alias shape; LOG R230)"""
+
+
 def crc32(data, value=0):
     """zlib-compatible CRC32 (poly 0xEDB88320, init/xorout 0xFFFFFFFF); chainable."""
     return zlib.crc32(data, value) & 0xFFFFFFFF
@@ -62,9 +66,9 @@ def _validate_cue_names(files, descriptor):
     for f in files:
         low = f.name.lower()
         if low != descriptor.lower() and low.rsplit(".", 1)[-1] in ("gdi", "cdi", "cue", "ngp") and "." in low:
-            raise ManifestError("cue set: file %s would be a second disc descriptor" % f.name)
+            raise CueNameError("cue set: file %s would be a second disc descriptor" % f.name)
         if _alias_shaped(f.name):
-            raise ManifestError("cue set: file name %s looks like a FAT short alias" % f.name)
+            raise CueNameError("cue set: file name %s looks like a FAT short alias" % f.name)
 
 
 def validate_image_path(path):
