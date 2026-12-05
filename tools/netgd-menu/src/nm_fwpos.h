@@ -6,12 +6,15 @@
      - with an image: a non-directory entry in it whose short-name extension is GDI, CDI or CUE (not parsed); CUE assumes
        the product build (NETGD_B4_CUE=1, the default; VERSION has no bit for it: a CUE=0 build would shift positions);
    It does NOT use the menu's own list (which hides 01, drops duplicates differently, and has no CUE): the position comes
-   from the card as the firmware will see it.  The light mount must be up. */
+   from the card as the firmware will see it.  R240: and not through FatFs's names either -- the root and the folders are
+   walked raw, entry by entry, as b4_card.rs walk_dir does (FatFs drops spaces inside an 8.3 name and lists attribute
+   combinations the firmware skips); the menu's folder is identified by its first cluster.  The light mount must be up. */
 #ifndef NM_FWPOS_H
 #define NM_FWPOS_H
 #include <stdint.h>
 
 #define NM_FWPOS_MAX 2048               /* numbered folders looked at (more: an error, never a guess) */
+#define NM_FWPOS_PATH 280               /* "0:/" + the folder name as listed */
 
 enum {
     NM_FWPOS_OK = 0,

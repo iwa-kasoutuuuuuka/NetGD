@@ -3613,6 +3613,31 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - 信頼度：ホスト試験とビルドで確認。**実機未確認**（本物の CMD18 の誤りのあとで戻ったときのふるまい、R214 T2 で再初期化のあと CMD18 が失敗し続けたかどうか。そうなら 4 打で止まる）。
 - 関連：`common/psload/src/b7rob.rs`、`common/psload/tests/b7rob.rs`、`mcu/netgd/src/{b4_card,b4_srv}.rs`、`docs/research/read-mode-default.md` §4.3・§8、R214・R226。
 
+### R240 実機試験の前のバグ探し：R237 の netgd-menu（位置・ARM）と R239 の CMD18 の戻し（Opus、Sonnet レビュー）
+
+- 担当：Opus（調査・修正・試験・ビルド）、Sonnet（レビュー）。ブランチ fix/pre-hw2（build/netgd-b4 62d00648 から、push しない）。実機・BBA・dc-tool-ip・probe-rs には触れていない。
+- **見つけたバグ（1 件、修正）**：`nm_fwpos.c` の位置の数え方が FatFs の名前を通していたため、ファームと違うカードがあった。
+  - FatFs は 8.3 名の途中の空白を落とす（「01 5」→「015」、ファームはフォルダ 01 と読む）。属性 0x08 を含むディレクトリ（0x18・0x1F など）を FatFs は一覧に出すが、ファームは飛ばす。最初のクラスタが 0 のフォルダを FatFs はルートとして開く（ルートに GDI があれば「画像あり」）。
+  - どれも数がずれると**別のディスクが起動する**（例：01 5（画像あり）・02・03・04（0x18）・05・06（クラスタ 0）・ルートに X.GDI・07 のカードで、07 はファームでは 5 番目、旧コードは 6 を送る）。普通の OS が作るカードでは起きない（壊れた・特殊なエントリだけ）。重さ：中（まれだが結果が誤起動）。
+  - 修正：ルートとフォルダをセクタ単位で生のまま読む（`b4_card.rs` の `walk_dir`・`folder_no`・`folder_has_image`、`fat.rs` `fat_next`、`geom.rs` `link`・`dir_max_hops` の移植）。メニューのフォルダは FatFs で開いた最初のクラスタで突き合わせる（番号がファームと違えば「番号フォルダでない」、先に同じ番号があれば「同じ番号」で断る）。FatFs が名前で開けないフォルダ（「015」）は読み誤りではなく「番号フォルダでない」。書き込みは無し（`ngblk_read` だけ）。
+- **性質の試験（新規）**：`common/psload/examples/fwpos_oracle.rs`（ファームの歩き方の写しと `run6h::gd_target` そのもの）を正解とし、`run_tests.py` `TestFwPosProperty` で生のエントリを書いたランダムなカード（隠し・システム・LFN・大小文字ビット・削除・0x00 の終わり・重複番号・桁の違う同じ番号・16 を超えるフォルダ（GD_BATCH の数回分）・空白入りの名前・0x18 類・クラスタ 0・番号のようなファイル名）で、メニューの全フォルダについて「OK なら位置 n でファームが起動するのがまさにそのフォルダ」「ファームが起動できるのに断らない」を確かめる。3,000 枚で通過（既定 150 枚）。旧コードは 2 件とも失敗（読み誤りと誤った位置）。`menu_host fwpos` を追加。
+- **調べて問題なしとしたもの（R237）**：
+  - ARM/DISARM：52 82・BIOS・ネットワーク画面・エラー画面の START のどの道でもマウントを外して DISARM。ダイアログ中も keepalive は続く。keepalive（20 s）とファームの無通信タイムアウト（300 s、INFO も通信に数える）。ファームがセッションを終えるのは DISARM・タイムアウト・リセット・ARM 失敗だけなので、走査や箱絵の途中で切れることはない。
+  - `dev_kos.c` の上限つき IDENTIFY：ERR/DRQ まで待ち、STATUS で INTRQ を消し、マスターに戻す。g1 のセマフォを持つ間だけ。KOS の cdrom は割り込みを使わない。netgd-mgr（ARM ごとの probe → 初回だけ ngdev_init）・netgd-recv（ARM → probe → ngdev_init）とも順序は変わらない。`g1_ata_shutdown` は装置があるときだけ FLUSH CACHE（データの書き込みではない、失敗の道だけ）。
+  - 読みだけ：FatFs が CTRL_SYNC を出すのは書きの道だけ、`ngfs_unmount` は readonly なら flush しない、`ngblk_write` は -1。
+  - 未決のまま：b4 で `net_close` の失敗時に `E0 08` を使うので FATAL（安全側、R237 の未決のとおり）。
+- **R239（CMD18 の戻し）**：バグなし。
+  - `G18` は main だけ（割り込みからの読みは無い）。数の一周は `wrapping_sub`。`gather_slow` は永久停止のまま。`REC=0` の製品ビルドは旧と同じ。注入ビルドの `REC=0` は注入を本物の誤りとして扱う（A/B のための設計どおり）。データの道（失敗した窓は空）は変わらない。
+  - 試験：`tests/b7rob.rs` に `Sim2`（CMD17 の誤りも、本物の失敗も `read_with_rec` を通す）で 7 件を足した。連続した誤り、戻った直後の誤り（4 打で止まる）、待ちの最後のセクタの CMD17 の誤り、4,095 / 4,096 の境目、CMD17 と CMD18 が交互に失敗、300 種のランダム（打数の上限・止まったら戻らない・誤りなしなら何も変わらない）、`REC=0`。全部通過（b7rob 30 件、psload 全体も通過）。
+- Sonnet のレビュー：must-fix なし（C の歩き方はファームの正確な移植、誤った OK は見つからない、読みだけ）。should-fix のうち、試験で OK になった数の下限（全部断る壊れ方を見逃さない）を追加、`Sim2` の意味のない `g_while_off` の確認を削除。残したこと：オラクルと `Sim2` はファームの写しなので、ファームが変わったら追従が要る。FAT の鎖の異常・読み誤り・複数クラスタのフォルダはランダム試験に無い。
+- 試験：netgd-menu 126 件（+3）、netgd-recv 67 件、netgd-mgr ホスト、psload `cargo test`、`tools/ci-local/run.sh --only builds,tests`。
+- ビルド：
+  - `netgd-menu.elf` sha256 `dd7d1b3542f5efddb8fb29ac3b29d308f88494d7d88ecc07626188a6c1501ad9`（3,204,972 B、kit の `H:\netgd-test\hwkit\menu\` に上書き）。
+  - `netgd-mgr.cdi` sha256 `9779b957a37c1a34…`（6,338,537 B、ソースの変更なし、kit は置き換えていない）。
+  - ファームは変更なし。製品の設定（b4,resident、DIR=01 NOP=auto RD=v7n）でイメージ 113,664 B（上限 114,176）。R239 の 4 つの OGF も作り直して大きさを確認（同じ大きさ、ビルドは同一バイトにはならない）。kit の `fw-cmd18\` は置き換えていない。
+- 実機の確認（R237 の手順に追加）：位置の数え方が変わったので、CRAZY TAXI（15）・0151・cue のフォルダ（174）を 1 つずつ起動してタイトルまで。**実機未確認**。
+- 関連：`tools/netgd-menu/src/{nm_fwpos.c,nm_fwpos.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、`common/psload/examples/fwpos_oracle.rs`、`common/psload/tests/b7rob.rs`、R237・R239。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
