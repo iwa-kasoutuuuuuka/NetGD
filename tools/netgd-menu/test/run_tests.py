@@ -101,7 +101,7 @@ RECV_EXE = os.path.join(RECV, "build", "test_host.exe" if os.name == "nt" else "
 
 MENU_SRCS = ["src/nm_text.c", "src/nm_slot.c", "src/nm_cfgparse.c", "src/nm_ipbin.c", "src/nm_list.c", "src/nm_input.c",
              "src/nm_screen.c", "src/nm_scan.c", "src/nm_launch.c", "src/nm_disc.c", "src/nm_art.c", "src/ngtp_frame.c", "src/ngtp_srv.c", "src/nm_ui.c",
-             "src/nm_netup.c"]
+             "src/nm_netup.c", "src/nm_sd.c"]
 # the netgd-recv core and its test doubles (a disk image file, a packet-level firmware model); never main.c, xport_pc.c,
 # dev_kos.c, fwxfer_kos.c, plat_kos.c
 RECV_SRCS = ["src/crc32.c", "src/manifest.c", "src/ngblk.c", "src/fwctl.c", "src/ngfs.c", "src/recv_core.c", "src/diskio.c",
@@ -636,6 +636,106 @@ class TestLaunch(UiBase):
     def test_nofw_start_goes_to_the_bios_at_once(self):
         run = self.ui(self.games(), "step step S", "--nofw")
         self.assertEqual(run.handoff, ["bios"])
+
+
+class TestSdwArm(UiBase):
+    """R237: NetGD b4 (VERSION caps 0x30 = OGFW + SDW) shows the SD card as device 1 only while its keyed SD session is
+    armed (E0 10 "NGSW"), and refuses a disc switch while armed.  The menu ARMs before reading, keeps the session with INFO,
+    ARMs again when the firmware ended it, and DISARMs before a launch / the BIOS.  In the model a device-1 access while not
+    armed is refused and counted (dev1_refused): on the console it would hang in KOS g1ata."""
+    B4 = ("--caps", "48")
+    ARM = "E0 10 4E 47 53 57 2C 01 00 00 00 00"      # "NGSW", 300 s
+    INFO = "E0 13 00 00 00 00 00 00 00 00 00 00"
+    DISARM = "E0 11 4E 47 53 57 00 00 00 00 00 00"
+
+    def games(self):
+        return self.card({"/02/DISC.GDI": GDI3, "/03/DISC.CDI": b"cdi", "/03/NAME.TXT": b"Third\r\n"})
+
+    def sdw(self, run):
+        return [p for p in run.packets if p.startswith("E0 1") or p.startswith("52 8")]
+
+    def test_arm_then_scan(self):
+        run = self.ui(self.games(), "scan dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.packets[:4][2:], [self.ARM, self.INFO], run.text)
+        self.assertEqual([p[:5] for p in run.packets[:2]], ["52 00", "E0 03"])
+        self.assertEqual(run.head["state"], "3", run.text)                       # NM_S_LIST
+        self.assertEqual(run.head["count"], "2")
+        self.assertIn("Third", "\n".join(run.rows))
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("dev1_refused"), run.n("cmd_writes")), (1, 0, 0, 0))
+        self.assertGreater(run.n("rcmds"), 0)
+        self.assertEqual(run.n("session"), 1)                                     # still armed while the list is up
+
+    def test_info_screen_names_sdw(self):
+        run = self.ui(self.games(), "scan X dump", "--slots", "2,3", *self.B4)
+        self.assertIn("features 0x30 sdw", "\n".join(run.rows))
+
+    def test_arm_refused_is_an_error_screen_not_a_hang(self):
+        run = self.ui(self.games(), "step step dump S", "--slots", "2,3", "--sdw-refuse", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)                       # NM_S_NOSD
+        self.assertIn("SD card not available (ARM failed: why=5)", "\n".join(run.rows))
+        self.assertIn("NetGD did not open the SD card for reading.", "\n".join(run.rows))
+        self.assertEqual((run.n("rcmds"), run.n("dev1_refused")), (0, 0), run.text)   # the card was never touched
+        self.assertEqual((run.n("disarm"), run.n("session")), (1, 0))             # a failed ARM always DISARMs (no-op here)
+        self.assertEqual(run.handoff, ["bios"])
+
+    def test_armed_but_device_1_silent_is_an_error_screen(self):
+        run = self.ui(self.games(), "step step dump S", "--slots", "2,3", "--dev1-silent", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)
+        rows = "\n".join(run.rows)
+        self.assertIn("SD card not available (ARM: device 1 silent)", rows)    # fits the row (no cut-off)
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("session"), run.n("rcmds")), (1, 1, 0, 0), run.text)
+        self.assertEqual(run.handoff, ["bios"])
+
+    def test_session_is_ended_before_the_launch(self):
+        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual(self.sdw(run), [self.ARM, self.INFO, self.DISARM, "52 82 03 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual((run.n("gdemu_mounts"), run.n("mount_in_session"), run.n("session")), (1, 0, 0))
+        self.assertEqual((run.n("dev1_refused"), run.n("cmd_writes")), (0, 0))
+
+    def test_bios_hand_off_ends_the_session(self):
+        run = self.ui(self.games(), "scan S A t:500", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual((run.n("disarm"), run.n("session"), run.n("gdemu_mounts")), (1, 0, 0))
+
+    def test_failed_launch_arms_again_for_the_list(self):
+        run = self.ui(self.games(), "scan A dump A t:100 dump D t:3000 dump", "--slots", "3", *self.B4)   # 02 cannot mount
+        self.assertEqual(run.screens[0][0]["state"], "6", run.text)               # the dialog
+        self.assertEqual(run.screens[1][0]["state"], "3")                         # the list again
+        self.assertEqual(run.screens[2][0]["state"], "3")
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("session"), run.n("dev1_refused")), (2, 1, 1, 0), run.text)
+        self.assertEqual(run.n("mount_in_session"), 0)
+
+    def test_keepalive_and_arm_again_after_the_firmware_ended_it(self):
+        run = self.ui(self.games(), "scan t:25000 dump", "--slots", "2,3", *self.B4)
+        self.assertGreaterEqual(run.n("info"), 2, run.text)                      # the ARM's INFO, then a keepalive
+        self.assertEqual(run.n("arm"), 1)
+        run = self.ui(self.games(), "scan t:3000 sdwtimeout t:21000 D t:3000 dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.head["state"], "3", run.text)
+        self.assertEqual((run.n("arm"), run.n("session"), run.n("dev1_refused")), (2, 1, 0), run.text)
+
+    def test_arm_refused_later_leaves_the_list_without_a_hang(self):
+        run = self.ui(self.games(), "scan t:3000 sdwrefuse sdwtimeout t:21000 dump D dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)
+        self.assertIn("SD card not available (ARM failed: why=5)", "\n".join(run.rows))
+        self.assertEqual(run.n("dev1_refused"), 0, run.text)
+
+    def test_old_firmware_never_arms(self):
+        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3")           # caps 7: device 1 always there
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual([p for p in run.packets if p.startswith("E0 1")], [], run.text)
+        self.assertEqual(run.n("gdemu_mounts"), 1)
+
+    def test_firmware_without_sdw_gets_no_arm(self):
+        """b4 built with NETGD_B4_SDW=0 (caps 0x10): no ARM; device 1 does not answer -> "no disk", never a hang."""
+        run = self.ui(self.games(), "step step dump", "--slots", "2,3", "--caps", "16", "--noimg")
+        self.assertEqual(run.head["state"], "2", run.text)
+        self.assertIn("SD card: no disk", "\n".join(run.rows))
+        self.assertEqual([p for p in run.packets if p.startswith("E0 1")], [])
 
 
 NGT_HELLO, NGT_STATFS, NGT_LIST, NGT_PUT, NGT_DATA, NGT_DELETE, NGT_VERIFY, NGT_FINISH, NGT_PING = range(1, 10)

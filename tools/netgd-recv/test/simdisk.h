@@ -28,6 +28,7 @@ extern int sim_session;             /* write session active (fwctl_sim) */
 extern int sim_unsessioned_writes;  /* writes while no session was active */
 int sim_raw_read(uint32_t lba, uint32_t n, void *buf);  /* the card as it is (no flips, no counting); 0 ok */
 extern int sim_dev1_refused;        /* R215: device-1 I/O while NetGD b4 was not armed (refused) */
+extern int sim_dev1_silent;         /* ngdev_probe_slave fails even while armed */
 
 /* firmware (fwctl_sim.c) */
 extern uint8_t sim_caps;            /* VERSION feature byte; default 7 */
@@ -60,6 +61,8 @@ extern uint32_t sim_probe_limit_max;
 extern int sim_sdw_refuse;          /* ARM is refused */
 extern int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
 extern uint32_t sim_verify_bytes;
+void sim_sdw_timeout(void);         /* the firmware ends the armed session by itself (its idle timeout: INFO end = 2) */
+extern int sim_info_calls;          /* INFO (E0 13) packets seen */
 
 /* platform (plat_host.c) */
 extern char sim_pc_root[260];       /* what "/pc" maps to */

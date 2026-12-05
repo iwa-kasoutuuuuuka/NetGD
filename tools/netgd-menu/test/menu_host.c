@@ -6,6 +6,8 @@
         events: U D L R A B X Y S LT RT (press and release), hold:A:1200, t:500, scan, step, dump, rflipall, ua,
                 nocontroller, controller, stuck, unstuck (--b-stuck: B reads down until "unstuck"),
                 stuckA, stuckS, stuckR (A, START, A+B+X+Y+START read down until "unstuck")
+                sdwtimeout (b4 ends the armed SD session by itself), sdwrefuse (ARM refused from now on)
+        --caps 48: NetGD b4 (OGFW + SDW: device 1 only while armed); --sdw-refuse: every ARM is refused
         --no-prearm: the guards of A, B and START start as on the console (a release is needed first)
    Nothing here runs on a Dreamcast. */
 #include <stdio.h>
@@ -290,11 +292,12 @@ static void u7_input(void)
 static void sim_summary(void)
 {
     printf("SIM cmd_writes=%llu sector_writes=%llu begin=%d end=%d unsess=%d violations=%llu rcmds=%llu rsecs=%llu "
-           "gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d\n",
+           "gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d "
+           "arm=%d disarm=%d info=%d dev1_refused=%d\n",
            (unsigned long long)sim_cmd_writes, (unsigned long long)sim_sector_writes, sim_begin_calls, sim_end_calls,
            sim_unsessioned_writes, (unsigned long long)sim_violations, (unsigned long long)sim_cmd_reads,
            (unsigned long long)sim_sector_reads, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
-           sim_end_name[0] ? sim_end_name : "-", sim_session);
+           sim_end_name[0] ? sim_end_name : "-", sim_session, sim_arm_calls, sim_disarm_calls, sim_info_calls, sim_dev1_refused);
 }
 
 static nm_ui_t ui;
@@ -370,6 +373,8 @@ static void run_event(char *ev)
     if (!strcmp(ev, "rflipboth")) { sim_rflip_every = 1; sim_rflipn_every = 1; return; }
     if (!strcmp(ev, "rflipoff")) { sim_rflip_every = 0; sim_rflipn_every = 0; return; }
     if (!strcmp(ev, "ua")) { sim_ua_mode = 1; sim_ua_pending = 1; return; }
+    if (!strcmp(ev, "sdwtimeout")) { sim_sdw_timeout(); return; }              /* b4 ended the SD session by itself */
+    if (!strcmp(ev, "sdwrefuse")) { sim_sdw_refuse = 1; return; }               /* from now on ARM is refused */
     if (!strcmp(ev, "nocontroller")) { nm_host_controller = 0; return; }
     if (!strcmp(ev, "controller")) { nm_host_controller = 1; return; }
     if (!strcmp(ev, "stuck")) { pad_stuck = 1; return; }
@@ -424,6 +429,8 @@ static int ui_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--notready") && i + 1 < argc) sim_notready_polls = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nofw")) sim_fw_dead = 1;
         else if (!strcmp(argv[i], "--caps") && i + 1 < argc) sim_caps = (uint8_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sdw-refuse")) sim_sdw_refuse = 1;
+        else if (!strcmp(argv[i], "--dev1-silent")) sim_dev1_silent = 1;
         else if (!strcmp(argv[i], "--noimg")) noimg = 1;
         else if (!strcmp(argv[i], "--rflip") && i + 1 < argc) sim_rflip_cmd = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--rflip-all")) sim_rflip_every = 1;

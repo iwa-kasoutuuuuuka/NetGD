@@ -3540,6 +3540,23 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - Sonnet の検証：問題なし。指摘（任意）：保護を外しても 3 にならなかったときの表示、古い文書の「既定 v6」→ 追記で対応（`read-mode-default.md`・`read-speed-r223.md`）。
 - **実機（2026-12-05 深夜、dcload から kit の netgd-menu.elf、ファーム b8i-v7n）**：「did not answer 52 00」は出なくなり、「Looking for the NetGD firmware ...」で止まった（30 s 以上）。dcload の出力は 2 回目の `vid_set_mode` まで＝ `fw_bus_enable` は戻っている。コードから：52 00 と E0 03 の問い合わせには時間の上限がある（`fw_probe_netgd`）ので、止まったのはその先の `ngdev_init` → KOS `g1_ata_init`（device 1 = SD のセカンダリ）と見る。b4 の製品ファームは device 1 を鍵つきの E0 ARM（SDW）のあとにしか出さない（netgd-mgr・netgd-recv は ARM してから使う）が、netgd-menu は ARM しない（b0 世代の前提のまま）。**G1 の保護の修正は効いた。netgd-menu は製品ファーム（b4）では SD を読めない（既存の制限、未対応）**。直すなら netgd-menu に読みだけの ARM を入れる。
 
+### R237 netgd-menu を製品ファーム b4 で動かす：読みだけの SDW ARM、デバイス 1 の待ちに上限（Opus、Sonnet レビュー）
+
+- 担当：Opus（実装・ホスト試験・ビルド）、Sonnet（レビュー）。ブランチ feat/menu-arm（build/netgd-b4 c1f04b44 から、push しない）。実機・BBA には触れていない。
+- 問い：R236 の実機で netgd-menu が「Looking for the NetGD firmware ...」で止まる。原因は `ngdev_init` → KOS `g1_ata_init` の IDENTIFY：b4 は ARM していないデバイス 1 のコマンドに答えず（`b4_sdw.rs` `dev1`、BSY のまま）、g1ata の `g1_ata_wait_nbsy` には上限が無い。
+- プロトコルの確認（`b4_sdw.rs`・`b4_srv.rs`）：ARM `E0 10 "NGSW" t_lo t_hi`（t 秒無通信で終わる、0 = 120 s。E0 10..13 とデバイス 1 のコマンドが通信に数える）、DISARM `E0 11 "NGSW"`（ARM していなければ何もしない）、INFO `E0 13`（48 B、flags bit0 armed、end 1 DISARM / 2 timeout / 3 reset / 4 stop）。ARM の間は `52 82`／`52 81`（ディスク切替）と CD-DA の再生を断る（CHECK 5/24/00）、ボタンの切替も止める。DC リセットで終わる。b4 は名前でのマウント（E0 02/05）を持たない。読むだけならファームのカードの見方は変わらないのでリセットは要らない（reset_required は書き込みのときだけ）。前に残ったデバイス 1 のコマンドは次の ARM が ABRT で終わらせる。
+- 結論（設計）：
+  - 新しい `tools/netgd-menu/src/nm_sd.c`：VERSION の caps に `FW_CAP_SDW` があれば ARM 方式、無ければ従来どおり（デバイス 1 は常にある）。**ARM**：最初のカード読みの前（`boot_work`）と、一覧に戻るとき（失敗した起動のダイアログの後、ネットワーク画面の後：`sd_remount`）。ARM（300 s）→ INFO で armed を確認 → `ngdev_probe_slave`（3 s）→ `ngdev_init`。失敗はどれも DISARM して「SD card not available (ARM failed: ...)」の画面（START で BIOS）、止まらない。**維持**：マウント中は毎フレーム、カードを読む前に `nm_sd_keepalive`（20 s ごとに INFO、ファームが終わらせていたら ARM し直す、ARM できなければマウントを I/O なしで捨ててエラー画面）。**END（DISARM）**：ゲームの起動（`52 82`／名前）の直前、BIOS へ戻る前、エラー画面から START、ネットワーク画面に入る前（netgd-recv のセッションが自分で ARM する）。いずれもマウントを外した後。
+  - 読みだけ：`ngfs_mount_light`（`ngblk_readonly`、書き込みコマンドを出さない、外すときも flush しない）、走査と箱絵は `FA_READ` だけ、メニューはカーソルや INI を保存しない。
+  - `tools/netgd-recv/src/dev_kos.c` `ngdev_init`（netgd-recv・netgd-mgr と共通）：`g1_ata_init` の前に上限つきの IDENTIFY（デバイス選択の後 1 ms、BSY 解除 3 s、IDENTIFY、DRQ／ERR を 3 s、256 語を読み捨て、STATUS を読んで INTRQ を消す、マスターに戻す）。答えなければ `g1_ata_init` を呼ばない。デバイスが見つからなかったときは `g1_ata_shutdown` で次にもう一度探せるようにする。
+- Sonnet のレビュー（must-fix なし）を受けた修正：失敗した ARM は必ず DISARM（keepalive の INFO が一度失敗した後に古いセッションが残らないように）、長すぎる文言を短く（「ARM: device 1 silent」）、IDENTIFY の前の 400 ns 待ちとマスターへの明示的な戻し（retail 以外の機種）、`hk_before_session` でも解放、memalign 失敗時の shutdown。
+- 試験：netgd-menu ホスト 116 件（+11 `TestSdwArm`：ARM → 走査、情報画面に sdw、ARM 拒否 → エラー画面、ARM 後もデバイス 1 無応答、起動前の DISARM（`52 82` の前に `E0 11`、mount_in_session 0）、BIOS 前の DISARM、起動失敗 → 一覧で再 ARM、keepalive とファームのタイムアウト後の再 ARM、一覧中の再 ARM 拒否、旧ファームは ARM しない、SDW=0 の b4 は「no disk」）。どれも未 ARM のデバイス 1 アクセス（実機なら停止）0。DISARM や keepalive を外すと 4 件が失敗することを確認。netgd-recv・netgd-mgr のホスト試験も通過。
+- ビルド：DreamSDK R4 で `netgd-menu.elf`、警告なし。`_nm_sd_open`・`_nm_sd_keepalive`・`_nm_sd_end`・`_fw_sdw_arm`・`_fw_sdw_disarm`・`_fw_sdw_info`・`_ngdev_probe_slave`・`_fw_bus_enable` を確認。sha256 `b3525c1aa61b797e…`（kit の `H:\netgd-test\hwkit\menu\netgd-menu.elf` に上書き）。
+- 信頼度：ホスト試験とコード。**実機未確認**（上限つき IDENTIFY の実際の時間、b4 の INFO による維持）。
+- 実機の確認手順（ファーム b8i-v7n のまま）：GDmenu → dcload-ip → dc-tool-ip で `netgd-menu.elf` → (1) 一覧が出る（「Looking for ...」で止まらない。X の情報画面の features に `sdw`）、(2) 30 s 以上一覧に置いてからカーソルを動かす（箱絵が出る、止まらない）、(3) ゲームを選んで A → 起動してタイトルまで（ARM が残っていれば「Firmware error ... sense key 5」になる）、(4) 本体リセット → GDmenu が普段どおり（一覧・起動）。エラー画面が出たら文言を記録。
+- 未決：ネットワーク画面（Y）で SDW の書き込みをした後はファームのフォルダ表が古いまま（リセットが要る）、`net_close` の失敗時の確認は b4 に無い `E0 08` を使う（FATAL になる、安全側）。
+- 関連：`tools/netgd-menu/src/{nm_sd.c,nm_sd.h,nm_ui.c,nm_ui.h}`、`tools/netgd-recv/src/{dev_kos.c,ngdev.h}`、`tools/netgd-recv/test/{fwctl_sim.c,dev_file.c,simdisk.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、R215・R236。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

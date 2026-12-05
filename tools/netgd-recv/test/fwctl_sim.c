@@ -44,6 +44,8 @@ int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
 uint32_t sim_verify_bytes;
 static uint32_t v_crc, v_next = 0xFFFFFFFFu;
 static uint8_t sdw_why, sdw_end;
+int sim_info_calls;
+void sim_sdw_timeout(void) { if (sim_session) sdw_end = 2; sim_session = 0; }
 
 uint32_t sim_bus_status = 3;                /* G1 bus protection (fwxfer.h): 3 passed; fw_bus_enable passes it */
 fw_bus_info_t fw_bus_last;
@@ -121,6 +123,7 @@ static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, ui
     }
     case 0x13: {
         uint8_t b[48];
+        sim_info_calls++;
         memset(b, 0, sizeof b);
         memcpy(b, "NGSW", 4);
         b[4] = 1;
