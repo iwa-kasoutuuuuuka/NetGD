@@ -31,6 +31,9 @@
 #include "plat_host.h"
 #include "ngdev.h"
 #include "simdisk.h"
+#include "nm_fwpos.h"
+#include "ngfs.h"
+#include "ff.h"
 
 static int bad;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); bad++; } } while (0)
@@ -1015,11 +1018,45 @@ static int selftest(void)
     return bad ? 1 : 0;
 }
 
+/* R240: nm_fw_position for every root folder (the property test against the firmware's own rules, run_tests.py
+   TestFwPosProperty): one line per directory, in FatFs directory order:
+     P <8.3 name>|<name as listed (fname)>|<number from the listed name>|<NM_FWPOS_* result>|<position> */
+static int fwpos_cmd(int argc, char **argv)
+{
+    static char sname[512][13], lname[512][256];
+    char why[96];
+    int n = 0;
+    DIR d;
+    FILINFO fi;
+    (void)argc;
+    if (sim_open(argv[2], (uint32_t)strtoul(argv[3], NULL, 10))) { printf("cannot open image\n"); return 2; }
+    if (ngdev_init() != 0 || ngfs_mount_light(why, sizeof why) != NG_OK) { printf("mount: %s\n", why); return 2; }
+    if (f_opendir(&d, "0:/") != FR_OK) return 2;
+    for (;;) {
+        fi.fname[0] = 0;
+        if (f_readdir(&d, &fi) != FR_OK) return 2;
+        if (!fi.fname[0]) break;
+        if (!(fi.fattrib & AM_DIR) || n == 512) continue;
+        snprintf(sname[n], sizeof sname[n], "%s", fi.altname[0] ? fi.altname : fi.fname);
+        snprintf(lname[n], sizeof lname[n], "%s", fi.fname);
+        n++;
+    }
+    f_closedir(&d);
+    for (int i = 0; i < n; i++) {
+        unsigned num = nm_slot_number(lname[i]), pos = 0;
+        int r = nm_fw_position(num, lname[i], &pos);
+        printf("P %s|%s|%u|%d|%u\n", sname[i], lname[i], num, r, r == NM_FWPOS_OK ? pos : 0);
+    }
+    ngfs_unmount();
+    return sim_dev1_refused ? 3 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "selftest")) return selftest();
     if (argc >= 4 && !strcmp(argv[1], "ui")) return ui_cmd(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "serve")) return serve_cmd(argc, argv);
+    if (argc >= 4 && !strcmp(argv[1], "fwpos")) return fwpos_cmd(argc, argv);
     fprintf(stderr, "usage: menu_host selftest | ui <img> <sectors> --script \"<events>\" [options]\n");
     return 2;
 }
