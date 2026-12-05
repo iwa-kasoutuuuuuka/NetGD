@@ -256,6 +256,24 @@ class ThemeLogicTest(unittest.TestCase):
         for k, c in theme.COLORS["light"].items():
             self.assertGreater(base_light - lum(c), 70, k)
 
+    def test_locked_text_contrast(self):
+        """protected rows: WCAG AA (4.5:1) against the list background in both themes"""
+        def rel(hexcolor):
+            def ch(v):
+                v /= 255.0
+                return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+            r, g, b_ = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+            return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b_)
+
+        def ratio(a, c):
+            hi, lo = sorted((rel(a), rel(c)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+        for name in ("light", "dark"):
+            for bg in ("Base", "Window"):
+                self.assertGreaterEqual(ratio(theme.COLORS[name]["locked"], theme.PALETTES[name][bg]), 4.5,
+                                        (name, bg))
+        self.assertGreaterEqual(ratio(theme.COLORS["light"]["locked"], "#ffffff"), 4.5)
+
     def test_registry_read_does_not_raise(self):
         self.assertIn(theme.registry_dark(), (True, False, None))
 

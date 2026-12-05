@@ -16,7 +16,7 @@ THEMES = ("system", "light", "dark")
 
 # text colors the window sets itself (status label, ARM label, drop hint, protected rows), readable on each base
 COLORS = {
-    "light": {"error": "#cf222e", "warn": "#9a6700", "ok": "#1a7f37", "muted": "#6e7781", "locked": "#8c8c8c"},
+    "light": {"error": "#cf222e", "warn": "#9a6700", "ok": "#1a7f37", "muted": "#6e7781", "locked": "#6a6a6a"},
     "dark": {"error": "#ff7b72", "warn": "#e3b341", "ok": "#3fb950", "muted": "#9da5ae", "locked": "#8b949e"},
 }
 

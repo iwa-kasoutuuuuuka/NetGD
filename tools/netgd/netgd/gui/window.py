@@ -112,6 +112,7 @@ class SettingsDialog(QDialog):
             self.theme.addItem(tr("set.theme." + code), code)
         self.theme.setCurrentIndex(theme.THEMES.index(theme.normalize(settings["theme"])))
         form.addRow(tr("set.theme"), self.theme)
+        self.initial = {"language": self.lang.currentData(), "theme": self.theme.currentData()}
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -450,15 +451,18 @@ class MainWindow(QMainWindow, View):
     def _settings(self):
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec() == QDialog.Accepted:
-            dlg.apply()
-            self.ip.setText(self.settings["host"])
-            self._save_settings()
-            # both apply at once; compared with what is shown (a --lang / --theme of this run may differ from
-            # the saved value)
-            if self.settings["language"] != i18n.language():
-                self._apply_language(self.settings["language"])
-            if self.settings["theme"] != theme.current():
-                self._apply_theme(self.settings["theme"])
+            self._settings_accepted(dlg)
+
+    def _settings_accepted(self, dlg):
+        dlg.apply()
+        self.ip.setText(self.settings["host"])
+        self._save_settings()
+        # language / theme apply at once, but only when changed in the dialog: OK with the combos untouched keeps
+        # a --lang / --theme (or NETGD_LANG / NETGD_THEME) override of this run
+        if dlg.lang.currentData() != dlg.initial["language"] and self.settings["language"] != i18n.language():
+            self._apply_language(self.settings["language"])
+        if dlg.theme.currentData() != dlg.initial["theme"] and self.settings["theme"] != theme.current():
+            self._apply_theme(self.settings["theme"])
 
     def set_language(self, code):
         """menu Language: switch now and remember it"""

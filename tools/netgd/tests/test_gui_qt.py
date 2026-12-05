@@ -191,6 +191,32 @@ class WindowSmoke(unittest.TestCase):
         dlg.deleteLater()
         win.close()
 
+    def test_settings_ok_keeps_cli_overrides(self):
+        """--lang en --theme dark with ja / system saved: OK without touching the combos keeps both"""
+        from netgd.gui import i18n, theme
+        from netgd.gui.window import SettingsDialog
+        win, _ctl, _be, _errors = self.make()
+        try:
+            win._apply_language("en")           # what app.main does for --lang en / --theme dark
+            win._apply_theme("dark")
+            self.assertEqual((win.settings["language"], win.settings["theme"]), ("ja", "system"))
+            dlg = SettingsDialog(win.settings, win)
+            win._settings_accepted(dlg)         # OK, nothing changed
+            self.assertEqual(i18n.language(), "en")
+            self.assertEqual(theme.current(), "dark")
+            self.assertEqual(win.btn_connect.text(), "Connect")
+            dlg.deleteLater()
+            dlg = SettingsDialog(win.settings, win)     # now really change the theme only
+            dlg.theme.setCurrentIndex(theme.THEMES.index("light"))
+            win._settings_accepted(dlg)
+            self.assertEqual(theme.current(), "light")
+            self.assertEqual(i18n.language(), "en")     # language combo untouched: override kept
+            dlg.deleteLater()
+        finally:
+            i18n.set_language("ja")
+            theme.apply("light")
+        win.close()
+
 
 if __name__ == "__main__":
     unittest.main()
