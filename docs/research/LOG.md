@@ -3557,6 +3557,41 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - 未決：ネットワーク画面（Y）で SDW の書き込みをした後はファームのフォルダ表が古いまま（リセットが要る）、`net_close` の失敗時の確認は b4 に無い `E0 08` を使う（FATAL になる、安全側）。
 - 関連：`tools/netgd-menu/src/{nm_sd.c,nm_sd.h,nm_ui.c,nm_ui.h}`、`tools/netgd-recv/src/{dev_kos.c,ngdev.h}`、`tools/netgd-recv/test/{fwctl_sim.c,dev_file.c,simdisk.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、R215・R236。
 
+### R238 BBA の PUT を速く：範囲を 2 つ重ねて送る（パイプライン）、範囲ごとのログ行をやめる、CRC を 4 バイトずつ（Opus、Sonnet レビュー、実機未確認）
+
+- 担当：Opus（分析・実装）、Sonnet（レビュー）。ブランチ `feat/put-pipeline`（worktree `H:\OpenGDEmu-wt-pipe`、`build/netgd-b4` の cf0d894f から）、コミット e054dede・d4c78589。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：R235 の実機で 512 MiB の普通の PUT が 534 KiB/s（R231 の後）。カードだけなら 256 セクタの書きで 1,731 KiB/s（R217）。PC は 16 KiB の範囲を 1 つ送って答えを待ってから次を送る。受信窓・範囲の大きさ・パイプラインのどれで速くできるか。
+- KOS の TCP（DreamSDK の KOS 2.3 `kernel/net/net_tcp.c`。netgd-mgr は直していない素の TCP をリンク。tcpfix は netgd-menu・g2bench だけ）で読んだこと：
+  - `SO_RCVBUF` は 256〜65,535 B に丸める（`setsockopt`、1,600 行付近）。**窓の拡大（window scaling）は無い**（SYN のオプションは MSS だけ、2,080 行付近）。listen の前に付けると accept したソケットが受け継ぐ（`rcvbuf_sz`）。netgd-mgr は `plat_kos.c` の `mgr_sock_listen` で 20,480 B（`NM_NET_RCVBUF_DEFAULT`）。
+  - **遅延 ACK は無い**：データのセグメントごとに、その時の `rcv.wnd` で ACK を 1 つ返す（`process_pkt`、2,690 行付近）。`recv()` で窓が開いても ACK を送らない（R178 の不具合 2）。順番違いのセグメントを続きとして積む（R178 の不具合 1）。送信はすぐ出る（`net_tcp_sendto` → `tcp_send_data`）、送信バッファは既定 8 KiB。
+  - BBA の受信リング 16 KiB は割り込みの中で取り出す（`broadband_adapter.c` の `rx_finish_enq` が `thd_schedule(true)`）ので、アプリの CPU の使い方では溢れない。溢れるのは PC が窓いっぱいを一気に送るとき（R178：窓 20 KiB ≈ 14 セグメントが損失なしの上限、窓 64 KiB で壊れた）。
+- 1 範囲（16 KiB）の時間の内訳（実機で測っていない推定。534 KiB/s = **30 ms/範囲**）：
+  - ネット：R189 の 16 KiB × 1（CRC なし）2,050 KB/s → 約 8 ms（往復込み）。
+  - 範囲の CRC（`X-CRC32` の照合、1 バイトずつの表）：R189 の CRC あり・なしの差 → 約 2.8 ms。
+  - カードの書き：128 KiB を 1,731 KiB/s で 74 ms、8 範囲に 1 回 → 平均 9.2 ms。
+  - **ログ 1 行**：単体起動（GDmenu から）では KOS の dbgio が SCIF（115,200 bps、フロー制御なし、`scif_write` は FIFO の空きを空回りで待つ）。範囲ごとの `HTTP PUT /api/sd/file?path=...&offset=...&size=... 200`（約 85 文字）で約 **7 ms** ハンドラが止まる（FIFO 16 文字を引いて約 6 ms）。dcload から起動したときは dbgio を切っているので無い。
+  - 残り約 4 ms：HTTP の解析、本体の malloc・コピー、PC の折り返し（Python）、スレッドの切り替え（KOS の `thd_sleep(1)` で待つ受信）。
+- 退けたこと：
+  - **受信窓を 64 KiB に**：素の KOS では PC の一気送りがリングを溢れさせ、順番違いを積んでストリームが壊れる（R178）。tcpfix をリンクしても、実機の生のネットは 16 KiB × 1 の 2,050 → 64 KiB × 2 の 2,305 KB/s（+12%、R189）しか伸びず、製品では未試験。
+  - **範囲を 64 KiB に**：窓より大きい本体は窓の更新が無いので止まりかける（R175/R178：4〜6 KB/s）。tcpfix なしでは不可。
+- 変えたこと：
+  1. **PC のパイプライン**（`tools/netgd/netgd/client.py` の `PutPipeline`・`_PipeConn`、`ops.py` のイメージ・ジョブ）：ファイルのアップロードの `offset>0` の範囲と、イメージ・ジョブの範囲を、専用の keep-alive の接続で **2 つまで答えを待たずに**送る（http.client は答えの前に次を送れないので生のソケット、答えは 1 つの読みバッファで順に読む）。`offset=0`（確保・G7 の許可）と再開の問い合わせは今までどおり 1 つずつ。成功でない答え・違う `have`・切れた接続では、後ろの答えを読み切り（後ろの範囲を DC が受け取っていればその成功を使う）、接続を閉じて、今までの扱いに戻る。数は `GET /api/info` の `limits.put_inflight`、無い DC は `keep_alive` が true なら 2（keep-alive の版はどれも続けて届いた要求を順に処理する：57ed2ba4 から。古い netgd-mgr でも効く）。`--put-inflight N`・`NETGD_PUT_INFLIGHT`（1 で今までどおり）。
+     - 窓 20 KiB のままで 2 つ重ねて安全な理由：範囲（16 KiB + ヘッダ）1 つは窓に丸ごと入る。DC は範囲を読み終えてから答え（窓の知らせを兼ねる）を出し、PC の 3 つ目はその答えの後。だから DC が待っている範囲の残りを、PC が閉じた窓の前で待つことはない（持続タイマー待ちにならない）。PC の一気送りは窓（20 KiB）以下のままで、リングの条件は今と同じ。Sonnet も KOS のソースで同じ結論。
+  2. **DC：範囲ごとのログ行をやめた**（`mgr_http.c`、`rs->quiet`）：ファイルを終えない `offset>0` の PUT・イメージの範囲、`offset>0` の GET の範囲。`offset=0`・最後の範囲・エラーは今までどおり書き、次に書く行に `(+N range answers not logged)`。`limits.put_inflight = 2`（`mgr.h` の `MGR_PUT_INFLIGHT`）。
+  3. **CRC を 4 バイトずつ**（`netgd-recv/src/crc32.c`、slicing by 4、表 4 KiB、値は同じ。リトルエンディアンのとき、整列までは 1 バイトずつ）。netgd-recv を使う全ツールに入る。SH4 の `ng_crc32` は 0x170 B（4 段の版が入ったことを `sh-elf-nm` で確認）。
+  4. 仕様 `docs/design/netgd-manager.md` §3.1・§3.5（`put_inflight`）・§3.6（新設）・§14、`tools/netgd/README_ja.md`。
+- 期待（推定、実機で測っていない）：ログ行で −6 ms、CRC で −1.5 ms 前後、パイプラインで次の範囲の受信（約 8 ms）と PC の折り返しが DC の処理の裏に入る（ただし 74 ms のカード書きの間に先に入れられるのは窓 1 つ分）。1 範囲 30 ms → 15〜20 ms、**約 800〜1,050 KiB/s（534 の 1.5〜2 倍）**。古い netgd-mgr（ログ行あり）に新しい PC だけなら、パイプラインの分だけ（+10〜25%）。この後の律速は 128 KiB ごとのカードの書き（74 ms）で、次の手はカードの書きと受信を重ねる（書きのスレッドと 2 つのバッファ。`g_sd` の扱いの設計が要る）。
+- DC → PC（GET・読み戻し）：範囲 256 KiB、DC の送信バッファは KOS の既定 8 KiB のまま（`SO_SNDBUF` は変えていない、未計測）。`offset>0` の GET の範囲のログ行は無くなった。verify は DC の中だけ（ネットを使わない）。
+- Sonnet のレビュー（e054dede）：カードのデータを壊す道・窓の止まりは見つからず。指摘を直した（d4c78589）：(1) **最後から 2 つ目の範囲の答えが失われ、最後の範囲は後ろで受け取られてファイルが完成していると、送り直しが `have 0` を受けて offset 0 からやり直す**（上書きなしなら `exists` で失敗）→ パイプラインの深さ分の終わり近くでも「もう全部あるか」（stat・大きさ・verify）を確かめる。(2) DC が閉じた使い回しの接続で 1 回分の再試行を使う → 何も答えのないまま切れたら 1 回だけ黙って開き直す（`_once` と同じ）。(3) 後ろの答えの待ちは 1 つ 5 s まで。
+- 試験：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 478（+5 `t_crc_slices`：1 ビットずつの CRC と、整列 0〜7・長さ 0〜40・16 KiB・続けた計算で一致）、store 27、fuzz 200,000、HTTP 31 件 OK（CDI ありで skip なし。新しい `test_17b_pipelined_put`：生のソケットで 2 つ重ね、途中の CRC 誤り → 後ろが `offset_mismatch`（`have`）、1 範囲と半分を送って切断 → 丸ごとの範囲だけ受け取り、再開の問い合わせで `have`、残りを 2 つ重ねて 201・CRC 一致・読み戻し一致、ログに `range answers not logged`、PC のクライアントで 2 MiB（連続の道）と 200 KiB（FIL の道）を `put_depth()==2`・最大 2 つ重ねで送って読み戻し一致）。`make -f Makefile.host powercut`（既定のスイープ、e054dede の DC 側）：8 件 OK（2,238 s）。netgd-recv `py -3 test/run_tests.py` 67 件 OK。tools/netgd 306 件（1 skip）OK（新しい `tests/test_pipeline.py` 17 件：DC の `limits` からの数・古い DC は 1 つずつ・小さいファイルは重ねない・途中の CRC 誤り・切断・答えの喪失・最後の答えの喪失・最後の 2 つの答えの喪失・再開・全体 CRC の誤りからのやり直し・再試行の上限・使い回しの接続の切断・イメージ・ジョブ（重ね・途中の切断・途中の CRC 誤り）。偽の DC に keep-alive のモード、`cut_puts_after`・`cut_every_put`・`swallow_answers`）。DreamSDK で `build.ps1 -Cdi`：警告なし。CDI・ELF を `H:\netgd-test\hwkit\mgr-pipe\`（リポジトリの外、SD には置いていない）：`netgd-mgr.cdi` sha256 9a420e0d…、`netgd-mgr.elf` 47a9130a…、`name.txt`、`NETGD-MGR.TAG`。ゲームのデータは使っていない。
+- 実機で測ること（R235 と同じカード・同じ合成ファイル `H:\netgd-test\hwkit\files\big-512MiB.bin`、crc32 50C4453B。PC は worktree の新しいクライアント：`cd H:\OpenGDEmu-wt-pipe\tools\netgd`）：
+  1. 新しい netgd-mgr を空きフォルダへ：旧 netgd-mgr（178）を起動して `py -3 -m netgd install-mgr H:\netgd-test\hwkit\mgr-pipe\netgd-mgr.cdi --slot <空き番号>`（A で許可）→ Dreamcast をリセットしてそのフォルダから起動（単体起動、ログ行の効果は単体起動でだけ出る）。
+  2. `Measure-Command { py -3 -m netgd put H:\netgd-test\hwkit\files\big-512MiB.bin /<フォルダ>/speed.bin --overwrite }` → KiB/s を R235 の 534 と比べる。
+  3. 同じ DC で `py -3 -m netgd --put-inflight 1 put ...`（重ねない）も測り、パイプラインの分とログ・CRC の分を分ける。できれば旧 netgd-mgr（178）に新しい PC（`--put-inflight 2`）も。
+  4. `py -3 -m netgd verify /<フォルダ>/speed.bin --crc32 50C4453B`で一致。2 MiB（`rnd-2MiB.bin`）の PUT とイメージ・ジョブ（cue の送信）も 1 回ずつ流して止まらないこと・verify OK。
+  5. 遅くなった・途中で止まった（数秒の停止が繰り返す）なら、窓の止まり（持続タイマー待ち）の疑い：`--put-inflight 1` で元の速さに戻るかを見て、結果を LOG に。
+- 関連ファイル：`tools/netgd/netgd/client.py`・`ops.py`・`cli.py`、`tools/netgd/tests/test_pipeline.py`・`fake_dc.py`、`tools/netgd-mgr/src/mgr.h`・`mgr_http.c`・`mgr_sd.c`・`mgr_image.c`・`mgr_core.c`、`tools/netgd-mgr/test/test_http.py`・`test_unit.c`、`tools/netgd-recv/src/crc32.c`、`docs/design/netgd-manager.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3658,3 +3693,4 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 | 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |
 | 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
 | 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |
+| 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
