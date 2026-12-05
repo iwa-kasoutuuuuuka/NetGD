@@ -101,7 +101,7 @@ RECV_EXE = os.path.join(RECV, "build", "test_host.exe" if os.name == "nt" else "
 
 MENU_SRCS = ["src/nm_text.c", "src/nm_slot.c", "src/nm_cfgparse.c", "src/nm_ipbin.c", "src/nm_list.c", "src/nm_input.c",
              "src/nm_screen.c", "src/nm_scan.c", "src/nm_launch.c", "src/nm_disc.c", "src/nm_art.c", "src/ngtp_frame.c", "src/ngtp_srv.c", "src/nm_ui.c",
-             "src/nm_netup.c", "src/nm_sd.c"]
+             "src/nm_netup.c", "src/nm_sd.c", "src/nm_fwpos.c"]
 # the netgd-recv core and its test doubles (a disk image file, a packet-level firmware model); never main.c, xport_pc.c,
 # dev_kos.c, fwxfer_kos.c, plat_kos.c
 RECV_SRCS = ["src/crc32.c", "src/manifest.c", "src/ngblk.c", "src/fwctl.c", "src/ngfs.c", "src/recv_core.c", "src/diskio.c",
@@ -690,10 +690,10 @@ class TestSdwArm(UiBase):
         self.assertEqual(run.handoff, ["bios"])
 
     def test_session_is_ended_before_the_launch(self):
-        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3", *self.B4)
+        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3", "--fwlist", "2,3", *self.B4)
         self.assertEqual(run.handoff, ["bios"], run.text)
-        self.assertEqual(self.sdw(run), [self.ARM, self.INFO, self.DISARM, "52 82 03 00 00 00 00 00 00 00 00 00"], run.text)
-        self.assertEqual((run.n("gdemu_mounts"), run.n("mount_in_session"), run.n("session")), (1, 0, 0))
+        self.assertEqual(self.sdw(run), [self.ARM, self.INFO, self.DISARM, "52 82 02 00 00 00 00 00 00 00 00 00"], run.text)   # 03 is the 2nd image (positional)
+        self.assertEqual((run.n("gdemu_mounts"), run.n("mounted"), run.n("mount_in_session"), run.n("session")), (1, 3, 0, 0))
         self.assertEqual((run.n("dev1_refused"), run.n("cmd_writes")), (0, 0))
 
     def test_bios_hand_off_ends_the_session(self):
@@ -736,6 +736,78 @@ class TestSdwArm(UiBase):
         self.assertEqual(run.head["state"], "2", run.text)
         self.assertIn("SD card: no disk", "\n".join(run.rows))
         self.assertEqual([p for p in run.packets if p.startswith("E0 1")], [])
+
+
+class TestB4Positional(UiBase):
+    """R237 HW: on NetGD b4 `52 82 n` mounts the n-th folder WITH AN IMAGE in ascending order (run6h.rs gd_target, B5v5), not
+    folder n.  A card like the user's (01..06, 07 without an image, 08..17, 150, 0151, 160, 174 cue, 176) where position and
+    number differ.  The model mounts by position over the firmware's own order (--fwlist), so `mounted` is the folder the
+    console would really boot."""
+    B4 = ("--caps", "48")
+    FW = "1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,150,151,160,174,176"     # the firmware's list: 07 has no image
+
+    def users_card(self, extra=None):
+        files = {"/01/MENU.CDI": b"menu", "/07/README.TXT": b"none", "/150/DISC.GDI": GDI3, "/0151/DISC.GDI": GDI3,
+                 "/160/DISC.CDI": b"cdi", "/174/DISC.CUE": b"FILE x.bin BINARY\r\n", "/174/X.BIN": b"x", "/176/MGR.CDI": b"cdi",
+                 "/15/GAME.CFG": b'title = "CRAZY TAXI"\r\n'}
+        for n in list(range(2, 7)) + list(range(8, 18)):
+            files["/%02d/DISC.GDI" % n] = GDI3
+        files.update(extra or {})
+        return self.card(files)
+
+    def launch(self, img, index, *extra):
+        script = "scan " + "D " * index + "dump A t:2000"
+        return self.ui(img, script, "--slots", "1", "--fwlist", self.FW, *self.B4, *extra)
+
+    def mounts(self, run):
+        return [p for p in run.packets if p.startswith("52 8")]
+
+    def test_folder_15_is_position_14(self):
+        run = self.launch(self.users_card(), 13)                                  # list: 02..07 (6 rows), 08.. -> 15 is row 13
+        self.assertIn("CRAZY TAXI", run.rows[2 + 13], run.text)
+        self.assertEqual(self.mounts(run), ["52 82 0E 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual((run.n("mounted"), run.handoff), (15, ["bios"]))
+        self.assertEqual((run.n("mount_in_session"), run.n("dev1_refused"), run.n("cmd_writes")), (0, 0, 0))
+
+    def test_four_digit_folder_and_cue_folder(self):
+        img = self.users_card()
+        run = self.launch(img, 17)                                                # 0151
+        self.assertEqual(self.mounts(run), ["52 82 12 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 151)
+        run = self.launch(img, 19)                                                # 174: a cue/bin folder
+        self.assertEqual(self.mounts(run), ["52 82 14 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 174)
+
+    def test_cue_folder_is_listed_as_a_game(self):
+        run = self.ui(self.card({"/02/DISC.CUE": b"FILE x.bin BINARY\r\n", "/02/X.BIN": b"x"}), "scan dump", *self.B4)
+        self.assertTrue(run.rows[2].rstrip().endswith("CUE"), run.rows[2])
+
+    def test_named_folder_is_refused_on_b4(self):
+        run = self.ui(self.card({"/MYGAME/DISC.GDI": GDI3}), "scan A dump A t:100 dump", "--fwlist", "2", *self.B4)
+        self.assertEqual(run.screens[0][0]["state"], "6", run.text)               # the dialog, nothing sent
+        self.assertIn("Cannot start MYGAME on this firmware", "\n".join(run.screens[0][1]))
+        self.assertIn("NetGD b4 starts numbered folders only.", "\n".join(run.screens[0][1]))
+        self.assertEqual([p for p in run.packets if p.startswith("52 8") or p.startswith("E0 05") or p.startswith("E0 02")], [])
+        self.assertEqual(run.screens[1][0]["state"], "3")                         # back in the list, still armed
+        self.assertEqual((run.n("session"), run.n("disarm")), (1, 0))
+
+    def test_duplicate_number_counts_once(self):
+        """two names for one number (08 and 008): the firmware takes the first in directory order, counts it once"""
+        run = self.launch(self.users_card({"/008/DISC.GDI": GDI3}), 13)
+        self.assertEqual(self.mounts(run), ["52 82 0E 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 15)
+
+    def test_duplicate_number_chosen_one_is_not_the_firmwares(self):
+        """008 comes first in the directory (the firmware boots it for number 8), the menu lists 08: refused, not a wrong disc"""
+        run = self.ui(self.users_card({"/008/DISC.GDI": GDI3}), "scan " + "D " * 6 + "dump A dump", "--fwlist", self.FW, *self.B4)
+        self.assertTrue(run.screens[0][1][2 + 6].startswith(">0008"), run.text)
+        self.assertEqual(run.screens[1][0]["state"], "6", run.text)
+        self.assertIn("Another folder has the same number", "\n".join(run.screens[1][1]))
+        self.assertEqual([p for p in run.packets if p.startswith("52 8")], [])
+
+    def test_old_firmware_still_mounts_by_number(self):
+        run = self.ui(self.users_card(), "scan " + "D " * 13 + "A t:2000", "--slots", "15")
+        self.assertEqual(self.mounts(run), ["52 82 0F 00 00 00 00 00 00 00 00 00"], run.text)
 
 
 NGT_HELLO, NGT_STATFS, NGT_LIST, NGT_PUT, NGT_DATA, NGT_DELETE, NGT_VERIFY, NGT_FINISH, NGT_PING = range(1, 10)

@@ -42,7 +42,8 @@ typedef enum {
     NM_S_FATAL                          /* a terminal message (the write session could not be closed) */
 } nm_state_id_t;
 
-typedef enum { NM_DLG_NOIMAGE = 0, NM_DLG_INCOMPLETE, NM_DLG_FWERR, NM_DLG_NOTREADY } nm_dialog_t;
+/* NM_DLG_NOPOS: NetGD b4 (positional 52 82) cannot be given this folder (fw_pos_err: the NM_FWPOS_* reason) */
+typedef enum { NM_DLG_NOIMAGE = 0, NM_DLG_INCOMPLETE, NM_DLG_FWERR, NM_DLG_NOTREADY, NM_DLG_NOPOS } nm_dialog_t;
 
 typedef struct {
     int state;
@@ -99,6 +100,8 @@ typedef struct {
     int art_layout;                     /* a picture has been shown: the list rows keep clear of the art block from now on */
     nm_launch_t launch;
     int dialog;                         /* nm_dialog_t */
+    int fw_pos_err;                     /* NM_DLG_NOPOS: the NM_FWPOS_* code (0: a named folder) */
+    unsigned fw_pos;                    /* the 52 82 position of the last launch on b4 (0: by number / name) */
     unsigned dlg_number;
     char dlg_folder[NM_FOLDER_MAX + 1];
     char start_msg[NM_COLS + 1];        /* HANDOFF: the line shown */

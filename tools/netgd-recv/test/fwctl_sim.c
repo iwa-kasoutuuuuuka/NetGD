@@ -45,6 +45,7 @@ uint32_t sim_verify_bytes;
 static uint32_t v_crc, v_next = 0xFFFFFFFFu;
 static uint8_t sdw_why, sdw_end;
 int sim_info_calls;
+int sim_fw_list[256];                /* NetGD b4: the folders with an image in the firmware's order (0-terminated) */
 void sim_sdw_timeout(void) { if (sim_session) sdw_end = 2; sim_session = 0; }
 
 uint32_t sim_bus_status = 3;                /* G1 bus protection (fwxfer.h): 3 passed; fw_bus_enable passes it */
@@ -248,6 +249,17 @@ static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t 
         }
         if (pkt[1] != 0x81 && pkt[1] != 0x82) { *err = 0x50; return -1; }
         if (sim_session) { sim_mount_in_session++; *err = 0x50; return -1; }
+        if (pkt[1] == 0x82 && (sim_caps & (FW_CAP_OGFW | FW_CAP_SDW)) && sim_fw_list[0]) {
+            /* b4 (run6h.rs gd_target, B5v5): 52 82 n = the n-th folder with an image; none: refused, the disc stays */
+            int n = pkt[2] | pkt[3] << 8, cnt = 0;
+            while (cnt < 255 && sim_fw_list[cnt]) cnt++;
+            if (n < 1 || n > cnt) { *err = 0x50; return -1; }
+            sim_mounted_number = sim_fw_list[n - 1];
+            sim_gdemu_mounts++;
+            raise_ua();
+            notready_left = sim_notready_polls;
+            return 0;
+        }
         if (pkt[1] == 0x82) {
             int n = pkt[2] | pkt[3] << 8;
             if (n == 0) { sim_mounted_number = 0; sim_gdemu_mounts++; raise_ua(); notready_left = sim_notready_polls; return 0; }

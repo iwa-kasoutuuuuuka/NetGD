@@ -32,7 +32,7 @@
 #define NM_PAD_IMPLAUSIBLE(b) ng_pad_implausible((b), NM_BTN_UP, NM_BTN_DOWN, NM_BTN_LEFT, NM_BTN_RIGHT, \
                                                  NM_BTN_A | NM_BTN_B | NM_BTN_X | NM_BTN_Y | NM_BTN_START)
 
-typedef enum { NM_KIND_UNKNOWN = 0, NM_KIND_GDI, NM_KIND_CDI } nm_kind_t;
+typedef enum { NM_KIND_UNKNOWN = 0, NM_KIND_GDI, NM_KIND_CDI, NM_KIND_CUE } nm_kind_t;
 typedef enum { NM_ST_UNSCANNED = 0, NM_ST_COMPLETE, NM_ST_PARTIAL, NM_ST_EMPTY, NM_ST_ERROR } nm_state_t;
 
 #define NM_F_DEFAULT  0x01      /* the image= folder of GDEMU.CFG (protected by the receive core) */

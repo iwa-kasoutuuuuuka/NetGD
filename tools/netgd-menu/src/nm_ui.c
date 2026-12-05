@@ -9,6 +9,7 @@
 #include "nm_net.h"
 #include "nm_disc.h"
 #include "nm_art.h"
+#include "nm_fwpos.h"
 #include "ng_plat.h"
 
 #define LIST_ROW0 2
@@ -96,7 +97,7 @@ static void draw_frame(nm_ui_t *ui, const char *hint1, const char *hint2)
 static void game_row(const nm_game_t *g, int selected, int tcols, char *out, int *attr)
 {
     char t[NM_TITLE_MAX + 24], fit[TITLE_COLS + 1], num[8];
-    const char *kind = g->kind == NM_KIND_GDI ? "GDI" : g->kind == NM_KIND_CDI ? "CDI" : "   ";
+    const char *kind = g->kind == NM_KIND_GDI ? "GDI" : g->kind == NM_KIND_CDI ? "CDI" : g->kind == NM_KIND_CUE ? "CUE" : "   ";
     *attr = selected ? NM_ATTR_INVERT : NM_ATTR_NORMAL;
     if (g->number) snprintf(num, sizeof num, "%04u", g->number); else snprintf(num, sizeof num, "    ");
     if (g->state == NM_ST_PARTIAL) snprintf(t, sizeof t, "%s (incomplete)", g->title);
@@ -345,8 +346,16 @@ static void begin_launch(nm_ui_t *ui)
     snprintf(ui->dlg_folder, sizeof ui->dlg_folder, "%s", g->folder);
     if (g->state == NM_ST_EMPTY) { show_dialog(ui, NM_DLG_NOIMAGE); return; }
     if (g->state == NM_ST_PARTIAL) { show_dialog(ui, NM_DLG_INCOMPLETE); return; }
+    ui->fw_pos = 0;
+    if (nm_fw_positional(ui->fw.caps)) {
+        /* NetGD b4: `52 82 n` mounts the n-th folder with an image (run6h.rs), not folder n, and has no mount by name.
+           The position comes from the card with the firmware's rules (nm_fwpos.h), read now while the card is mounted;
+           anything it cannot place exactly is a dialog, never a guess (a wrong n boots another disc or folder 01). */
+        int r = g->number ? nm_fw_position(g->number, g->folder, &ui->fw_pos) : 0;
+        if (!g->number || r != NM_FWPOS_OK) { ui->fw_pos_err = r; ui->fw_pos = 0; show_dialog(ui, NM_DLG_NOPOS); return; }
+    }
     nm_art_cancel(&ui->art);                                        /* its file must be closed before the volume goes */
-    nm_launch_begin(&ui->launch, g->number, g->folder, nm_ini_ready_limit_ms(&ui->ini));
+    nm_launch_begin(&ui->launch, ui->fw_pos ? ui->fw_pos : g->number, g->folder, nm_ini_ready_limit_ms(&ui->ini));
     ui->sd_mounted = 0;
     nm_sd_end(&ui->sd);                                             /* b4 refuses a disc switch while the SD session is armed */
     ui->state = NM_S_LAUNCH;
@@ -466,6 +475,16 @@ static void draw_state(nm_ui_t *ui)
         case NM_DLG_INCOMPLETE:
             nm_screen_printf(&ui->scr, 4, 2, NM_ATTR_WARN, "Image in folder %s is incomplete", label);
             nm_screen_put(&ui->scr, 6, 2, "Send it again (netgd-send push, resume).", NM_ATTR_NORMAL);
+            break;
+        case NM_DLG_NOPOS:
+            nm_screen_printf(&ui->scr, 4, 2, NM_ATTR_WARN, "Cannot start %s on this firmware", label);
+            nm_screen_put(&ui->scr, 6, 2,
+                          ui->fw_pos_err == 0 ? "NetGD b4 starts numbered folders only."
+                          : ui->fw_pos_err == NM_FWPOS_IO ? "SD read error while finding its position."
+                          : ui->fw_pos_err == NM_FWPOS_NOIMAGE ? "The firmware sees no GDI/CDI/CUE in it."
+                          : ui->fw_pos_err == NM_FWPOS_TOOMANY ? "Too many numbered folders on the card."
+                          : ui->fw_pos_err == NM_FWPOS_DUP ? "Another folder has the same number: rename one."
+                          : "Not a numbered folder for the firmware.", NM_ATTR_NORMAL);
             break;
         case NM_DLG_FWERR:
             nm_screen_printf(&ui->scr, 4, 2, NM_ATTR_WARN, "Firmware error while mounting %s", label);

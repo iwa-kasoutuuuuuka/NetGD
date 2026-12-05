@@ -292,11 +292,11 @@ static void u7_input(void)
 static void sim_summary(void)
 {
     printf("SIM cmd_writes=%llu sector_writes=%llu begin=%d end=%d unsess=%d violations=%llu rcmds=%llu rsecs=%llu "
-           "gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d "
+           "mounted=%d gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d "
            "arm=%d disarm=%d info=%d dev1_refused=%d\n",
            (unsigned long long)sim_cmd_writes, (unsigned long long)sim_sector_writes, sim_begin_calls, sim_end_calls,
            sim_unsessioned_writes, (unsigned long long)sim_violations, (unsigned long long)sim_cmd_reads,
-           (unsigned long long)sim_sector_reads, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
+           (unsigned long long)sim_sector_reads, sim_mounted_number, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
            sim_end_name[0] ? sim_end_name : "-", sim_session, sim_arm_calls, sim_disarm_calls, sim_info_calls, sim_dev1_refused);
 }
 
@@ -431,6 +431,11 @@ static int ui_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--caps") && i + 1 < argc) sim_caps = (uint8_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sdw-refuse")) sim_sdw_refuse = 1;
         else if (!strcmp(argv[i], "--dev1-silent")) sim_dev1_silent = 1;
+        else if (!strcmp(argv[i], "--fwlist") && i + 1 < argc) {      /* b4's positional 52 82: the firmware's folder order */
+            char *s = argv[++i], *p;
+            int m = 0;
+            for (p = strtok(s, ","); p && m < 255; p = strtok(NULL, ",")) sim_fw_list[m++] = atoi(p);
+        }
         else if (!strcmp(argv[i], "--noimg")) noimg = 1;
         else if (!strcmp(argv[i], "--rflip") && i + 1 < argc) sim_rflip_cmd = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--rflip-all")) sim_rflip_every = 1;
