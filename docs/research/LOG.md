@@ -3233,6 +3233,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - **直したこと**：(a) `main_kos.c`：KOS の初期化フラグが指す `maple_wait_scan` を、2 秒で終わる自前の待ちに差し替え（ELF の `maple_wait_scan_weak` が `mgr_maple_wait_scan` を指すことを確認）。(b) VMU の抜き差しの監視を画面のスレッドから作業スレッドへ（VMU を読む間 store の鍵が取られ、画面とパッドが数秒止まっていた。これは R221 の「質問が出ない」の説明の候補でもあるが確かめていない）。(c) 画面 18 行目に `VMU: A1 B1! (!=bad)`。(d) vendored の `store.c` は直していない：偽の maple（`test/fake_kos/kos.h`、`test/test_store.c` 27 項目）で、答えない VMU は 3 回の読みで `ST_ERR_READ`（present・読めない）、128 ブロックしか答えないカードは 131 回で止まる、雑音は読めて未フォーマット、書けない VMU は 3 回で `ST_ERR_WRITE`、差し替えは書かない、を確かめた。HTTP テスト 26（誰も聞かなくても 0.5 秒以内に抜き差しのイベント、読めない VMU は `readable: false`／`503`、画面の行）。
 - **残ること**：maple に答えない VMU は KOS が見えないので、一覧にも画面にも出ない（起動を止めないだけ）。vmu-workbench の savemgr 本体（`dc/savemgr/main.c`）と netgd-menu・netgd-recv も同じ KOS の待ちを持つ（今回は触っていない）。
 - **次の実機で見ること**：その VMU を A2 に挿したまま 176 から起動 → 2 秒ほど遅れて普通の画面とネットワーク。18 行目の `VMU:` の行。普通の VMU を動作中に抜き差し → 行と `netgd vmu ls` が 1 秒以内に変わる。VMU を読んでいる間（最初の `netgd info`）も画面の心拍 `U` が進む。
+- **実機（2026-12-05、1ee48b3d、VMU 書き込み試験 `hwtest/vmu-write-test.ps1 -Slot a1`）**：答えない VMU を A2 に挿したままでも起動は止まらない（OK）。A2 は 2 個目の VMU も見えず、本体の A2 ソケットの接触と見て A1 で試験。A1 への抜き差しは検出（OK）。試験は ALL STEPS PASSED：書く前のバックアップ、A で書き込み、重複は `exists` で質問なしに拒否、B で削除拒否、A で削除、A で push と restore、試験後の VMU は手順 1 の吸い出しとバイト単位で一致（SHA-256 一致）。手順 10（コピー禁止）は対象のセーブが無く未実施。
+- **手順 2 と 3 の結果が入れ替わって見えた件**：手順 2（B）が時間切れ（60 s 表示・231 フレーム）、手順 3（待つ）が「B で拒否」。時刻で照合すると、試験の開始が 13:06:46、手順 2 の時間切れが約 13:07:50、ユーザーの「B を押した」が 13:08:36 で、B は手順 3 の質問の間に押されていた（手順 2 の質問の 60 秒に間に合わなかった）。ファームと netgd-mgr の不具合ではない（パッドは 20 ms ごと、押した瞬間だけで答える）。スクリプトは両方とも終了コード 1 を受け入れていたので気づけなかった：`Invoke-Netgd` が出力を残し、`Expect` に出力の文（`denied on the Dreamcast` / `no answer on the Dreamcast`）の照合を足し、各手順の開始時刻を出すように直した。
 
 ## 判断の記録（Decisions）
 

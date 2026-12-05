@@ -26,16 +26,25 @@ function Invoke-Netgd {
     # runs `py -3 -m netgd ...` from tools\netgd; returns the exit code (the output goes to the console)
     Push-Location $netgdDir
     $ErrorActionPreference = 'Continue'      # netgd's stderr (the "press A" line) is not an error
-    try { & py -3 -m netgd --host $DcHost --port $Port @args | Out-Host; return $LASTEXITCODE } finally { Pop-Location }
+    # the output is kept in $script:LastOut too, so that a step can tell "denied (B)" from "expired" (both exit 1)
+    try {
+        $script:LastOut = $(& py -3 -m netgd --host $DcHost --port $Port @args 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable t | Out-Host; $t) -join "`n"
+        return $LASTEXITCODE
+    } finally { Pop-Location }
 }
 
 function Step([string]$title, [string]$onDc) {
     Write-Host ''
     Write-Host "=== $title" -ForegroundColor Cyan
+    Write-Host ("    started " + (Get-Date -Format 'HH:mm:ss'))
     if ($onDc) { Write-Host "    ON THE DREAMCAST: $onDc" -ForegroundColor Yellow }
 }
 
-function Expect([int]$code, [int]$want, [string]$what) {
+function Expect([int]$code, [int]$want, [string]$what, [string]$text = '') {
+    if ($text -and $script:LastOut -notmatch $text) {
+        Write-Host "    FAILED: $what (exit $code, but the output does not say /$text/)" -ForegroundColor Red
+        throw "step failed: $what"
+    }
     if ($code -eq $want) { Write-Host "    ok: $what (exit $code)" -ForegroundColor Green }
     else { Write-Host "    FAILED: $what (exit $code, wanted $want)" -ForegroundColor Red; throw "step failed: $what" }
 }
@@ -64,10 +73,10 @@ Expect (Invoke-Netgd vmu backup $Slot --dir $bk) 0 'vmu backup'
 Expect (Invoke-Netgd vmu pull $Slot -o $before) 0 'vmu pull (the image before the test)'
 
 Step '2. push NGTEST, answer B' 'the screen shows "APPROVAL NEEDED (.. s left):" and "Write to VMU .. file NGTEST (.. blocks)?"  ->  press B'
-Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 1 'push refused with B (denied)'
+Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 1 'push refused with B (denied)' 'denied on the Dreamcast'
 
 Step '3. push NGTEST, answer nothing for 60 s' 'do NOT press anything: watch the countdown reach 0 (about 60 s)'
-Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 1 'push expired (no answer)'
+Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 1 'push expired (no answer)' 'no answer on the Dreamcast'
 
 Step '4. push NGTEST, answer A' 'press A'
 Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 0 'push written'
@@ -78,7 +87,7 @@ Step '5. push NGTEST again without --overwrite' 'nothing appears on the Dreamcas
 Expect (Invoke-Netgd vmu push $Slot $vms --dir $bk) 1 'push refused: exists'
 
 Step '6. delete NGTEST, answer B' '"Delete NGTEST from VMU ..?"  ->  press B'
-Expect (Invoke-Netgd vmu rm -y $Slot NGTEST --dir $bk) 1 'delete refused with B'
+Expect (Invoke-Netgd vmu rm -y $Slot NGTEST --dir $bk) 1 'delete refused with B' 'denied on the Dreamcast'
 
 Step '7. delete NGTEST, answer A' 'press A'
 Expect (Invoke-Netgd vmu rm -y $Slot NGTEST --dir $bk) 0 'deleted'
