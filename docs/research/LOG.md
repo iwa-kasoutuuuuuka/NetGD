@@ -3538,6 +3538,7 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - ビルド：b4・b4+resident・v4（未指定 → v6）OK。製品の設定（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto`、b4+resident）text+data 113,072 B（上限 114,176）。`NETGD_B4_DIAG=1 NETGD_B4_SDW=0` は v7n・v6 とも入る。DIAG+SDW は v6 でも入らない（もとからの制限、R218）。
 - **netgd-menu**：`main()` の先頭（画面・BIOS フォントより前、ほかのスレッドが無いうち）で `fw_bus_enable()`。dcload から起動したとき「The drive did not answer 52 00」（R235）だったのは G1 の保護が残っていたため（netgd-mgr は e9eaaac8 で同じ処理）。保護がもう外れていれば何もしない（GDmenu のフォルダ 01 から起動したとき）。ELF に `_fw_bus_enable` を確認。実機未確認。
 - Sonnet の検証：問題なし。指摘（任意）：保護を外しても 3 にならなかったときの表示、古い文書の「既定 v6」→ 追記で対応（`read-mode-default.md`・`read-speed-r223.md`）。
+- **実機（2026-12-05 深夜、dcload から kit の netgd-menu.elf、ファーム b8i-v7n）**：「did not answer 52 00」は出なくなり、「Looking for the NetGD firmware ...」で止まった（30 s 以上）。dcload の出力は 2 回目の `vid_set_mode` まで＝ `fw_bus_enable` は戻っている。コードから：52 00 と E0 03 の問い合わせには時間の上限がある（`fw_probe_netgd`）ので、止まったのはその先の `ngdev_init` → KOS `g1_ata_init`（device 1 = SD のセカンダリ）と見る。b4 の製品ファームは device 1 を鍵つきの E0 ARM（SDW）のあとにしか出さない（netgd-mgr・netgd-recv は ARM してから使う）が、netgd-menu は ARM しない（b0 世代の前提のまま）。**G1 の保護の修正は効いた。netgd-menu は製品ファーム（b4）では SD を読めない（既存の制限、未対応）**。直すなら netgd-menu に読みだけの ARM を入れる。
 
 ## 判断の記録（Decisions）
 
