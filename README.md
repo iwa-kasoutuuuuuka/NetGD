@@ -58,6 +58,9 @@ Measured on hardware (Dreamcast + GDEMU 6.0 + v55r) on 2026-12-03, booting Crazy
 | 32 セクタの読み 1 回 / one 32-sector read | 115〜118 ms | 38〜39 ms | **31 ms（2,060 KiB/s）** | — |
 | 大きな読みの平均 / average of large reads | 約 / ~560 KiB/s | 1,451 KiB/s | **1,630 KiB/s** | 約 / ~2,279 KiB/s |
 
+**v7n（2026-12-05 から既定、R236）**：SD の次の窓をホストの引き取りの間に先読みし、診断用の CRC-32 を省いた読み（R223・R226）。同じ Crazy Taxi の 1ST_READ が **464 ms（3,089 KiB/s）**、大きな読みの平均 **約 2,202 KiB/s**（DIAG ビルドで測定）。製品の設定の b8i-v7n で Crazy Taxi・MvC2・CD-DA・細切れのフォルダ・cue/bin・リセットとボタンを実機で確認（R235）。SD の CRC16 は今までどおりハードウェアが毎回確かめます。前の読み方は `NETGD_B8_RD=v6` で戻せます（判断メモ [`docs/research/read-mode-default.md`](docs/research/read-mode-default.md)）。
+**v7n (default since 2026-12-05, R236):** the next SD window is read ahead while the host drains the current one, without the diagnostic CRC-32 (R223, R226). The same Crazy Taxi 1ST_READ takes **464 ms (3,089 KiB/s)**, large reads average **~2,202 KiB/s** (DIAG build). The product-config build b8i-v7n was checked on hardware with Crazy Taxi, MvC2, a CD-DA disc, fragmented folders, cue/bin, resets and the button (R235). The SD CRC16 is still checked by the hardware on every block. `NETGD_B8_RD=v6` restores the previous path.
+
 純正の値は 16 セクタの PIO 読み 64 回の測定（LOG R119・R124）で、条件は同じではありません。残りの時間は SD（約 1/3）と CRC の残りが主です。
 The stock figure comes from 64 PIO reads of 16 sectors (LOG R119, R124), so the conditions differ. What remains is mostly the SD (~1/3) and the leftover CRC.
 
@@ -299,6 +302,10 @@ py -3 -m netgd vmu backup a1
 py -3 -m netgd end            # 終わったら Dreamcast をリセット / then reset the Dreamcast
 py -3 -m netgd.gui            # GUI
 ```
+
+- **exe：** `tools\netgd\packaging\build_exe.ps1` で `netgd.exe`（コマンド）と `netgd-gui.exe`（GUI）を 1 つのフォルダに作れます（PyInstaller、約 70 MB、Python の無い PC でも動く想定。実機の netgd-mgr を相手に動作確認、R232・R235）。MCP サーバーは今までどおり `py -3` で。 / **exe:** `tools\netgd\packaging\build_exe.ps1` builds `netgd.exe` (CLI) and `netgd-gui.exe` (GUI) into one folder (PyInstaller, ~70 MB; checked against a real netgd-mgr, R232/R235). The MCP server still runs with `py -3`.
+- **送信の速さ：** 大きいファイル（1 MiB 以上）は連続した場所をまとめて確保して直接書きます（R231、512 MiB で 496 → 534 KiB/s）。今の上限は 16 KiB ずつ返事を待つやり取りです。電源断の試験を 650 か所あまりで行い、カードの FAT が壊れないことを確認（R233）。 / **Upload speed:** files of 1 MiB or more are allocated contiguously and written directly (R231; 512 MiB went from 496 to 534 KiB/s). The limit now is the one-16-KiB-range-at-a-time exchange. Power-cut sweeps over 650+ cut points keep the FAT consistent (R233).
+- **cue/bin のイメージ送信：** 新しい netgd-mgr は `.cue` をイメージと同じジョブで受け取ります。8 MiB ごとの区切りまでは netgd-mgr を起動し直しても続きから送れ、`netgd verify /NN` で確かめられます（R230、R235 実機確認：途中で止めて再起動 → 再開 → 起動）。 / **cue/bin as an image job:** newer netgd-mgr builds take a `.cue` set as an image job; it resumes from the last 8 MiB checkpoint even after netgd-mgr restarts, and `netgd verify /NN` checks it (R230, verified on hardware in R235).
 
 - **保護：** `NETGD.BIT`・`NETGD.OGF`・フォルダ `01`・使用中のイメージは変更・削除できません。大量削除・`GDEMU.ini`・VMU への書き込みには Dreamcast で A の確認が要ります。管理プログラムを操作できるのは最初につないだ PC だけで、Dreamcast で X を 2 秒押すと解除できます。 / **Protection:** `NETGD.BIT`, `NETGD.OGF`, folder `01` and the image in use cannot be changed; bulk deletes, `GDEMU.ini` and VMU writes need A on the Dreamcast. Only the first PC that connects can operate it; hold X for 2 s on the Dreamcast to release it.
 - **起動のしかた：** dcload-ip から `netgd start` で送るか、SD のフォルダに置いた小さな CDI（`make cdi`、約 6 MB）を GDmenu から起動します（どちらも実機で確認、R219・R220）。`netgd install-mgr`（GUI の「netgd-mgr を SD に入れる」、MCP の `sd_install_mgr` でも可）で CDI を SD に入れると、Dreamcast で A を押したあとそのフォルダに目印 `NETGD-MGR.TAG` が置かれ、単体で起動したとき自分のフォルダも保護されます（R221 実機確認）。 / **Starting it:** send it from dcload-ip with `netgd start`, or start the small CDI (`make cdi`, about 6 MB) from a folder on the SD card through GDmenu (both verified on hardware, R219/R220). `netgd install-mgr` (also "Install netgd-mgr" in the GUI and `sd_install_mgr` in MCP) copies the CDI to the card and, after A on the Dreamcast, places the `NETGD-MGR.TAG` marker so that folder is protected when started from the card (R221, verified on hardware).
