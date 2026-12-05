@@ -611,6 +611,82 @@ static void t_selftag(void)
     g_mgr.mode = MODE_DCLOAD;
 }
 
+/* HW 2026-12-05: approvals expired with no question seen on the Dreamcast (the second one within a second).  The
+   60 s are now counted by the screen frames that show the question, a frame adds at most a second and a clock that
+   steps back adds nothing: whatever mgr_ms() does (a start near the 32-bit wrap, a step back, a jump ahead), the
+   question stays until it has been on the screen for 60 s.  host_clock_skew moves the clock. */
+static int appr_state_is(const char *id, const char *state)
+{
+    char t[64], want[40];
+    snprintf(t, sizeof t, "/api/approvals/%s", id);
+    snprintf(want, sizeof want, "\"state\":\"%s\"", state);
+    return call("GET", t, NULL, 0, NULL) == 200 && has(want);
+}
+
+static void t_appr_clock(void)
+{
+    mgr_resp_t rs;
+    char id[16];
+    uint32_t skew0 = host_clock_skew;
+    /* the clock 3 s before its 32-bit wrap */
+    host_clock_skew = skew0 + (0xFFFFFFFFu - 3000u - mgr_ms());
+    rs_init(&rs);
+    appr_denied = 0;
+    CHECK(mgr_approval_external(&rs, "vmu_delete", "delete TEST on A1", appr_exec, appr_deny, 9) == 0);
+    rs_finish(&rs);
+    snprintf(R.body, sizeof R.body, "%s", rs.body.p ? rs.body.p : "");
+    snprintf(id, sizeof id, "%s", appr_id());
+    rs_free(&rs);
+    mgr_ui_render();
+    CHECK(strstr(host_screen[7], "APPROVAL NEEDED (60 s left)") && strstr(host_screen[8], "delete TEST on A1"));
+    /* over the wrap, in frames of 250 ms: 5 s on the screen */
+    for (int i = 0; i < 20; i++) { host_clock_skew += 250; mgr_ui_render(); }
+    mgr_sleep_ms(150);                                  /* the worker looks every 50 ms */
+    CHECK(appr_state_is(id, "waiting") && strstr(host_screen[7], "(55 s left)"));
+    /* the clock steps back 10 minutes, then jumps ahead an hour (the old deadline, mgr_ms() - t0 > 60 s, dropped the
+       question at once in both cases): still waiting, still on the screen, a second lost at most */
+    host_clock_skew -= 600000u;
+    mgr_ui_render();
+    mgr_sleep_ms(150);
+    CHECK(appr_state_is(id, "waiting") && strstr(host_screen[7], "(55 s left)"));
+    host_clock_skew += 3600000u;
+    mgr_ui_render();
+    mgr_sleep_ms(150);
+    CHECK(appr_state_is(id, "waiting") && strstr(host_screen[7], "(54 s left)") && strstr(host_screen[8], "delete TEST"));
+    CHECK(call("GET", "/api/info", NULL, 0, NULL) == 200 && has("\"waiting\":\"a"));
+    /* a screen that stalls (no frame for 30 s) does not use the time up either */
+    host_clock_skew += 30000;
+    mgr_sleep_ms(150);
+    CHECK(appr_state_is(id, "waiting"));
+    mgr_ui_render();
+    CHECK(strstr(host_screen[7], "(53 s left)"));
+    /* B still answers; the diagnostics say how the DC saw it */
+    for (int i = 0; i < 8; i++) { host_clock_skew += 250; mgr_ui_render(); }
+    CHECK(appr_state_is(id, "waiting") && has("\"frames\":") && has("\"shown_ms\":9000"));
+    /* 51 more seconds of frames: now it expires, and the answer says what happened */
+    for (int i = 0; i < 4 * 51 + 2; i++) { host_clock_skew += 250; mgr_ui_render(); }
+    for (int i = 0; i < 100 && !appr_denied; i++) mgr_sleep_ms(10);
+    CHECK(appr_denied == 9);
+    CHECK(appr_state_is(id, "expired") && has("within 60 s (on the screen 60 s in") && has("steps back") && !has("steps back 0"));
+    if (fails) printf("%s\n", R.body);
+    mgr_ui_render();
+    CHECK(!strstr(host_screen[7], "APPROVAL"));
+    /* a question the screen never shows (no frame at all) goes after MGR_APPROVAL_CAP_S, not before */
+    rs_init(&rs);
+    appr_denied = 0;
+    CHECK(mgr_approval_external(&rs, "vmu_delete", "delete TEST on A1", appr_exec, appr_deny, 10) == 0);
+    rs_finish(&rs);
+    snprintf(R.body, sizeof R.body, "%s", rs.body.p ? rs.body.p : "");
+    snprintf(id, sizeof id, "%s", appr_id());
+    rs_free(&rs);
+    for (int i = 0; i < 180; i++) { host_clock_skew += 500; mgr_sleep_ms(100); }      /* 90 s for the worker */
+    CHECK(appr_state_is(id, "waiting") && has("\"frames\":0"));
+    for (int i = 0; i < 500 && !appr_denied; i++) { host_clock_skew += 500; mgr_sleep_ms(100); }
+    if (appr_denied != 10) { appr_state_is(id, "x"); printf("%s\n", R.body); }
+    CHECK(appr_denied == 10 && appr_state_is(id, "expired") && has("in 0 frames"));
+    host_clock_skew = skew0;
+}
+
 /* the text rows: broken at blanks, never wider than the screen */
 static void t_wrap(void)
 {
@@ -938,6 +1014,7 @@ static void t_routes(const char *img)
     CHECK(call("POST", "/api/session/arm", NULL, 0, NULL) == 200);
     CHECK(call("GET", "/api/sd/stat?path=/x.txt", NULL, 0, NULL) == 200);
     t_selftag();
+    t_appr_clock();
     CHECK(sim_violations == 0);
     /* nothing that was drawn in all of the above was wider than the Dreamcast screen */
     mgr_ui_render();

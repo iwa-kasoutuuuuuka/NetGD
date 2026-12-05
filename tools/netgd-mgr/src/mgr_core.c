@@ -299,7 +299,14 @@ typedef struct {
     char op[24];
     char prompt[100];
     char state[12];
-    uint32_t t0;
+    uint32_t t0;                /* mgr_ms() when it was made (diagnostics only) */
+    uint32_t shown_ms;          /* how long the question has been on the screen: this is what expires it */
+    uint32_t frames;            /* frames of the DC screen that showed it */
+    uint32_t first_ms;          /* age_ms at the first of them */
+    uint32_t seen_at;           /* mgr_ms() of the last frame */
+    uint32_t age_ms;            /* since it was made, counted by the worker in steps of at most a second */
+    uint32_t tick_at;           /* mgr_ms() of the worker's last look */
+    uint32_t clk_back, clk_fwd; /* steps of mgr_ms() backwards / of more than 5 s forwards seen meanwhile */
     int status;
     char *result, *error;
     mgr_req_t *rq;              /* SD: the request, replayed after the A */
@@ -324,6 +331,32 @@ static void appr_json(const appr_t *a, jw_t *j, int ev)
     if (a->status) jw_int(j, "status", a->status); else jw_null(j, "status");
     jw_raw(j, "result", a->result);
     jw_raw(j, "error", a->error);
+    if (!ev) {                  /* how the DC saw it (diagnostics; spec 7.1) */
+        jw_u64(j, "shown_ms", a->shown_ms);
+        jw_u64(j, "frames", a->frames);
+        jw_u64(j, "age_ms", a->age_ms);
+    }
+}
+
+/* a new waiting record's clocks (g_st held) */
+static void appr_start(appr_t *a)
+{
+    a->t0 = a->tick_at = a->seen_at = mgr_ms();
+    a->shown_ms = a->frames = a->first_ms = a->age_ms = a->clk_back = a->clk_fwd = 0;
+    a->status = 0;
+}
+
+/* the time since `*at`, as far as it can be believed: never negative, at most a second a look (a look comes every
+   50 ms from the worker and every 250 ms from the screen; more than that is a stall or a jump, and counting less
+   only gives the user more time) */
+static uint32_t appr_step(appr_t *a, uint32_t *at)
+{
+    uint32_t now = mgr_ms();
+    int32_t d = (int32_t)(now - *at);
+    *at = now;
+    if (d < 0) { a->clk_back++; return 0; }
+    if (d > 5000) a->clk_fwd++;
+    return d > 1000 ? 1000u : (uint32_t)d;
 }
 
 static void appr_event(appr_t *a)
@@ -391,7 +424,7 @@ int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mg
     snprintf(a->op, sizeof a->op, "%s", op);
     snprintf(a->prompt, sizeof a->prompt, "%s", prompt);
     snprintf(a->state, sizeof a->state, "waiting");
-    a->t0 = mgr_ms();
+    appr_start(a);
     a->exec = exec;
     a->deny = deny;
     a->ext = ext;
@@ -425,7 +458,7 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     snprintf(a->op, sizeof a->op, "%s", op);
     snprintf(a->prompt, sizeof a->prompt, "%s", prompt);
     snprintf(a->state, sizeof a->state, "waiting");
-    a->t0 = mgr_ms();
+    appr_start(a);
     a->rq = (mgr_req_t *)malloc(sizeof *a->rq);
     if (a->rq) {
         *a->rq = *rq;
@@ -455,9 +488,13 @@ int mgr_approval_prompt(char *out, size_t n, unsigned *left_s)
     int r = 0;
     lock_st();
     if (g_wait && !strcmp(g_wait->state, "waiting")) {
-        uint32_t left = MGR_APPROVAL_TIMEOUT_S - (mgr_ms() - g_wait->t0) / 1000u;
-        snprintf(out, n, "%s", g_wait->prompt);
-        if (left_s) *left_s = (unsigned)(left > MGR_APPROVAL_TIMEOUT_S ? 0 : left);
+        appr_t *a = g_wait;
+        uint32_t lim = MGR_APPROVAL_TIMEOUT_S * 1000u;
+        if (!a->frames) { a->first_ms = a->age_ms; a->seen_at = mgr_ms(); }
+        else a->shown_ms += appr_step(a, &a->seen_at);
+        a->frames++;
+        snprintf(out, n, "%s", a->prompt);
+        if (left_s) *left_s = a->shown_ms >= lim ? 0 : (unsigned)((lim - a->shown_ms + 999u) / 1000u);
         r = 1;
     }
     unlock_st();
@@ -575,12 +612,25 @@ void *mgr_worker_main(void *arg)
     while (!g_mgr.quit) {
         appr_t *run_a = NULL, *exp_a = NULL;
         mgr_job_t *run_j = NULL;
+        char exp_msg[200];
         g_kick = 0;
         mgr_hb(HB_WORKER, 'l');                 /* taking g_st */
         lock_st();
         if (g_wait) {
             if (!strcmp(g_wait->state, "approved")) run_a = g_wait;
-            else if (mgr_ms() - g_wait->t0 > MGR_APPROVAL_TIMEOUT_S * 1000u) exp_a = g_wait;
+            else {
+                /* expired: the question was on the screen for the 60 s; or the screen is not showing it and it has
+                   been waiting for 5 minutes */
+                g_wait->age_ms += appr_step(g_wait, &g_wait->tick_at);
+                if (g_wait->shown_ms >= MGR_APPROVAL_TIMEOUT_S * 1000u || g_wait->age_ms >= MGR_APPROVAL_CAP_S * 1000u) {
+                    exp_a = g_wait;
+                    snprintf(exp_msg, sizeof exp_msg, "no answer on the Dreamcast within %u s (on the screen %u s in %u "
+                             "frames, first after %u ms; waited %u s; clock %u ms, steps back %u, forward %u)",
+                             (unsigned)MGR_APPROVAL_TIMEOUT_S, (unsigned)(exp_a->shown_ms / 1000u), (unsigned)exp_a->frames,
+                             (unsigned)exp_a->first_ms, (unsigned)(exp_a->age_ms / 1000u),
+                             (unsigned)(mgr_ms() - exp_a->t0), (unsigned)exp_a->clk_back, (unsigned)exp_a->clk_fwd);
+                }
+            }
         }
         for (int i = 0; i < MGR_JOBS && !run_a; i++)
             if (g_jobs[i].used && g_jobs[i].queued) {
@@ -590,7 +640,10 @@ void *mgr_worker_main(void *arg)
                 break;
             }
         unlock_st();
-        if (exp_a) appr_close(exp_a, "expired", "expired", "no answer on the Dreamcast within 60 s");
+        if (exp_a) {
+            appr_close(exp_a, "expired", "expired", exp_msg);
+            mgr_ui_note("%s expired: shown %us, %u frames", exp_a->id, (unsigned)(exp_a->shown_ms / 1000u), (unsigned)exp_a->frames);
+        }
         if (run_a) { mgr_hb(HB_WORKER, 'a'); appr_run(run_a); }
         if (run_j) {
             mgr_hb(HB_WORKER, 'j');

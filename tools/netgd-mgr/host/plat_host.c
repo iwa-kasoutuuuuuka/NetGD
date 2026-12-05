@@ -32,7 +32,12 @@ char host_pc_root[512] = ".";
 int host_quiet;
 char host_screen[20][64];
 
-uint32_t mgr_ms(void)
+/* the tests move the clock: it can start anywhere (a wrap of the 32 bits included) and step both ways */
+volatile uint32_t host_clock_skew;
+static uint32_t host_ms_raw(void);
+uint32_t mgr_ms(void) { return host_ms_raw() + host_clock_skew; }
+
+static uint32_t host_ms_raw(void)
 {
 #ifdef _WIN32
     return (uint32_t)GetTickCount64();

@@ -29,7 +29,8 @@
 #define MGR_MAX_NAME           127
 #define MGR_LS_PAGE            512
 #define MGR_DELETE_CONFIRM     64
-#define MGR_APPROVAL_TIMEOUT_S 60
+#define MGR_APPROVAL_TIMEOUT_S 60               /* of the question being on the DC screen (mgr_approval_prompt) */
+#define MGR_APPROVAL_CAP_S     300              /* a question the screen never (or hardly) showed is dropped after this */
 #define MGR_EVENTS_TIMEOUT_S   30
 #define MGR_EVENTS_DEFAULT_S   25
 #define MGR_ARM_TIMEOUT_S      600
@@ -164,7 +165,11 @@ int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mg
                           unsigned ext);
 /* 1: the request has to wait for the DC (a 202 or 409 is in rs); 0: go on (approved replay or allow_all) */
 int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char *prompt, int skippable);
-/* UI: the waiting approval's prompt (0 = none) with the seconds left before it expires, and the answer */
+/* UI: the waiting approval's prompt (0 = none) with the seconds left before it expires, and the answer.
+   The UI thread calls it for every frame it draws, and THAT is the approval's clock: the 60 s count only time the
+   question was on the screen (a frame adds at most a second, a clock that steps back adds nothing), so neither a
+   jump of the clock nor a stalled screen can take the question away before the user had the time to answer it
+   (HW 2026-12-05: approvals expired with no question seen). */
 int mgr_approval_prompt(char *out, size_t n, unsigned *left_s);
 void mgr_approval_answer(int approve);
 

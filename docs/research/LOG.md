@@ -3223,6 +3223,11 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 実機で見ること：(a) `netgd ls /`・`netgd df` → `netgd end`：赤くならず `SD session closed (nothing written, no reset)`、PC は「SD には書いていません」。(b) 何か書いて `end`：赤い画面の下の 5 行が切れずに読める。(c) `netgd install-mgr --slot N`：A の画面が 2 行で読める、B で目印なし、A で `NETGD-MGR.TAG`、リセット後に GDmenu から起動して `guard.self_folders` に `/N`、`rm -r /N` が `403 self`。ゲームのフォルダへの `selftag` は A を出さずに `not_mgr`。(d) `hwtest\vmu-write-test.ps1 -Slot a1`（捨ててよい VMU）。
 - 関連：`docs/design/netgd-manager.md` §3.4・§5.3・§7・§9.2・§9.3・§13・§14、`tools/netgd/README_ja.md`、`tools/netgd-mgr/README_ja.md`。
 
+- **実機（2026-12-05、01:25 のビルド、dcload の下、ファームは統合ビルド b8i-v7n）**：書かずに `end` → 赤くならない（OK）。`install-mgr --slot 175`：CDI の送信は OK、**selftag の許可は DC の画面に質問が出ないまま時間切れ**（a1。2 回目の a2 は PC が「A を押して」と出して 1 秒ほどで時間切れ。`GET /api/approvals/a2` は `expired`・`no answer on the Dreamcast within 60 s`）。SD 側の許可（`GDEMU.ini`、64 を超える削除）と VMU の許可は今まで実機で試していないので、許可そのものが実機で初めて。
+- **調べたこと（原因は特定できていない）**：時間切れを出すのは作業スレッドの 1 か所だけ（`mgr_ms() - t0 > 60000`）。KOS 版の逆アセンブルで `t0` の位置（148）と比較（`cmp/hi 0xea60`）は正しい。`mgr_ms()` は KOS の `timer_ms_gettime64`（TMU2。読み方は割り込みと競合しない作り、TMU2 を触るコードはこのプログラムに無い）。ホスト版に本物の CLI（keep-alive、`/api/events` の待ち）で `install-mgr` を流すと、質問は出て 60 秒で切れる（再現しない）。残る説明は (a) 実機で `mgr_ms()` が戻る／飛ぶ（符号なしの差なので、1 ms でも戻れば即時に切れる）、(b) 画面のスレッドが質問を描けていない、(c) 202 の応答が PC に届くのが遅い、のどれか。どれもコードからは確かめられない。
+- **直したこと**：60 秒を「質問が画面に出ていた時間」で数える（画面のスレッドが描くたびに足す。1 回に最大 1 秒、戻りは 0）。時計が戻っても飛んでも、画面が止まっても、60 秒見せる前には切れない。出せないまま 300 秒で切る。時間切れの `message` と `GET /api/approvals/{id}` に、画面に出ていた秒数・描いた回数・最初に描くまでの ms・待った秒数・時計の差・戻り／飛びの回数を入れた（次の実機で (a)〜(c) のどれかが分かる）。VMU の許可も同じ（セーブマネージャ自身の 60 秒は 360 秒にし、その時計は戻らないようにした）。ホストのテスト：時計を 32 ビットの折り返しの 3 秒前から始め、10 分戻し、1 時間進め、画面を 30 秒止めても質問が残り、画面に 60 秒出たところで切れる。画面が一度も描かなければ 300 秒（単体 437）。以前の式では戻り・飛びで即時に切れる。
+- **次の実機で見ること**：`install-mgr` で質問が出るか。出ずに切れたら PC のエラーの括弧の中（`on the screen N s in M frames, first after K ms; waited W s; clock C ms, steps back B, forward F`）と DC の 5 行目（`aN expired: shown Ns, M frames`）。`M = 0` なら画面が描いていない、`B`／`F` が 0 でなければ時計、`first after` が大きければ応答か画面の遅れ。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

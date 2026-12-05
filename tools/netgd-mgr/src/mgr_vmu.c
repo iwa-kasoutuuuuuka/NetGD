@@ -23,7 +23,19 @@ static vmuapi_op_t s_op;                /* the op waiting for our approval (one 
 
 void vmuapi_lock(void) { mx_lock(&m_ops); }
 void vmuapi_unlock(void) { mx_unlock(&m_ops); }
-uint64_t vmuapi_now_ms(void) { return mgr_ms(); }
+/* savemgr's own clock for a parked write: never backwards (a step back would read as a huge wait and drop the op) */
+uint64_t vmuapi_now_ms(void)
+{
+    static uint64_t now;
+    static uint32_t last;
+    static int have;
+    uint32_t t = mgr_ms();
+    int32_t d = have ? (int32_t)(t - last) : 0;
+    last = t;
+    have = 1;
+    if (d > 0) now += (uint32_t)d;
+    return now;
+}
 void vmuapi_sleep_ms(int ms) { mgr_sleep_ms((uint32_t)ms); }
 
 static void init(void)
@@ -32,6 +44,9 @@ static void init(void)
     mx_init(&m_api);
     mx_init(&m_ops);
     vmuplat_init();
+    /* the DC's A / B / expiry of OUR approval decides (mgr_core.c: 60 s of the question on the screen, 5 minutes at
+       most): savemgr's own 60 s from the request must not drop the parked write first */
+    vmuapi_set_timeout_ms((MGR_APPROVAL_CAP_S + 60u) * 1000u);
     inited = 1;
 }
 
