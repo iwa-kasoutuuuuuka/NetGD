@@ -18,7 +18,6 @@ static void *ui_main(void *arg)
     (void)arg;
     while (!g_mgr.quit) {
         mgr_ui_render();
-        mgr_vmu_poll();
         mgr_sleep_ms(200);
     }
     return NULL;
@@ -62,6 +61,7 @@ int main(int argc, char **argv)
     mgr_core_init();
     mgr_g1_boot_check();
     mgr_thread(mgr_worker_main, NULL, 1024 * 1024);
+    g_hb_on = 1;                                /* the screen as it is once the network is up (heartbeat, VMU row) */
     mgr_thread(ui_main, NULL, 256 * 1024);
     printf("netgd-mgr-host listening on 127.0.0.1:%d\n", port);
     fflush(stdout);

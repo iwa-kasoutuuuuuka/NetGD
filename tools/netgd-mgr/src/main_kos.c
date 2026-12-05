@@ -17,7 +17,19 @@
 
 /* No INIT_NET: it would wait up to 60 s for DHCP (nm_net does the bring-up).  No INIT_CDROM: nothing may talk to the
    GD-ROM behind NetGD's back. */
+/* KOS waits for the first maple scan before main() (maple_wait_scan), for ever.  A port is "scanned" when its last
+   sub-device answered its device info - and KOS 2.3 never marks it when a sub-device the controller reports does NOT
+   answer (maple_irq.c, vbl_autodet_callback: MAPLE_RESPONSE_NONE on a unit > 0 only detaches).  HW 2026-12-05: a VMU in
+   A2 that says nothing kept netgd-mgr on a black screen for ever (no network either: main() never ran).  So the wait
+   is ours, with an end: the macro makes KOS's init flags point maple_wait_scan_weak at mgr_maple_wait_scan.  A device
+   that answers later is attached by KOS's periodic scan as always. */
+#define MGR_MAPLE_SCAN_MS 2000
+static int maple_scanned(void *st) { return ((maple_state_t *)st)->scan_ready_mask == 0xf; }
+void mgr_maple_wait_scan(void);
+void mgr_maple_wait_scan(void) { thd_poll(maple_scanned, &maple_state, MGR_MAPLE_SCAN_MS); }
+#define maple_wait_scan mgr_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 #ifndef NET_IP
 #define NET_IP "192.168.10.2"
@@ -91,7 +103,7 @@ static void *hb_main(void *arg)
 
 int main(int argc, char **argv)
 {
-    uint32_t last_draw = 0, last_vmu = 0;
+    uint32_t last_draw = 0;
     (void)argc; (void)argv;
     vid_set_mode(DM_640x480, PM_RGB565);
     vid_empty();
@@ -130,11 +142,8 @@ int main(int argc, char **argv)
             mgr_hb(HB_UI, 'd');
             mgr_ui_render();
         }
-        if (mgr_ms() - last_vmu >= 500) {
-            last_vmu = mgr_ms();
-            mgr_hb(HB_UI, 'v');
-            mgr_vmu_poll();
-        }
+        /* no VMU work here: the worker looks for plugged / unplugged VMUs (mgr_vmu_poll).  The store's lock is held
+           for the seconds a VMU takes to read, and the screen and the pad must not wait for it */
         mgr_hb(HB_UI, 's');
         thd_sleep(20);
     }

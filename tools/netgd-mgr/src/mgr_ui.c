@@ -241,7 +241,9 @@ void mgr_ui_render(void)
         char hb[64];
         mgr_ui_hb_line(hb, sizeof hb);
         mgr_plat_draw(MGR_HB_ROW, hb);
-        for (int i = 1; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
+        mgr_plat_draw(16, net[NETLOG_N - 1]);
+        mgr_vmu_status_line(l, sizeof l);       /* no VMU lock: the worker keeps the text */
+        mgr_plat_draw(MGR_VMU_ROW, l);
     } else {
         for (int i = 0; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
     }

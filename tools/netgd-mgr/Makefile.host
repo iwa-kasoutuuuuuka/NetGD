@@ -32,9 +32,15 @@ HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h third_party
 SERVER = build/netgd-mgr-host$(EXE)
 UNIT   = build/test_unit$(EXE)
 FUZZ   = build/test_fuzz$(EXE)
+STORE  = build/test_store$(EXE)
 FUZZ_N ?= 200000
 
-all: $(SERVER) $(UNIT) $(FUZZ)
+all: $(SERVER) $(UNIT) $(FUZZ) $(STORE)
+
+# the vendored savemgr store.c (real VMUs over maple) against a scripted maple bus (test/fake_kos/kos.h)
+$(STORE): test/test_store.c test/fake_kos/kos.h third_party/savemgr/store.c third_party/savemgr/vmucore.c $(HDRS)
+	@mkdir -p build
+	$(CC) -O1 -g -Wall -Wextra -std=gnu11 -Itest/fake_kos -Ithird_party/savemgr -o $@ test/test_store.c third_party/savemgr/store.c third_party/savemgr/vmucore.c
 
 $(SERVER): $(MGR) $(RECVS) host/host_main.c $(HDRS)
 	@mkdir -p build
@@ -50,6 +56,7 @@ $(FUZZ): $(MGR) $(RECVS) test/test_fuzz.c $(HDRS)
 
 test: all
 	./$(UNIT)
+	./$(STORE)
 	./$(FUZZ) $(FUZZ_N)
 	$(PYTHON) test/test_http.py
 

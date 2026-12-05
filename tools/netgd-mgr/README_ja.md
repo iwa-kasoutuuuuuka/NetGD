@@ -78,7 +78,9 @@ netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fw
 - エラー：`{"error": メッセージ, "code": c}` → `{"error": 仕様のコード, "message": ...}`（`no_space` → `507 vmu_full` など）。
 - 書き込み：セーブマネージャが RAM で組み立てて止めた操作（202）を netgd-mgr の許可（`/api/approvals/{id}`、`approval` イベント）にする。DC の A で `store_commit_if`（版が同じときだけ書く）、B で拒否。START の「全部許可」中は待たずに書いて `200`。
 - 引数：`type`・`protected`・`overwrite`（既定 0）・`keep_date` をセーブマネージャのヘッダ・引数に直す。
-- VMU の抜き差しは画面のスレッドが 0.5 秒ごとに見て `vmu` イベントにする。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
+- VMU の抜き差しは**作業スレッド**が 0.5 秒ごとに見て `vmu` イベントにし、画面の 18 行目に `VMU: A1 B1! (!=bad)`（`!` は読めなかった VMU）を出す。画面のスレッドは VMU に触らない（VMU を読む数秒のあいだ store の鍵が取られ、画面とパッドが止まっていた）。
+- **起動時の maple の探索に上限（2 秒）**：KOS は `main()` の前に最初の探索の完了を無期限に待つ（`maple_wait_scan`）。KOS 2.3 は、コントローラが「ある」と言う拡張ソケットの機器がデバイス情報に答えないと、そのポートを完了にしない（`maple_irq.c`）。2026-12-05 の実機：答えない VMU を A2 に挿して起動すると黒い画面のまま（`main()` に来ない）。`main_kos.c` が待ちを自前の 2 秒までのものに差し替える。答えない機器は KOS が認識しないので `present: false` のまま（挿さっていることを知る手段が KOS に無い）。
+- 読めない VMU：`store.c` は 1 ブロック 3 回（KOS の待ちは 1 回 100 ms）で諦め、`present: true, readable: false`、中身の要求は `503 vmu_unreadable`。256 ブロック無いカードは答えなくなったブロックで止まる。雑音だけのカードは読めて「未フォーマット」。`test/test_store.c` が偽の maple（`test/fake_kos/kos.h`）で `store.c` を動かして、呼び出し回数に上限があることを確かめる。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
 - 日時（`date`）：BCD でない書き方（KOS の vmufs は 1998 年を `19 fe`、2000 年以降の世紀を `0x1a` で書く。R219 の実機で `BLEEMMC`・`KOSVN00` などが「19fe」と出た）はセーブマネージャの `vc_decode_timestamp`（fd43d79）が直して読み、読めなければ `null`。
 - 仕様と違うところ：`copy` の結果の `copied` は名前の並びでなく数（セーブマネージャが名前を残さない）。
 

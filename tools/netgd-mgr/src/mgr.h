@@ -304,7 +304,10 @@ void mgr_job_set_result(mgr_job_t *jb, const char *json);
 /* /api/vmu...: the vendored savemgr core behind the spec's shapes; always answers (1) */
 int mgr_vmu_route(mgr_req_t *rq, mgr_resp_t *rs);
 void mgr_vmu_info_json(jw_t *j, const char *key);
-void mgr_vmu_poll(void);                        /* UI thread: VMUs plugged in / out -> "vmu" events */
+void mgr_vmu_poll(void);                        /* the worker, twice a second: VMUs plugged in / out -> "vmu" events */
+/* the screen's VMU row, e.g. "VMU: A1 B1! (!=cannot be read)"; made by mgr_vmu_poll, read without any VMU lock */
+void mgr_vmu_status_line(char *out, size_t n);
+#define MGR_VMU_ROW 17
 
 /* ------------------------------------------------------------------ UI (mgr_ui.c) */
 

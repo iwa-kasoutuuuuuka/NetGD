@@ -607,7 +607,7 @@ void mgr_keepalive_now(void) { mgr_session_keepalive(); }
 
 void *mgr_worker_main(void *arg)
 {
-    uint32_t last_ka = mgr_ms();
+    uint32_t last_ka = mgr_ms(), last_vmu = last_ka - 1000u;
     (void)arg;
     while (!g_mgr.quit) {
         appr_t *run_a = NULL, *exp_a = NULL;
@@ -656,6 +656,13 @@ void *mgr_worker_main(void *arg)
             last_ka = mgr_ms();
             mgr_hb(HB_WORKER, 'k');
             mgr_session_keepalive();
+        }
+        /* VMUs plugged in / out -> "vmu" events and the screen's VMU row.  Here, not on the UI thread: this takes the
+           VMU store's lock, which a handler holds for as long as it reads a VMU */
+        if (mgr_ms() - last_vmu >= 500u) {
+            last_vmu = mgr_ms();
+            mgr_hb(HB_WORKER, 'v');
+            mgr_vmu_poll();
         }
         mgr_hb(HB_WORKER, 'w');
         if (!run_a && !run_j) {

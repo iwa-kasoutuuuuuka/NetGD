@@ -23,6 +23,7 @@ void host_close_card(void);
 /* vmu_host.c: a VMU in slot s (0 = a1 .. 7 = d2), formatted or blank; removed */
 int host_vmu_insert(int s, int format);
 void host_vmu_remove(int s);
+void host_vmu_insert_bad(int s);        /* plugged in, but every read fails */
 /* plat_host.c (no FatFs headers there: both define DIR): cb for every entry of a host folder; 0 ok */
 int host_listdir(const char *dir, void (*cb)(void *ctx, const char *name, int isdir), void *ctx);
 

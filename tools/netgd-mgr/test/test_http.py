@@ -444,6 +444,46 @@ class HttpTest(unittest.TestCase):
         st, b = self.s.req("GET", "/api/vmu/d2")
         self.assertEqual((st, b["error"], b["slot"]), (404, "no_vmu", "d2"))
 
+    def test_10b_vmu_hotplug_and_bad_vmu(self):
+        # HW 2026-12-05: a VMU plugged into A2 while running; an odd VMU.  Nobody asks: the worker's own look (twice
+        # a second) finds a VMU plugged in later, says so in an event and on the screen's VMU row
+        st, ev = self.s.req("GET", "/api/events")
+        seq = ev["seq"]
+        self.s.req("POST", "/api/test/vmu?slot=a2&quiet=1")
+        st, ev = self.s.req("GET", "/api/events?since=%d&timeout=5" % seq)
+        self.assertTrue(any(e["type"] == "vmu" and e["slot"] == "a2" and e["present"] for e in ev["events"]), ev)
+        st, v = self.s.req("GET", "/api/vmu")
+        self.assertTrue({x["slot"]: x for x in v["slots"]}["a2"]["present"])
+        # a VMU that cannot be read: present, not readable, 503 for its contents; the others are not disturbed
+        seq = ev["seq"]
+        self.s.req("POST", "/api/test/vmu?slot=c1&op=bad&quiet=1")
+        st, ev = self.s.req("GET", "/api/events?since=%d&timeout=5" % seq)
+        self.assertTrue(any(e["type"] == "vmu" and e["slot"] == "c1" and e["present"] and e["etag"] is None
+                            for e in ev["events"]), ev)
+        t0 = time.time()
+        st, v = self.s.req("GET", "/api/vmu")
+        slots = {x["slot"]: x for x in v["slots"]}
+        self.assertEqual((slots["c1"]["present"], slots["c1"]["readable"]), (True, False), slots["c1"])
+        self.assertTrue(slots["a1"]["readable"] and slots["a2"]["readable"])
+        st, b = self.s.req("GET", "/api/vmu/c1")
+        self.assertEqual((st, b["error"], b["slot"]), (503, "vmu_unreadable", "c1"), b)
+        st, b = self.s.req("PUT", "/api/vmu/c1/file/X?fmt=raw", pattern(512, 1), {"If-Match": '"00000000"'})
+        self.assertEqual((st, b["error"]), (503, "vmu_unreadable"), b)
+        self.assertEqual(self.s.req("GET", "/api/info")[0], 200)
+        self.assertEqual(self.s.req("GET", "/api/vmu/a1")[0], 200)
+        self.assertLess(time.time() - t0, 5)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertEqual(scr["lines"][17], "VMU: A1 A2 B1 C1! (!=bad)", scr)
+        self.assertEqual(scr["overflow"], 0, scr)
+        # pulled out again: gone from the list and from the row
+        seq = ev["seq"]
+        self.s.req("POST", "/api/test/vmu?slot=c1&op=remove&quiet=1")
+        self.s.req("POST", "/api/test/vmu?slot=a2&op=remove&quiet=1")
+        st, ev = self.s.req("GET", "/api/events?since=%d&timeout=5" % seq)
+        time.sleep(1.2)
+        st, scr = self.s.req("GET", "/api/test/screen")
+        self.assertEqual(scr["lines"][17], "VMU: A1 B1", scr)
+
     def test_11_end(self):
         st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
         self.assertEqual(st, 200, b)
