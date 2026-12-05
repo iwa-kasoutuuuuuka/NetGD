@@ -45,7 +45,7 @@
 
 ### 3.1 接続
 
-- `http://192.168.10.2:80`。HTTP/1.1。**keep-alive**（2026-12-04 から）：DC は 1 本の接続で要求を順に受ける（応答に `Connection: keep-alive`）。`Connection: close` の要求、HTTP/1.0（`keep-alive` なし）、本体を読む前に断った要求（`400`・`403`・`411`・`413`・`431` など）、`exit: true` のあとは閉じる（`Connection: close`）。何も来ない接続は 5 秒、または別の接続が処理スレッドを待っているときはすぐに DC が閉じる（PC は閉じられた接続を 1 回だけ開き直す）。PC はパイプラインしない（DC は続けて届いた要求も順に答える）。KOS 版は KOS の `poll()` を使わない（下の §13）。
+- `http://192.168.10.2:80`。HTTP/1.1。**keep-alive**（2026-12-04 から）：DC は 1 本の接続で要求を順に受ける（応答に `Connection: keep-alive`）。`Connection: close` の要求、HTTP/1.0（`keep-alive` なし）、本体を読む前に断った要求（`400`・`403`・`411`・`413`・`431` など）、`exit: true` のあとは閉じる（`Connection: close`）。何も来ない接続は 5 秒、または別の接続が処理スレッドを待っているときはすぐに DC が閉じる（PC は閉じられた接続を 1 回だけ開き直す）。DC は続けて届いた要求（パイプライン）も順に読み、順に答える。PC は R238 から PUT の範囲だけをパイプラインする（§3.6）。KOS 版は KOS の `poll()` を使わない（下の §13）。
 - DC は要求を 1 つずつ処理してよい。ただし **長い処理（イメージの引き取り・検証・確定）は作業スレッドで行い**、その間も `GET /api/info`・`GET /api/jobs/{id}`・`GET /api/events`・`GET /api/approvals/{id}` には答える（それ以外の SD 要求は `409 busy`）。
 - 要求の本体は `Content-Length` 必須（`Transfer-Encoding: chunked` は使わない。無ければ `411 length_required`）。
 - DC は本体を **16 KiB 以下の `recv()`** で読み、応答も 16 KiB 以下の `send()` で書く。PC も 16 KiB ずつ送る（`tools/netgd` の `client.py` は `CHUNK = 16384`）。
@@ -131,6 +131,7 @@
 | `max_range_bytes` | 1048576 | 1 回の PUT／GET の本体（DC は範囲を RAM に受けて CRC を確かめてから書く） |
 | `default_range_bytes` | 262144 | PC の既定（GET） |
 | `put_range_bytes` | 16384 | PC の既定（PUT：ヘッダと本体が DC の受信窓 20 KiB に入る。D4） |
+| `put_inflight` | 2 | R238：1 本の接続で答えを待たずに送ってよい PUT の範囲の数（§3.6）。無い DC（R238 より前）は `keep_alive` が true なら 2 とみなす |
 | `keep_alive` | true | 1 本の接続で要求を続けて送ってよい（§3.1） |
 | `max_path_bytes` | 240 | パス全体（先頭の `/` を含む） |
 | `max_name_bytes` | 127 | 1 要素 |
@@ -142,6 +143,14 @@
 | `keepalive_s` | 30 | DC が INFO を出す間隔 |
 | `ckp_bytes` | 8388608 | イメージのチェックポイント間隔（`NETGD.CKP`） |
 | `space_margin_bytes` | 16777216 | イメージ書き込みの空きの余裕 |
+
+### 3.6 PUT の範囲のパイプライン（R238）
+
+- PC はファイルのアップロード（§11.2 の `offset>0` の範囲）とイメージ・ジョブの範囲（§11.3）を、専用の keep-alive の接続で `put_inflight` 個まで答えを待たずに送る。`offset=0`（確保・G7 の許可）と再開の問い合わせ（`offset=1` の 1 バイト）は今までどおり 1 つずつ。
+- DC は受けた順に処理して順に答える（keep-alive のある全ての版がそう：57ed2ba4 から）。範囲どうしは連続（次の範囲の `offset` = 前の範囲の終わり）。
+- 受信窓は 20 KiB のまま広げない：KOS 2.3 の TCP は `recv()` で窓の更新を送らず、落ちたセグメントの次を続きとして積む（R178：窓 64 KiB でストリームが壊れた）。範囲（16 KiB + ヘッダ）1 つは窓に丸ごと入り、DC は範囲を読んでから答え（窓の知らせを兼ねる）を出すので、2 つ送っても、DC が待っている範囲の残りを PC が閉じた窓の前で待つことはない。
+- 成功（`200`/`201`）でない答え、思っていたのと違う `have`、切れた接続では、PC はその接続の後ろの答えを読み切ってから接続を閉じ、その範囲からいつもの扱い（`offset_mismatch` の `have` から、CRC の誤りは送り直し、など）に戻る。後ろの範囲は DC にとって次でない `offset` なので `offset_mismatch` になるか、DC が受け取って `have` が進んでいる（その成功の答えを使う）。
+- PC 側：`NetgdClient(put_inflight=None)`（`None` = DC の `limits` に従う）、環境変数 `NETGD_PUT_INFLIGHT`、CLI の `--put-inflight N`。`1` で今までどおり 1 つずつ。
 
 ## 4. 情報：`GET /api/info`
 
@@ -608,7 +617,8 @@ ARM を失ったとき：SD の要求が `409 rearm_needed` → PC は `POST /ap
 
 ```python
 from netgd.client import NetgdClient, NetgdError   # + 型付きの例外（client.py の ERRORS）
-c = NetgdClient(host="192.168.10.2", port=80, timeout=30.0, retries=3, range_bytes=262144, put_bytes=16384, keep_alive=True)
+c = NetgdClient(host="192.168.10.2", port=80, timeout=30.0, retries=3, range_bytes=262144, put_bytes=16384, keep_alive=True,
+                put_inflight=None)   # R238: None = limits.put_inflight (§3.6)
 c.close()   # このスレッドの keep-alive の接続を閉じる
 c.info(); c.ping()
 c.session_arm(); c.session_end(abort=False, exit=False)

@@ -6,6 +6,13 @@ receive window by itself (R175/R178: a body larger than the DC's 20 KiB window c
 answered one by one run at about 2 MB/s).  Bodies are sent in 16 KiB pieces, a CRC-32 on every range, retries on
 dropped connections and CRC errors, typed exceptions keyed by the API's `error` code, and the DC A-press approval
 flow (202 -> /api/approvals/{id} + /api/events).
+
+R238: the ranges of a file upload (and of an image job's files) are pipelined: up to `put_inflight` ranges (2, from
+the DC's /api/info limits) are on one keep-alive connection of their own before the first one's answer is read, so
+the next range is on its way while the Dreamcast checks and writes the one before.  The answers come in order; any
+answer that is not "the next range is welcome" (an error, a `have` other than expected, a dropped connection) closes
+that connection and the upload goes on exactly as before from that range: the ranges behind it were sent for offsets
+the DC no longer expects, so they come back as offset_mismatch or not at all, and change nothing.
 """
 
 import http.client
@@ -26,6 +33,10 @@ MAX_RANGE = 1 << 20
 IMAGE_BEGIN_TIMEOUT = 180.0   # contiguous allocation may read the FAT
 PUT_CONTIG_MIN = 1 << 20      # netgd-mgr (R231) allocates a file this large in one run at its first range: give that
                               # range IMAGE_BEGIN_TIMEOUT (an older netgd-mgr just answers sooner)
+PUT_INFLIGHT = 2              # R238: PUT ranges in flight when the DC's limits do not say (keep_alive builds read
+                              # pipelined requests in order; the 20 KiB window holds one range, see netgd-mgr mgr.h)
+PUT_INFLIGHT_MAX = 4
+PIPE_IDLE_S = 2.0             # a pipeline connection idle longer is not used again (the DC closes after 5 s)
 
 
 def crc32(data, value=0):
@@ -158,7 +169,7 @@ def _source_reader(src):
 
 class NetgdClient(object):
     def __init__(self, host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=30.0, retries=3, range_bytes=DEFAULT_RANGE,
-                 put_bytes=PUT_RANGE, keep_alive=True):
+                 put_bytes=PUT_RANGE, keep_alive=True, put_inflight=None):
         self.host = host
         self.port = int(port)
         self.timeout = timeout
@@ -166,6 +177,14 @@ class NetgdClient(object):
         self.range_bytes = min(int(range_bytes), MAX_RANGE)
         self.put_bytes = min(int(put_bytes), MAX_RANGE)
         self.keep_alive = keep_alive
+        # R238: PUT ranges in flight; None = what the DC's /api/info says (NETGD_PUT_INFLIGHT overrides, 1 = off)
+        if put_inflight is None and os.environ.get("NETGD_PUT_INFLIGHT", "").strip():
+            try:
+                put_inflight = int(os.environ["NETGD_PUT_INFLIGHT"])
+            except ValueError:
+                put_inflight = None
+        self.put_inflight = put_inflight
+        self._depth = None
         self.poll_s = 0.5          # job polling interval
         self.backoff_s = 0.5
         self._local = threading.local()
@@ -177,6 +196,28 @@ class NetgdClient(object):
     def upload_bytes(self):
         """the size of one PUT range: range_bytes, at most put_bytes (16 KiB: see the top)"""
         return max(1, min(self.range_bytes, self.put_bytes))
+
+    def put_depth(self):
+        """R238: how many PUT ranges go on one connection before the first answer is read (1 = one at a time, as
+        before).  put_inflight if given, else the DC's limits.put_inflight, else 2 for a DC that keeps connections
+        (limits.keep_alive: every such build reads pipelined requests in order), else 1.  Asked once per client."""
+        if self._depth is None:
+            if not self.keep_alive:
+                d = 1
+            elif self.put_inflight is not None:
+                d = self.put_inflight
+            else:
+                try:
+                    lim = self.info().get("limits") or {}
+                except NetgdError:
+                    return 1                # asked again next time
+                if not isinstance(lim, dict):
+                    lim = {}
+                d = lim.get("put_inflight")
+                if not isinstance(d, int) or isinstance(d, bool):
+                    d = PUT_INFLIGHT if lim.get("keep_alive") is True else 1
+            self._depth = max(1, min(int(d), PUT_INFLIGHT_MAX))
+        return self._depth
 
     # ---- transport
 
@@ -272,6 +313,10 @@ class NetgdClient(object):
         if retry is None:
             retry = method == "GET"
         r = self.raw(method, path, query, body, headers, timeout, retry)
+        return self._answer(r, method, path, on_approval, wait_approval)
+
+    def _answer(self, r, method, path, on_approval=None, wait_approval=True):
+        """an answer as request() returns it: the typed error raised, a 202 approval settled"""
         if r.status >= 400:
             raise error_from(r.status, _safe_json(r), "%s %s" % (method, path))
         if (r.header("content-type") or "").startswith("application/json"):
@@ -432,7 +477,7 @@ class NetgdClient(object):
 
     # ---- SD: writing
 
-    def _put_range(self, path, offset, size, data, overwrite, force, file_crc, on_approval):
+    def _put_query(self, path, offset, size, data, overwrite, force, file_crc):
         q = {"path": path, "offset": offset, "size": size}
         timeout = None
         if offset == 0 and size >= PUT_CONTIG_MIN:
@@ -445,17 +490,47 @@ class NetgdClient(object):
         h = {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"}
         if file_crc is not None:
             h["X-File-CRC32"] = crc_hex(file_crc)
+        return q, h, timeout
+
+    def _put_range(self, path, offset, size, data, overwrite, force, file_crc, on_approval):
+        q, h, timeout = self._put_query(path, offset, size, data, overwrite, force, file_crc)
         return self.request("PUT", "/api/sd/file", q, data, h, timeout=timeout, retry=False, on_approval=on_approval)
+
+    def put_pipeline(self, depth=None):
+        """R238: a pipeline for PUT ranges on a connection of its own (close() it when done); None when the
+        depth is 1"""
+        depth = self.put_depth() if depth is None else depth
+        return PutPipeline(self, depth) if depth > 1 else None
 
     def write_file(self, path, src, size, overwrite=False, force=False, progress=None, on_approval=None, file_crc=None,
                    resume=False):
         """Upload `size` bytes from src (bytes or a seekable binary file) to the SD path, resumable range by range.
         resume: first ask where an upload of this same path and size that the Dreamcast still holds stopped (one
         1-byte range at offset 1: the DC answers offset_mismatch with its `have`, 0 when it holds none) and go on
-        from there.  Returns the final JSON ({"path","size","crc32","complete": true})."""
+        from there.  Returns the final JSON ({"path","size","crc32","complete": true}).
+        R238: from offset 1 on, the ranges are pipelined (put_depth); offset 0 (the allocation, a G7 approval) and
+        the resume question always go alone.  Every answer is handled as if its range had been sent alone."""
         read = _source_reader(src)
+        pipe = self.put_pipeline() if size > 2 * self.upload_bytes else None
+        try:
+            return self._write_file(path, read, size, overwrite, force, progress, on_approval, file_crc, resume, pipe)
+        finally:
+            if pipe is not None:
+                pipe.close()
+
+    def _write_file(self, path, read, size, overwrite, force, progress, on_approval, file_crc, resume, pipe):
         off, fails = 0, 0
         restart = False         # a resumed upload that fails its whole-file CRC goes again once from 0
+        key = (path, size)
+
+        def make(o):
+            n = min(self.upload_bytes, size - o)
+            data = read(o, n)
+            if len(data) != n:
+                raise NetgdError("the local file changed while sending (short read at %d)" % o)
+            q, h, _ = self._put_query(path, o, size, data, overwrite, force, file_crc if o + n >= size else None)
+            return "/api/sd/file", q, h, data
+
         if resume and size > self.upload_bytes:
             try:
                 r = self._put_range(path, 1, size, read(1, 1), overwrite, force, None, on_approval)
@@ -471,12 +546,16 @@ class NetgdClient(object):
             restart = off > 0
         while True:
             n = min(self.upload_bytes, size - off)
-            data = read(off, n)
-            if len(data) != n:
-                raise NetgdError("the local file changed while sending (short read at %d)" % off)
             last = off + n >= size
             try:
-                r = self._put_range(path, off, size, data, overwrite, force, file_crc if last else None, on_approval)
+                if pipe is not None and off > 0:
+                    r = pipe.result(key, off, size, make, on_approval)
+                else:
+                    data = read(off, n)
+                    if len(data) != n:
+                        raise NetgdError("the local file changed while sending (short read at %d)" % off)
+                    r = self._put_range(path, off, size, data, overwrite, force, file_crc if last else None,
+                                        on_approval)
             except OffsetMismatch as e:
                 have = int(e.body.get("have", 0))
                 if have == 0 and last and off > 0 and self._already_there(path, size, file_crc, read):
@@ -584,10 +663,14 @@ class NetgdClient(object):
             body["sources"] = list(sources)
         return self.request("POST", "/api/sd/image", json_body=body, timeout=IMAGE_BEGIN_TIMEOUT)
 
+    def image_query(self, job_id, index, offset, data):
+        """-> (path, query, headers) of PUT .../data for this range"""
+        return ("/api/sd/image/%s/data" % quote(str(job_id)), {"index": index, "offset": offset},
+                {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"})
+
     def image_put(self, job_id, index, offset, data):
-        return self.request("PUT", "/api/sd/image/%s/data" % quote(str(job_id)), {"index": index, "offset": offset},
-                            data, {"X-CRC32": crc_hex(crc32(data)), "Content-Type": "application/octet-stream"},
-                            retry=False)
+        path, q, h = self.image_query(job_id, index, offset, data)
+        return self.request("PUT", path, q, data, h, retry=False)
 
     def image_pull(self, job_id):
         return self.request("POST", "/api/sd/image/%s/pull" % quote(str(job_id)))
@@ -652,6 +735,166 @@ class NetgdClient(object):
             body["names"] = list(names)
         return self.request("POST", "/api/vmu/%s/copy" % slot, json_body=body, headers={"If-Match": '"%s"' % etag},
                             on_approval=on_approval)
+
+
+# ---------------------------------------------------------------- R238: pipelined PUT ranges
+
+class _PipeConn(object):
+    """One raw HTTP/1.1 keep-alive connection that may have several requests out before their answers are read
+    (http.client refuses that).  One buffered reader for the connection's whole life, so bytes of a later answer
+    are never lost between two answers."""
+
+    def __init__(self, host, port, timeout):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.rf = self.sock.makefile("rb")
+        h = "[%s]" % host if ":" in host and not host.startswith("[") else host
+        self.host_hdr = h if int(port) == 80 else "%s:%d" % (h, int(port))
+
+    def send(self, method, url, headers, body):
+        lines = ["%s %s HTTP/1.1" % (method, url), "Host: " + self.host_hdr]
+        lines += ["%s: %s" % kv for kv in headers.items()]
+        lines.append("Content-Length: %d" % len(body))
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        if len(body) <= CHUNK:
+            self.sock.sendall(head + bytes(body))          # head and a 16 KiB range in one send, as _once
+        else:
+            self.sock.sendall(head)
+            mv = memoryview(body)
+            for i in range(0, len(mv), CHUNK):
+                self.sock.sendall(mv[i:i + CHUNK])
+
+    def read(self):
+        """-> (Response, the DC closes after it).  OSError / ValueError when the answer is cut or not HTTP."""
+        line = self.rf.readline(4096)
+        if not line:
+            raise ConnectionAbortedError("connection closed before the answer")
+        parts = line.decode("latin-1").split(None, 2)
+        if len(parts) < 2 or not parts[0].startswith("HTTP/1."):
+            raise ValueError("not an HTTP answer: %r" % line[:40])
+        status = int(parts[1])
+        headers = {}
+        for _ in range(100):
+            h = self.rf.readline(8192)
+            if not h:
+                raise ConnectionAbortedError("connection closed in the answer's head")
+            if h in (b"\r\n", b"\n"):
+                break
+            k, _, v = h.decode("latin-1").partition(":")
+            headers[k.strip().lower()] = v.strip()
+        else:
+            raise ValueError("answer head too long")
+        n = int(headers.get("content-length", "0"))
+        if n < 0 or n > MAX_RANGE + (1 << 20):
+            raise ValueError("bad Content-Length %d" % n)
+        body = self.rf.read(n) if n else b""
+        if len(body) != n:
+            raise ConnectionAbortedError("connection closed in the answer's body")
+        close = headers.get("connection", "").lower() == "close" or parts[0] == "HTTP/1.0"
+        return Response(status, headers, body), close
+
+    def close(self):
+        for c in (self.rf, self.sock):
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+class PutPipeline(object):
+    """R238: PUT ranges of one upload with up to `depth` of them sent before the first one's answer is read.
+
+    result(key, off, end, make) returns the answer to the range at `off` exactly as client.request() would for that
+    range alone (the typed error raised, JSON returned), after sending it and the ranges behind it up to `end` if they
+    are not on their way yet.  make(o) -> (path, query, headers, body) builds the range at o; the ranges are
+    contiguous (the next starts where the body before ends).  The ranges in flight belong to `key` (one upload / one
+    image file) and start at `off`; when that does not hold (another key, an offset the DC asked for after an error,
+    a `have` other than expected) the connection is closed first and sending starts again from `off`.  Any answer
+    other than a success (an error, a dropped or cut connection, a 202) also closes it: what was sent behind that
+    range was meant for the offsets after it, which the DC then answers with offset_mismatch, ignores (closed), or
+    has already taken (a lost answer: the caller's next range comes back as offset_mismatch with the DC's `have`)."""
+
+    def __init__(self, client, depth):
+        self.client = client
+        self.depth = max(1, int(depth))
+        self.conn = None
+        self.key = None
+        self.inflight = []          # [(offset, length, path)] in the order sent
+        self.next_off = 0
+        self.idle_at = 0.0          # when the connection last had nothing in flight
+        self.most = 0               # the most ranges that were in flight at once (tests, diagnostics)
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+        self.conn = None
+        self.inflight = []
+
+    def result(self, key, off, end, make, on_approval=None):
+        c = self.client
+        if key != self.key or (self.inflight and self.inflight[0][0] != off):
+            if self.inflight:
+                self.close()
+            self.key = key
+        if not self.inflight:
+            self.next_off = off
+            if self.conn is not None and time.monotonic() - self.idle_at > PIPE_IDLE_S:
+                self.close()        # the DC drops a connection idle for 5 s (MGR_KEEPALIVE_IDLE_MS): a new one
+        try:
+            while len(self.inflight) < self.depth and self.next_off < end:
+                o = self.next_off
+                path, q, h, body = make(o)
+                if not body:
+                    break
+                if self.conn is None:
+                    self.conn = _PipeConn(c.host, c.port, c.timeout)
+                hdrs = {"Connection": "keep-alive", "User-Agent": "netgd/" + __version__}
+                hdrs.update(h)
+                self.conn.send("PUT", path + "?" + urlencode(q), hdrs, body)
+                self.inflight.append((o, len(body), path))
+                self.next_off = o + len(body)
+                self.most = max(self.most, len(self.inflight))
+            if not self.inflight:
+                raise NetgdError("nothing to send at %d" % off)
+            path = self.inflight.pop(0)[2]
+            r, closing = self.conn.read()
+        except (OSError, ValueError) as e:
+            self.close()
+            raise ConnectError("%s:%d PUT (pipelined): %s" % (c.host, c.port, e or type(e).__name__))
+        except BaseException:
+            self.close()
+            raise
+        if r.status not in (200, 201) and not closing:
+            # the answers to the ranges behind it: the DC may have taken one of them (the range it asked for after
+            # an error, or the next one after a lost answer).  The last success among them is where the DC is; with
+            # none, this range's error stands.  Throwing them away unread made every resend after a lost answer
+            # meet its own "behind" range (offset_mismatch, again and again).
+            later = None
+            while self.inflight:
+                o = self.inflight.pop(0)
+                try:
+                    a, closing = self.conn.read()
+                except (OSError, ValueError):
+                    break
+                if a.status in (200, 201):
+                    later, path = a, o[2]
+                if closing:
+                    break
+            if later is not None:
+                r = later
+            closing = True
+        if closing or r.status not in (200, 201):
+            self.close()
+        elif not self.inflight:
+            self.idle_at = time.monotonic()
+        try:
+            return c._answer(r, "PUT", path, on_approval)
+        except BaseException:
+            self.close()
+            raise
 
 
 def _expires(v, default=60.0, most=600.0):

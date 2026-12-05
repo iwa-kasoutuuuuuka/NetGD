@@ -540,6 +540,7 @@ void api_image_data(mgr_req_t *rq, mgr_resp_t *rs)
     lock_st();
     mgr_job_json(jb, rs_json(rs, 200));
     unlock_st();
+    rs->quiet = off > 0 && im.have[idx] < im.m.files[idx].size;      /* R238: a file's first and last range are logged */
 out:
     unlock_sd();
 }
