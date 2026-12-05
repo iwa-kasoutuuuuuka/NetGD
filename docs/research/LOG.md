@@ -3209,6 +3209,169 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 
 - **実機（2026-12-05）**：dcload から新しい netgd-mgr。`netgd ls --titles /` で IP.BIN の題名（01 GDMENU、02 DCLOAD-IP BBA 192.168.10.2、16 CRAZY TAXI、17 MARVEL VS. CAPCOM 2、テスト GDI 各種）。VMU の日付は「19fe」だったもの（KOS で書かれた自作のセーブ数件）が 1998-11-27 に。`netgd send netgd-mgr.cdi --slot 170` で小さな CDI（5.9 MiB）を 12.8 s で SD へ（照合 OK）。`NETGD-MGR.TAG` の PUT は設計どおり 403 tag。`netgd end` で画面全体が赤の「RESET THE DREAMCAST NOW」。リセット後 GDmenu からフォルダ 170 を起動 → `netgd-mgr 0.1.0 (standalone)`、net_init 4,149 ms、ARP 52 ms、PC から info・df（ARM）・end が動いた。TAG が無いので `guard.self` は既定の /01 のまま（170 は保護されない：TAG は PC で SD に置く必要がある）。
 
+### R221 netgd-mgr の仕上げ：PC から入れた自身のフォルダの目印（install-mgr）、書かなかったセッションの終わりの画面、画面の幅、VMU 書き込みの実機試験の手順（Fable）
+
+- 担当：Fable（`tools/netgd-mgr`・`tools/netgd`・`docs/design/netgd-manager.md`）。ファーム（`mcu/**`・`common/**`）には触れていない。実機では何も確かめていない（R220 の実機の指摘 4 点への対応）。
+- 問い：(1) `netgd send netgd-mgr.cdi --slot N` で入れたフォルダには `NETGD-MGR.TAG` が無く、単体起動しても守られない。目印は API で作れない決まり（R220）のまま、安全に付ける道は。(2) `ls`・`df` だけで終えたのに赤い「RESET」が出る。下の 2 行が画面の右で切れる。(3) VMU 書き込み（A ボタン）の実機試験の準備。
+- 結論：
+  - **目印**：`POST /api/sd/selftag?path=/NN[&remove=1]`（仕様 §9.3）と `netgd install-mgr [cdi] [--slot N]`／`--untag /NN`。DC が「ルート直下・ガードで変更できる・`.cdi` ちょうど 1 つと `name.txt`／`NETGD.MF` だけ・その CDI の IP.BIN の題名が `NETGD MANAGER`・目印つきフォルダが 32 未満」を確かめ、**DC の A**（「全部許可」でも省略しない）のあとで大きさ 0 の目印を作る。A の後にも同じ検査をもう一度（待つ間に中身が変わったら付けない）。単体起動ならその場で G5 に入る。`remove=1` も A。普通の PUT・名前変更・mkdir・イメージでの `tag` の拒否はそのまま。捨てた案：DC のパッドで「自分のフォルダ」に付ける（b4 は起動したフォルダを答えないので、題名でカード全体を探すことになり、複数あると選べない）、PUT + A（どのフォルダにも付けられる）。
+  - **終わりの画面**：赤い全画面は `reset_required`（この起動で 1 回でも書いた）のときだけ。書いていなければ普通の画面に `SD session closed (nothing written, no reset)`、`POST /api/session/end` の `message` も「no reset is needed」。書いた後に失ったときは今までどおり赤。
+  - **画面の幅**：実機で切れた行は 55 文字の状態の行を 50 文字で切っていたもの（描画は 50 文字 × 12 px、x = 16〜616）。全部の行を 50 文字以下に：決まった文を書き直し（赤い画面の 5 行、`ready:`、目印が多すぎるときの行、心拍の行は要求数と秒を下 4 桁）、長さが決まらない行は `mgr_ui_wrap`（空白で折る／`..` で切る）。許可の画面は残り秒を別の行にし、質問を 2 行に折る（`Overwrite on VMU a1 file ABCDEFGHIJKL (200 blocks)?` + 残り秒は 57 文字で、今までは単語の途中で折れていた）。ホスト版が 50 文字を超える描画を数え、テストが 0 を確かめる。
+  - **VMU**：許可の流れ（`mgr_vmu.c` → `mgr_approval_external` → A で `vmuplat_commit`、B／60 秒で `vmuapi_deny`）を読み直した。savemgr 側の時間切れも 60 秒で、ほぼ同時に切れる（59.9 秒の A は `403 expired` になるだけで書かれない）。直したのは画面だけ。`netgd vmu copy SRC DST [NAME...]` を CLI に足した（コピー禁止の拒否を実機で見るため。API は前からある）。手順は `tools/netgd/hwtest/vmu-write-test.ps1`（バックアップ → push を B／無回答／A → 一覧 → 重複の拒否 → 削除を B／A → push + 書き戻し → SHA-256 の比較 → コピー禁止の拒否）。疑似 DC で最後まで通した。
+- 根拠：`tools/netgd-mgr/src/mgr_sd.c`（`api_sd_selftag`）、`src/mgr_ui.c`（`mgr_ui_wrap`・`end_banner`）、`src/mgr_session.c`、`tools/netgd/netgd/{client,ops,cli,launch,msg}.py`、`tools/netgd/tests/fake_dc.py`（`r_selftag`）。テスト：`make -f Makefile.host test`（単体 422、ファザ 200,000 × 8、HTTP 25：本物の `netgd-mgr.cdi` での selftag と、書かなかったセッションの終わりを含む）、`tools/netgd` の unittest 242。KOS の ELF と CDI は `build.ps1 -Cdi` で警告なし。
+- 信頼度：ホストのテストで確認済み。実機は未確認。
+- 実機で見ること：(a) `netgd ls /`・`netgd df` → `netgd end`：赤くならず `SD session closed (nothing written, no reset)`、PC は「SD には書いていません」。(b) 何か書いて `end`：赤い画面の下の 5 行が切れずに読める。(c) `netgd install-mgr --slot N`：A の画面が 2 行で読める、B で目印なし、A で `NETGD-MGR.TAG`、リセット後に GDmenu から起動して `guard.self_folders` に `/N`、`rm -r /N` が `403 self`。ゲームのフォルダへの `selftag` は A を出さずに `not_mgr`。(d) `hwtest\vmu-write-test.ps1 -Slot a1`（捨ててよい VMU）。
+- 関連：`docs/design/netgd-manager.md` §3.4・§5.3・§7・§9.2・§9.3・§13・§14、`tools/netgd/README_ja.md`、`tools/netgd-mgr/README_ja.md`。
+
+- **実機（2026-12-05、01:25 のビルド、dcload の下、ファームは統合ビルド b8i-v7n）**：書かずに `end` → 赤くならない（OK）。`install-mgr --slot 175`：CDI の送信は OK、**selftag の許可は DC の画面に質問が出ないまま時間切れ**（a1。2 回目の a2 は PC が「A を押して」と出して 1 秒ほどで時間切れ。`GET /api/approvals/a2` は `expired`・`no answer on the Dreamcast within 60 s`）。SD 側の許可（`GDEMU.ini`、64 を超える削除）と VMU の許可は今まで実機で試していないので、許可そのものが実機で初めて。
+- **調べたこと（原因は特定できていない）**：時間切れを出すのは作業スレッドの 1 か所だけ（`mgr_ms() - t0 > 60000`）。KOS 版の逆アセンブルで `t0` の位置（148）と比較（`cmp/hi 0xea60`）は正しい。`mgr_ms()` は KOS の `timer_ms_gettime64`（TMU2。読み方は割り込みと競合しない作り、TMU2 を触るコードはこのプログラムに無い）。ホスト版に本物の CLI（keep-alive、`/api/events` の待ち）で `install-mgr` を流すと、質問は出て 60 秒で切れる（再現しない）。残る説明は (a) 実機で `mgr_ms()` が戻る／飛ぶ（符号なしの差なので、1 ms でも戻れば即時に切れる）、(b) 画面のスレッドが質問を描けていない、(c) 202 の応答が PC に届くのが遅い、のどれか。どれもコードからは確かめられない。
+- **直したこと**：60 秒を「質問が画面に出ていた時間」で数える（画面のスレッドが描くたびに足す。1 回に最大 1 秒、戻りは 0）。時計が戻っても飛んでも、画面が止まっても、60 秒見せる前には切れない。出せないまま 300 秒で切る。時間切れの `message` と `GET /api/approvals/{id}` に、画面に出ていた秒数・描いた回数・最初に描くまでの ms・待った秒数・時計の差・戻り／飛びの回数を入れた（次の実機で (a)〜(c) のどれかが分かる）。VMU の許可も同じ（セーブマネージャ自身の 60 秒は 360 秒にし、その時計は戻らないようにした）。ホストのテスト：時計を 32 ビットの折り返しの 3 秒前から始め、10 分戻し、1 時間進め、画面を 30 秒止めても質問が残り、画面に 60 秒出たところで切れる。画面が一度も描かなければ 300 秒（単体 437）。以前の式では戻り・飛びで即時に切れる。
+- **次の実機で見ること**：`install-mgr` で質問が出るか。出ずに切れたら PC のエラーの括弧の中（`on the screen N s in M frames, first after K ms; waited W s; clock C ms, steps back B, forward F`）と DC の 5 行目（`aN expired: shown Ns, M frames`）。`M = 0` なら画面が描いていない、`B`／`F` が 0 でなければ時計、`first after` が大きければ応答か画面の遅れ。
+
+- **実機（2026-12-05、96712b4f）**：`install-mgr --slot 176` で質問が出て、A で `NETGD-MGR.TAG`、176 からの単体起動で `guard.self_folders ["/176"]`、`rm -r /176` は `self` で拒否（OK）。新しい不具合：(1) 動作中に A2 へ挿した 2 個目の VMU が 10 秒たっても `present: false`、(2) その VMU を A2 に挿したまま GDmenu から起動すると黒い画面のまま（ping も無い）。抜くと普通に起動。
+- **原因（コードから。実機では未確認）**：netgd-mgr の VMU のコードではなく KOS 2.3 の maple。`kernel/arch/dreamcast/hardware/maple/maple_irq.c` の `vbl_autodet_callback` は、拡張ソケット（unit > 0）の機器がデバイス情報に答えない（`MAPLE_RESPONSE_NONE`）とき、切り離すだけで `scan_ready_mask` を立てず次の機器も調べない。コントローラは「A2 に何かある」と言い続けるので、ポート A の最初の探索が終わらず、`kernel/init.c` が `main()` の前に呼ぶ `maple_wait_scan`（`thd_poll(..., 0)`＝無期限）が戻らない → 画面を初期化する前で止まる（黒い画面、ネットワークなし）。同じ理由で、動作中に挿しても KOS がデバイスを作らない → `present: false`。netgd-mgr が起動時に VMU を読む箇所は無い（`store_poll` は `maple_enum_dev` を見るだけ）。その VMU が maple に答えない理由（故障・互換品）は分からない。
+- **直したこと**：(a) `main_kos.c`：KOS の初期化フラグが指す `maple_wait_scan` を、2 秒で終わる自前の待ちに差し替え（ELF の `maple_wait_scan_weak` が `mgr_maple_wait_scan` を指すことを確認）。(b) VMU の抜き差しの監視を画面のスレッドから作業スレッドへ（VMU を読む間 store の鍵が取られ、画面とパッドが数秒止まっていた。これは R221 の「質問が出ない」の説明の候補でもあるが確かめていない）。(c) 画面 18 行目に `VMU: A1 B1! (!=bad)`。(d) vendored の `store.c` は直していない：偽の maple（`test/fake_kos/kos.h`、`test/test_store.c` 27 項目）で、答えない VMU は 3 回の読みで `ST_ERR_READ`（present・読めない）、128 ブロックしか答えないカードは 131 回で止まる、雑音は読めて未フォーマット、書けない VMU は 3 回で `ST_ERR_WRITE`、差し替えは書かない、を確かめた。HTTP テスト 26（誰も聞かなくても 0.5 秒以内に抜き差しのイベント、読めない VMU は `readable: false`／`503`、画面の行）。
+- **残ること**：maple に答えない VMU は KOS が見えないので、一覧にも画面にも出ない（起動を止めないだけ）。vmu-workbench の savemgr 本体（`dc/savemgr/main.c`）と netgd-menu・netgd-recv も同じ KOS の待ちを持つ（今回は触っていない）。
+- **次の実機で見ること**：その VMU を A2 に挿したまま 176 から起動 → 2 秒ほど遅れて普通の画面とネットワーク。18 行目の `VMU:` の行。普通の VMU を動作中に抜き差し → 行と `netgd vmu ls` が 1 秒以内に変わる。VMU を読んでいる間（最初の `netgd info`）も画面の心拍 `U` が進む。
+- **実機（2026-12-05、1ee48b3d、VMU 書き込み試験 `hwtest/vmu-write-test.ps1 -Slot a1`）**：答えない VMU を A2 に挿したままでも起動は止まらない（OK）。A2 は 2 個目の VMU も見えず、本体の A2 ソケットの接触と見て A1 で試験。A1 への抜き差しは検出（OK）。試験は ALL STEPS PASSED：書く前のバックアップ、A で書き込み、重複は `exists` で質問なしに拒否、B で削除拒否、A で削除、A で push と restore、試験後の VMU は手順 1 の吸い出しとバイト単位で一致（SHA-256 一致）。手順 10（コピー禁止）は対象のセーブが無く未実施。
+- **手順 2 と 3 の結果が入れ替わって見えた件**：手順 2（B）が時間切れ（60 s 表示・231 フレーム）、手順 3（待つ）が「B で拒否」。時刻で照合すると、試験の開始が 13:06:46、手順 2 の時間切れが約 13:07:50、ユーザーの「B を押した」が 13:08:36 で、B は手順 3 の質問の間に押されていた（手順 2 の質問の 60 秒に間に合わなかった）。ファームと netgd-mgr の不具合ではない（パッドは 20 ms ごと、押した瞬間だけで答える）。スクリプトは両方とも終了コード 1 を受け入れていたので気づけなかった：`Invoke-Netgd` が出力を残し、`Expect` に出力の文（`denied on the Dreamcast` / `no answer on the Dreamcast`）の照合を足し、各手順の開始時刻を出すように直した。
+
+
+### R222 Redump の cue/bin を変換なしで SD から出す（`discimg::cue`、b4 のマウント、netgd-mgr の題名）（Fable）
+
+- 担当：Fable（ブランチ `feat/cue-bin`、worktree `H:\OpenGDEmu-wt-cue`）。Opus・Sonnet の検証：まだ。実機では何も確かめていない。
+- 問い：利用者は Redump の GD-ROM のダンプ（cue/bin）を PC で GDI に変換してから SD に置いている（`netgd-images` の `cue2gdi.py`）。b4 が cue/bin をそのまま出せるか。ほかの形式（MDS/MDF、CCD/IMG/SUB、ISO、CHD）は入れる価値があるか。フラッシュの残り（R218 で 5,120 B）に収まるか。
+- 結論：
+  - **cue/bin は入れた（既定で有効、`NETGD_B4_CUE=0` で外せる）。** フォルダに `.GDI` も `.CDI` も無く `.CUE` があれば、それを GD-ROM として出す（順番は GDI → CDI → CUE。今までのカードの動きは変わらない）。GDmenu のフォルダ走査（`folder_has_image`：`52 81`／`52 82`／ボタン）も `.CUE` のフォルダを「イメージあり」と見る。
+  - **写し方は GDI への変換と同じ表を、ファイルを書き換えずに作る。** Redump の GD の cue は、ファイルがディスクの上に順に並ぶ（最初のファイルが LBA 0、`REM HIGH-DENSITY AREA` の後の最初のファイルが LBA 45000）。トラックは `INDEX 01` から始まり、ファイルの中でその前にあるセクタ（`INDEX 00` のプリギャップ：音声は 2 秒＝150、最後のデータトラックは 3 秒＝225）は飛ばす。つまり各トラックは「ファイルの `INDEX 01 × 2352` バイト目から、ファイルの終わり（同じファイルに次のトラックがあればその `INDEX 00`、無ければ `INDEX 01`）まで」。b4 のトラック表（`HDisc`／`FILES` の (クラスタ, 大きさ, オフセット)）は CDI のためにすでにファイル内オフセットを持っているので、CD_READ・CD-DA・TOC・REQ_SES・断片化（`ChainMap`、R213）・SD 書き込みの許可リスト（R215）の道は**一切変えていない**。プリギャップの FAD はどのトラックにも属さない（GDI に変換したときと同じ）。
+  - **パーサ**（`common/discimg/src/cue.rs`、純粋・`no_std`）：`FILE "名前" BINARY`（引用符つき・なし）、`TRACK nn AUDIO | MODE1/2352 | MODE1/2048`、`INDEX 00/01 mm:ss:ff`（分は 99 を超えてよい）、`PREGAP`（ファイルに無いセクタ：以降が後ろへずれる）、`REM HIGH-DENSITY AREA`。大文字小文字を区別しない。空行・`\r\n`・タブ・UTF-8 の BOM・知らない行（`CATALOG`・`FLAGS`・`ISRC`・`TITLE`・ほかの `REM`）は飛ばす。1 ファイルに複数トラック（単一 bin）も可。断るもの（`Error::Parse`）：`MODE2/*` などほかのモード、`WAVE` などほかのファイル種別、`POSTGAP`、`INDEX 01` の無いトラック、ファイルに収まらないトラック、1 ファイルに 2 種類のセクタ長、トラックなし。ファイルが無ければ `Error::Read`（b4 では r=16、`ESC_TRK`：GDI のトラック欠けと同じ）。ファイル名の扱い（長さ 128、0x80 以上のバイト）は GDI と同じ。
+  - **`REM HIGH-DENSITY AREA` の無い cue（CD の cue）は出さない**（r=3）。パーサは `CueInfo.hd=false` で通すが、b4 は GD-ROM の形（セッション 2 つ・領域 2 つ固定）でしか cue を写していない。CD の cue を CD-ROM として出す（CDI の道に載せる）のは次の候補。
+  - **cue の大きさの上限**は GDI と同じ窓（5 セクタ＝11,760 B）。Redump の名前（約 70 字）で 1 トラック約 170 B、b4 の上限 64 トラックで約 10.9 KB。
+  - **netgd-mgr**（`tools/netgd-mgr/src/mgr_title.c`）：フォルダの題名（`/api/sd/title`・`ls?titles=1`）が `.cue` も見る（`kind:"cue"`、順番はファームと同じ GDI → CDI → CUE）。IP.BIN は `REM HIGH-DENSITY AREA` の後の最初のデータトラックの `INDEX 01` から。`mgr_sd.c` の再帰削除は `.CUE` も記述子として先に消す。
+  - **手を入れていないもの**：PC 側 `tools/netgd`（`send` は `.gdi`／`.cdi` だけ。cue の送信はファイル一覧の作り直しが要り、小さくない）、`tools/netgd-menu`（`nm_scan.c` の種類と題名）、旧い主ファームの道（`mcu/netgd/src/gdi.rs`・`ide.rs`、6.0 の製品では使っていない）。カードリーダーで cue/bin のフォルダを SD に写せば、ファームと GDmenu・netgd-mgr の題名は動く。
+- 大きさ（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 cargo build --release --no-default-features --features b4,resident`、上限 114,176 B）：
+
+| ビルド | 使用 | イメージ | 残り |
+|---|---|---|---|
+| 前（48a1e057） | 108,740 B | 109,056 B | 5,120 B |
+| R222（cue あり、既定） | 110,884 B | **111,104 B** | **3,072 B** |
+| R222 `NETGD_B4_CUE=0` | 108,900 B | 109,056 B | 5,120 B |
+
+  +2,144 B（パーサ本体は `card::gdi` にインライン展開されて約 1.1 KB、`nums`／`msf`／`dec`／`kw` 316 B、`Sink::find`／`push` を分けた分）。**残り 3,072 B は少ない。** 次に何か入れるときの候補：(a) cue を `NETGD_B4_CUE=0` で外す、(b) `release-z-hot-s`（R218：93 KB まで減るが CD_READ の道のコードも変わるので実機で速さを測ってから）、(c) ログの文字列ではなくコード側の重複（`ogf_check` と `on_card`、R212 の案）、(d) cue のモードを `AUDIO`／`MODE1/2352` だけにする・`PREGAP` を外す（合わせて約 150 B）。
+- スタック：マウントの道（`card::gdi` → 名前の検索 `fat::lookup`）の深さは、GDI で約 1,968 → 2,240 B（+272 B：`gdi` のフレーム 1,140 → 1,220 B と、インラインだった `push`／検索が関数になった分）、cue で約 2,144 B（逆アセンブルの `sub sp` から）。確保は約 8.2 KB。実機では `PF b4 rec` のスタックの水位で確かめる。
+- 根拠：`common/discimg/src/cue.rs`、`mcu/netgd/src/b4_card.rs`（`Sink`・`gdi`・`folder_has_image`）、`mcu/netgd/src/b4.rs`（`CUE`）、`H:\DC\netgd-images\src\cue2gdi\cue2gdi.py`（変換の規則）、Flycast `core/imgread/cue.cpp`（`REM HIGH-DENSITY` で FAD 45150、`StartFAD = ファイルの先頭 + INDEX 01`、ファイル内オフセット `INDEX 01 × セクタ長`：動作の確認だけ、コードは写していない）。テスト（合成の cue と大きさだけ。イメージのバイトは使っていない）：`common/discimg` `cargo test`（186、うち `tests/cue.rs` 14：Redump の並び、GDI への変換と同じ表、`\r\n`・BOM・タブ・大文字小文字・余分な行、引用符なしの名前、単一 bin、`PREGAP`、`MODE1/2048`、CD の cue、欠けたファイル、断る 33 通り、名前の長さ、シンクのエラー）、`common/psload` `cargo test`（`tests/run6h_cue.rs` 2：cue から作った `HDisc` と GDI に変換した `HDisc` で TOC・REQ_SES・形式・全 FAD のトラックと読むバイト位置が同じ）、`tools/netgd-mgr` `make -f Makefile.host`（単体 351、ファザ 200,000 × 8 対象。Python の HTTP テストは走らせていない）。ビルド：製品 `b4,resident`（cue あり・なし）と既定（4E）`cargo check --release`。netgd-mgr の KOS のビルドはしていない。
+- 信頼度：ホストのテストで確認済み。**実機は未確認**（マウント、起動、CD-DA、読みの速さ、GDmenu の一覧）。Redump の実物の cue は手元のテストに使っていない（合成のみ）ので、実物で `PF b4 trk` の行を見ること。
+- ほかの形式（純正が受けるのは GDI・CDI・CCD+IMG+SUB・MDS+MDF・ISO：`docs/research/gdemu6-and-parity.md`。純正は cue/bin を受けない）：
+  - **CD の cue/bin**（`REM HIGH-DENSITY AREA` なし、自作ソフトや MIL-CD）：パーサはそのまま使える。CDI の道（`hdisc_cdi`、セッション）に写す 300〜500 B。Redump の複数セッションの印（`REM SESSION 02`）の扱いを決める必要がある。価値：中（CDI があれば足りる）。
+  - **ISO**（2048 B のデータ 1 トラック）：数百 B。純正は自作ソフト用に受ける。価値：小。
+  - **CCD+IMG+SUB**：`.ccd` は INI の文章（`[Entry n]` の `Point`・`PLBA`・`Control`・`Session`、`[TRACK n]` の `MODE`・`INDEX`）、`.img` は 2352 B の生の 1 ファイル。CD の形式で GD-ROM の高密度領域は書けないので、用途は MIL-CD。CDI の道に写して 1〜1.5 KB。価値：小。
+  - **MDS+MDF**：`.mds` は 2 進の表（88 B のヘッダ、セッション、80 B のトラック項目にモード・セクタ長・開始セクタ・ファイル内オフセット）。約 1 KB。価値：小（今この形式で持っている人は少ない）。
+  - **CHD**：ハンクごとの伸長（zlib・LZMA・FLAC）とハンクの表が要る。フラッシュ（残り 3 KB）にも RAM・読みの時間にも入らない。**やらない**（PC で GDI か cue/bin に戻す）。
+  - 勧め：今回の cue/bin まで。残りのフラッシュは CD の cue か ISO を 1 つ入れられる程度で、どれも利用者から求めがあってから。
+- 実機で見ること（ユーザー）：
+  1. 新しい `NETGD.OGF`（このブランチの製品ビルド、111,104 B）を入れる。今までの GDI・CDI のフォルダが変わらず起動すること（GDmenu、Crazy Taxi、MvC2）。
+  2. 自分の Redump のダンプ（`.cue` と全部の `.bin`）を**変換せずに**そのまま番号つきフォルダ（例 `20`）へ写す。同じゲームの GDI 変換版を別のフォルダ（例 `16`）に残しておく。GDmenu の一覧の作り直し（一覧に載るか）も見る。
+  3. GDmenu から `20` を起動。RTT の `PF b4 trk` を全トラックぶん控える：`found=true`、`lba`・`count` が GDI 版（`16`）と同じ、`off` が音声で 352800（150 × 2352）、最後のデータトラックで 529200（225 × 2352）、トラック 1・3 で 0。`PF b4 gdi r=0`。
+  4. 起動してタイトルまで・ゲーム中の読み込みの時間を GDI 版と比べる（同じはず：読みの道は同じ）。CD-DA の鳴るゲーム（MvC2 など）で曲の頭が欠けない・ずれないこと。
+  5. `.bin` を 1 つ消したフォルダで r=16（`ESC_TRK`）、`.cue` だけ CD のもの（`REM HIGH-DENSITY AREA` なし）で r=3 になり、GDmenu に戻れること。
+  6. `PF b4 rec` のスタックの水位、`PF b4 sum`／`sdt`（fallback・trips が増えていないこと）。
+  7. netgd-mgr（KOS で作り直してから）：`netgd ls --titles /` に cue のフォルダの題名が出ること。
+- 関連：`README.md` の現状の表、`docs/research/gdemu6-and-parity.md`、R213（長い名前・断片化）、R218（大きさ）。
+
+### R223 読みの速さ：1 セクタの時間の内訳、SD の先読み（`NETGD_B8_RD=v7` / `v7n`）、実機 A/B の準備（Fable）
+
+- 担当：Fable（ブランチ `feat/read-speed`、ワークツリー `H:\OpenGDEmu-wt-speed`、48a1e057 から）。Opus の検証：なし。番号はユーザーの指定（R221・R222 はこのブランチには無い）。
+- 問い：大きな読みの平均 1,630〜1,727 KiB/s（純正 約 2,279 KiB/s）を純正に近づける。SD と引き取りの重ね合わせ、チャンクごとの CRC、SD → FPGA の直接 DMA、48 MHz、CMD18 の大きさ、コマンドごとの固定費を評価する。
+- 詳しくは [read-speed-r223.md](read-speed-r223.md)（内訳の表、案ごとの判断、実装、見込み、大きさ、A/B の手順）。
+- 内訳（実機の記録 `tools/pinfind/out/r213-ct-rtt.txt`、b7v6、24 MHz、Crazy Taxi の 32 セクタの読み、`PF b4 rt`）：1 本 33.3 ms（1,920 KiB/s）＝ SD 16.4（49 %）+ 押し込み 5.56（17 %）+ 引き取り待ち 5.94（18 %、ほぼ全部が中の CRC）+ 待ちの外の CRC 5.25（16 %）+ その他 0.18。1 チャンク（8,160 B）3.70 ms、1 セクタ 1.04 ms。SD の 1.82 ms/チャンクのうち線の上は 0.68 ms で、約 1.1 ms は CMD18 1 本の固定費（どの段かは未測定）。
+- 分かったこと：
+  1. **窓の 2 面目は要らない**（§2.1 の「窓を 2 面に」は不要だった）。チャンクは arm の時点で全部 FPGA の FIFO にある（押し込みの後にレベル = n を確かめている）ので、arm の直後から窓は空いている。
+  2. **DMA 読みの CRC は何も守っていない**。行き先は RTT の `PF b4 x crc=` と `PF b4 r`（DIAG のビルド）だけで、`psmodel --b4 --gdi` の照合用。ホストにもフラッシュの記録にも行かない。
+- 実装（どれもビルド時の `NETGD_B8_RD`、**既定は `v6` = 今までどおり**）：
+  - `v7`：arm の直後に次のチャンクの窓を読む（`b4_card::win_prefetch` = 速い道の `win_load`。失敗したらループの頭で今までどおり `win_load_rec`、DMA off、R214 の復帰つき）。次があるチャンクの CRC は押し込みの片（510 語）ごとに DMAC が動いている間に計算（`b4_bus::push_with`）、最後のチャンクは v6 と同じ。CRC の値は同じ。
+  - `v7n`：`v7` で DMA 読みの CRC なし（ログは 0、`psmodel` は `rd=v7n` で照合を飛ばす）。
+  - 押し込みは DMA off の間だけ・レベルの確認・完了の出し方は変えていない。先読みの間 SMC には触らない。H_START / H_STALL は先読みの終わりから数える。PIO の読み・CD-DA・SD 書き込み（R215）・ChainMap（R213）は触っていない。
+  - 計測：DIAG のビルドの `PF b4 sdt` に `c18= blk= ph_sum=[NOTBUSY, データ, XFRDONE, CMD12]`（CMD18 の固定費がどの段か）。起動の行 `PF b4 v5` に `rd=`（`v5` と出ていた道は `v6` と出る）。
+- 見込み（実機未確認、上の実測から）：32 セクタの読み v6 33.3 ms → v7 約 27.7 ms（約 2,310 KiB/s）→ v7n 約 22.3 ms（約 2,870 KiB/s）。Crazy Taxi の 1ST_READ 717 セクタ 696 ms → 約 600 ms / 約 465 ms。v7 が伸びないのは CRC（170 µs/片）が DMAC（85 µs/片）の 2 倍かかるため。
+- 見送り：SD → SMC の直接 DMA（押し込みは 17 %、2352 B のヘッダ抜きができない）、FPGA の CRC（ビットストリームの変更）、48 MHz（線の上の 0.34 ms/チャンクだけ、b4 に入れると 2〜3 KB、6.0 の線は 24 MHz まで）。**次の候補**は CMD18 を開いたままチャンクをまたぐ読み（固定費の約 1 ms/チャンク）で、`ph_sum` の実測を見てから。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、上限 114,176）：製品 v6 109,056（変わらず、使用 108,740 → 108,868）、v7 109,568（残り 4,608）、v7n 109,056。RAM は同じ（.data 900、.bss 3,204、SRAM1 15,656）。読みの道の枠は 332 → 348 B（v7）/ 340 B（v7n）。DIAG + SDW + v7 は 114,176 ちょうど（空き 28 B）。
+- 根拠：`cargo test`（psload）382 件（+4：`tests/b7.rs` `rd_mode_parse`・`rd_next_window_cases`・`rd_pipeline_pushes_the_image_in_every_mode`・`rd_pipeline_failed_read_ahead_is_read_again`）、discimg 172 件、`tools/pinfind` unittest 211 件（skip 25）。ビルド：製品 3 通り、DIAG 3 通り（SDW あり / なし）、`NETGD_B7_SDERR_N=7` + v7、`--features b4` + v7、`NETGD_B7_RD=v4`、主ファームの `cargo check --release`。`NETGD_B7_RD=v4` + v7 と `NETGD_B8_RD=v8` はビルドエラー。FPGA 側の「arm のまま空」は `fpga/amaranth/hw/ide_device.py:528-547`（レベルが 1 バースト未満なら DMARQ を出さない）を読んだだけで、v55r の実機では未確認。
+- 成果物（コミットしない、`tools/pinfind/out/`、`NETGD_B4_DIAG=1 NETGD_B4_SDW=0`）：`NETGD-b8rd6.OGF`（v6、sha256 a4be0f5e…）、`NETGD-b8rd7.OGF`（v7、1337df70…）、`NETGD-b8rd7n.OGF`（v7n、f5020286…）と各 `-app.elf`。
+- 実機で見ること（[read-speed-r223.md](read-speed-r223.md) §7）：3 つを同じカード・同じ手順（GDmenu → Crazy Taxi、できれば MvC2 と CD-DA のあるゲーム）で。`PF b4 rt cnt=717` / `cnt=32`、`PF b4 tp`、`PF b4 sdt`（`trips=0`、`ph_sum`）、`sdm fallback=0`、`rec stk_used`、v6 と v7 は `psmodel --b4 --gdi` の CRC の照合が全部 PASS。
+- 信頼度：内訳は実機の記録（確認済み）。実装はホストテストとビルドまで。**速さの見込みと実機での動作は未確認**。
+- 関連：R205〜R210、R213〜R215、`ag16k-b7-plan.md` §2.1、`common/psload/src/b7.rs`、`mcu/netgd/src/b4_srv.rs`・`b4_card.rs`・`b4_bus.rs`・`b4.rs`、`tools/pinfind/psmodel.py`。
+
+### R224 b4 の CD_READ のいろいろな読み方：17 セクタ以上の PIO、MSF、生セクタ・ヘッダ・サブヘッダ・Form 2、プリギャップ、CD_READ2（Fable）
+
+- 担当：Fable（調査・実装・ホストテスト・試験プログラム・文書）。レビュー：Sonnet の書き込み前レビュー（コミット 2bf97879 まで、「書き込んでよい」、追加の依頼は下の追記）。実機では何も確かめていない。ブランチ `feat/cdread-variants`（`build/netgd-b4` 48a1e057 から。worktree `H:\OpenGDEmu-wt-cdread`）。
+- 問い：b4 の CD_READ は FAD 指定・ユーザーデータ 2,048 B・PIO 16 セクタまで・1 トラックのデータの中だけだった（計画 §2.6）。実際のソフトは何を使うか、純正は何を返すか。価値の順に足す。
+- 調査：
+  - **KallistiOS**（`H:\DC\KallistiOS-VN`）：`kernel/arch/dreamcast/hardware/cdrom.c:288-322` `cdrom_change_datatype` が BIOS の「セクタの形」を決める（`sector_part` = 0x2000 データ部 / 0x1000 全体、`track_type` = CD-XA のディスクなら 2048・それ以外 1024、`sector_size`。2,352 のときは全体・型 0）。読みは `cdrom_read_sectors_ex`（`:438` PIOREAD、`:360` DMAREAD）で、パケットを組むのは BIOS。`fs/fs_iso9660.c:832` はファイルの連続部分をセクタ数そのままで 1 回に頼む（`thissect`）。→ KOS のソフトが出すバイト 1 は `0x24`・`0x28`・`0x10`、**PIO でも 17 セクタ以上が普通に出る**（今までは 5/24/00）。`sector_part`・`track_type` の値がバイト 1 の上位にそのまま入る点は、BIOS の記録（`0x24`・`0x28`）と値の形（0x2000 >> 8 = 0x20、0x0400 >> 8 = 4）からの推測。
+  - **BIOS**：GD-ROM は `30 24`、MIL-CD は `30 28`、どちらも DMA（`ag16k-ps-f0-bios-trace.md` の CD_READ の行 `30 28 ...` / `30 24 ...`、`ag16k-b4-alternatives.md:60`、R24）。型なし `0x20` は BIOS も KOS も出さない（gdprobe と Linux の `gdrom.c` が出す、R24）。
+  - **Flycast**（`H:\DC\ref\flycast` e88b0ce、`core/hw/gdrom/gdromv3.cpp:751-770`・`:361-367`）：CD_READ と CD_READ2 は同じ処理で、数の場所だけ違う（0x30 = バイト 8〜10、0x31 = バイト 6〜7）。MSF は 2 進数（分 × 60 × 75 + 秒 × 75 + フレーム）。セクタの長さは 2,048 が基本、ヘッダ + サブヘッダ + データで型 3 のとき 2,340、`other`（0x1_）か型 1（CD-DA）のとき 2,352、ほかの選択は警告を出して 2,048。CD_SCAN は未実装（`:1015`）。
+  - **純正 GDEMU 6.0**（既存の記録の読み直し）：`0x10` = 2,352 B（GDI・CDI、R119）、型の検査 5/64/00（R119・R144）、音声は `0x20`・`0x10` で 2,352 B（R144）、Form 2 のセクタは `0x20` で 2,324 B（R120）、プリギャップは 0 で長さはそのトラックのセクタと同じ・CDI の Mode 2 は 2,324（R176・R179・R181）、隙間とリードアウトは 5/21/00（R174）、長さちょうどの DMA は 32 の倍数でなくても終わり、書かれる範囲は 32 B 単位（R183・R191）。MSF・CD_READ2・ヘッダ / サブヘッダの選択・型 1 / 3 / 5 は**測っていない**。
+  - **gdprobe の PIO**：PACKET のバイト数の上限に 0x800 を書く（`gdraw.c:60`）。純正はこれで 2,352 B のセクタを返している（ブロックの切り方は記録に無い）。
+- 結論（実装、価値の順）：
+  1. **PIO の 17 セクタ以上**：上限を 65,535 に（`cdrd::MAX_SECTORS_PIO_X`）。道は今までの `data_in`（1 セクタ 1 ブロック）。
+  2. **MSF 指定**：FAD に直すだけ。
+  3. **生セクタ 2,352・ヘッダ 4・サブヘッダ 8・Form 2 の 2,324・型 3 の 2,336 / 2,340・それらの組**、**音声トラックのセクタ**：1 セクタ = 生セクタの中の連続した範囲（`cdrd::lay`、表は計画 §2.6）。2,336 B 格納は同期 + ヘッダを作る、2,048 B 格納はデータとヘッダだけ。
+  4. **プリギャップからの読み**：0 のセクタ + トラックのセクタ（純正の XPRE1・XPRE2 と同じ長さ）。**型なしで Form 2 のセクタ**（CDI の postgap など）は 2,324 B。
+  5. **CD_READ2**：CD_READ と同じ（数はバイト 6〜7）。純正は未調査、Flycast と同じ読み方。
+  6. PIO のバイト数の上限がセクタより短いとき：その長さのブロックに分けて送る（2,048 B の読みで上限が 2,048 未満のときも。今までは 5/24/00）。
+  - **今まで読めた形は同じ act・同じ道**：`cdrd::plan_x` は `run6h::plan_h` の CD_READ の枝だけを `rd_x` に替えたもの。`rd` が通す読みは `rd_x` も同じ `HAct::Dma` / `Act::Read` を返す（ホストテスト `served_reads_are_unchanged`、GDI・CDI 2 種で 1,000 件以上）。例外は 2 つ：(a) 型なしで Mode 2（2,336 / 2,352 B 格納）のトラックは、最初のセクタの Form を 1 回読んでから同じ道へ（BIOS・KOS は型つきなので掛からない）。(b) 断り方が変わるもの（上の 1〜6 がそれぞれ 5/24/00・5/64/00・5/21/00・5/20/00 だった）。
+  - **ファームの作り**：新しいバッファなし。窓 10,240 B を、前 7,168 B（DMA のチャンクの組み立て）と後ろ 3,072 B（生セクタ 1 つ）に分けて使う（`b4_card.rs` `var_load`・`var_chunk`）。`VRd` が設定されている間だけ `win_load` がこの形で動くので、SD の読み直し・再初期化（b7v13）もそのまま掛かる。PIO は `data_in` に `Src::Var`、DMA は `dma_inner` がチャンクの取り方と終わり方だけ分岐（今までの読みでは分岐の条件が偽で、押し込み・待ちの順序は同じ）。
+  - **DMA の 32 B に満たない末尾**：最後のチャンクを 0 で 16 語の倍数まで埋め、FIFO が空になるか、埋めた語だけが残って 2 ms 動かなければ終わりにする（`cdrd::PAD_SETTLE_US`。主ファームの R191 `DmaPadDrain` と同じ考え方）。バイト数・ヘッド・CRC には数えない。**ここは実機でしか確かめられない**（Holly が最後のバーストを全部読むか自分の長さで止まるか、DMA を切ったときに DMARQ が下がるか = `ab 11`）。
+  - しなかったもの：型なしで Form 1 と Form 2 が混ざる読みのセクタごとの長さ、2,048 B 格納の生セクタ（EDC / ECC）、CD_SCAN（GOOD のまま。早送りの処理が要り「すぐ」ではない）、トラックをまたぐ読み。理由は計画 §2.6。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、`tools/fwsize/check.py` の節から）：イメージ 109,056 → **111,616 B**（使用 108,676 → 111,588、上限 114,176、**残り 2,560 B**）。.text 101,792 → 104,400、.rodata 5,656 → 5,944、.data 900 → 904、.bss 3,204 → 3,228、SRAM1 15,656 のまま。増えた分のおよその内訳（ELF の関数の大きさの差）：`plan_x`（`plan_h` + `rd_x`）+1,100、`xchg`（`dma_inner`・`var_chunk` を含む）+400、`run_inner`（`serve`）+280、`data_in` +260、`var_load` 490、`gather` の 2 つ目の実体 300。
+- 試験：
+  - `common/psload/tests/cdrd.rs` 6 件（今までの読みが同じ act、17 セクタ以上・MSF・CD_READ2、選択 × 型 × 格納の表 36 行、プリギャップ、ストリームのバイト列を 2,352 / 2,336 / 2,048 B 格納の合成トラックで生セクタと照合・チャンクの大きさを変えても同じ・`discimg::atapi::raw_sector` / `mode2_raw_header` と一致）。psload の全テスト通過。
+  - `tools/mksdcard/tests/test_cdvar.py` 5 件：合成イメージ 2 つ（下）、期待値、`cases.h` が生成器と一致、**ファームと同じ純粋ロジック（`common/psload/examples/cdvar_sim.rs`：`plan_x`・`resolve`・`canon`・`pieces`・`pio_block`）がイメージのファイルから作るバイト列が、Python で仕様から別に書いたモデル（`cdvar_cases.py` `expect`）と 57 件 × バイト数の上限 4 通り（0・0x800・0xFFFF・302）ですべて一致**。`test_mksdcard.py` 23 件は変更後も通過。`verify.py`（`discimg` のパーサ）で 2 つのイメージがマニフェストと一致。
+  - 確かめていないもの：ファームの配線の部分（`b4_srv.rs`・`b4_card.rs` の分岐、SD の読み、FIFO・DMA の終わり方）は実機でしか動かない。B3 のハーネス（`ps-run6h`）のビルドは、この worktree に stage-0 のビットストリームが無く `build.rs` で止まるため未確認（`pinfind_run6h_dma.rs` は `HAct::Var` の枝を 1 行足しただけ）。Flycast での確認はしていない（Flycast の GD-ROM は自前の実装で、NetGD のファームは動かない。cdvar の `52 82 n` も通らない）。
+- 試験の道具：
+  - `python tools/mksdcard/mksdcard.py OUT --set cdvar [--dirs A,B]`：イメージ 20（GDI：2,352 B のデータ 2 本・音声・**2,048 B 格納のデータ**）と 21（CDI：2,336 B 格納の Mode 2、64〜95 番目が **Form 2**、Form 2 の postgap）。約 4.4 MB、合成データだけ。
+  - `tools/mksdcard/cdvar_cases.py`：57 件のパケットと期待値（長さ・CRC-32、または断りのセンス）。`tools/cdvar/cases.h` はその出力。
+  - `tools/cdvar`（KOS、DreamSDK でビルド確認、警告なし）：`52 82 n` で 2 つのイメージをマウントし、1 件ずつ PIO か長さちょうどの G1 DMA で送って `CV <件名> ... PASS / FAIL`、最後に `CV_SUMMARY`。転送は gdprobe の `gdraw.c`。
+- 成果物（コミットしない、`tools/pinfind/out/`）：`NETGD-r224cd1.OGF`（114,688 B、イメージ 111,616 B、sha256 `33bc5db27c8e005d…`、`NETGD_BUILD_TAG=r224cd1`）、`r224cd1-app.elf`（`aa68b26f26be8653…`）。作り方は R218 と同じ（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 NETGD_BUILD_TAG=r224cd1 cargo build --release --no-default-features --features b4,resident` → `fwimage.py --layout 16k seal` → `build --target 2e --format 3 --fill`）。
+- 実機の試験（ユーザー向け）：計画 §2.6「R224 の実機試験」。(1) 普段の遊び方が b7v14 と同じ、(2) cdvar が `ALL PASS`、特に埋めのある DMA（`G_RAW_DMA_1`・`_7`、`C_ANY_F2_DMA`、`C_HEAD_SUBH_DMA`）、(3) gdprobe で純正の記録と照合（任意）。
+- 注意：`feat/read-speed`（R223、別の worktree）も `b4_srv.rs` の `dma_inner` と `b4_card.rs` の窓の読みを触っている。両方を取り込むときは `dma_inner` のチャンクの取り方と終わりの条件の所で手の統合が要る（先読みは `VRd` のある読みでは使わないようにする）。大きさも合わせて測り直す（残り 2,560 B）。
+- **追記（同日、Sonnet の書き込み前レビュー「書き込んでよい」のあとの依頼）**：
+  - ビルド時のスイッチ **`NETGD_CDRD_PAD`**（既定 1）。0 では、合計が 32 B の倍数でない DMA の読みを 5/24/00 で断る（`cdrd::PAD`・`dma_len_ok`、`rd_xp`・`act_ok_x`、`serve` は Form を見たあとにもう一度確かめる）。埋めた末尾が実機で止まり（`ab=11` など）になったときの予備。ホストテスト `pad_off_refuses_odd_dma`。
+  - cdvar：`cases.h` に「何回目に送るか」の欄。新しい形の DMA 3 件を 2 回目、埋めのある DMA 4 件（`G_RAW_DMA_1`・`_7`・`C_ANY_F2_DMA`・`C_HEAD_SUBH_DMA`）を 3 回目（最後）に送る。止まったら `CV_RAN_OK`・`CV_STOPPED_AT`・`CV_NOT_RUN` に件名を出す。依頼の 7 件のうち `G_HEAD_DATA_DMA`（16,416 B）・`C_F2_DMA`（18,592 B）・`C_M2_2336_DMA`（4,672 B）は 32 B の倍数で埋めは無い（`test_late_cases` で確認）。
+  - 細目：DMA の読みの `VRd::blk` はバイト数の上限によらず 0xFFFE、`serve` の最初で `card::var_set(None, false)`。
+  - 大きさ：イメージ **112,128 B**（使用 111,716、PAD=0 は 111,780。上限 114,176、残り 2,048 B）。.text 104,532 / 104,584。
+  - 成果物（上の r224cd1 は消して置き換え）：`NETGD-r224cd2.OGF`（PAD=1、114,688 B、sha256 `f489191c2e72aac2b139c8fd847bc6a3f6ac710876daef82de9e6961e5764f8f`）、`NETGD-r224cd2p0.OGF`（PAD=0、114,688 B、`05dfae0afffe09f3a6f0024ec061e88b42d72bf5278ead1fcb25ed52dd19b44b`）、`r224cd2-app.elf`（`bfb5e61c…`）、`r224cd2p0-app.elf`（`f43ccce9…`）。タグは `r224cd2` / `r224cd2p0`。
+  - 再実行：psload 全テスト（33 組、失敗 0）、`test_cdvar.py` 6 件、`test_mksdcard.py` 23 件、`cdvar.elf` を DreamSDK で作り直し（警告なし）。
+- 信頼度：調査は一次資料（KOS・Flycast のソース、純正の記録）。実装の論理はホストテストで確認済み。ファームの配線と DMA の終わり方は**実機未確認**。
+- 根拠：コミット 8f807b10（ファーム・`cdrd`）、912219be（PIO のブロック分け）、ac40f34d（道具）。
+- 関連：`common/psload/src/cdrd.rs`、`common/psload/src/run6h.rs`（`plan_with`・`HAct::Var`）、`mcu/netgd/src/b4_srv.rs`（`serve`・`data_in`・`dma_inner`）、`mcu/netgd/src/b4_card.rs`（`var_*`）、`common/psload/tests/cdrd.rs`、`common/psload/examples/cdvar_sim.rs`、`tools/cdvar/`、`tools/mksdcard/{mksdcard.py,cdvar_cases.py,tests/test_cdvar.py,README_ja.md}`、`docs/research/ag16k-b7-plan.md` §2.6。
+
+### R225 b8 の統合：cue/bin（R222）・読みの速さ（R223）・CD_READ の読み方（R224）を 1 本に、フラッシュの予算に収める（Opus）
+
+- 担当：Opus（統合・競合の解消・大きさ・ホストテスト・成果物）。ブランチ `feat/b8-integration`（worktree `H:\OpenGDEmu-wt-int`、`build/netgd-b4` の e9975aa9 から。R221 の netgd-mgr の仕上げ 22f37b28 / 6e7a0df4 / e9975aa9 を含む）。push していない。実機では何も確かめていない。
+- コミット：611adacf（merge `feat/cue-bin`）、60916584（merge `feat/read-speed`）、5ca9554d（merge `feat/cdread-variants`、`dma_inner` の手の統合）、44704c93（大きさ）、この LOG。
+- 競合：
+  - `docs/research/LOG.md`：3 回とも判断の表の末尾の行だけ。両方の行を残した（日付順のまま）。
+  - `mcu/netgd/src/b4_srv.rs` `dma_inner`（R223 の `!pre && !win_load_rec` と R224 の `var_chunk` / `pad`）：両方残し、普通の読みは `pre || win_load_rec`、変種は `var_chunk`。`b4_card.rs`（`win_prefetch` と `var_*`）・netgd-mgr の題名（R222 と R221）は自動で合わさった（中身を確認、selftag は CDI だけを数えるので CUE と干渉しない）。
+- 先読み（v7 / v7n）と変種の読み（R224）の決まり：**変種（`card::var()` が Some）は `NETGD_B8_RD` によらず先読みせず、CRC も押し込みの間には回さない**（`psload::b7::next_window_v` / `crc_in_push_v`、`var` で None / false）。理由：変種のチャンクは `VCHUNK_WORDS`（3,584 語）で窓の頭に組み立て、元の生セクタは窓の末尾 `VR_AT`（3,072 B）にあり、最後のチャンクは埋めの語で終わる。`next_window` は 2,048 B の窓の割り方で、先読みの `win_load` は変種のときは `var_load`（窓の末尾）になるので、どちらも当てはまらない。CRC は v6 と同じく排出待ちの間にデータの語だけ（埋めは数えない）、`v7n` では変種でも 0。普通の読みは R223 のまま。変種のあと（`var_set(None)` で `WIN_N` = 0）の普通の読みはカードから読み直す。
+- ホストテスト（psload `tests/b7.rs` +3）：`rd_variants_never_read_ahead_plain_reads_unchanged`（普通の読みは `next_window` と同じ、変種は全モード・全チャンクで None / false）、`rd_variant_stream_never_reads_ahead`（2,352 / 2,336 / 2,324 / 2,052 / 2,056 / 2,340 / 2,328 / 12 / 16 / 4 / 8 B × 1〜100 セクタ、埋めつきの最後のチャンク、CRC はデータの語だけ）、`rd_plain_after_variant_reads_the_card_again`（v7 / v7n で普通 → 普通 → 変種が窓の頭を書き潰す → 普通 → 普通、語・CRC・カードの読みが正しい）。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RTT 4096、イメージ = 埋める前の OGF の中身、上限 114,176 B）：
+  - 統合しただけ：**114,176 B（中身 114,084、残り 92 B）**。予定どおり（109,056 + 2,048 + 3,072）。
+  - 節約（機能は何も外していない）：(1) `prev::with` の枠（割り込み止め・記録の写し・時刻・CRC・書き戻し）を `open` / `close` の 1 つにし、クロージャだけを呼ぶ所に展開（14 個の単態化の重複、約 −920 B、割り込みを止める範囲と順は同じ）。(2) `[profile.release.package.discimg]`・`gamecfg` を `opt-level = "z"`（マウント・起動時だけの GDI / CUE / CDI / GDEMU.INI の解析、−240 B）。熱い道の crate（netgd・psload・embassy-atsam3・lzma・fatmap）は `s` のまま。`bootcore`・`embedded-sdmmc` も `z` にすると逆に +84 B だったので入れない。`prev::with` を `dyn FnMut` にする案は +136 B で不採用。
+  - 結果：製品 `v6` **113,152 B（中身 112,928、残り 1,024 B / 中身で 1,248 B）**、`v7n` 113,152（中身 112,988）、`v7` 113,664（中身 113,540、残り 512）、`NETGD_B4_CUE=0` 111,104、`NETGD_CDRD_PAD=0` 113,152（中身 112,976）。A/B 用の `NETGD_B4_DIAG=1 NETGD_B4_SDW=0`：v6 / v7 / v7n = 107,008 / 107,520 / 107,008。`NETGD_B4_DIAG=1`（SDW あり）はもう入らない（v6 で 3,584 B 超え）。
+  - 注：中身の終わりが 512 の境目のすぐ手前だと、空の `.gnu.sgstubs`（32 B 揃え）が境目に押し出し、末尾の 4 B のために 1 ブロック増える（v7n は最初 中身 113,132 でイメージ 113,664 だった）。リンカのスクリプトは触っていない。
+- スイッチ（既定）：`NETGD_B8_RD`（`v6`）、`NETGD_B4_CUE`（1）、`NETGD_CDRD_PAD`（1）は変えていない。
+- 試験：psload 35 組 394 件、discimg 11 組 186 件、`tools/mksdcard` 33 件、netgd-mgr `make -f Makefile.host test`（434 checks）＋ `test_http.py` 25 件（1 skip：netgd-mgr.cdi なし）、`tools/netgd` 242 件（offscreen）、すべて成功。ファームは `b4`（resident なし）と上の組み合わせがビルドできる。
+- 成果物（コミットしない、`tools/pinfind/out/`、fwimage `--layout 16k seal` → `build --target 2e --format 3 --fill`、どちらも 114,688 B、イメージ 113,152 B）：`NETGD-b8i-v6.OGF`（タグ `b8i6`、sha256 `74b01fb2441dd85c372fde43672a82032333e302cf4f9f10cda7422469fa8e21`）、`NETGD-b8i-v7n.OGF`（タグ `b8i7n`、`b2276f84e8c3660973c593a994dedd1738dd5275cec702c31a7b7234238f1973`）、`b8i6-app.elf`（`993e4fbf…`）、`b8i7n-app.elf`（`ff099a2e…`）。
+- 残る危険：(1) 3 つとも実機未確認、組み合わせも未確認（特に v7n のあとの変種 DMA、埋めつきの DMA）。(2) `prev::with` の形が変わった（記録の書き方は同じはずだが、実機でリセット後の `PF b4 prev` を一度見る）。(3) `discimg`・`gamecfg` の `z` はマウントの時間をわずかに延ばしうる（未計測、読みの道には無い）。(4) 製品の残りは 1,024 B、`v7` を既定にすると 512 B。
+- 信頼度：統合の論理はホストテストで確認。ファームの配線・時間は実機未確認。
+
+### R226 統合版 b8i の実機確認（2026-12-05）
+
+- b8i-v6（`feat/b8-integration`、cue・先読み・CD_READ の変種・管理ツールの仕上げ入り、製品の設定）を BBA 更新で入れ、Crazy Taxi がタイトルまで普段どおり。
+- 速さ（DIAG ビルド、`feat/read-speed` の b8rd7 / b8rd7n、Crazy Taxi、同じカード）：1ST_READ 717 セクタ v6 696 ms → **v7 607 ms（2,362 KiB/s）** → **v7n 464 ms（3,089 KiB/s）**。32 セクタの読み 約 31 → 29.5 → 23.3 ms。大きな読みの平均 約 1,690 → 1,790 → 2,202 KiB/s（純正 約 2,279）。fallback 0、SD の読み誤り 0、stk_free 3,216 B。v7 で `psmodel --b4 --gdi` によりゲームの高密度域の読み 468 回すべて CRC 一致（先読みのデータは正しい）。
+- CD_READ の変種（b8i-v7n を SD の自動更新で、cdvar をフォルダ 172 / 173（GDmenu の 25 / 26 番目）に対して）：1 回目は DMA の 17 件が `len=0` で FAIL だったが、cdvar が受信量を G1_ATA_DMA_LENGTH の残りから数えていたため（実機ではこのレジスタは減らない）。6016fff3 で直して **57 件すべて PASS**。埋めのある DMA 4 件は `ext` が 32 B に切り上げた値（2,352→2,368、16,464→16,480、6,972→6,976、48→64）で止まりなく、純正 R191 と同じ形。ファームの止まり・ab なし、stk_free 2,792 B。
+- cue/bin：利用者自身の Redump の cue と bin 3 本を変換せずにフォルダ 174 へ（4 ファイルともバイト一致）。GDmenu の最後に CRAZY TAXI が出てタイトルまで進んだ。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3298,3 +3461,11 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-04 | SD 書き込みセッション（ARM）中は CD-DA の再生を断り、音声のポンプも止める。書き込みのブロックは取り出しの後にコマンド番号とリセットを見てから SD に送る | 開いている CMD25 に CMD18 を重ねない、消えた FIFO の中身をカードに書かない（R216、Sonnet のレビュー） | Opus（Sonnet の指摘） |
 | 2026-12-04 | `NETGD_B4_SDW` を既定でオン（製品候補 b7v14）。詳しいログは `NETGD_B4_DIAG=1` のときだけ（既定 0）。製品のプロファイルは `release`（s）のまま、`release-z*` は実機で読みの速さを測るまで採らない | SDW ありで残り 1,024 B → 5,120 B。z は CD_READ の道のコードも変える（R218） | Opus（ユーザーの依頼） |
 | 2026-12-05 | 単体起動の netgd-mgr 自身のフォルダは目印 `NETGD-MGR.TAG` で決める（ルートを 1 回読む探索、32 を超えたら変更を全部断る、目印は API では作らせない）。CDI の名前はファームの起動トラック（最後のセッションの最初のトラック）から | b4 には起動したフォルダを答えるコマンドが無い。目印を API で作れると消せないフォルダができる（R220、Sonnet のレビュー） | Opus（Sonnet の指摘） |
+| 2026-12-05 | 目印 `NETGD-MGR.TAG` を API から付けるのは `POST /api/sd/selftag` だけ：netgd-mgr の CDI（IP.BIN の題名）だけのフォルダに、DC の A（「全部許可」でも省略しない）のあとで。外すのも A。PC は `netgd install-mgr` | PC から入れた netgd-mgr のフォルダが守られなかった（R220 の実機）。PUT で作れるとどのフォルダも消せなくできる（R221） | Fable |
+| 2026-12-05 | Redump の cue/bin を b4 で変換なしに出す（`discimg::cue`、既定で有効、`NETGD_B4_CUE=0` で外せる）。フォルダの中の順番は GDI → CDI → CUE。GD-ROM の cue（`REM HIGH-DENSITY AREA` あり）だけ。MDS・CCD・ISO・CD の cue は求めがあってから、CHD はやらない | GDI への変換と同じトラック表をファイル内オフセットで作れ、読みの道を変えずに済む。イメージ 111,104 B、残り 3,072 B（R222、実機未確認） | Fable（要確認：Opus／Sonnet の検証と実機） |
+| 2026-12-05 | 読みの先読みは `NETGD_B8_RD=v7` / `v7n` のスイッチだけで入れ、**既定は `v6`（今までどおり）のまま**。48 MHz・SD → SMC の直接 DMA・FPGA の CRC は見送り、次は CMD18 の固定費（`ph_sum` を測ってから） | 実機で確かめていない道を既定にしない。CRC は診断だけなので v7n で外せるが、先読みのデータの照合に v7 が要る（R223） | Fable（要確認、実機未確認） |
+| 2026-12-05 | b4 の CD_READ：今まで読めた形は同じ act・同じ道のまま、ほかの形（生セクタ・ヘッダ・サブヘッダ・Form 2・音声・プリギャップ・短いバイト数の上限）は別の 1 セクタずつの道（`psload::cdrd` の `VRd`）で返す。新しいバッファは作らず窓を 7,168 + 3,072 B に分ける | 実機で通っている読みの速さと順序を変えない。SRAM に余りが無い。変わった読みはまれなので速さより確かさ（R224） | Fable |
+| 2026-12-05 | 型なし `0x20` で Mode 2 のトラックを読むときは最初のセクタの Form で全体を決める（Form 1 なら今までの道）。セクタごとの長さ（純正の動き）にはしない | BIOS・KOS は型つきで読むので 1 回の先読みは gdprobe などにしか掛からない。混ざる読みは長さが先に決まらず DMA の作りが変わる。使うソフトは未確認（R224） | Fable |
+| 2026-12-05 | 32 B の倍数でない DMA は末尾を 0 で埋め、FIFO が空か「埋めだけ残って 2 ms」で終わりにする。PIO でバイト数の上限より長いセクタは上限の長さに分けて送る | コアは 16 語たまらないと DMARQ を出さない（R191 と同じ手）。gdprobe は上限 0x800 で 2,352 B を読む。どちらも純正の細かい動きは未測定で、実機の cdvar で確かめる（R224） | Fable |
+| 2026-12-05 | 先読み（`NETGD_B8_RD=v7` / `v7n`）は普通の読みだけ。CD_READ の変種（R224）は常に v6 の道（先読みなし、CRC は排出待ちの間、v7n なら 0）（R225） | 変種のチャンクの割り方・窓の末尾の生セクタ・埋めが先読みの窓の割り方と合わない。変種はまれなので速さは要らない | Opus |
+| 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |

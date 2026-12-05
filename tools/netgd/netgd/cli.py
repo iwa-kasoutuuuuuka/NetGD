@@ -125,6 +125,39 @@ def cmd_send(c):
     return EXIT_OK
 
 
+def cmd_install_mgr(c):
+    a = c.a
+    if a.untag:
+        r = c.client.selftag(a.untag, remove=True, on_approval=c.on_approval)
+        c.p(t("mgr_untagged" if r.get("changed") else "mgr_no_tag", folder=r.get("path", a.untag)))
+        return EXIT_OK
+    cdi = a.cdi or launchmod.find_mgr_cdi()
+    if not cdi or not os.path.exists(cdi):
+        raise launchmod.LaunchError("no_cdi", "netgd-mgr.cdi not found%s" % ((": " + cdi) if cdi else ""))
+    slot = a.slot if a.slot is not None else ("auto" if a.name is None else None)
+
+    def log(key, kw):
+        if key == "send_plan":
+            c.p(t("send_plan", folder=kw["folder"], files=kw["files"], size=human(kw["bytes"]), via=kw["via"],
+                  pc_files=kw["pc_files"], resume=t("resume_note") if kw.get("resuming") else ""))
+        elif key in ("rearm", "commit"):
+            if not a.quiet:
+                print("", file=c.err)
+            c.p(t(key))
+    try:
+        r = ops.install_mgr(c.client, cdi, slot=slot, name=a.name, on_approval=c.on_approval, progress=c.progress(),
+                            log=log)
+    except (cl.JobFailed, cl.ConnectError, cl.RearmNeeded) as e:
+        report_error(c, e)
+        c.p(t("send_incomplete"))
+        return EXIT_INCOMPLETE
+    if a.json:
+        c.j(r)
+    else:
+        c.p(t("mgr_installed" if r["changed"] else "mgr_already", folder=r["folder"]))
+    return EXIT_OK
+
+
 def cmd_ls(c):
     entries = c.client.ls(c.a.path, classify=c.a.long, titles=c.a.titles)
     if c.a.json:
@@ -316,6 +349,14 @@ def cmd_vmu(c):
         r = vmumod.remove(c.client, a.slot, a.name, a.dir, on_approval=c.on_approval)
         c.p(t("vmu_deleted", slot=a.slot, name=a.name, backup=r["backup"]))
         return EXIT_OK
+    if a.vop == "copy":
+        r = vmumod.copy(c.client, a.slot, a.to, a.names or None, a.dir, on_approval=c.on_approval)
+
+        def n(v):                               # the DC answers a count, the spec's shape is a list of names
+            return len(v) if isinstance(v, (list, tuple)) else int(v or 0)
+        c.p(t("vmu_copied", src=a.slot, dst=a.to, copied=n(r.get("copied")), skipped=n(r.get("skipped")),
+              backup=r["backup"]))
+        return EXIT_OK
     raise AssertionError(a.vop)
 
 
@@ -366,6 +407,15 @@ def build_parser():
     p.add_argument("--allow-fragmented", action="store_true")
     p.add_argument("--no-verify", action="store_true", help="skip the read-back before the commit")
     p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser("install-mgr", help="put netgd-mgr.cdi on the SD card and mark its folder as netgd-mgr's own "
+                                           "(NETGD-MGR.TAG; the Dreamcast asks for A)")
+    p.add_argument("cdi", nargs="?", help="netgd-mgr.cdi (default: env NETGD_MGR_CDI or tools/netgd-mgr/netgd-mgr.cdi)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--slot", type=_slot_arg, help="numbered folder N, or auto (default)")
+    g.add_argument("--name", help="ASCII folder name directly under the root")
+    g.add_argument("--untag", metavar="FOLDER", help="remove the mark from FOLDER instead (e.g. /170; the Dreamcast asks for A)")
+    p.set_defaults(func=cmd_install_mgr)
 
     p = sub.add_parser("ls", help="list an SD folder")
     p.add_argument("path", nargs="?", default="/")
@@ -422,7 +472,7 @@ def build_parser():
     p.add_argument("--exit", action="store_true", help="under dcload: return to dcload afterwards")
     p.set_defaults(func=cmd_end)
 
-    p = sub.add_parser("vmu", help="VMU saves: ls, pull, backup, restore, push, rm")
+    p = sub.add_parser("vmu", help="VMU saves: ls, pull, backup, restore, push, rm, copy")
     vs = p.add_subparsers(dest="vop", required=True)
     q = vs.add_parser("ls")
     q.add_argument("slot", nargs="?")
@@ -448,6 +498,11 @@ def build_parser():
     q.add_argument("slot")
     q.add_argument("name")
     q.add_argument("-y", "--yes", action="store_true")
+    q.add_argument("--dir")
+    q = vs.add_parser("copy", help="VMU to VMU on the Dreamcast (copy-protected saves are refused)")
+    q.add_argument("slot", help="source slot")
+    q.add_argument("to", help="destination slot")
+    q.add_argument("names", nargs="*", help="files to copy (default: everything that may be copied)")
     q.add_argument("--dir")
     p.set_defaults(func=cmd_vmu, dir=None)
     return ap

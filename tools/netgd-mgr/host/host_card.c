@@ -168,6 +168,9 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_arr(j, "lines");
         for (int i = 0; i < 20; i++) jw_str(j, NULL, host_screen[i]);
         jw_end(j);
+        jw_bool(j, "banner", host_banner);
+        jw_int(j, "overflow", host_overflow);
+        jw_str(j, "overflow_text", host_overflow_text);
     } else if (!strcmp(rq->seg[2], "vmu")) {
         static const char *const sl[8] = { "a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2" };
         int s = -1;
@@ -176,8 +179,9 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (s < 0) { rs_err(rs, 400, "bad_param", "slot=a1..d2"); return; }
         rq_query(rq, "op", v, sizeof v);
         if (!strcmp(v, "remove")) host_vmu_remove(s);
+        else if (!strcmp(v, "bad")) host_vmu_insert_bad(s);
         else host_vmu_insert(s, strcmp(v, "blank") != 0);
-        mgr_vmu_poll();
+        if (!rq_flag(rq, "quiet")) mgr_vmu_poll();     /* quiet=1: left to the worker's own look (hot-plug) */
         jw_str(rs_json(rs, 200), "slot", sl[s]);
     } else if (!strcmp(rq->seg[2], "quit")) {
         g_mgr.quit = 1;

@@ -29,7 +29,8 @@
 #define MGR_MAX_NAME           127
 #define MGR_LS_PAGE            512
 #define MGR_DELETE_CONFIRM     64
-#define MGR_APPROVAL_TIMEOUT_S 60
+#define MGR_APPROVAL_TIMEOUT_S 60               /* of the question being on the DC screen (mgr_approval_prompt) */
+#define MGR_APPROVAL_CAP_S     300              /* a question the screen never (or hardly) showed is dropped after this */
 #define MGR_EVENTS_TIMEOUT_S   30
 #define MGR_EVENTS_DEFAULT_S   25
 #define MGR_ARM_TIMEOUT_S      600
@@ -164,8 +165,12 @@ int mgr_approval_external(mgr_resp_t *rs, const char *op, const char *prompt, mg
                           unsigned ext);
 /* 1: the request has to wait for the DC (a 202 or 409 is in rs); 0: go on (approved replay or allow_all) */
 int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char *prompt, int skippable);
-/* UI: the waiting approval's prompt (0 = none) and the answer */
-int mgr_approval_prompt(char *out, size_t n);
+/* UI: the waiting approval's prompt (0 = none) with the seconds left before it expires, and the answer.
+   The UI thread calls it for every frame it draws, and THAT is the approval's clock: the 60 s count only time the
+   question was on the screen (a frame adds at most a second, a clock that steps back adds nothing), so neither a
+   jump of the clock nor a stalled screen can take the question away before the user had the time to answer it
+   (HW 2026-12-05: approvals expired with no question seen). */
+int mgr_approval_prompt(char *out, size_t n, unsigned *left_s);
 void mgr_approval_answer(int approve);
 
 /* worker thread body (KOS / host start it) */
@@ -227,6 +232,8 @@ void mgr_guard_set(const char *mounted, const char *mounted_how, const char *sel
 #define MGR_SELF_PATH (MGR_MAX_PATH + 16)
 #define MGR_SELF_TAG "NETGD-MGR.TAG"            /* the marker of netgd-mgr's own folder (standalone, spec 9.2) */
 void mgr_guard_add_self(const char *norm);
+void mgr_guard_remove_self(const char *norm);   /* its tag was removed (POST /api/sd/selftag?remove=1; g_st held) */
+#define MGR_SELF_TITLE "NETGD MANAGER"          /* the IP.BIN title of netgd-mgr's own CDI (Makefile: mkdcdisc -n) */
 void mgr_guard_self_overflow(void);             /* more tagged folders than MGR_SELF_MAX: refuse every change */
 /* g_sd held, FatFs mounted: the top-level folders that hold MGR_SELF_TAG -> out ("/NAME", at most max); the count
    (more than max: not all of them are in out) */
@@ -250,6 +257,7 @@ void api_sd_file_get(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_file_put(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_file_delete(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_mkdir(mgr_req_t *rq, mgr_resp_t *rs);
+void api_sd_selftag(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_rename(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_verify(mgr_req_t *rq, mgr_resp_t *rs);
 void mgr_sd_drop(int unlink_tmp);               /* forget the RAM upload (lost / end); g_sd held */
@@ -296,10 +304,17 @@ void mgr_job_set_result(mgr_job_t *jb, const char *json);
 /* /api/vmu...: the vendored savemgr core behind the spec's shapes; always answers (1) */
 int mgr_vmu_route(mgr_req_t *rq, mgr_resp_t *rs);
 void mgr_vmu_info_json(jw_t *j, const char *key);
-void mgr_vmu_poll(void);                        /* UI thread: VMUs plugged in / out -> "vmu" events */
+void mgr_vmu_poll(void);                        /* the worker, twice a second: VMUs plugged in / out -> "vmu" events */
+/* the screen's VMU row, e.g. "VMU: A1 B1! (!=cannot be read)"; made by mgr_vmu_poll, read without any VMU lock */
+void mgr_vmu_status_line(char *out, size_t n);
+#define MGR_VMU_ROW 17
 
 /* ------------------------------------------------------------------ UI (mgr_ui.c) */
 
+#define MGR_UI_COLS 50                          /* the longest text row: 50 x 12 pixels from x = 16 (640 wide) */
+/* `in` broken at blanks into at most `max` rows of at most MGR_UI_COLS characters (a longer word is split); text
+   that is left over ends the last row in "..".  The unused rows are "".  Returns the rows used. */
+int mgr_ui_wrap(const char *in, char lines[][MGR_UI_COLS + 1], int max);
 void mgr_ui_last(const char *fmt, ...);         /* the "last request" line */
 void mgr_ui_note(const char *fmt, ...);         /* a status message (e.g. "Reset the Dreamcast") */
 void mgr_ui_diag(int slot, const char *fmt, ...);   /* G1 diagnostics: slot 0 row 6 (bus), slot 1 row 11 (E0) */

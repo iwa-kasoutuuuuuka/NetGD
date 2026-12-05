@@ -477,3 +477,283 @@ fn throughput_split_and_sums() {
     assert_eq!(tp.sum.crc_out, 1_660_005);
     assert_eq!(Tp::new(), Tp::default());
 }
+
+// ---- R223: the read-ahead pipeline (`NETGD_B8_RD`) -----------------------------------------------
+
+use psload::run6g as g6;
+
+/// The firmware's sector window (`b4_card::win_load`): sectors `fad ..
+/// fad + n` at its start; a load keeps what it holds of the new range
+/// (moved down) and reads the rest.
+struct WinSim {
+    fad: u32,
+    n: u32,
+    w: Vec<u16>,
+    /// Every sector read from the "card", in order.
+    reads: Vec<u32>,
+    /// Loads (counted from 0) that fail: the window is then empty.
+    fail: Vec<usize>,
+    nload: usize,
+}
+fn img_word(fad: u32, i: u32) -> u16 {
+    (fad.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) >> 7) as u16
+}
+impl WinSim {
+    fn new() -> Self {
+        WinSim { fad: 0, n: 0, w: vec![0; (h::WIN_SECTORS * h::SECTOR_WORDS) as usize], reads: Vec::new(), fail: Vec::new(), nload: 0 }
+    }
+    fn load(&mut self, fad0: u32, ns: u32) -> bool {
+        assert!(ns >= 1 && ns <= h::WIN_SECTORS, "window of {ns} sectors");
+        let sw = h::SECTOR_WORDS as usize;
+        let mut have = 0u32;
+        if self.n != 0 && fad0 >= self.fad && fad0 < self.fad + self.n {
+            let k = fad0 - self.fad;
+            have = self.n - k;
+            self.w.copy_within(k as usize * sw..self.n as usize * sw, 0);
+        }
+        self.fad = fad0;
+        let i = self.nload;
+        self.nload += 1;
+        if self.fail.contains(&i) {
+            self.n = 0;
+            return false;
+        }
+        while have < ns {
+            let f = fad0 + have;
+            self.reads.push(f);
+            for j in 0..sw {
+                self.w[have as usize * sw + j] = img_word(f, j as u32);
+            }
+            have += 1;
+        }
+        self.n = have;
+        true
+    }
+}
+/// One DMA read in `dma_inner`'s order: (the words pushed, the CRC, the
+/// chunks whose window came from a read-ahead).
+fn pipeline(rd: Rd, win: &mut WinSim, fad: u32, cnt: u32) -> (Vec<u16>, u32, u32) {
+    let nw = cnt * h::SECTOR_WORDS;
+    let (mut done, mut pre, mut npre) = (0u32, false, 0u32);
+    let mut out = Vec::new();
+    let mut crc = 0xFFFF_FFFFu32;
+    win.n = 0; // `win_reset`
+    while done < nw {
+        let n = g6::chunk_words(nw - done);
+        let (s0, off, ns) = h::window(done, n);
+        if pre {
+            npre += 1;
+        } else {
+            // The recovery's second try (`win_load_rec`) is a plain load.
+            assert!(win.load(fad + s0, ns) || win.load(fad + s0, ns));
+        }
+        assert!(win.fad == fad + s0 && win.n >= ns, "chunk at {done}: window {}+{} for {}+{ns}", win.fad, win.n, fad + s0);
+        let wds = win.w[off as usize..(off + n) as usize].to_vec();
+        // The push, in the DMAC's pieces; the CRC with it or after it.
+        let in_push = crc_in_push(rd, done, n, nw);
+        for p in wds.chunks(h::DMAC_PIECE as usize) {
+            out.extend_from_slice(p);
+            if in_push {
+                crc = crc_words(crc, p);
+            }
+        }
+        // Armed: the read-ahead overwrites the window.
+        pre = match next_window(rd, done, n, nw) {
+            Some((s2, ns2)) => {
+                assert!(s2 + ns2 <= cnt, "read-ahead past the read: {s2}+{ns2} of {cnt}");
+                win.load(fad + s2, ns2)
+            }
+            None => false,
+        };
+        // The drain wait: b7v5's slices, from the copy the firmware no
+        // longer has when a read-ahead ran (`in_push` or no CRC then).
+        if rd.crc() && !in_push {
+            assert!(next_window(rd, done, n, nw).is_none());
+            let mut pos = 0;
+            while pos < n {
+                let (a, b) = crc_slice(pos, n);
+                crc = crc_words(crc, &wds[a as usize..b as usize]);
+                pos = b;
+            }
+        }
+        done += n;
+    }
+    (out, if rd.crc() { !crc } else { 0 }, npre)
+}
+
+#[test]
+fn rd_mode_parse() {
+    assert_eq!(Rd::parse(None), Some(Rd::V6));
+    assert_eq!(Rd::parse(Some("")), Some(Rd::V6));
+    assert_eq!(Rd::parse(Some("v6")), Some(Rd::V6));
+    assert_eq!(Rd::parse(Some("v7")), Some(Rd::V7));
+    assert_eq!(Rd::parse(Some("v7n")), Some(Rd::V7n));
+    for bad in ["v5", "V7", "v7 ", "7", "v7nn"] {
+        assert_eq!(Rd::parse(Some(bad)), None, "{bad}");
+    }
+    assert!(!Rd::V6.prefetch() && Rd::V6.crc());
+    assert!(Rd::V7.prefetch() && Rd::V7.crc());
+    assert!(Rd::V7n.prefetch() && !Rd::V7n.crc());
+    assert_eq!([Rd::V6.name(), Rd::V7.name(), Rd::V7n.name()], ["v6", "v7", "v7n"]);
+}
+
+#[test]
+fn rd_next_window_cases() {
+    let sw = h::SECTOR_WORDS;
+    // v6 never reads ahead; a single-chunk read (<= 3 sectors) neither.
+    assert_eq!(next_window(Rd::V6, 0, 4080, 32 * sw), None);
+    for cnt in 1..=3 {
+        assert_eq!(next_window(Rd::V7, 0, cnt * sw, cnt * sw), None);
+        assert!(!crc_in_push(Rd::V7, 0, cnt * sw, cnt * sw));
+    }
+    // 4 sectors: 4,080 words, then the last 16 of sector 3 (kept, no read).
+    assert_eq!(next_window(Rd::V7, 0, 4080, 4 * sw), Some((3, 1)));
+    assert_eq!(next_window(Rd::V7, 4080, 16, 4 * sw), None);
+    // 32 sectors: chunk 1 starts 1,008 words into sector 3 and ends in 7.
+    assert_eq!(next_window(Rd::V7, 0, 4080, 32 * sw), Some((3, 5)));
+    assert_eq!(next_window(Rd::V7n, 4080, 4080, 32 * sw), Some((7, 5)));
+    // The last chunk of 32 sectors is 128 words of sector 31.
+    assert_eq!(next_window(Rd::V7, 7 * 4080, 4080, 32 * sw), Some((31, 1)));
+    assert_eq!(next_window(Rd::V7, 8 * 4080, 128, 32 * sw), None);
+    assert!(crc_in_push(Rd::V7, 0, 4080, 32 * sw) && !crc_in_push(Rd::V7, 8 * 4080, 128, 32 * sw));
+    assert!(!crc_in_push(Rd::V7n, 0, 4080, 32 * sw) && !crc_in_push(Rd::V6, 0, 4080, 32 * sw));
+    assert_eq!((wait_net(1000, 400), wait_net(400, 1000)), (600, 0));
+}
+
+#[test]
+fn rd_pipeline_pushes_the_image_in_every_mode() {
+    let sw = h::SECTOR_WORDS;
+    for cnt in (1..=70).chain([99, 292, 717]) {
+        let fad = 45_150 + cnt * 13;
+        let want: Vec<u16> = (0..cnt * sw).map(|i| img_word(fad + i / sw, i % sw)).collect();
+        let want_crc = !crc_words(0xFFFF_FFFF, &want);
+        let nchunk = (cnt * sw).div_ceil(g6::PREFILL_WORDS);
+        for rd in [Rd::V6, Rd::V7, Rd::V7n] {
+            let mut win = WinSim::new();
+            let (out, crc, npre) = pipeline(rd, &mut win, fad, cnt);
+            assert!(out == want, "{rd:?} cnt {cnt}: the words");
+            assert_eq!(crc, if rd.crc() { want_crc } else { 0 }, "{rd:?} cnt {cnt}: the CRC");
+            // Every sector read from the card once, in order, none past the read.
+            assert_eq!(win.reads, (fad..fad + cnt).collect::<Vec<_>>(), "{rd:?} cnt {cnt}: the card reads");
+            // Every chunk but the first comes from a read-ahead.
+            assert_eq!(npre, if rd.prefetch() { nchunk - 1 } else { 0 }, "{rd:?} cnt {cnt}");
+        }
+    }
+}
+
+#[test]
+fn rd_pipeline_failed_read_ahead_is_read_again() {
+    let sw = h::SECTOR_WORDS;
+    let (fad, cnt) = (548_433u32, 40u32);
+    let want: Vec<u16> = (0..cnt * sw).map(|i| img_word(fad + i / sw, i % sw)).collect();
+    let nchunk = (cnt * sw).div_ceil(g6::PREFILL_WORDS) as usize;
+    // Load k (0 = the first chunk's, k >= 1 = a read-ahead) fails: the
+    // window is empty, the chunk's own load reads its sectors (the kept
+    // partial sector too) and the words are the same.
+    for k in 0..nchunk {
+        for rd in [Rd::V7, Rd::V7n] {
+            let mut win = WinSim::new();
+            win.fail = vec![k];
+            let (out, crc, npre) = pipeline(rd, &mut win, fad, cnt);
+            assert!(out == want, "{rd:?} fail {k}");
+            if rd.crc() {
+                assert_eq!(crc, !crc_words(0xFFFF_FFFF, &want));
+            }
+            assert_eq!(npre as usize, nchunk - 1 - (k != 0) as usize, "{rd:?} fail {k}");
+            assert!(win.reads.iter().all(|&f| f >= fad && f < fad + cnt));
+        }
+    }
+}
+
+// ---- R225: the read-ahead (R223) next to CD_READ's variants (R224) ------------------------------
+
+#[test]
+fn rd_variants_never_read_ahead_plain_reads_unchanged() {
+    let sw = h::SECTOR_WORDS;
+    for rd in [Rd::V6, Rd::V7, Rd::V7n] {
+        for nw in [sw, 4 * sw, 32 * sw, 99 * sw] {
+            let mut done = 0;
+            while done < nw {
+                let n = g6::chunk_words(nw - done);
+                assert_eq!(next_window_v(rd, false, done, n, nw), next_window(rd, done, n, nw));
+                assert_eq!(crc_in_push_v(rd, false, done, n, nw), crc_in_push(rd, done, n, nw));
+                assert_eq!(next_window_v(rd, true, done, n, nw), None);
+                assert!(!crc_in_push_v(rd, true, done, n, nw));
+                done += n;
+            }
+        }
+    }
+}
+
+/// `dma_inner`'s loop for a variant read (`card::var_chunk`): chunks of
+/// `VCHUNK_WORDS`, the last one padded to a burst. No chunk reads ahead
+/// (`next_window_v`), and the CRC (unless `v7n`) runs in the drain wait over
+/// the data words only (never the pad), whatever the build's mode.
+#[test]
+fn rd_variant_stream_never_reads_ahead() {
+    use psload::cdrd::{dma_pad_words, VCHUNK_WORDS};
+    // Sector sizes of the variants: raw 2352, Mode 2 2336, Form 2 2324,
+    // header + data 2052, subheader + data 2056, 12-byte sync 12 (odd
+    // counts too).
+    for len in [2352u32, 2336, 2324, 2052, 2056, 2340, 2328, 12, 16, 4, 8] {
+        for cnt in [1u32, 2, 3, 5, 7, 16, 31, 32, 33, 100] {
+            let nw = len * cnt / 2;
+            let stream: Vec<u16> = (0..nw).map(|i| img_word(cnt * 7 + len, i)).collect();
+            for build in [Rd::V6, Rd::V7, Rd::V7n] {
+                let mut done = 0u32;
+                let mut crc = 0xFFFF_FFFFu32;
+                let mut pushed = 0u32;
+                while done < nw {
+                    let n = (nw - done).min(VCHUNK_WORDS);
+                    let pad = if done + n == nw { dma_pad_words(n) } else { 0 };
+                    assert_eq!(next_window_v(build, true, done, n, nw), None, "{build:?} len {len} cnt {cnt} at {done}");
+                    assert!(!crc_in_push_v(build, true, done, n, nw));
+                    pushed += n + pad;
+                    // The drain wait's slices over the chunk's data words.
+                    let mut pos = 0;
+                    while pos < n {
+                        let (a, b) = crc_slice(pos, n);
+                        crc = crc_words(crc, &stream[(done + a) as usize..(done + b) as usize]);
+                        pos = b;
+                    }
+                    done += n;
+                }
+                // `v7n` computes none (0 in the lines), as for plain reads.
+                let got = if build.crc() { !crc } else { 0 };
+                let want = if build.crc() { !crc_words(0xFFFF_FFFF, &stream) } else { 0 };
+                assert_eq!(got, want, "{build:?} len {len} cnt {cnt}");
+                assert!(pushed >= nw && pushed - nw < 16 * 2);
+            }
+        }
+    }
+}
+
+/// A plain v7 read, a variant read that writes over the window's head and
+/// forgets it (`card::var_set`: `WIN_N` = 0), then plain reads again: the
+/// plain reads still push the image, the one after the variant reading
+/// every sector from the card (nothing read ahead survives a variant).
+#[test]
+fn rd_plain_after_variant_reads_the_card_again() {
+    let sw = h::SECTOR_WORDS;
+    for rd in [Rd::V7, Rd::V7n] {
+        let mut win = WinSim::new();
+        for (k, (fad, cnt)) in [(45_150u32, 32u32), (45_170, 20), (45_150, 32), (45_160, 5)].into_iter().enumerate() {
+            if k == 2 {
+                // The variant read: the window's head holds its chunk, the
+                // window is forgotten.
+                for w in win.w.iter_mut().take(psload::cdrd::VCHUNK_WORDS as usize) {
+                    *w = 0xDEAD;
+                }
+                win.n = 0;
+            }
+            let r0 = win.reads.len();
+            let want: Vec<u16> = (0..cnt * sw).map(|i| img_word(fad + i / sw, i % sw)).collect();
+            let (out, crc, _) = pipeline(rd, &mut win, fad, cnt);
+            assert!(out == want, "{rd:?} read {k}");
+            if rd.crc() {
+                assert_eq!(crc, !crc_words(0xFFFF_FFFF, &want));
+            }
+            assert_eq!(win.reads[r0..].to_vec(), (fad..fad + cnt).collect::<Vec<_>>(), "{rd:?} read {k}");
+        }
+    }
+}

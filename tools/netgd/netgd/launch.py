@@ -113,6 +113,20 @@ def find_mgr_elf():
     return None
 
 
+def find_mgr_cdi():
+    """$env:NETGD_MGR_CDI, else tools/netgd-mgr/netgd-mgr.cdi in this repository (build.ps1 -Cdi), else None."""
+    env = os.environ.get("NETGD_MGR_CDI")
+    if env:
+        return env if os.path.exists(env) else None
+    cands = [os.path.join(REPO_TOOLS, "netgd-mgr", "netgd-mgr.cdi")]
+    if getattr(sys, "frozen", False):       # netgd.exe (PyInstaller): netgd-mgr.cdi next to the program
+        cands.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "netgd-mgr.cdi"))
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return None
+
+
 def ping(host, timeout=1.0):
     """ICMP echo with the system ping (dcload-ip and KOS answer it).  True if the host answered."""
     if sys.platform == "win32":

@@ -172,6 +172,16 @@ void mgr_guard_add_self(const char *norm)
     if (g_nself < MGR_SELF_MAX) snprintf(g_self[g_nself++], sizeof g_self[0], "%s", norm);
 }
 
+void mgr_guard_remove_self(const char *norm)
+{
+    for (int i = 0; i < g_nself; i++)
+        if (ieq(g_self[i], norm)) {
+            memmove(g_self[i], g_self[i + 1], sizeof g_self[0] * (size_t)(g_nself - 1 - i));
+            g_nself--;
+            return;
+        }
+}
+
 static int under_self(const char *p)
 {
     for (int i = 0; i < g_nself; i++)

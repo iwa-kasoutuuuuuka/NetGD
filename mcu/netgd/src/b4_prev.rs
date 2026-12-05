@@ -44,18 +44,36 @@ fn store(i: usize, w: &[u32; t::P_NW]) {
 }
 
 /// Change this boot's record (any context): `f`, then the CRC.
-#[inline(never)]
+/// R225: the frame (interrupts off, the copy in, the stamp / CRC / copy
+/// out) is one body for all callers (`open` / `close`); only `f` is inlined
+/// at each call site (it was 14 copies of the whole, ~1.3 KB of flash).
+/// Same order and the same interrupt-free span as `interrupt::free`.
+#[inline(always)]
 pub fn with(f: impl FnOnce(&mut [u32; t::P_NW])) {
-    if !ON.load(Relaxed) {
-        return;
-    }
-    cortex_m::interrupt::free(|_| {
-        let mut w = load(0);
+    if let Some((mut w, on)) = open() {
         f(&mut w);
-        w[t::P_T_LAST] = super::ms();
-        t::prev_seal(&mut w);
-        store(0, &w);
-    });
+        close(&mut w, on);
+    }
+}
+/// Interrupts off, this boot's record. None: no record (`ON` false;
+/// interrupts untouched). Some: the record, interrupts were on before.
+#[inline(never)]
+fn open() -> Option<([u32; t::P_NW], bool)> {
+    if !ON.load(Relaxed) {
+        return None;
+    }
+    let on = cortex_m::register::primask::read().is_active();
+    cortex_m::interrupt::disable();
+    Some((load(0), on))
+}
+#[inline(never)]
+fn close(w: &mut [u32; t::P_NW], on: bool) {
+    w[t::P_T_LAST] = super::ms();
+    t::prev_seal(w);
+    store(0, w);
+    if on {
+        unsafe { cortex_m::interrupt::enable() };
+    }
 }
 
 const RSTC_SR: u32 = 0x400E_1204;

@@ -34,6 +34,7 @@ use psload::b7;
 use psload::b7rob as rob;
 #[cfg(feature = "resident")]
 use psload::b8ogf as b8;
+use psload::cdrd as x;
 use psload::run6h as h;
 use psload::PsSource;
 
@@ -681,13 +682,14 @@ fn find_folder(g: &fat::Geometry, dir: u16) -> Option<u32> {
     cl
 }
 
-/// The folder whose first cluster is `cl` holds a `.GDI` or a `.CDI` (what
-/// `gdi` would serve; not parsed here). False when the card cannot be read.
+/// The folder whose first cluster is `cl` holds a `.GDI`, a `.CDI` or a
+/// `.CUE` (what `gdi` would serve; not parsed here). False when the card
+/// cannot be read.
 pub fn folder_has_image(cl: u32) -> bool {
     let Some(g) = card().geom else { return false };
     let mut found = false;
     walk_dir(&g, cl, |e| {
-        if e[11] & 0x10 == 0 && (e[8..11].eq_ignore_ascii_case(b"GDI") || e[8..11].eq_ignore_ascii_case(b"CDI")) {
+        if e[11] & 0x10 == 0 && [b"GDI", b"CDI", b"CUE"][..2 + super::CUE as usize].iter().any(|x| e[8..11].eq_ignore_ascii_case(*x)) {
             found = true;
             return false;
         }
@@ -816,6 +818,35 @@ struct Sink {
     dcl: u32,
     r: u8,
     n: u8,
+    /// A cue: the file of the last `FILE` line (its tracks are ranges of
+    /// it). `None` for a GDI (each track names its file).
+    cue: Option<fat::Entry>,
+}
+impl Sink {
+    /// The file `name` of the folder (8.3 first, then by its long name).
+    fn find(&self, name: &str) -> Option<fat::Entry> {
+        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
+        // more of `gdi`'s frame.
+        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
+        let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
+        short
+            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
+            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
+            .filter(|e| !e.is_dir)
+    }
+}
+/// R222: a Redump cue/bin set. The parser sizes each `FILE` here and pushes
+/// its tracks complete (LBA, count, the byte offset of `INDEX 01`).
+impl discimg::cue::CueSink for Sink {
+    fn file(&mut self, name: &str) -> Option<u32> {
+        let e = self.find(name);
+        if e.is_none() {
+            info!("PF b4 trk found=false file={=str}", name);
+            self.r = h::GDI_MISSING;
+        }
+        self.cue = e;
+        e.map(|e| e.size)
+    }
 }
 impl discimg::TrackSink for Sink {
     type Error = ();
@@ -827,20 +858,21 @@ impl discimg::TrackSink for Sink {
         if self.r != h::GDI_OK {
             return Ok(());
         }
-        // b7v13: the scratch's first block (`walk_dir`'s note), not 512 B
-        // more of `gdi`'s frame.
-        let buf: &mut [u8; 512] = (&mut scr()[..512]).try_into().unwrap();
         let name = d.filename.as_str();
-        let short = if name.is_ascii() { ShortFileName::create_from_str(name).ok() } else { None };
-        let e = short
-            .and_then(|s| fat::find_in_dir(&self.g, self.dcl, &s, buf))
-            .or_else(|| fat::lookup(&self.g, self.dcl, &fat::Key::Long(name), buf))
-            .filter(|e| !e.is_dir);
+        let e = if self.cue.is_some() { self.cue } else { self.find(name) };
         let ss = d.sector_size as u32;
         let size = e.map_or(0, |e| e.size);
-        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count: if ss != 0 { size / ss } else { 0 }, ..h::HTRK0 };
+        // A GDI track is its whole file; a cue's comes with its count.
+        let count = if d.sector_count != 0 {
+            d.sector_count
+        } else if ss != 0 {
+            size / ss
+        } else {
+            0
+        };
+        let tk = h::HTrk { no: d.number, ctrl: d.ctrl, ss: d.sector_size, lba: d.start_lba, count, ..h::HTRK0 };
         info!(
-            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} file={=str}",
+            "PF b4 trk n={=u8} lba={=u32} ctrl={=u8} ss={=u16} found={=bool} size={=u32} count={=u32} off={=u32} file={=str}",
             tk.no,
             tk.lba,
             tk.ctrl,
@@ -848,6 +880,7 @@ impl discimg::TrackSink for Sink {
             e.is_some(),
             size,
             tk.count,
+            d.file_offset,
             name
         );
         let Some(e) = e else {
@@ -857,7 +890,7 @@ impl discimg::TrackSink for Sink {
         let hd = unsafe { &mut *core::ptr::addr_of_mut!(HD) };
         let i = hd.nt as usize;
         match hd.push(tk) {
-            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size, 0) },
+            Ok(()) => unsafe { (*core::ptr::addr_of_mut!(FILES))[i] = (e.first_cluster, e.size, d.file_offset) },
             Err(r) => self.r = r,
         }
         Ok(())
@@ -865,7 +898,9 @@ impl discimg::TrackSink for Sink {
 }
 
 /// The GDI of folder `dir`: the first `.GDI` there, parsed; every track
-/// file found and sized.
+/// file found and sized. No `.GDI`: the first `.CDI` (`cdi`); neither: the
+/// first `.CUE` (R222: a Redump GD-ROM cue/bin set, `discimg::cue`, served
+/// as the GDI its conversion would give: each track a range of its file).
 fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     let Some(dcl) = find_folder(g, dir) else {
         LAST_R.store(1, Relaxed);
@@ -874,6 +909,7 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
     };
     let mut ge: Option<fat::Entry> = None;
     let mut ce: Option<fat::Entry> = None;
+    let mut ue: Option<fat::Entry> = None;
     walk_dir(g, dcl, |e| {
         let ent = || {
             let rd16 = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]) as u32;
@@ -886,19 +922,30 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
                 short,
             }
         };
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"GDI") {
-            ge = Some(ent());
-            return false;
+        if e[11] & 0x10 != 0 {
+            return true;
         }
-        if e[11] & 0x10 == 0 && e[8..11].eq_ignore_ascii_case(b"CDI") && ce.is_none() {
-            ce = Some(ent());
+        // The first of each kind; a `.GDI` ends the walk (it wins).
+        let x = &e[8..11];
+        let slot = if x.eq_ignore_ascii_case(b"GDI") {
+            &mut ge
+        } else if x.eq_ignore_ascii_case(b"CDI") {
+            &mut ce
+        } else if super::CUE && x.eq_ignore_ascii_case(b"CUE") {
+            &mut ue
+        } else {
+            return true;
+        };
+        if slot.is_none() {
+            *slot = Some(ent());
         }
-        true
+        ge.is_none()
     });
-    let Some(ge) = ge else {
+    let cue = ge.is_none();
+    let Some(ge) = ge.or(if ce.is_none() { ue } else { None }) else {
         let Some(ce) = ce else {
             LAST_R.store(2, Relaxed);
-            info!("PF b4 gdi r=2 dir={=u16} (no .GDI, no .CDI)", dir);
+            info!("PF b4 gdi r=2 dir={=u16} (no .GDI, no .CDI, no .CUE)", dir);
             return Err(t::ESC_GDI);
         };
         return cdi(g, dir, &ce);
@@ -922,9 +969,16 @@ fn gdi(g: &fat::Geometry, dir: u16) -> Result<(), u8> {
             _ => ok = false,
         }
     }
-    let mut sink = Sink { g: *g, dcl, r: h::GDI_OK, n: 0 };
-    let parsed = ok && discimg::gdi::parse(&text[..len], &mut sink).is_ok();
-    let r = if !parsed {
+    let mut sink = Sink { g: *g, dcl, r: h::GDI_OK, n: 0, cue: None };
+    // A cue without a high-density area is a CD's: not served (r=3).
+    let parsed = ok
+        && if cue {
+            matches!(discimg::cue::parse(&text[..len], &mut sink), Ok(i) if i.hd)
+        } else {
+            discimg::gdi::parse(&text[..len], &mut sink).is_ok()
+        };
+    // (a cue's missing file stops its parse: that is 16, not 3)
+    let r = if !parsed && !(cue && sink.r != h::GDI_OK) {
         3
     } else if sink.r != h::GDI_OK {
         10 + sink.r
@@ -1326,6 +1380,10 @@ pub static SD_G_MAX: AtomicU32 = AtomicU32::new(0);
 pub static SD_G_MAX_K: AtomicU32 = AtomicU32::new(0);
 pub static SD_TRIP: AtomicU32 = AtomicU32::new(0);
 pub static SD_PH_MAX: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+/// R223 (diag builds): CMD18s, their blocks, the four phases' us sums.
+pub static SD_PH_N: AtomicU32 = AtomicU32::new(0);
+pub static SD_PH_BLK: AtomicU32 = AtomicU32::new(0);
+pub static SD_PH_SUM: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 pub static SD17_N: AtomicU32 = AtomicU32::new(0);
 pub static SD17_US: AtomicU32 = AtomicU32::new(0);
 pub static SD17_MAX: AtomicU32 = AtomicU32::new(0);
@@ -1355,6 +1413,15 @@ impl b7::Card for Gc<'_> {
         let ok = unsafe { hsmci::read_blocks_dma_raw(lba, dst) }.is_ok();
         for (m, p) in SD_PH_MAX.iter().zip(hsmci::RB_PHASE.iter()) {
             m.fetch_max(us_of(p.load(Relaxed)), Relaxed);
+        }
+        // R223: the phases' sums and the blocks (`PF b4 sdt`, diag builds):
+        // what a CMD18 costs beyond its blocks' time on the bus.
+        if super::DIAG {
+            for (m, p) in SD_PH_SUM.iter().zip(hsmci::RB_PHASE.iter()) {
+                m.fetch_add(us_of(p.load(Relaxed)), Relaxed);
+            }
+            SD_PH_N.fetch_add(1, Relaxed);
+            SD_PH_BLK.fetch_add(dst.len() as u32 / 512, Relaxed);
         }
         ok
     }
@@ -1511,6 +1578,13 @@ pub fn audio_block(lba: u32, buf: &mut [u8; 512]) -> bool {
 /// stop.
 pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
     let c0 = super::dwt::now();
+    // R224: a read outside the 2048-byte form loads one raw sector.
+    if let Some(v) = var() {
+        tick()?;
+        let ok = var_load(&v, fad0);
+        SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
+        return Ok(ok);
+    }
     let w = win();
     let (f, n) = (WIN_FAD.load(Relaxed), WIN_N.load(Relaxed));
     let mut have = 0u32;
@@ -1547,6 +1621,94 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
     WIN_N.store(have, Relaxed);
     SD_CYC.fetch_add(super::dwt::now().wrapping_sub(c0), Relaxed);
     Ok(ok)
+}
+
+// ---- R224 (B7 §2.6): CD_READ's other forms -------------------------------------------------------
+//
+// While a `psload::cdrd::VRd` is set, the window is two parts: its first
+// `VCHUNK_WORDS` words the chunk a DMA read pushes, its last `VR_BYTES`
+// bytes one raw sector (`cdrd::canon`), which `win_load` (and so the SD
+// recovery of `win_load_rec`) fills for one FAD.
+
+static mut VAR: Option<x::VRd> = None;
+/// The FAD of the raw sector held (`u32::MAX`: none).
+static VAR_FAD: AtomicU32 = AtomicU32::new(u32::MAX);
+const VR_AT: usize = WIN_WORDS * 2 - x::VR_BYTES as usize;
+#[inline(always)]
+pub fn var() -> Option<x::VRd> {
+    unsafe { *core::ptr::addr_of!(VAR) }
+}
+/// The read being served (None: the 2048-byte form, the window as B7 uses
+/// it). `fresh`: the raw sector held is forgotten (the window was used
+/// otherwise since).
+pub fn var_set(v: Option<x::VRd>, fresh: bool) {
+    unsafe { *core::ptr::addr_of_mut!(VAR) = v };
+    if fresh {
+        VAR_FAD.store(u32::MAX, Relaxed);
+    }
+    WIN_N.store(0, Relaxed);
+}
+/// The raw sector of `fad` (zeros in the pregap part of `v`) at `VR_AT`.
+#[inline(never)]
+fn var_load(v: &x::VRd, fad: u32) -> bool {
+    if VAR_FAD.load(Relaxed) == fad {
+        return true;
+    }
+    VAR_FAD.store(u32::MAX, Relaxed);
+    let r = &mut win_bytes()[VR_AT..];
+    let t = &disc().t[v.ti as usize];
+    if fad < t.fad() {
+        r[..x::RAW as usize].fill(0);
+    } else {
+        // The stored sector to its place in the raw sector (`psload::b7::
+        // gather`: any offset in a block, any fragmentation; multi-block
+        // reads whatever the B7 guard said -- these reads are rare).
+        let (ss, at) = (t.ss as u32, x::canon_at(t.ss, t.tmode()) as usize);
+        let Some((ext, base)) = map_track(v.ti as usize) else { return false };
+        let Some(o) = ((fad - t.fad()).checked_mul(ss)).and_then(|o| o.checked_add(base)) else { return false };
+        if b7::gather(&mut Gc { ext }, o, &mut r[at..at + ss as usize], scr()).is_err() {
+            return false;
+        }
+        x::canon(r, t.ss, t.tmode(), fad);
+    }
+    VAR_FAD.store(fad, Relaxed);
+    true
+}
+/// `n` bytes from byte `so` of the sector of read `v` that is held (after
+/// `win_load_rec`): its words. `v.off + so + n` <= 2352 (`cdrd::act_ok_x`,
+/// `VRd::pio_block`), inside the window's tail.
+pub fn var_words(v: &x::VRd, so: u32, n: u32) -> &'static [u16] {
+    let a = ((VR_AT as u32 + v.off as u32 + so) / 2).min((WIN_WORDS as u32).saturating_sub(n / 2));
+    unsafe { core::slice::from_raw_parts(win().as_ptr().add(a as usize), n as usize / 2) }
+}
+/// The submode byte of the raw sector held says Form 2.
+pub fn var_form2() -> bool {
+    x::form2_of((win()[(VR_AT + 18) / 2] & 0xFF) as u8)
+}
+/// Words `done .. done + n` of read `v`'s stream at the window's start,
+/// then `pad` zero words. Ok(false): an SD read failed.
+pub fn var_chunk(v: &x::VRd, done: u32, n: u32, pad: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    let w = win_bytes().as_mut_ptr();
+    let r = x::pieces(v, done * 2, n * 2, |i, so, o, k| match win_load_rec(v.fad + i, 1, tick) {
+        Ok(true) => {
+            // Within the window: the raw sector's range into the chunk part.
+            unsafe { core::ptr::copy_nonoverlapping(w.add(VR_AT + v.off as usize + so as usize), w.add(o as usize), k as usize) };
+            Ok(())
+        }
+        Ok(false) => Err(None),
+        Err(ab) => Err(Some(ab)),
+    });
+    match r {
+        Ok(()) => {
+            // `n + pad` <= `VCHUNK_WORDS` (the caller's chunk).
+            for i in n..(n + pad).min(x::VCHUNK_WORDS) {
+                win()[i as usize] = 0;
+            }
+            Ok(true)
+        }
+        Err(None) => Ok(false),
+        Err(Some(ab)) => Err(ab),
+    }
 }
 
 // ---- b7v13 (B7 §2.8): the SD read recovery while serving ----------------------------------------
@@ -1591,6 +1753,23 @@ pub fn win_load_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>
         return Ok(true);
     }
     win_rec(fad0, ns, tick, ok, inj)
+}
+
+/// R223 (`NETGD_B8_RD=v7` / `v7n`): the next chunk's window read ahead,
+/// while the FPGA's FIFO holds the current chunk and the host drains it.
+/// The fast path only ([`win_load`]). Ok(false): not loaded -- the caller
+/// then loads it the usual way ([`win_load_rec`], DMA off, with the
+/// recovery); a failed read leaves the window empty, so nothing stale is
+/// served. In an injection build (`NETGD_B7_SDERR_N`) a load that is due
+/// to fail is left to `win_load_rec` (the window untouched).
+pub fn win_prefetch(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
+    if SDERR_N != 0 {
+        if rob::inj_due(NLOAD.load(Relaxed).wrapping_add(1), SDERR_N) {
+            return Ok(false);
+        }
+        NLOAD.fetch_add(1, Relaxed);
+    }
+    win_load(fad0, ns, tick)
 }
 
 /// Every sector of `fad0 .. fad0 + ns` is in a track (a failed load there

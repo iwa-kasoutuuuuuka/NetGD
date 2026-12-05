@@ -55,8 +55,17 @@ M = {
     "vmu_same": ("（前回と同じ中身なので新しく保存していません）", " (same as the last backup: nothing new written)"),
     "vmu_written": ("%(slot)s に書き込みました（書く前のバックアップ：%(backup)s）", "wrote %(slot)s (backup before the write: %(backup)s)"),
     "vmu_deleted": ("%(slot)s から %(name)s を削除しました（バックアップ：%(backup)s）", "deleted %(name)s from %(slot)s (backup: %(backup)s)"),
+    "vmu_copied": ("%(src)s から %(dst)s へ %(copied)d 個コピーしました（コピー禁止で飛ばしたもの %(skipped)d 個、書く前のバックアップ：%(backup)s）",
+                   "copied %(copied)d file(s) %(src)s -> %(dst)s (%(skipped)d copy-protected skipped; backup before the write: %(backup)s)"),
     "vmu_none": ("VMU が見つかりません", "no VMU found"),
     "saved": ("保存しました：%(path)s", "saved %(path)s"),
+    "mgr_installed": ("netgd-mgr を %(folder)s に入れ、自身のフォルダの目印（NETGD-MGR.TAG）を付けました。`netgd end` で終了して Dreamcast をリセットすると GDmenu から起動できます",
+                      "netgd-mgr is in %(folder)s and marked as its own folder (NETGD-MGR.TAG). Run `netgd end`, reset the Dreamcast and start it from GDmenu"),
+    "mgr_already": ("%(folder)s には既に目印（NETGD-MGR.TAG）があります。何も変えていません",
+                    "%(folder)s is marked (NETGD-MGR.TAG) already: nothing changed"),
+    "mgr_untagged": ("%(folder)s の目印（NETGD-MGR.TAG）を外しました。普通のフォルダとして消したり書き換えたりできます",
+                     "removed the mark (NETGD-MGR.TAG) from %(folder)s: it is an ordinary folder now"),
+    "mgr_no_tag": ("%(folder)s に目印（NETGD-MGR.TAG）はありません", "%(folder)s has no mark (NETGD-MGR.TAG)"),
     "error": ("エラー：%(msg)s", "error: %(msg)s"),
 }
 
@@ -102,6 +111,10 @@ E = {
     "timeout": ("時間切れです", "timed out"),
     "no_dc": ("Dreamcast が ping に答えません（電源、BBA のケーブル、dcload-ip の画面を確かめてください）", "the Dreamcast does not answer a ping (power, BBA cable, dcload-ip screen)"),
     "no_dc_tool": ("dc-tool-ip が見つかりません（DC_TOOL_IP か DREAMSDK_HOME を設定）", "dc-tool-ip not found (set DC_TOOL_IP or DREAMSDK_HOME)"),
+    "not_mgr": ("netgd-mgr だけが入ったフォルダではないので、目印（NETGD-MGR.TAG）は付けられません（netgd-mgr の CDI が 1 つと name.txt だけにしてください）",
+                "not a folder that holds netgd-mgr alone: it cannot be marked (NETGD-MGR.TAG); keep only the netgd-mgr CDI and name.txt in it"),
+    "no_cdi": ("netgd-mgr.cdi が見つかりません（引数で渡すか NETGD_MGR_CDI を設定。tools/netgd-mgr の build.ps1 -Cdi で作れます）",
+               "netgd-mgr.cdi not found (pass it, or set NETGD_MGR_CDI; tools/netgd-mgr build.ps1 -Cdi makes it)"),
     "no_elf": ("netgd-mgr.elf が見つかりません（NETGD_MGR_ELF を設定）", "netgd-mgr.elf not found (set NETGD_MGR_ELF)"),
     "exited": ("dc-tool-ip が終了しました（ログを確認してください）", "dc-tool-ip exited (see the log)"),
     "bad_host": ("Dreamcast のアドレスが正しくありません（例: 192.168.10.2）", "not a valid Dreamcast address (example: 192.168.10.2)"),
@@ -111,6 +124,8 @@ REASONS = {
     "root": ("ルート", "root"), "system_file": ("NetGD のファーム／ビットストリーム", "NetGD firmware / bitstream"),
     "menu": ("メニュー（01）", "menu folder 01"), "mounted": ("マウント中のイメージ", "mounted image"),
     "self": ("netgd-mgr 自身のフォルダ", "netgd-mgr's own folder"), "ancestor": ("保護されたものを含むフォルダ", "contains a protected item"),
+    "tag": ("目印 NETGD-MGR.TAG は `netgd install-mgr` でだけ作れます", "NETGD-MGR.TAG is made by `netgd install-mgr` only"),
+    "alias": ("8.3 の別名", "8.3 alias"), "self_unknown": ("NETGD-MGR.TAG のあるフォルダが多すぎます", "too many folders hold NETGD-MGR.TAG"),
 }
 
 

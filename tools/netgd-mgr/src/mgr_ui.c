@@ -10,14 +10,42 @@
 #include "mgr_plat.h"
 #include "ng_btnguard.h"
 
-static char u_last[64], u_note[64];
-static char u_diag[2][52];              /* G1 diagnostics (rows 6 and 11): the bus protection, the last E0 failure */
+/* Every row is at most MGR_UI_COLS (50) characters: the BIOS font is 12 pixels wide and the rows start at x = 16, so
+   50 columns end at x = 616 of 640; the platform cuts anything longer (HW 2026-12-05: a 55-character note lost its
+   end).  Fixed texts are written to fit; texts with a variable part go through mgr_ui_wrap. */
+static char u_last[64], u_note[MGR_UI_COLS + 1];
+static char u_diag[2][MGR_UI_COLS + 1]; /* G1 diagnostics (rows 6 and 11): the bus protection, the last E0 failure */
 #define NETLOG_N 3
-static char u_net[NETLOG_N][52];        /* the last network bring-up steps (rows 15..17) */
+static char u_net[NETLOG_N][MGR_UI_COLS + 1];   /* the last network bring-up steps (rows 15..17) */
 static ng_btnguard_t g_a, g_b, g_start, g_x;
 static int start_was, a_was, b_was;
 static uint32_t x_since;                /* when the current hold of X began (0 = not held) */
 static int x_fired;                     /* this hold has released the owner already */
+
+int mgr_ui_wrap(const char *in, char lines[][MGR_UI_COLS + 1], int max)
+{
+    int n = 0;
+    while (*in == ' ') in++;
+    while (*in && n < max) {
+        size_t len = strlen(in), take = len;
+        if (len > MGR_UI_COLS) {
+            take = MGR_UI_COLS;                 /* no blank in the second half: the word is split */
+            for (size_t k = MGR_UI_COLS; k > MGR_UI_COLS / 2; k--)
+                if (in[k] == ' ') { take = k; break; }
+        }
+        memcpy(lines[n], in, take);
+        lines[n][take] = 0;
+        in += take;
+        while (*in == ' ') in++;
+        n++;
+    }
+    if (*in && n) {                             /* more text than rows: say so */
+        size_t l = strlen(lines[n - 1]);
+        memcpy(lines[n - 1] + (l > MGR_UI_COLS - 2 ? MGR_UI_COLS - 2 : l), "..", 3);
+    }
+    for (int i = n; i < max; i++) lines[i][0] = 0;
+    return n;
+}
 
 void mgr_ui_last(const char *fmt, ...)
 {
@@ -34,12 +62,13 @@ void mgr_ui_last(const char *fmt, ...)
 void mgr_ui_note(const char *fmt, ...)
 {
     va_list ap;
-    char t[64];
+    char t[128], one[1][MGR_UI_COLS + 1];
     va_start(ap, fmt);
     vsnprintf(t, sizeof t, fmt, ap);
     va_end(ap);
+    mgr_ui_wrap(t, one, 1);                     /* one row: a longer note ends in ".." (the log has all of it) */
     lock_st();
-    snprintf(u_note, sizeof u_note, "%s", t);
+    snprintf(u_note, sizeof u_note, "%s", one[0]);
     unlock_st();
     mgr_log("UI: %s", t);
 }
@@ -47,13 +76,14 @@ void mgr_ui_note(const char *fmt, ...)
 void mgr_ui_diag(int slot, const char *fmt, ...)
 {
     va_list ap;
-    char t[52];
+    char t[96], one[1][MGR_UI_COLS + 1];
     if (slot < 0 || slot > 1) return;
     va_start(ap, fmt);
     vsnprintf(t, sizeof t, fmt, ap);
     va_end(ap);
+    mgr_ui_wrap(t, one, 1);
     lock_st();
-    snprintf(u_diag[slot], sizeof u_diag[slot], "%s", t);
+    snprintf(u_diag[slot], sizeof u_diag[slot], "%s", one[0]);
     unlock_st();
     mgr_log("G1: %s", t);
 }
@@ -62,7 +92,7 @@ void mgr_ui_netlog(const char *line)
 {
     lock_st();
     memmove(u_net[0], u_net[1], sizeof u_net[0] * (NETLOG_N - 1));
-    snprintf(u_net[NETLOG_N - 1], sizeof u_net[0], "net: %.46s", line);
+    snprintf(u_net[NETLOG_N - 1], sizeof u_net[0], "net: %.45s", line);
     unlock_st();
     mgr_log("NET: %s", line);           /* reaches the dcload console only until the KOS network takes the BBA */
 }
@@ -89,19 +119,24 @@ void mgr_ui_hb_line(char *out, size_t n)
     l += hb_one(out + l, n - l, "A", HB_ACCEPT);
     l += hb_one(out + l, n - l, "W", HB_WORKER);
     for (int i = HB_H0; i < HB_N; i++) l += hb_one(out + l, n - l, i == HB_H0 ? "H" : "", i);
-    if (l + 1 < n) snprintf(out + l, n - l, "r%u %uK", (unsigned)(g_net_requests % 100000u), (unsigned)((g_net_rx >> 10) % 100000u));
+    /* at most 32 + 12 characters here; main_kos.c adds " t%u" (4 digits): 50 in all */
+    if (l + 1 < n) snprintf(out + l, n - l, "r%u %uK", (unsigned)(g_net_requests % 10000u), (unsigned)((g_net_rx >> 10) % 100000u));
 }
 
-/* The end of the SD session (HW R219: the one "RESET" row went unnoticed): after POST /api/session/end, and when the
-   session was lost after something was written, the whole screen says so in big letters until the PC arms again (or
-   the Dreamcast is reset).  A waiting approval (a VMU write) still gets the normal screen.  1 = the notice is up. */
+/* The end of the SD session (HW R219: the one "RESET" row went unnoticed): once something was written to the card,
+   after POST /api/session/end and when the session was lost, the whole screen says so in big letters until the PC
+   arms again (or the Dreamcast is reset).  A session that ended with nothing written needs no reset (NetGD's view of
+   the card is still right): it gets the normal screen and a calm note (mgr_session_end; HW 2026-12-05).  A waiting
+   approval (a VMU write) gets the normal screen too.  1 = the notice is up.
+   Every small line is at most MGR_UI_COLS characters (the test counts them). */
 static int end_banner(int st, const char *note, const char *diag)
 {
     const char *small[5] = { NULL, NULL, NULL, NULL, NULL };
     char l0[64], l3[64], why[24] = "", o[20];
+    char w0[1][MGR_UI_COLS + 1], w4[1][MGR_UI_COLS + 1];
     mgr_buf_t b;
     jw_t j;
-    if (!(st == SES_ENDED || (st == SES_LOST && mgr_reset_required()))) return 0;
+    if (!mgr_reset_required() || (st != SES_ENDED && st != SES_LOST)) return 0;
     if (st == SES_LOST) {
         const char *p;
         buf_init(&b);
@@ -118,25 +153,27 @@ static int end_banner(int st, const char *note, const char *diag)
         }
         buf_free(&b);
         snprintf(l0, sizeof l0, "SD session LOST (%s) after writing.", why[0] ? why : "?");
-        small[0] = l0;
+        mgr_ui_wrap(l0, w0, 1);
+        small[0] = w0[0];
     } else {
-        small[0] = mgr_reset_required() ? "SD session ended. NetGD shows the new files"
-                                        : "SD session ended. NetGD reads the card again";
+        small[0] = "SD session ended. The card was written:";
     }
-    small[1] = "only after a reset: press RESET (or power off/on),";
-    small[2] = "then pick the game in the menu.";
+    small[1] = "NetGD shows the new files only after a reset.";
+    small[2] = "Press RESET or power off/on, then pick the game.";
     mgr_access_owner(o, sizeof o);
-    snprintf(l3, sizeof l3, "PC: %s  hold X 2 s: release the PC", o[0] ? o : "-");
+    snprintf(l3, sizeof l3, "PC: %s  (hold X 2 s: release)", o[0] ? o : "-");
     small[3] = l3;
-    small[4] = diag[0] ? diag : note;           /* a failed re-ARM says why (row 11 of the normal screen) */
+    mgr_ui_wrap(diag[0] ? diag : note, w4, 1);  /* a failed re-ARM says why (row 11 of the normal screen) */
+    small[4] = w4[0];
     mgr_plat_banner(1, "RESET THE", "DREAMCAST NOW", small, 1);
     return 1;
 }
 
 void mgr_ui_render(void)
 {
-    char l[80], last[64], note[64], prompt[110], net[NETLOG_N][52], diag[2][52];
+    char l[80], last[64], note[MGR_UI_COLS + 1], prompt[110], net[NETLOG_N][MGR_UI_COLS + 1], diag[2][MGR_UI_COLS + 1];
     int st = mgr_session_state(), have_prompt;
+    unsigned left_s = 0;
     mgr_buf_t b;
     jw_t j;
     lock_st();
@@ -145,7 +182,7 @@ void mgr_ui_render(void)
     memcpy(net, u_net, sizeof net);
     memcpy(diag, u_diag, sizeof diag);
     unlock_st();
-    have_prompt = mgr_approval_prompt(prompt, sizeof prompt);
+    have_prompt = mgr_approval_prompt(prompt, sizeof prompt, &left_s);
     if (!have_prompt && end_banner(st, note, diag[1])) return;
     mgr_plat_banner(0, NULL, NULL, NULL, 0);
     snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
@@ -172,16 +209,20 @@ void mgr_ui_render(void)
     }
     buf_free(&b);
     mgr_plat_draw(3, l);
-    snprintf(l, sizeof l, "last: %.50s", last);
+    snprintf(l, sizeof l, "last: %.44s", last);
     mgr_plat_draw(4, l);
     mgr_plat_draw(5, note);
     mgr_plat_draw(6, diag[0]);
     if (have_prompt) {
-        snprintf(l, sizeof l, "%.50s", prompt);
-        mgr_plat_draw(7, "APPROVAL NEEDED:");
-        mgr_plat_draw(8, l);
-        mgr_plat_draw(9, strlen(prompt) > 50 ? prompt + 50 : "");
-        mgr_plat_draw(10, "A: approve    B: deny");
+        /* the question on two rows, broken at a blank; the countdown apart from it so that it never pushes the
+           question's end off the row */
+        char q[2][MGR_UI_COLS + 1];
+        mgr_ui_wrap(prompt, q, 2);
+        snprintf(l, sizeof l, "APPROVAL NEEDED (%u s left):", left_s);
+        mgr_plat_draw(7, l);
+        mgr_plat_draw(8, q[0]);
+        mgr_plat_draw(9, q[1]);
+        mgr_plat_draw(10, "A: approve    B: deny    (no answer = deny)");
     } else {
         mgr_plat_draw(7, "");
         mgr_plat_draw(8, "");
@@ -200,7 +241,9 @@ void mgr_ui_render(void)
         char hb[64];
         mgr_ui_hb_line(hb, sizeof hb);
         mgr_plat_draw(MGR_HB_ROW, hb);
-        for (int i = 1; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
+        mgr_plat_draw(16, net[NETLOG_N - 1]);
+        mgr_vmu_status_line(l, sizeof l);       /* no VMU lock: the worker keeps the text */
+        mgr_plat_draw(MGR_VMU_ROW, l);
     } else {
         for (int i = 0; i < NETLOG_N; i++) mgr_plat_draw(15 + i, net[i]);
     }

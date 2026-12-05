@@ -19,7 +19,9 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
   - KOS が BBA を持っている間は dcload の `/pc/`（同じ BBA で dcload のシステムコール）を使わない。`fs_dclsocket` の `/pc/`（KOS の網の上）は未試験なので使わない（`g_mgr.pc_sources = 0`）。
   - 受付のソケットは `bind`/`listen` の前に `SO_RCVBUF` = 20 KiB（受けたソケットが引き継ぐ。16 KiB の `recv` が窓に入る、R178）。受付は 1 回だけ作って閉じない（KOS 2.3 は受付の受信バッファを解放しない）。
 - 画面：版と IP、SD セッションの状態（ARM の残り秒）、最後の要求、許可の確認（**A：許可／B：拒否**）、「Dreamcast をリセットしてください」。**START** で「この起動中は全部許可」（`GDEMU.ini` の書き込みは対象外）。
-- 終わりの画面：`POST /api/session/end` の後（と、書いた後にセッションを失ったとき）は画面全体が赤くなり、大きな「RESET THE / DREAMCAST NOW」と「Dreamcast をリセットしてください」を出し続ける（R219 の実機で 1 行の案内に気づかなかったため）。PC がまた ARM すると普通の画面に戻る。VMU の許可待ちの間だけは普通の画面（A／B）。
+- 終わりの画面：`POST /api/session/end` の後（と、書いた後にセッションを失ったとき）は画面全体が赤くなり、大きな「RESET THE / DREAMCAST NOW」と「Dreamcast をリセットしてください」を出し続ける（R219 の実機で 1 行の案内に気づかなかったため）。PC がまた ARM すると普通の画面に戻る。VMU の許可待ちの間だけは普通の画面（A／B）。**SD に何も書いていないとき**（`ls`・`df` だけで `end`）は赤くせず、普通の画面の 5 行目に `SD session closed (nothing written, no reset)`（リセット不要。2026-12-05 の実機の指摘）。
+- 画面の幅：BIOS フォント 12×24、x = 16 から **1 行 50 文字**（`MGR_UI_COLS`）。決まった文は 50 文字以下、長さが決まらない行（許可の質問・状態の 1 行・G1 の診断）は `mgr_ui_wrap` が空白で折るか `..` で切る。許可の画面は `APPROVAL NEEDED (58 s left):`／質問（2 行まで）／`A: approve    B: deny    (no answer = deny)`。ホスト版は 50 文字を超える描画を数える（`GET /api/test/screen` の `overflow`、テストは 0 を確かめる）。
+- 許可の 60 秒は**質問が画面に出ていた時間**で数える（`mgr_approval_prompt` を画面のスレッドが呼ぶたびに足す。1 回に最大 1 秒、時計が戻ったら 0）。出せないまま 300 秒で切る。時間切れの `message` と `GET /api/approvals/{id}` の `shown_ms`・`frames`・`age_ms` に DC の見え方が出る（2026-12-05 の実機：selftag の許可が画面に出ないまま時間切れ。原因はコードからは特定できていない。次の実機でこの数字を見る）。
 
 ### 単体起動の入れ方（GDmenu）
 
@@ -27,7 +29,7 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 2. SD のルートに空いている番号のフォルダ（例 `/90`）を作り、`build/sd/netgd-mgr/` の 3 つのファイルを入れる。GDmenu の一覧を作り直す道具（GDMenu Card Manager など）を使うなら、それで足してもよい（`NETGD-MGR.TAG` を消さないこと）。
 3. GDmenu から「NETGD MANAGER」を起動する。画面に `(standalone)` と IP が出る。
 
-**`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 32 個。超えたら変更を全部断る：`self_unknown`）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。**目印は API では作れない**（`reason: "tag"`。置くのはカードリーダーか `make cdi` のフォルダ）。探すのはルートを 1 回読むだけ（各フォルダはエントリのクラスタから開く）で、ARM の時間はフォルダ数に比例。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
+**`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 32 個。超えたら変更を全部断る：`self_unknown`）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。**目印は普通の書き込みでは作れない**（`reason: "tag"`）。置くのは、カードリーダーで `make cdi` のフォルダを写すか、**PC から `netgd install-mgr --slot N`**（CDI を送り、`POST /api/sd/selftag` で DC が「netgd-mgr の CDI（IP.BIN の題名 `NETGD MANAGER`）1 つと `name.txt`・`NETGD.MF` だけのフォルダ」と確かめ、**DC の A** のあとで目印を作る。外すのは `netgd install-mgr --untag /N`、これも A。仕様 §9.3）。探すのはルートを 1 回読むだけ（各フォルダはエントリのクラスタから開く）で、ARM の時間はフォルダ数に比例。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
 
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）
 
@@ -76,7 +78,9 @@ netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fw
 - エラー：`{"error": メッセージ, "code": c}` → `{"error": 仕様のコード, "message": ...}`（`no_space` → `507 vmu_full` など）。
 - 書き込み：セーブマネージャが RAM で組み立てて止めた操作（202）を netgd-mgr の許可（`/api/approvals/{id}`、`approval` イベント）にする。DC の A で `store_commit_if`（版が同じときだけ書く）、B で拒否。START の「全部許可」中は待たずに書いて `200`。
 - 引数：`type`・`protected`・`overwrite`（既定 0）・`keep_date` をセーブマネージャのヘッダ・引数に直す。
-- VMU の抜き差しは画面のスレッドが 0.5 秒ごとに見て `vmu` イベントにする。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
+- VMU の抜き差しは**作業スレッド**が 0.5 秒ごとに見て `vmu` イベントにし、画面の 18 行目に `VMU: A1 B1! (!=bad)`（`!` は読めなかった VMU）を出す。画面のスレッドは VMU に触らない（VMU を読む数秒のあいだ store の鍵が取られ、画面とパッドが止まっていた）。
+- **起動時の maple の探索に上限（2 秒）**：KOS は `main()` の前に最初の探索の完了を無期限に待つ（`maple_wait_scan`）。KOS 2.3 は、コントローラが「ある」と言う拡張ソケットの機器がデバイス情報に答えないと、そのポートを完了にしない（`maple_irq.c`）。2026-12-05 の実機：答えない VMU を A2 に挿して起動すると黒い画面のまま（`main()` に来ない）。`main_kos.c` が待ちを自前の 2 秒までのものに差し替える。答えない機器は KOS が認識しないので `present: false` のまま（挿さっていることを知る手段が KOS に無い）。
+- 読めない VMU：`store.c` は 1 ブロック 3 回（KOS の待ちは 1 回 100 ms）で諦め、`present: true, readable: false`、中身の要求は `503 vmu_unreadable`。256 ブロック無いカードは答えなくなったブロックで止まる。雑音だけのカードは読めて「未フォーマット」。`test/test_store.c` が偽の maple（`test/fake_kos/kos.h`）で `store.c` を動かして、呼び出し回数に上限があることを確かめる。セーブマネージャ自身の `/api/events?id=` は出さない（`/api/events` は仕様のもの）。
 - 日時（`date`）：BCD でない書き方（KOS の vmufs は 1998 年を `19 fe`、2000 年以降の世紀を `0x1a` で書く。R219 の実機で `BLEEMMC`・`KOSVN00` などが「19fe」と出た）はセーブマネージャの `vc_decode_timestamp`（fd43d79）が直して読み、読めなければ `null`。
 - 仕様と違うところ：`copy` の結果の `copied` は名前の並びでなく数（セーブマネージャが名前を残さない）。
 
@@ -114,7 +118,9 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 - VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
 - `make cdi` の CDI は `mkdcdisc -N`（詰め物なし、約 6 MB）。NetGD b7v14 の GDmenu から起動できるかは未確認（`make cdi CDI_FLAGS=` で以前の約 740 MB の詰め物つき）。
 - 終わりの画面（赤い全画面・大きな文字・かなの行）の見え方。かなの字形は KOS の `bfont_find_char_jp` で起動時に写す（JIS 0x2472 など）。
-- 単体起動での `NETGD-MGR.TAG` の保護（`guard.self_folders` に出るか、そのフォルダの削除が `403 self` か）。
+- 単体起動での `NETGD-MGR.TAG` の保護（`guard.self_folders` に出るか、そのフォルダの削除が `403 self` か）。`netgd install-mgr` の A の画面（`Protect /NN as netgd-mgr's own folder` が 2 行で読めるか）。
+- 何も書かずに `end` したときの普通の画面（赤くならない）と、書いた後の赤い画面の下の行が切れずに読めるか（どの行も 50 文字以下）。
+- VMU の書き込みの A／B／時間切れ：`tools/netgd/hwtest/vmu-write-test.ps1`（手順は `tools/netgd/README_ja.md`）。
 - 実際のゲームの IP.BIN の名前（`ls?titles=1`）と、大きな CDI（数百 MB）で記述子まで FatFs がクラスタの鎖をたどる時間。
 
 ## 誰の要求を受けるか（仕様 §3.1）

@@ -23,7 +23,19 @@ static vmuapi_op_t s_op;                /* the op waiting for our approval (one 
 
 void vmuapi_lock(void) { mx_lock(&m_ops); }
 void vmuapi_unlock(void) { mx_unlock(&m_ops); }
-uint64_t vmuapi_now_ms(void) { return mgr_ms(); }
+/* savemgr's own clock for a parked write: never backwards (a step back would read as a huge wait and drop the op) */
+uint64_t vmuapi_now_ms(void)
+{
+    static uint64_t now;
+    static uint32_t last;
+    static int have;
+    uint32_t t = mgr_ms();
+    int32_t d = have ? (int32_t)(t - last) : 0;
+    last = t;
+    have = 1;
+    if (d > 0) now += (uint32_t)d;
+    return now;
+}
 void vmuapi_sleep_ms(int ms) { mgr_sleep_ms((uint32_t)ms); }
 
 static void init(void)
@@ -32,6 +44,9 @@ static void init(void)
     mx_init(&m_api);
     mx_init(&m_ops);
     vmuplat_init();
+    /* the DC's A / B / expiry of OUR approval decides (mgr_core.c: 60 s of the question on the screen, 5 minutes at
+       most): savemgr's own 60 s from the request must not drop the parked write first */
+    vmuapi_set_timeout_ms((MGR_APPROVAL_CAP_S + 60u) * 1000u);
     inited = 1;
 }
 
@@ -299,12 +314,46 @@ void mgr_vmu_info_json(jw_t *j, const char *key)
     mx_unlock(&m_api);
 }
 
-/* the UI thread, a few times a second: VMUs plugged in / out -> "vmu" events */
+/* the screen's VMU row (g_st): which slots hold a VMU, "!" after one whose last read failed */
+static char s_status[64] = "VMU: -";
+
+void mgr_vmu_status_line(char *out, size_t n)
+{
+    lock_st();
+    snprintf(out, n, "%s", s_status);
+    unlock_st();
+}
+
+static void status_update(void)
+{
+    char t[64];
+    size_t l = (size_t)snprintf(t, sizeof t, "VMU:");
+    int any = 0, bad = 0;
+    for (int s = 0; s < VMUAPI_SLOTS; s++) {
+        int present = 0, have = 0, un;
+        uint32_t crc = 0;
+        vmuplat_state(s, &present, &have, &crc);
+        if (!present) continue;
+        un = vmuplat_unreadable(s);
+        l += (size_t)snprintf(t + l, sizeof t - l, " %c%c%s", 'A' + s / 2, '1' + s % 2, un ? "!" : "");
+        any = 1;
+        bad |= un;
+    }
+    if (!any) snprintf(t + l, sizeof t - l, " none");
+    else if (bad) snprintf(t + l, sizeof t - l, " (!=bad)");
+    lock_st();
+    snprintf(s_status, sizeof s_status, "%s", t);
+    unlock_st();
+}
+
+/* the worker, twice a second: VMUs plugged in / out -> "vmu" events, and the screen's row.  Never the UI thread: the
+   store's lock is held while a VMU is read (seconds) */
 void mgr_vmu_poll(void)
 {
     uint32_t ch;
     init();
     ch = vmuplat_poll();
+    status_update();
     if (!ch) return;
     for (int s = 0; s < VMUAPI_SLOTS; s++)
         if (ch & (1u << s)) vmu_event(s);
