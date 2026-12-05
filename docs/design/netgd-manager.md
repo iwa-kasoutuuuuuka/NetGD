@@ -152,6 +152,7 @@ SD に触らない（ARM しない）。いつでも速く答える。
   "app": "netgd-mgr", "version": "0.1.0", "api": 1,
   "mode": "standalone",                       // または "dcload"
   "pc_sources": false,                        // pc: の取り込みができるか（KOS 版はいつも false、§13）
+  "image_types": ["gdi", "cdi", "cue"],       // POST /api/sd/image のマニフェストの型（R230。無ければ gdi と cdi だけ）
   "ip": "192.168.10.2", "mac": "00:d0:f1:..",
   "client": "192.168.10.1",                   // 受けている PC のアドレス（§3.1。最初の要求の前は null）
   "firmware": {"netgd": true, "proto": 1, "caps": 32, "fwstr": "NetGD b7v14", "sdw": true},
@@ -525,6 +526,7 @@ netgd-recv（`docs/design/bba-sd-write.md` 5.2）と同じ置き方。PC はマ�
 - `sources`：マニフェストの `file` 行と同じ数・同じ順。`"http"`（PC が `PUT .../data` で送る）か `"pc:" + dcload のパス`（`/pc/` で始まる。DC が開いて読む）。省略 = 全部 `http`。単体起動、または `pc_sources: false` で `pc:` があれば `409 no_dcload`。
 - `mode`：`new`（フォルダが無いか空）／`resume`（既定：`NETGD.MF` が同じなら `NETGD.CKP` から続け、もう完成していれば何もしない。違うものがあれば `409 exists`）／`overwrite`（中身を消してから。ただし消すファイルが 64 を超えるフォルダは `409 exists`（`files` に数）：先に `DELETE ...?recursive=1`（G8 の A が要る）で消す）。
 - 検査：マニフェスト（`422 bad_manifest`）、フォルダのガード（§9、`force` は無い）、空き（必要量 + 16 MiB、`507 no_space`）。
+- 型 `cue`（R230、Redump の cue/bin）：記述子は `disc.cue`（8.3）、`.bin` は cue の `FILE` の名前のまま（ファームは 8.3 → 長い名前の順で探す）。`.cue` は `DISC.NGP` で書き、確定で `DISC.CUE`。ほかの `.gdi`／`.cdi`／`.cue`／`.ngp` と、FAT の短い別名の形の名前（`TRACK0~1.BIN`）は `422 bad_manifest`。
 - DC：フォルダ作成 → `NETGD.MF` → `NETGD.CKP`（確保中）→ 全ファイルを連続確保（`ngfs_alloc_file`。取れなければ `409 fragmented`、`allow_fragmented` なら断片化で続ける）、記述子は `.NGP` → `NETGD.CKP`（転送中）。確保は FAT を読むので数十秒かかることがある（PC の待ちは 180 秒）。
 - 応答：新規 `201`、再開・完成済み `200`。本体はジョブの状態（下）。同時に持つイメージのジョブは 1 つ（終わっていないジョブがあれば `409 busy`）。
 

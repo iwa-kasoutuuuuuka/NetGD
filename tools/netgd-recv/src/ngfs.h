@@ -34,8 +34,8 @@ typedef struct {
     int mf_valid;           /* NETGD.MF parses as a complete manifest (a torn write of ours does not) */
     int ckp;                /* 0 absent, -1 present but invalid/foreign, else state 1..3 */
     ng_ckp_t ck;            /* valid when ckp > 0 */
-    int has_ngp, has_final; /* DESCRIPTOR.NGP / DESCRIPTOR.GDI|CDI (any file with the real ext counts) */
-    int has_image_ext;      /* any .GDI/.CDI/.NGP (an image folder, ours or not) */
+    int has_ngp, has_final; /* DESCRIPTOR.NGP / DESCRIPTOR.GDI|CDI|CUE (any file with the real ext counts) */
+    int has_image_ext;      /* any .GDI/.CDI/.CUE/.NGP (an image folder, ours or not) */
 } ng_probe_t;
 
 /* ---- volume ---- */
@@ -83,7 +83,7 @@ ng_err_t ngfs_probe(const char *dir, const ng_manifest_t *m, ng_probe_t *p);
 uint64_t ngfs_dir_bytes(const char *dir);                       /* cluster-rounded size of the plain files in dir */
 ng_err_t ngfs_delete_image(const char *dir, int remove_dir);    /* descriptor first, then the rest, then the folder */
 ng_err_t ngfs_delete_contents(const char *dir);                 /* the same, keeping the folder */
-int ngfs_is_image_dir(const char *dir);                         /* NETGD.MF or .GDI/.CDI/.NGP present */
+int ngfs_is_image_dir(const char *dir);                         /* NETGD.MF or .GDI/.CDI/.CUE/.NGP present */
 
 ng_err_t ngfs_write_mf(const char *dir, const void *text, size_t n);
 ng_err_t ngfs_ckp_create(const char *dir, const ng_ckp_t *c);   /* creates the file and remembers its sector */
@@ -127,7 +127,7 @@ ng_err_t ngfs_file_crc(const char *path, uint32_t *size, uint32_t *crc, void *bu
 ng_err_t ngfs_commit_ext(const char *path, const char *oldext, const char *newext);
 
 /* ---- listing (for `list`) ---- */
-/* "complete" (real .GDI/.CDI), "partial" (.NGP or NETGD.CKP), "other" */
+/* "complete" (real .GDI/.CDI/.CUE), "partial" (.NGP or NETGD.CKP), "other" */
 const char *ngfs_classify(const char *dir);
 typedef void (*ng_list_cb)(void *ctx, const char *state, const char *path);
 ng_err_t ngfs_list(const char *folder, ng_list_cb cb, void *ctx);

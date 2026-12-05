@@ -72,6 +72,30 @@ static int selftest(void)
     if (ng_fnv1a(NG_FNV_INIT, "a", 1) != 0xE40C292Cu) { printf("fnv1a vector\n"); bad++; }
     if (ng_manifest_parse(good, strlen(good), &m, err, sizeof err) || m.nfiles != 2 || m.descriptor != 0 ||
         m.total_bytes != 30) { printf("parse good: %s\n", err); bad++; }
+    if (m.type != NG_IMG_GDI || strcmp(ng_manifest_ext(&m), "GDI")) { printf("gdi type\n"); bad++; }
+    {
+        /* a Redump cue set (LOG R230): long .bin names with spaces and parentheses are kept, disc.cue -> DISC.CUE */
+        static const char cue[] =
+            "NETGD-MANIFEST 1\nimage 05\ntype cue\nfile 2352 0000000A Game (Japan) (Track 1).bin\n"
+            "file 4704 0000000B Game (Japan) (Track 2).bin\nfile 9 0000000C name.txt\nfile 300 0000000D disc.cue\n"
+            "descriptor disc.cue\nend\n";
+        char ngp[16], fin[16];
+        if (ng_manifest_parse(cue, strlen(cue), &m, err, sizeof err) || m.type != NG_IMG_CUE || m.nfiles != 4 ||
+            m.descriptor != 3 || strcmp(m.files[0].name, "Game (Japan) (Track 1).bin")) { printf("parse cue: %s\n", err); bad++; }
+        else {
+            ng_manifest_ngp_name(&m, ngp, fin);
+            if (strcmp(ngp, "DISC.NGP") || strcmp(fin, "DISC.CUE") || strcmp(ng_manifest_ext(&m), "CUE")) {
+                printf("cue names %s %s\n", ngp, fin);
+                bad++;
+            }
+        }
+    }
+    {
+        static const char cdi[] = "NETGD-MANIFEST 1\nimage 02\ntype cdi\nfile 1 00000000 g.cdi\ndescriptor g.cdi\nend\n";
+        char ngp[16], fin[16];
+        if (ng_manifest_parse(cdi, strlen(cdi), &m, err, sizeof err) || m.type != NG_IMG_CDI) { printf("parse cdi: %s\n", err); bad++; }
+        else { ng_manifest_ngp_name(&m, ngp, fin); if (strcmp(fin, "G.CDI")) { printf("cdi final %s\n", fin); bad++; } }
+    }
     {
         const char *rej[] = {
             "NETGD-MANIFEST 2\nimage 02\ntype gdi\nfile 1 00000000 a.gdi\ndescriptor a.gdi\nend\n",
@@ -85,6 +109,15 @@ static int selftest(void)
             "NETGD-MANIFEST 1\r\nimage 02\n",
             /* a data file named like the descriptor's .NGP placeholder */
             "NETGD-MANIFEST 1\nimage 02\ntype gdi\nfile 1 00000000 a.gdi\nfile 1 00000000 A.ngp\ndescriptor a.gdi\nend\n",
+            /* cue sets (LOG R230): unknown type, wrong descriptor extension, a second descriptor, alias-shaped names */
+            "NETGD-MANIFEST 1\nimage 02\ntype iso\nfile 1 00000000 a.iso\ndescriptor a.iso\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 a.gdi\ndescriptor a.gdi\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype gdi\nfile 1 00000000 a.cue\ndescriptor a.cue\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 disc.cue\nfile 1 00000000 other.cue\ndescriptor disc.cue\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 disc.cue\nfile 1 00000000 x.gdi\ndescriptor disc.cue\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 disc.cue\nfile 1 00000000 x.CDI\ndescriptor disc.cue\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 disc.cue\nfile 1 00000000 TRACK0~1.BIN\ndescriptor disc.cue\nend\n",
+            "NETGD-MANIFEST 1\nimage 02\ntype cue\nfile 1 00000000 Game (USA).cue\ndescriptor Game (USA).cue\nend\n",
         };
         for (unsigned i = 0; i < sizeof rej / sizeof rej[0]; i++)
             if (!ng_manifest_parse(rej[i], strlen(rej[i]), &m, err, sizeof err)) { printf("reject %u accepted\n", i); bad++; }
