@@ -266,9 +266,9 @@ end
 |----|------|
 | `NETGD-MANIFEST <版>` | 1 行目。版は整数。知らない版は拒否 |
 | `image <SD 上のフォルダ>` | カードのルートからの相対パス、`/` 区切り、最大 3 階層（ファームの `MAX_PATH_PARTS`） |
-| `type gdi` / `type cdi` | イメージの種類 |
+| `type gdi` / `type cdi` / `type cue` | イメージの種類（`cue` は Redump の cue/bin、LOG R230：ほかの記述子の拡張子と FAT の短い別名の形の名前は拒否） |
 | `file <バイト数> <CRC32 16 進 8 桁> <名前>` | フォルダ直下のファイル。サブフォルダは不可。最大 128 行 |
-| `descriptor <名前>` | マウントの入口になるファイル（`.gdi` か `.cdi`）。`file` 行のどれかと同じ名前 |
+| `descriptor <名前>` | マウントの入口になるファイル（`.gdi`・`.cdi`・`.cue`、型と同じ拡張子）。`file` 行のどれかと同じ名前 |
 | `end` | 終端。ここまで届かなければ不完全として拒否 |
 
 CRC32 は zlib と同じもの（多項式 0xEDB88320、初期値と最終 XOR は 0xFFFFFFFF）。Python は `zlib.crc32`、Rust は `crc32fast`、C は 1 KiB の表で実装する。

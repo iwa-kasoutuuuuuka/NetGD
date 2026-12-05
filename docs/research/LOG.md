@@ -3403,6 +3403,35 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 実機で見ること：(a) GUI と MCP の install-mgr で A の窓が出て目印が付く、B で付かない。(b) `netgd send X.cue --slot N` → GDmenu に出て起動（R226 と同じ確認）、途中で止めて同じコマンドで続きから、`ls --titles` に題名。
 - **実機（2026-12-05、netgd-mgr 1ee48b3d をフォルダ 176 から単体起動、PC は a645c7e1）**：利用者自身の Redump の cue/bin（空白と括弧入りの長い名前、bin 3 本で 1.1 GiB）を `netgd send <cue> --slot 177` で送信。4%（45 MiB、Track 1・2 は書き終わり、Track 3 の途中）で PC のプロセスを止め、同じコマンドで「途中から再開」→ 検証して確定まで完了（3,304 秒、再開後の送信は約 445 KiB/s）。カードの 177 は bin 3 本・name.txt・disc.cue（最後）。`netgd end` → リセット → GDmenu から 177 を選んでタイトル画面まで（OK）。長い名前の PUT は netgd-mgr で問題なし。Track 3 が先頭から送り直されたか続きからかは、ログが無く確かめていない。
 
+### R229 R227 の maple の待ちを tcpfix 版でもビルドして確かめる（Opus）
+
+- 担当：Opus。ブランチ `feat/leftovers`（worktree `H:\OpenGDEmu-wt-left`、`build/netgd-b4` の 5c326739 から）。push していない。**実機未確認**。
+- 問い：R227 は `g2netbench.elf` などをビルドしたが、ネットワークの変種のうち netgd-menu の `make tcpfix`（`netgd-menu-tcpfix.elf`）と g2bench の `make net-tcpfix`（`g2netbench_tcpfix.elf`）は作っていなかった。パッチを当てた `net_tcp.c` と一緒でも `ng_maple_wait_scan` が使われるか。
+- やったこと：DreamSDK のシェル（`Invoke-DreamSdkBash`、`make clean` から）で両方をビルド。警告・エラーなし。どちらも「patched net_tcp.c linked, libkallisti.a(net_tcp.o) not pulled」（Makefile の検査）。
+- 確かめたこと：`sh-elf-nm` と `sh-elf-objdump -s` で `_maple_wait_scan_weak`（データ）の中身が `_ng_maple_wait_scan` の番地と一致：netgd-menu-tcpfix `0x8c07a828` → `0x8c016338`、g2netbench_tcpfix `0x8c068580` → `0x8c010138`。KOS の `_maple_wait_scan` はリンクされていない。
+- 直したこと：なし（ソースの変更は要らなかった）。
+- 残ること：実機で、答えない VMU を挿したまま両方の ELF が起動すること（R227 と同じ見方）。
+
+### R230 Redump の cue/bin をイメージ・ジョブの型 `cue` に（R228 の残り (3)、Opus）
+
+- 担当：Opus。ブランチ `feat/leftovers`（R229 と同じ）。push していない。**実機未確認**（ホストの試験と疑似 DC だけ）。
+- 問い：R228 は cue の組を普通のファイル（`PUT /api/sd/file`）で送るので、(a) 再起動をまたぐ 8 MiB のチェックポイント（`NETGD.CKP`）が無い、(b) `NETGD.MF` が無く `netgd verify /NN` で検査できない、(c) 連続確保しない。イメージ・ジョブに cue の型を足せるか。
+- 決めたこと（マニフェストの型 `cue`）：`.gdi` と同じ作り。`type cue`、`descriptor disc.cue`、`file` の行に `.bin` 全部（**cue に書かれた名前のまま**）・`name.txt`・`NETGD.ART`・`disc.cue`。書いている間 `.cue` は `DISC.NGP`、ベリファイの後の確定（`ngfs_commit_ext`、拡張子 3 B の書き換え）で `DISC.CUE` になる。だから全部そろって確かめるまでファームはフォルダをイメージと見ない（「.cue を最後に置く」の代わり）。ファームは `.cue` をフォルダの中の拡張子で探し（題名の順は `.gdi` → `.cdi` → `.cue`、R222）、`FILE` の名前は 8.3 → 長い名前の順で探す（`b4_card::Sink::find`）ので、名前の書き換えは要らない。
+- DC 側（`tools/netgd-recv/src/manifest.c`、netgd-recv・netgd-menu・netgd-mgr が共有）：
+  - `ng_manifest_t` の `is_cdi` を `type`（`NG_IMG_GDI`／`CDI`／`CUE`）にし、`ng_manifest_ext()`（"GDI"／"CDI"／"CUE"）を足した。確定（`recv_core.c`、`mgr_image.c`）と `ng_manifest_ngp_name` はこれを使う。
+  - cue だけの規則（`cue_names_ok`）：記述子は `.cue` 1 つだけ（ほかの `.gdi`／`.cdi`／`.cue`／`.ngp` は断る：ファームが `.gdi`・`.cdi` を先に取るため）。FAT の短い別名の形の名前（`TRACK0~1.BIN`：`~` があり空白なし、8.3 に収まる）は断る（ファームは 8.3 を先に探すので、長い名前の別のファイルに FatFs が付けた別名と取り違えうる）。記述子が 8.3 であること（`disc.cue`）は今までどおり。
+  - `ngfs.c`：`.CUE` を「イメージの拡張子」に（`ngfs_is_image_dir`、`probe` の `has_image_ext`、消すときの記述子を先にする順）。`ngfs_classify` は `.CUE` があれば `complete`（今までは `other`）。
+  - netgd-mgr `/api/info` に `image_types: ["gdi","cdi","cue"]`（無ければ古い netgd-mgr：gdi／cdi だけ）。API の番号（`api: 1`）は変えない（項目を足しただけ）。
+- PC 側（`tools/netgd/netgd/ops.py`）：`send_image` は DC が `image_types` に `cue` を出していればイメージ・ジョブ（`choose_slot(..., cue_job=True)`：途中のフォルダを `mf_crc` で再開）、無ければ R228 の普通のファイルの道（`_send_cue`）。cue のマニフェストが DC の規則で通らない名前（別名の形など）のときも普通のファイルの道に戻す（ログ `cue_plain`）。ジョブなら `--via pc` も使える（ただし `/pc/` のパスは空白なしだけ。Redump の名前は空白入りなので、普通は `.cue` 以外 HTTP。KOS 版の netgd-mgr は `pc_sources: false` なので実機ではいつも HTTP）。仕様 `docs/design/netgd-manager.md`（`image_types`、型 `cue`）と `bba-sd-write.md`（`type` の行）も直した。戻り値に `kind`。`netgd_send/manifest.py` は型 `cue` と同じ cue の規則（`_validate_cue_names`）。
+- 試験：
+  - netgd-recv `py -3 test/run_tests.py` 66 件 OK（`selftest` に cue の受け入れ 1・cdi の確定名 1・断る例 +8：知らない型、型と拡張子の食い違い 2、2 つ目の記述子 3、別名の形、8.3 でない `.cue`）。
+  - netgd-mgr `make -f Makefile.host CC=gcc test`：unit 449、store 27、fuzz 200,000 回 × 8（辞書に `type cue`）、HTTP 27 件（1 skip：CDI なし）すべて OK。新しい `test_05c_image_cue`：長い名前の `.bin`、途中で止めると `DISC.NGP` だけで `DISC.CUE` は無い・class `partial`、再開して `complete`・`DISC.CUE` の中身・`verify /22`・題名の `kind: cue`、同じ組をもう一度は即 `complete`、別名の形は 422。
+  - tools/netgd `py -3 -m unittest discover -s tests -q` 280 件（1 skip）、netgd-send 111 件、OK。`test_cue.py`：R228 の試験は `image_types` の無い疑似 DC（古い netgd-mgr）で残し、`CueJobTest` 6 件（ジョブで送る・`NETGD.MF` と `verify`、確定までは `.cue` が無く `auto` で再開、`complete` の cue フォルダを `auto` が選ばない、別名の形は普通のファイルへ、dcload での `--via pc`、マニフェストの規則）。GUI・MCP の cue の試験は `DISC.CUE` を見るように直した。疑似 DC は `image_types`（None で古い DC）と `.CUE` の class。
+  - DreamSDK で netgd-mgr `make cdi`（SD には置いていない）、netgd-menu（普通と tcpfix）、netgd-recv をビルド：警告なし。
+- 互換：新しい PC + 古い netgd-mgr → 普通のファイル（R228 のまま）。古い PC + 新しい netgd-mgr → 普通のファイルのまま動くが、cue のフォルダの class が `complete` になるので、古い PC の `--slot auto` は送り終えた cue のフォルダを選び直さず新しい番号に送る（壊しはしない）。R228 で送ったフォルダ（`NETGD.MF` なし）は、番号を指定した `resume` なら普通のファイルの道で続ける（下の (2)）。`--slot auto` のジョブは途中のジョブのフォルダ（`partial` と `mf_crc`）しか選び直さないので、R228 の途中のフォルダは選ばれず新しい番号になる。
+- Sonnet の検証（7248ac92、重大なし・危険 4・細かい 2）を受けて直した（2 つ目のコミット）：(1) 普通のファイルの道の `_choose_cue_slot` は、DC が `image_types` に cue を出すとき class `complete` のフォルダも候補にする（送り終えた組を選び直す。古い DC では `complete` は `.gdi`／`.cdi` なので今までどおり `other` だけ）。(2) 番号を指定した `resume` で、フォルダにファイルがあって `NETGD.MF` が無ければ（R228 の送りかけなど）ジョブではなく普通のファイルの道へ（`_legacy_cue_folder`、ログ `cue_plain`。別の物があれば今までどおり `exists`）。(3) 普通のファイルに戻すのは cue の名前の規則の失敗だけ（`netgd_send.manifest.CueNameError`）。ほかのマニフェストの誤り（129 行以上など）は gdi と同じくそのまま上げる。(4) そのときの `--via pc` の断りの文を「この組は普通のファイルで送る」に。(5) netgd-recv の削除の誤りの文に `.CUE`。指摘のうち `ngfs_classify` で迷子の `.cue` 1 つでも `complete` になる点は、class を使うのが GUI の `partial` の判定と表示だけなので変えない。試験 +2（R228 の送りかけのフォルダの続き、ほかのマニフェストの誤りを隠さない）と別名の形の試験に `auto` で 2 回目（選び直して送らない）。tools/netgd 282 件（1 skip）、netgd-send 111、netgd-recv 66、すべて OK。
+- 残ること・実機で見ること：(a) 実機の netgd-mgr で cue のジョブ：括弧・空白入りの長い名前の連続確保、確定で `DISC.NGP` → `DISC.CUE`、GDmenu に出て起動（R226 と同じ）。(b) 途中で netgd-mgr を起動し直して同じ `send` でチェックポイントから続く。(c) `netgd verify /NN` が cue のフォルダで通る。(d) netgd-recv（NGTP、PC の netgd-send）は型 `cue` を受けるようになったが、netgd-send の CLI はまだ `.cue` を作らない（使うのは netgd-mgr の道だけ）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3501,3 +3530,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-05 | 先読み（`NETGD_B8_RD=v7` / `v7n`）は普通の読みだけ。CD_READ の変種（R224）は常に v6 の道（先読みなし、CRC は排出待ちの間、v7n なら 0）（R225） | 変種のチャンクの割り方・窓の末尾の生セクタ・埋めが先読みの窓の割り方と合わない。変種はまれなので速さは要らない | Opus |
 | 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |
 | 2026-12-05 | PC の `send` は Redump の GD-ROM の cue/bin を**普通のファイル**として送る（`.bin` は cue の名前のまま、`.cue` は `disc.cue` で最後）。netgd-mgr のイメージ・ジョブ（マニフェストの型）は変えない。MCP の `sd_install_mgr` は空き番号をプレビューで決めて確定に渡す（R228） | DC 側の C を変えると KOS の作り直しと実機が要る。最後に `.cue` を置けば、ファームが途中のフォルダをイメージと見ない。プレビューと実行の行き先を同じにする | Opus（実機未確認） |
+| 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |

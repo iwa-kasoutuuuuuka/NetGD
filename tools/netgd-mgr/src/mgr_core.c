@@ -684,6 +684,12 @@ void api_info(mgr_req_t *rq, mgr_resp_t *rs)
     jw_int(j, "api", MGR_API);
     jw_str(j, "mode", g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
     jw_bool(j, "pc_sources", g_mgr.mode == MODE_DCLOAD && g_mgr.pc_sources);
+    /* manifest types POST /api/sd/image takes (LOG R230: cue).  Missing in older builds = gdi and cdi only */
+    jw_arr(j, "image_types");
+    jw_str(j, NULL, "gdi");
+    jw_str(j, NULL, "cdi");
+    jw_str(j, NULL, "cue");
+    jw_end(j);
     jw_str(j, "ip", g_mgr.ip);
     jw_str(j, "mac", g_mgr.mac);
     {

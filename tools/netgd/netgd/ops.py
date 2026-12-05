@@ -22,7 +22,7 @@ from netgd_send import estimate as estmod  # noqa: E402
 from netgd_send import image as imgmod  # noqa: E402
 from netgd_send import job as jobmod  # noqa: E402
 from netgd_send import push as pushmod  # noqa: E402
-from netgd_send.manifest import FileEntry, Manifest, ManifestError  # noqa: E402
+from netgd_send.manifest import CueNameError, FileEntry, Manifest, ManifestError  # noqa: E402
 
 ImageError = imgmod.ImageError
 __all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put", "estimate_lines", "ImageError",
@@ -32,8 +32,9 @@ __all__ = ["ImagePlan", "plan_image", "choose_slot", "send_image", "get", "put",
 class ImagePlan(object):
     """What goes onto the card: kind ("gdi"/"cdi"/"cue"), descriptor name and the netgd_send.push.PushFile list
     (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART).
-    A "cue" plan has no manifest (netgd-mgr's image job takes gdi/cdi only): its files go up as plain files, the
-    .cue last (_send_cue)."""
+    A "cue" plan goes up as an image job of type cue when the DC lists "cue" in /api/info image_types (LOG R230:
+    NETGD.MF, 8 MiB checkpoints, the .cue committed last as DISC.CUE); an older netgd-mgr gets its files as plain
+    files, the .cue last (_send_cue)."""
 
     def __init__(self, image, kind, descriptor, files, folder=None):
         self.image, self.kind, self.descriptor, self.files, self.folder = image, kind, descriptor, files, folder
@@ -144,8 +145,9 @@ CUE_DESCRIPTOR = "disc.cue"
 
 def plan_cue(image, title=None, art=None):
     """A Redump GD-ROM .cue: (kind "cue", descriptor, [PushFile]) in upload order -- every .bin under the very name the
-    cue gives it (the firmware looks the FILE names up in the folder), name.txt, NETGD.ART, then the .cue itself as
-    disc.cue, unchanged, last (so the firmware sees an image only when every file is there)."""
+    cue gives it (the firmware looks the FILE names up in the folder, 8.3 first, then the long name), name.txt,
+    NETGD.ART, then the .cue itself as disc.cue, unchanged, last (so the firmware sees an image only when every file is
+    there: as an image job the .cue is DISC.NGP until the commit renames it DISC.CUE)."""
     try:
         sheet = cuemod.read_cue(image)
     except cuemod.CueError as e:
@@ -167,10 +169,16 @@ def plan_cue(image, title=None, art=None):
     return "cue", CUE_DESCRIPTOR, files
 
 
-def choose_slot(client, plan):
+def cue_jobs(info):
+    """does this netgd-mgr take cue manifests in POST /api/sd/image (/api/info image_types, LOG R230)"""
+    return "cue" in (info.get("image_types") or ())
+
+
+def choose_slot(client, plan, cue_job=False):
     """--slot auto: an unfinished numbered folder holding this same manifest is resumed first, otherwise the lowest
-    free number from 02 (01 is the menu).  Returns (folder, resuming)."""
-    if plan.kind == "cue":
+    free number from 02 (01 is the menu).  Returns (folder, resuming).  A cue plan sent as plain files (cue_job
+    False: an older netgd-mgr) has no manifest: _choose_cue_slot."""
+    if plan.kind == "cue" and not cue_job:
         return _choose_cue_slot(client, plan)
     entries = client.ls("/", classify=True)
     used = set()
@@ -191,16 +199,18 @@ def choose_slot(client, plan):
     return imgmod.slot_folder(pushmod.first_free_slot(used)), False
 
 
-def _choose_cue_slot(client, plan):
+def _choose_cue_slot(client, plan, cue_complete=False):
     """--slot auto for a cue set: a numbered folder (class "other": no .gdi/.cdi, no unfinished image job) that holds
     nothing but files of this very set -- an earlier send that stopped, or a finished one -- is used again; otherwise
-    the lowest free number from 02."""
+    the lowest free number from 02.  cue_complete: the DC classes a folder with a .cue "complete" (R230), so finished
+    sets are looked for there too (an older DC classes them "other"; its "complete" folders hold a .gdi/.cdi)."""
     entries = client.ls("/", classify=True)
     used, cand = set(), []
+    classes = ("other", "complete") if cue_complete else ("other",)
     for e in entries:
         if e.get("type") == "dir" and re.fullmatch(r"\d{2,4}", e["name"]) and int(e["name"]) >= 1:
             used.add(int(e["name"]))
-            if e.get("class", "other") == "other" and int(e["name"]) >= 2:
+            if e.get("class", "other") in classes and int(e["name"]) >= 2:
                 cand.append(e["name"])
     want = {f.name.lower(): f for f in plan.files}
     for nm in sorted(cand, key=int):
@@ -266,8 +276,9 @@ def _emit(log, key, **kw):
 
 def send_image(client, image, slot="auto", name=None, title=None, art=None, mode="resume", via="auto",
                allow_fragmented=False, verify=True, pc_drive=None, progress=None, log=None, plan=None):
-    """Write a .gdi/.cdi to the SD card (spec 11.3), or a Redump GD-ROM .cue with its .bin files (_send_cue, LOG
-    R228).  Resumable: running it again continues.
+    """Write a .gdi/.cdi to the SD card (spec 11.3), or a Redump GD-ROM .cue with its .bin files: an image job of
+    type cue when the DC takes one (cue_jobs, LOG R230), else plain files (_send_cue, LOG R228).  Resumable: running
+    it again continues.
 
     via: "http" (the PC sends everything), "pc" (files on the /pc/ drive are pulled by the DC under dcload;
     in-memory files still go over HTTP), "auto" (pc under dcload unless /api/info says pc_sources: false, else http).
@@ -279,11 +290,25 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
     elif slot is None and name is None:
         slot = "auto"
     plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
-    if plan.kind == "cue" and via == "pc":
-        raise ImageError("a .cue set is sent over HTTP only (use --via http or auto)")
     info = client.info()
     if plan.kind == "cue":
-        return _send_cue(client, plan, info, mode, verify, progress, log, t0)
+        job = cue_jobs(info)
+        why = "this netgd-mgr takes a .cue set over HTTP only (use --via http or auto)"
+        if job:
+            try:
+                plan.manifest(plan.folder or "02")      # names the DC's cue rules refuse: plain files, as before
+            except CueNameError as e:                   # (any other manifest error is raised as for a .gdi)
+                job = False
+                why = "%s: this cue set goes as plain files, over HTTP only (use --via http or auto)" % e
+                _emit(log, "cue_plain", reason=str(e))
+        if job and plan.folder is not None and mode == "resume" and _legacy_cue_folder(client, plan.folder):
+            job = False                                 # a folder an R228 send filled with plain files: go on so
+            why = "/%s was started as plain files: it goes on over HTTP only (use --via http or auto)" % plan.folder
+            _emit(log, "cue_plain", reason="plain-file folder")
+        if not job:
+            if via == "pc":
+                raise ImageError(why)
+            return _send_cue(client, plan, info, mode, verify, progress, log, t0)
     dcload = info.get("mode") == "dcload"
     # pc_sources false: started from dcload-ip, but KOS networking owns the BBA, so the DC cannot read /pc/
     # (netgd-mgr 2026-12-04); an older DC build has no such field
@@ -296,7 +321,7 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
         raise cl.NoDcload("netgd-mgr is not running under dcload: use --via http", 409, "no_dcload")
     resuming = False
     if plan.folder is None:
-        folder, resuming = choose_slot(client, plan)
+        folder, resuming = choose_slot(client, plan, cue_job=True)
         plan.folder = folder
     m = plan.manifest()
     folder_path = paths.norm_path("/" + m.image)
@@ -335,7 +360,7 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             resumed = bool(j.get("resumed")) or resuming
             j = _drive_job(client, j, plan, total, progress, verify, log)
             return {"folder": folder_path, "files": len(plan.files), "bytes": total, "resumed": resumed, "via": via,
-                    "seconds": round(time.monotonic() - t0, 2), "job": j.get("job")}
+                    "seconds": round(time.monotonic() - t0, 2), "job": j.get("job"), "kind": plan.kind}
         except cl.RearmNeeded:
             rearms += 1
             if rearms > 1:
@@ -345,9 +370,20 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
             mode = "resume"
 
 
+def _legacy_cue_folder(client, folder):
+    """does the folder hold files but no NETGD.MF (a cue set sent as plain files before R230, or anything else):
+    the image job would refuse it in resume mode, _send_cue goes on with it or names what is foreign"""
+    try:
+        pr = client.probe(paths.norm_path("/" + folder))
+    except cl.NetgdError:
+        return False
+    return bool(pr.get("exists")) and int(pr.get("nfiles") or 0) > 0 and not pr.get("has_mf") \
+        and not pr.get("has_subdir")
+
+
 def _send_cue(client, plan, info, mode, verify, progress, log, t0):
-    """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range): netgd-mgr's image job takes only
-    gdi/cdi manifests.  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
+    """A cue/bin set as plain files (PUT /api/sd/file, CRC-checked, range by range), for a netgd-mgr whose image job
+    takes only gdi/cdi manifests (no "cue" in /api/info image_types).  The .bin files, name.txt and NETGD.ART first, disc.cue last: the firmware sees an image in the
     folder only once every file is there.  Resumable: a file already on the card with the same size and CRC32
     (POST /api/sd/verify) is not sent again, and a file the Dreamcast still holds half-written goes on from there.
     mode: "resume" (the folder may hold only files of this set), "new" (the folder must be missing or empty),
@@ -355,7 +391,7 @@ def _send_cue(client, plan, info, mode, verify, progress, log, t0):
     resuming = False
     if plan.folder is None:
         if mode == "resume":
-            plan.folder, resuming = _choose_cue_slot(client, plan)
+            plan.folder, resuming = _choose_cue_slot(client, plan, cue_complete=cue_jobs(info))
         else:
             used = set()
             for e in client.ls("/"):
