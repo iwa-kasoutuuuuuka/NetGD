@@ -564,7 +564,14 @@ fn dma_idle() -> bool {
 /// not finish.
 #[inline(always)]
 pub fn push(src: &[u16]) -> Result<bool, u8> {
-    push_to(r6::SL_FIFO, src)
+    push_to(r6::SL_FIFO, src, |_| {})
+}
+/// R223: [`push`], with `f` called on each piece once the DMAC has started
+/// moving it (the CPU's time while the DMAC works: `NETGD_B8_RD=v7`'s CRC).
+/// `f` only reads the piece; the piece's end is waited for after it.
+#[inline(always)]
+pub fn push_with(src: &[u16], f: impl FnMut(&[u16])) -> Result<bool, u8> {
+    push_to(r6::SL_FIFO, src, f)
 }
 /// R215: the same into device 1's read FIFO (slot 0x89), session only.
 #[cfg_attr(not(feature = "resident"), allow(dead_code))]
@@ -572,10 +579,10 @@ pub fn push1(src: &[u16]) -> Result<bool, u8> {
     if !dev1_ok(0x89, true) {
         return Err(t::AB_GUARD);
     }
-    push_to(0x89, src)
+    push_to(0x89, src, |_| {})
 }
 #[inline(always)]
-fn push_to(slot: u8, src: &[u16]) -> Result<bool, u8> {
+fn push_to(slot: u8, src: &[u16], mut f: impl FnMut(&[u16])) -> Result<bool, u8> {
     live()?;
     if MODE.load(Relaxed) != MODE_CORE || !DMA_ON.load(Relaxed) {
         return Err(t::AB_GUARD);
@@ -588,6 +595,7 @@ fn push_to(slot: u8, src: &[u16]) -> Result<bool, u8> {
             return Ok(false);
         }
         unsafe { embassy_atsam3::dmac::push_halfwords(src[i..].as_ptr(), dst, n as u32) };
+        f(&src[i..i + n]);
         if !dma_idle() {
             return Ok(false);
         }

@@ -32,7 +32,12 @@ char host_pc_root[512] = ".";
 int host_quiet;
 char host_screen[20][64];
 
-uint32_t mgr_ms(void)
+/* the tests move the clock: it can start anywhere (a wrap of the 32 bits included) and step both ways */
+volatile uint32_t host_clock_skew;
+static uint32_t host_ms_raw(void);
+uint32_t mgr_ms(void) { return host_ms_raw() + host_clock_skew; }
+
+static uint32_t host_ms_raw(void)
 {
 #ifdef _WIN32
     return (uint32_t)GetTickCount64();
@@ -156,8 +161,19 @@ void mgr_pc_close(int fd) { close(fd); }
 
 /* ------------------------------------------------------------------ screen / pad (scripted) */
 
+/* rows longer than the Dreamcast screen shows (50 columns; 17 big letters): the tests want none */
+int host_overflow;
+char host_overflow_text[96];
+static void width_check(const char *text, size_t max)
+{
+    if (!text || strlen(text) <= max) return;
+    host_overflow++;
+    snprintf(host_overflow_text, sizeof host_overflow_text, "%s", text);
+}
+
 void mgr_plat_draw(int row, const char *text)
 {
+    width_check(text, 50);
     if (row < 0 || row >= 20) return;
     snprintf(host_screen[row], sizeof host_screen[row], "%s", text);
 }
@@ -171,6 +187,9 @@ void mgr_plat_banner(int on, const char *big0, const char *big1, const char *con
     (void)jp;
     host_banner = on;
     if (!on) return;
+    width_check(big0, 17);
+    width_check(big1, 17);
+    for (int i = 0; i < 5; i++) width_check(small ? small[i] : NULL, 50);
     for (int i = 0; i < 20; i++) host_screen[i][0] = 0;
     snprintf(host_screen[0], sizeof host_screen[0], "BIG: %s", big0 ? big0 : "");
     snprintf(host_screen[1], sizeof host_screen[1], "BIG: %s", big1 ? big1 : "");

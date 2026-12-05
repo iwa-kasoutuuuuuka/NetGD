@@ -356,12 +356,19 @@ static void f_gdi(void)
         "3\r\n1 0 4 2352 track01.bin 0\r\n2 600 0 2352 track02.raw 0\r\n3 45000 4 2352 track03.bin 0\r\n",
         "5\n1 0 4 2352 a 0\n2 756 0 2352 b 0\n3 1056 0 2352 c 0\n4 1356 0 2352 d 0\n5 45000 4 2048 \"e f.iso\" 0\n",
         "\xEF\xBB\xBF" "2\n1 0 4 2048 \"x\n",
+        "REM HIGH-DENSITY AREA\r\nFILE \"e f.bin\" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:03:00\r\n",
     };
-    size_t n = seeded(work, 3000, seeds, 3), fn = rn(64) + 1;
+    size_t n = seeded(work, 3000, seeds, 4), fn = rn(64) + 1;
     char *in = (char *)edge(&A_IN, n ? n : 1), *out = (char *)edge(&A_OUT, fn);
     unsigned ss = 0;
+    uint32_t off = 0;
     memcpy(in, work, n);
     if (mgr_gdi_boot_track(in, n, out, fn, &ss)) {
+        CHECK(ss == 2048 || ss == 2352);
+        CHECK(strlen(out) < fn && out[0]);
+    }
+    /* the same bytes as a cue (LOG R222) */
+    if (mgr_cue_boot_track(in, n, out, fn, &ss, &off)) {
         CHECK(ss == 2048 || ss == 2352);
         CHECK(strlen(out) < fn && out[0]);
     }

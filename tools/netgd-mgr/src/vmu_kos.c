@@ -36,6 +36,15 @@ void vmuplat_state(int s, int *present, int *have_crc, uint32_t *crc)
     store_unlock();
 }
 
+int vmuplat_unreadable(int s)
+{
+    int r;
+    store_lock();
+    r = g_slot[s].present && !g_slot[s].loaded && g_slot[s].load_error != 0;
+    store_unlock();
+    return r;
+}
+
 /* ---- vmuapi hooks (savemgr net.c) ---- */
 
 int vmuapi_slot(int s, vmuapi_slot_t *info, uint8_t *img)

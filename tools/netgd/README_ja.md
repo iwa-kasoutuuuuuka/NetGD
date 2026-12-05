@@ -44,6 +44,8 @@ py -3 -m netgd info
 | `start` | netgd-mgr を探す／dcload の下で起動する |
 | `info` | 版、SD 書き込みセッションの状態、マウント中のイメージ、空き、保護されているもの、VMU |
 | `send IMAGE [--slot auto\|N \| --name 名前] [--title 題名] [--art 絵] [--mode resume\|new\|overwrite] [--via auto\|http\|pc] [--no-verify] [--allow-fragmented]` | `.gdi` / `.cdi` を SD に書く。**途中で止まっても同じコマンドで続きから**（`NETGD.CKP`） |
+| `install-mgr [netgd-mgr.cdi] [--slot auto\|N \| --name 名前]` | **netgd-mgr 自身を SD に入れる**：CDI を送り（`send` と同じ。既にあれば送らない）、そのフォルダに自身の目印 `NETGD-MGR.TAG` を付ける（**Dreamcast で A**）。CDI の既定は `NETGD_MGR_CDI`、無ければ `tools/netgd-mgr/netgd-mgr.cdi`。下の「netgd-mgr を SD に入れる」 |
+| `install-mgr --untag /NN` | そのフォルダの目印を外す（Dreamcast で A）。外すと普通のフォルダとして消せる |
 | `ls [PATH] [-l]` | 一覧（`-l`：大きさ、日時、イメージの状態 complete/partial/other、保護） |
 | `get REMOTE [LOCAL]` | SD から取得（範囲ごとに CRC を確かめる） |
 | `put LOCAL REMOTE [--overwrite]` | SD へ書く（`~NGTMP.$$$` に書いてから名前を変える。範囲ごとに CRC、切れても再送） |
@@ -59,6 +61,7 @@ py -3 -m netgd info
 | `vmu restore SLOT IMAGE.bin` | 丸ごと書き戻し |
 | `vmu push SLOT FILE.dci [--overwrite]` | 1 ファイル追加 |
 | `vmu rm SLOT NAME [-y]` | 1 ファイル削除 |
+| `vmu copy SRC DST [NAME ...]` | Dreamcast の中で VMU → VMU にコピー（名前なしは丸ごと）。コピー禁止のセーブは名指しすると断り、丸ごとのときは飛ばす |
 
 終了コード：0 成功、1 失敗、2 途中で止まった（同じコマンドで再開できる）、3 確認で「いいえ」。
 
@@ -77,18 +80,59 @@ py -3 -m netgd vmu push a1 SONICADV.dci
 py -3 -m netgd end
 ```
 
+### netgd-mgr を SD に入れる（`install-mgr`）
+
+`netgd send netgd-mgr.cdi --slot N` だけでは、入れたフォルダに目印 `NETGD-MGR.TAG` が無く、GDmenu から単体起動した netgd-mgr は自分のフォルダを守れない（PC から消せてしまう）。目印は普通の `put` では作れない（どのフォルダでも消せなくできてしまうため `403 protected (tag)`）。`install-mgr` がまとめて行う：
+
+```
+py -3 -m netgd start                        # dcload から netgd-mgr を起動（または GDmenu から既にある netgd-mgr）
+py -3 -m netgd install-mgr --slot 170       # CDI を /170 へ送る → Dreamcast の画面に
+                                            #   "Protect /170 as netgd-mgr's own folder (NETGD-MGR.TAG)?"  → A
+py -3 -m netgd end                          # → Dreamcast をリセット → GDmenu から NETGD MANAGER
+```
+
+- Dreamcast は、そのフォルダが **netgd-mgr の CDI（IP.BIN の題名 `NETGD MANAGER`）1 つと `name.txt`・`NETGD.MF` だけ**のときにしか目印を付けない。ゲームのフォルダ、ほかのファイルがあるフォルダ、`/01`、マウント中のフォルダは A を出す前に断る（`not_mgr`／`protected`）。B か 60 秒の無回答なら何も書かない。「この起動中は全部許可」でも A は省略されない。
+- 既に目印があれば何も変えない（A も出ない）。単体起動中の自分のフォルダは守られているので、**netgd-mgr を新しい版に入れ替えるときは dcload から起動して** `install-mgr --slot 同じ番号`（dcload の下では自分のフォルダを守らない）、または `install-mgr --untag /170`（A）→ `rm -r /170` → 入れ直す。
+- 仕様：`docs/design/netgd-manager.md` §9.3。
+
+### VMU 書き込みの実機試験（`hwtest\vmu-write-test.ps1`）
+
+**捨ててよい VMU** で、A／B の許可・時間切れ・書き込み・削除・書き戻しを順に確かめる（PowerShell 5.1）。各手順で「Dreamcast で何を押すか」と期待する結果を出し、合わなければそこで止まる。
+
+```
+cd H:\OpenGDEmu-b4\tools\netgd
+.\hwtest\vmu-write-test.ps1 -Slot a1
+.\hwtest\vmu-write-test.ps1 -Slot a2 -ProtSlot a1 -ProtName <a1 にあるコピー禁止のセーブ名>    # コピー禁止の拒否も
+```
+
+| # | コマンド（`py -3 -m netgd ...`） | Dreamcast で | 期待 |
+|---|------|------|------|
+| 0 | `info`、`vmu ls a1` | — | VMU が見える |
+| 1 | `vmu backup a1 --dir D`、`vmu pull a1 -o before.bin` | —（読むだけ。画面に何も出ない） | バックアップができる |
+| 2 | `vmu push a1 NGTEST.vms` | `APPROVAL NEEDED (.. s left):`／`Write to VMU a1 file NGTEST (.. blocks)?`／`A: approve    B: deny    (no answer = deny)` → **B** | 終了コード 1（拒否）。何も書かれない |
+| 3 | 同じ | **何も押さない**。残り秒が 0 まで減る（約 60 秒） | 終了コード 1（時間切れ） |
+| 4 | 同じ | **A** | 0。`vmu ls a1` に `NGTEST`（2 ブロック） |
+| 5 | 同じ（`--overwrite` なし） | 何も出ない | 1（既にある） |
+| 6 | `vmu rm -y a1 NGTEST` | `Delete NGTEST from VMU a1?` → **B** | 1。`NGTEST` は残る |
+| 7 | 同じ | **A** | 0。`vmu ls a1` に `NGTEST` が無い |
+| 8 | `vmu push a1 NGTEST.vms`、`vmu restore -y a1 before.bin` | **A**、`Write VMU a1 (128 KiB image, .. blocks change)?` → **A** | 0、0 |
+| 9 | `vmu pull a1 -o after.bin` | — | `before.bin` と `after.bin` が同じ（SHA-256） |
+| 10 | `vmu copy a1 a2 <コピー禁止のセーブ名>` | 何も出ない | 1（コピー禁止）。a2 は変わらない |
+
+画面で見ること：質問の行が切れずに読める（1 行 50 文字、長いと 2 行に折る）、残り秒が減る、B と時間切れのあと普通の画面に戻る、A のあと `last: approved vmu.put_file -> 200`。VMU を待っている間に抜き差しすると A でも書かれない（`412`）。
+
 ## 安全のための決まり
 
 DC 側（`netgd-mgr`）が名前を見て必ず拒否する（PC も先に確かめるが、正は DC）：
 
-- 消さない・名前を変えない・上書きしない：ルート、`/NETGD.BIT`、`/NETGD.OGF`、`01`（メニュー）とその中、**マウント中のイメージのフォルダ**、netgd-mgr 自身のフォルダ、それらを中に含むフォルダ。`--force` でも変えられない。
+- 消さない・名前を変えない・上書きしない：ルート、`/NETGD.BIT`、`/NETGD.OGF`、`01`（メニュー）とその中、**マウント中のイメージのフォルダ**、netgd-mgr 自身のフォルダ（目印 `NETGD-MGR.TAG` のあるフォルダ。目印を付ける・外すのは `install-mgr` と Dreamcast の A だけ）、それらを中に含むフォルダ。`--force` でも変えられない。
 - `GDEMU.ini`（と `GDEMU.CFG`）は読み取り専用。`--force` を付け、さらに Dreamcast で A を押したときだけ書ける。
 - パスは ASCII だけ、`..` は使えない。
 - VMU の書き込み・削除・書き戻しは、**毎回 Dreamcast で A**（DC の画面の設定で「この起動中は全部許可」にできる。PC からは変えられない）。
 - **VMU に書く前に、PC が必ずその VMU を丸ごとバックアップ**する（`%LOCALAPPDATA%\netgd\vmu-backup\vmu_<識別名>\<日時>_<スロット>.bin`、`NETGD_BACKUP_DIR` で変更）。書くときはその内容の ETag を `If-Match` に付けるので、待っている間に VMU を差し替えられたら書かれない（412）。
 - コピー禁止の VMU セーブは VMU → VMU にコピーしない（PC へのバックアップと書き戻しはできる）。
 
-SD 書き込みセッション：最初の SD 操作で DC がファームを ARM する（600 秒、30 秒ごとに延長）。何かで切れたら `rearm_needed` になり、`send` は 1 回だけ自動で ARM し直して続ける。終わったら `netgd end` → Dreamcast をリセット。`end` の後に続けたいとき、`rearm_needed`／`session_ended` が出たときは `netgd arm` で始め直す。
+SD 書き込みセッション：最初の SD 操作で DC がファームを ARM する（600 秒、30 秒ごとに延長）。何かで切れたら `rearm_needed` になり、`send` は 1 回だけ自動で ARM し直して続ける。終わったら `netgd end` → Dreamcast をリセット（SD に何も書かなかったとき（`ls`・`df`・`get` だけ）はリセット不要：`end` が「SD には書いていません」と言い、Dreamcast の画面も赤くならず `SD session closed (nothing written, no reset)` と出る）。`end` の後に続けたいとき、`rearm_needed`／`session_ended` が出たときは `netgd arm` で始め直す。
 
 ## Python から使う（GUI・MCP・スクリプト）
 
@@ -125,6 +169,7 @@ py -3 -m unittest discover -s tests
 | `tests/test_client.py` | セッション（自動 ARM、rearm、end）、範囲の送受信と CRC、再送・応答の消失、一時名、ガード、許可（A/B、全部許可） |
 | `tests/test_ops.py` | イメージ送信（HTTP、`/pc/`、slot auto、中断からの再開、ARM 切れ、化け、空き・断片化・保護） |
 | `tests/test_vmu.py` | VMU のファイルシステム、バックアップ先行、ETag、拒否、コピー禁止 |
+| `tests/test_install_mgr.py` | `install-mgr`／`selftag`（A のあとだけ目印、B・ゲームのフォルダ・余分なファイルは拒否、A の後の再検査、`--untag`）、`vmu copy`、書かなかった `end` |
 | `tests/test_cli_launch.py` | CLI（日本語／英語、終了コード、確認）、`launch.start`（偽の dc-tool-ip） |
 
 GUI・MCP のテスト（`test_gui_*`、`test_mcp_*`）も同じフォルダにある（PySide6・MCP SDK が無ければ一部は飛ばされる）。

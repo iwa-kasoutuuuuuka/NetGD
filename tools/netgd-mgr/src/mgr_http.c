@@ -298,6 +298,7 @@ static const route_t routes[] = {
     { "PUT",    "api/sd/file",              api_sd_file_put },
     { "DELETE", "api/sd/file",              api_sd_file_delete },
     { "POST",   "api/sd/mkdir",             api_sd_mkdir },
+    { "POST",   "api/sd/selftag",           api_sd_selftag },
     { "POST",   "api/sd/rename",            api_sd_rename },
     { "POST",   "api/sd/verify",            api_sd_verify },
     { "POST",   "api/sd/image",             api_image_begin },

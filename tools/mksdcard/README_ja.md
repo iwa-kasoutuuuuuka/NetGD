@@ -52,6 +52,16 @@ python mksdcard.py E:\sdcard_out --small              # 小さい版（テスト
   - `11`（R148）：**音声だけ**の CDI。セッション 1 つに音声トラック 2 本（302・402 セクタ、LBA 0 と 452、各 pregap 150 はゼロのセクタ）、データトラックなし。
     約 2.4 MB（`--small` でも同じ）。問い：純正はマウントするか、REQ_STAT のバイト 1 と SECNR の上位ニブル（ディスク形式）は何か（NetGD は Flycast に合わせて 0 と推測）。
     `verify.py` は全トラックが音声で、PCM が生成器と一致することも確かめる（「audio only (no data track)」）。
+- `--set cdvar` は `tools/cdvar`（CD_READ の読み方の実機試験、LOG R224）が読む 2 つのイメージだけを作る（約 4.4 MB、`--small` は関係なし）。
+  `--dirs 170,171` のように置き場所のフォルダ番号を変えられる（既定 20,21。**中身は番号によらず同じ**で、タグは `img=20`・`img=21`）：
+  - イメージ 20（GDI）：トラック 1 データ（LBA 0、300）、2 音声（LBA 756、302）、3 データ（LBA 45000、200、IP.BIN `NETGD CDVAR 20`）、
+    4 データ（LBA 45350、100、**2,048 B 格納** `track04.iso`。マニフェストの `form` は `gd_mode1_2048`）。
+  - イメージ 21（CDI）：セッション 1 = 音声 302、セッション 2 = 2,336 B 格納の Mode 2（LBA 11702、400 + postgap 2）。トラックの 64〜95 番目が
+    **Form 2**（サブヘッダ `01 01 28 00` × 2、2,324 B の中身は `NETGD-PROBE-F2 img=21 trk=2 lba=...` + SHAKE-128、末尾 4 B は EDC）、ほかは Form 1。
+    `form` は `cdi_xa_mixed_2336`、Form 2 の範囲は `form2: [64, 32]`。
+  - 期待値：`python cdvar_cases.py OUTDIR\NETGD-PROBE-MANIFEST.json`（表を出す。`-o ..\cdvar\cases.h` で C のヘッダ）。57 件の CD_READ について、
+    返るべきバイト列の長さと CRC-32、または断りのセンス。ファームの実装からではなく仕様と純正の記録から書いたモデル（`expect`）で計算する。
+  - テスト：`python tests\test_cdvar.py`。
 - `OUTDIR` が空でない場合は何もせず終了する。上書きしたいときだけ `--force`。
 - `--menu` / `--dcload` を省くと、`01` と `02` には「ここに入れる」という `README.txt` だけが入る。**そのままでは起動できない**ので、あとで自分でコピーする。
 - 作った直後の確認（NetGD の `discimg` のパーサで読んでマニフェストと突き合わせる。Rust が要る）：

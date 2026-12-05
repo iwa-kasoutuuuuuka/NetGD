@@ -14,4 +14,7 @@ uint32_t vmuplat_poll(void);
 /* what an event says about slot s: present, and the version if it was read (else *have_crc = 0) */
 void vmuplat_state(int s, int *present, int *have_crc, uint32_t *crc);
 
+/* 1: slot s holds a VMU whose last read failed (present, not readable) */
+int vmuplat_unreadable(int s);
+
 #endif

@@ -7,7 +7,7 @@
 #include "vmucore.h"
 #include "host.h"
 
-static struct { int present; uint8_t img[VMU_IMAGE_SIZE]; uint32_t crc; } v[8];
+static struct { int present, bad; uint8_t img[VMU_IMAGE_SIZE]; uint32_t crc; } v[8];
 static int reported[8];
 static pthread_mutex_t core;
 static int inited;
@@ -37,9 +37,20 @@ int host_vmu_insert(int s, int format)
     if (format) vc_format(v[s].img, ts);
     v[s].crc = vc_crc32(v[s].img, VMU_IMAGE_SIZE);
     v[s].present = 1;
+    v[s].bad = 0;
     vmuapi_core_unlock();
     return 0;
 }
+
+/* a VMU that is plugged in but cannot be read (dead, or not a VMU at all) */
+void host_vmu_insert_bad(int s)
+{
+    if (s < 0 || s > 7) return;
+    v[s].present = 1;
+    v[s].bad = 1;
+}
+
+int vmuplat_unreadable(int s) { return v[s].present && v[s].bad; }
 
 void host_vmu_remove(int s)
 {
@@ -50,11 +61,11 @@ int vmuapi_slot(int s, vmuapi_slot_t *info, uint8_t *img)
 {
     vmuapi_core_lock();
     info->present = v[s].present;
-    info->readable = v[s].present;
+    info->readable = v[s].present && !v[s].bad;
     info->crc = v[s].crc;
-    if (img && v[s].present) memcpy(img, v[s].img, VMU_IMAGE_SIZE);
+    if (img && info->readable) memcpy(img, v[s].img, VMU_IMAGE_SIZE);
     vmuapi_core_unlock();
-    return 0;
+    return v[s].present && v[s].bad ? -101 : 0;         /* savemgr's ST_ERR_READ */
 }
 
 int vmuplat_commit(int s, const uint8_t *img, uint32_t base_crc, int *blocks, uint32_t *new_crc, const char **err)
@@ -80,13 +91,13 @@ uint32_t vmuplat_poll(void)
 {
     uint32_t ch = 0;
     for (int s = 0; s < 8; s++)
-        if (v[s].present != reported[s]) { reported[s] = v[s].present; ch |= 1u << s; }
+        if (v[s].present + v[s].bad != reported[s]) { reported[s] = v[s].present + v[s].bad; ch |= 1u << s; }
     return ch;
 }
 
 void vmuplat_state(int s, int *present, int *have_crc, uint32_t *crc)
 {
     *present = v[s].present;
-    *have_crc = v[s].present;
+    *have_crc = v[s].present && !v[s].bad;
     *crc = v[s].crc;
 }
