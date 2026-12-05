@@ -583,8 +583,9 @@ fn pipeline(rd: Rd, win: &mut WinSim, fad: u32, cnt: u32) -> (Vec<u16>, u32, u32
 
 #[test]
 fn rd_mode_parse() {
-    assert_eq!(Rd::parse(None), Some(Rd::V6));
-    assert_eq!(Rd::parse(Some("")), Some(Rd::V6));
+    assert_eq!(Rd::DEFAULT, Rd::V7n);
+    assert_eq!(Rd::parse(None), Some(Rd::V7n));
+    assert_eq!(Rd::parse(Some("")), Some(Rd::V7n));
     assert_eq!(Rd::parse(Some("v6")), Some(Rd::V6));
     assert_eq!(Rd::parse(Some("v7")), Some(Rd::V7));
     assert_eq!(Rd::parse(Some("v7n")), Some(Rd::V7n));

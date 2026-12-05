@@ -615,7 +615,7 @@ def sweep(test, base_img, job, folder, exp, old=None, stride=1, ckp="4096", extr
         else:
             stats["invisible"] += 1
             test.assertFalse(fc.folder_files("/" + folder) and any(
-                k.lower().endswith((".gdi", ".cdi")) for k in fc.folder_files("/" + folder)))
+                k.lower().endswith((".gdi", ".cdi", ".cue")) for k in fc.folder_files("/" + folder)))
         # (c) recovery run completes
         if old is not None:
             test.set_mode(job, "resume")
@@ -800,6 +800,52 @@ class TestSdwPowerLoss(Base):
         print("\nsweep fresh/small sdw:", st)
         self.assertGreater(st["resumed"], 5)
         self.assertGreater(st["visible_new"], 0)
+
+
+class TestCueSweep(Base):
+    """LOG R233: the cue image type (R230) through the same power-cut sweep: long .bin names with parentheses (no
+    spaces: the /pc/ transport refuses them; netgd-mgr's HTTP test has them), the .cue written as DISC.NGP and renamed to DISC.CUE by the commit (never a visible, incomplete set),
+    resume from NETGD.CKP after every cut.  netgd-send's CLI makes no cue jobs (the PC sends them through netgd-mgr),
+    so the job is prepared with the cue plan put in by hand."""
+    sectors = 80 * 2048
+    cluster = 1024
+
+    def prepare_cue(self, job, folder, sizes):
+        d = os.path.join(self.work, "cue_src")
+        os.makedirs(d, exist_ok=True)
+        names = ["Game_(Japan)_(Track_%d).bin" % (i + 1) for i in range(len(sizes))]   # /pc/: no spaces
+        cue = ""
+        for i, (nm, size) in enumerate(zip(names, sizes)):
+            with open(os.path.join(d, nm), "wb") as f:
+                f.write(pattern(size, 40 + i))
+            cue += 'FILE "%s" BINARY\r\n  TRACK %02d %s\r\n    INDEX 01 00:00:00\r\n' % (
+                nm, i + 1, "MODE1/2352" if i == 0 else "AUDIO")
+        cpath = os.path.join(d, "Game (Japan).cue")
+        with open(cpath, "wb") as f:
+            f.write(cue.encode("ascii"))
+        sources = [(nm, os.path.join(d, nm), None) for nm in names] + [("name.txt", None, "Game\n"),
+                                                                         ("disc.cue", cpath, None)]
+        im = jobmod.imgmod
+        saved = im.detect_type, im.plan_image
+        im.detect_type = lambda p: "cue"
+        im.plan_image = lambda p: ("cue", "disc.cue", sources)
+        try:
+            return jobmod.prepare(cpath, self.jobdir(job), name=folder, mode="resume")
+        finally:
+            im.detect_type, im.plan_image = saved
+
+    def test_sweep_cue_sdw(self):
+        img = self.mkimage()
+        r = self.prepare_cue("jc", "CUE1", (2352 * 9, 2352 * 7 + 0))
+        with open(os.path.join(self.jobdir("jc"), r.number, "manifest.ngm")) as f:
+            self.assertIn("type cue", f.read())
+        exp = self.expected(None, prep_info(self, r, "jc"))
+        st = sweep(self, img, "jc", "CUE1", exp, ckp="4096", extra=("--caps", SDW_CAPS))
+        print("\nsweep cue sdw:", st)
+        self.assertGreater(st["resumed"], 3)
+        self.assertGreater(st["visible_new"], 0)
+        fc = self.fs(os.path.join(self.work, "ref.img"))
+        self.assertIn("DISC.CUE", fc.folder_files("/CUE1"))         # the committed name (assert_image: lower case)
 
 
 class TestFastMount(Base):

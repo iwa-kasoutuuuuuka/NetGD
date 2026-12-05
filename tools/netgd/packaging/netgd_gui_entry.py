@@ -1,4 +1,4 @@
-"""PyInstaller entry point for netgd.exe (the GUI)."""
+"""PyInstaller entry point for netgd-gui.exe (the windowed GUI)."""
 import sys
 
 from netgd.gui.app import main

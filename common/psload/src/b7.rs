@@ -383,12 +383,18 @@ const fn str_eq(a: &str, b: &str) -> bool {
     true
 }
 impl Rd {
-    /// `NETGD_B8_RD`: unset / empty / `v6`, `v7`, `v7n`. None: anything else.
+    /// The default since 2026-12-05 (LOG R235/R236: H1-H5 of
+    /// `docs/research/read-mode-default.md` passed on hardware with v7n).
+    pub const DEFAULT: Rd = Rd::V7n;
+    /// `NETGD_B8_RD`: unset / empty ([`Rd::DEFAULT`], v7n), `v6`, `v7`, `v7n`.
+    /// None: anything else.
     pub const fn parse(v: Option<&str>) -> Option<Rd> {
         match v {
-            None => Some(Rd::V6),
+            None => Some(Rd::DEFAULT),
             Some(s) => {
-                if str_eq(s, "") || str_eq(s, "v6") {
+                if str_eq(s, "") {
+                    Some(Rd::DEFAULT)
+                } else if str_eq(s, "v6") {
                     Some(Rd::V6)
                 } else if str_eq(s, "v7") {
                     Some(Rd::V7)

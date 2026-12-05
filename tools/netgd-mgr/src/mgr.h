@@ -260,7 +260,9 @@ void api_sd_mkdir(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_selftag(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_rename(mgr_req_t *rq, mgr_resp_t *rs);
 void api_sd_verify(mgr_req_t *rq, mgr_resp_t *rs);
-void mgr_sd_drop(int unlink_tmp);               /* forget the RAM upload (lost / end); g_sd held */
+void mgr_sd_drop(int unlink_tmp);               /* forget the RAM upload: 1 remove its tmp, 0 keep, -1 no I/O; g_sd held */
+void mgr_sd_drop_in(const char *folder);        /* the same if the upload's target is in folder (it is emptied) */
+extern uint32_t mgr_put_direct_uploads, mgr_put_fil_uploads;  /* uploads by path: one run by sector / FIL (R231) */
 void mgr_sd_volume_changed(void);               /* a folder was removed: remount before the next allocation */
 int mgr_sd_remount_if_needed(void);             /* g_sd held; 0 ok */
 int mgr_sd_mounted(void);

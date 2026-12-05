@@ -1074,8 +1074,93 @@ static void t_vmu_date(void)
     CHECK(vc_decode_timestamp(zero, v) == 0);
 }
 
+/* R231: ng_crc32_combine against one pass, for many split points and both the cached and a fresh length */
+static void t_crc_combine(void)
+{
+    static uint8_t buf[70000];
+    uint32_t x = 12345;
+    for (size_t i = 0; i < sizeof buf; i++) { x = x * 1103515245u + 12345u; buf[i] = (uint8_t)(x >> 16); }
+    uint32_t whole = ng_crc32(0, buf, sizeof buf);
+    const size_t cuts[] = { 0, 1, 2, 511, 512, 513, 16384, 16385, 40000, 69999, 70000 };
+    for (size_t k = 0; k < sizeof cuts / sizeof cuts[0]; k++) {
+        size_t c = cuts[k];
+        uint32_t a = ng_crc32(0, buf, c), b = ng_crc32(0, buf + c, sizeof buf - c);
+        CHECK(ng_crc32_combine(a, b, sizeof buf - c) == whole);
+        CHECK(ng_crc32_combine(a, b, sizeof buf - c) == whole);       /* the cached operator */
+    }
+    /* a running CRC made of 16 KiB pieces and a tail, as the PUT ranges are */
+    uint32_t run = 0;
+    for (size_t o = 0; o < sizeof buf; o += 16384) {
+        size_t n = sizeof buf - o < 16384 ? sizeof buf - o : 16384;
+        run = ng_crc32_combine(run, ng_crc32(0, buf + o, n), n);
+    }
+    CHECK(run == whole);
+    CHECK(ng_crc32_combine(0x12345678u, 0, 0) == 0x12345678u);
+}
+
+/* LOG R233: property test of ng_crc32_combine against one plain pass, over random splits of random buffers into pieces
+   of random and of repeated lengths (the cached operator: built on the 2nd use of a length, used from the 3rd), in any
+   order of lengths; and long zero runs (len2 up to 4 GiB - 1) against shifting by smaller zero runs */
+static void t_crc_combine_random(void)
+{
+    static uint8_t buf[300000];
+    static uint8_t zeros[65536];
+    uint32_t x = 777;
+    int bad = 0;
+    for (size_t i = 0; i < sizeof buf; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; buf[i] = (uint8_t)x; }
+    for (int it = 0; it < 3000; it++) {
+        size_t len, o = 0;
+        uint32_t run = 0, whole, fixed;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        len = x % sizeof buf + 1;
+        whole = ng_crc32(0, buf, len);
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        fixed = (x % 4 == 0) ? 1 : (x % 4 == 1 ? 512 : (x % 4 == 2 ? 16384 : x % 20000 + 1));
+        while (o < len) {
+            size_t n;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            n = (x & 3) ? fixed : x % 70000 + 1;       /* mostly a repeated length, now and then another one */
+            if (n > len - o) n = len - o;
+            run = ng_crc32_combine(run, ng_crc32(0, buf + o, n), n);
+            o += n;
+        }
+        if (run != whole) bad++;
+    }
+    CHECK(bad == 0);
+    /* crc(A + zeros(a + b)) = combine(combine(crc(A), crc(zeros(a)), a), crc(zeros(b)), b), with zero runs far longer
+       than a buffer: crc(zeros(n)) itself comes from combining 64 KiB zero blocks */
+    {
+        uint32_t z64 = ng_crc32(0, zeros, sizeof zeros), za = 0;
+        uint64_t a = 0;
+        for (int k = 0; k < 64; k++) { za = ng_crc32_combine(za, z64, sizeof zeros); a += sizeof zeros; }   /* 4 MiB */
+        uint32_t base = ng_crc32(0, "netgd", 5);
+        /* shifting by 4 MiB of zeros once == 64 shifts by 64 KiB */
+        uint32_t s1 = ng_crc32_combine(base, za, a), s2 = base;
+        for (int k = 0; k < 64; k++) s2 = ng_crc32_combine(s2, z64, sizeof zeros);
+        CHECK(s1 == s2);
+        /* and 4 GiB - 1 bytes: (2^32 - 1) = 4 MiB * 1023 + (4 MiB - 1) */
+        uint32_t zbig = 0, zrest;
+        for (int k = 0; k < 1023; k++) zbig = ng_crc32_combine(zbig, za, a);
+        {
+            uint32_t r = 0;
+            for (int k = 0; k < 63; k++) r = ng_crc32_combine(r, z64, sizeof zeros);
+            zrest = ng_crc32_combine(r, ng_crc32(0, zeros, sizeof zeros - 1), sizeof zeros - 1);      /* 4 MiB - 1 */
+        }
+        zbig = ng_crc32_combine(zbig, zrest, a - 1);
+        {
+            /* the same 4 GiB - 1 shift built as base -> 1023 x 4 MiB -> 4 MiB - 1 */
+            uint32_t t = base;
+            for (int k = 0; k < 1023; k++) t = ng_crc32_combine(t, za, a);
+            t = ng_crc32_combine(t, zrest, a - 1);
+            CHECK(ng_crc32_combine(base, zbig, 0xFFFFFFFFull) == t);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
+    t_crc_combine();
+    t_crc_combine_random();
     const char *img = argc > 1 ? argv[1] : "build/test_unit.img";
     t_paths();
     t_guard();

@@ -18,6 +18,9 @@
 #include "mgr_plat.h"
 #include "manifest.h"
 #include "mgr_title.h"
+#include "mgr_thread.h"
+#include "host.h"
+#include "crc32.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fails++; if (fails < 20) printf("FAIL %s:%d: %s (iteration %u)\n", __FILE__, __LINE__, #c, g_iter); } } while (0)
@@ -390,6 +393,246 @@ static void f_ipbin(void)
     }
 }
 
+/* ------------------------------------------------------------------ the range upload on a card (LOG R233)
+
+   A model-based fuzz of PUT /api/sd/file (the R231 one-run path with its RAM buffer and the FIL path) against the host
+   card, mixed with what may come between two ranges: a range that does not continue the upload, a wrong X-CRC32, a
+   new upload, DELETE of the tmp / the folder, a folder rename, an image job emptying the folder, the session's end.
+   The model knows the one upload the DC holds: every answer is checked against it (have, offset_mismatch, complete),
+   a completed file is read back and compared, and every PUT_CHECK steps the session is ended (FatFs flushed) and the
+   card is given to tools/netgd-recv/test/fatcheck.py (NETGD_FUZZ_PY = the Python command; skipped when unset):
+   no structural error, FAT copies equal, no lost clusters, FSInfo right. */
+
+#define PUT_IMG   "build/test_fuzz.img"
+#define PUT_CHECK 400
+static int put_on;
+static unsigned put_ops, put_done, put_checks;
+static struct { int active; char path[64]; uint32_t size, have, seed; } um;
+static int st_last;
+static char body_last[2048];
+
+static uint8_t gen(uint32_t seed, uint32_t i) { return (uint8_t)((i * 2654435761u + seed) >> 13 ^ i >> 9); }
+
+static int pcall(const char *method, const char *target, const uint8_t *body, uint32_t blen, const char *xcrc,
+                 const char *xfile, uint8_t **bin, uint32_t *binlen)
+{
+    static char h[1024];
+    mgr_req_t *rq = (mgr_req_t *)calloc(1, sizeof *rq);
+    mgr_resp_t rs;
+    snprintf(h, sizeof h, "%s %s HTTP/1.1\r\nContent-Length: %u\r\n%s%s%s%s%s%s", method, target, (unsigned)blen,
+             xcrc ? "X-CRC32: " : "", xcrc ? xcrc : "", xcrc ? "\r\n" : "",
+             xfile ? "X-File-CRC32: " : "", xfile ? xfile : "", xfile ? "\r\n" : "");
+    if (mgr_parse_head(h, rq)) { free(rq); return -1; }
+    /* the body ends at a guard page (small ones) or is its own allocation */
+    if (blen <= ARENA - 16) { rq->body = (uint8_t *)edge(&A_OUT2, blen + 1); }
+    else rq->body = (uint8_t *)malloc(blen + 1);
+    memcpy(rq->body, body ? body : (const uint8_t *)"", blen);
+    rq->body[blen] = 0;
+    rq->blen = blen;
+    rs_init(&rs);
+    mgr_route(rq, &rs);
+    rs_finish(&rs);
+    st_last = rs.status;
+    snprintf(body_last, sizeof body_last, "%s", rs.body.p ? rs.body.p : "");
+    if (bin) { *bin = rs.bin; *binlen = rs.binlen; rs.bin = NULL; }
+    rs_free(&rs);
+    if (blen > ARENA - 16) free(rq->body);
+    free(rq);
+    return st_last;
+}
+
+static long long jnum(const char *key)
+{
+    char k[40];
+    const char *p;
+    snprintf(k, sizeof k, "\"%s\":", key);
+    p = strstr(body_last, k);
+    return p ? strtoll(p + strlen(k), NULL, 10) : -1;
+}
+
+static int jhas(const char *s) { return strstr(body_last, s) != NULL; }
+
+static void put_fail(const char *what)
+{
+    fails++;
+    if (fails < 20) printf("FAIL put model: %s (step %u, status %d, path %s size %u have %u): %.300s\n", what, put_ops,
+                           st_last, um.path, (unsigned)um.size, (unsigned)um.have, body_last);
+}
+
+/* send [off, off + n) of the model upload's data (generated) */
+static int put_range(const char *path, uint32_t size, uint32_t seed, uint32_t off, uint32_t n, int contig, int badcrc,
+                     int xfile_bad)
+{
+    static uint8_t *b;
+    char t[256], c[16], xf[16];
+    uint32_t fc = 0;
+    if (!b) b = (uint8_t *)malloc(1u << 20);
+    for (uint32_t i = 0; i < n; i++) b[i] = gen(seed, off + i);
+    snprintf(c, sizeof c, "%08X", (unsigned)(ng_crc32(0, b, n) ^ (badcrc ? 1u : 0u)));
+    if (off + n == size) {
+        /* the whole file's CRC (generated in pieces) */
+        static uint8_t piece[65536];
+        for (uint32_t o = 0; o < size; o += sizeof piece) {
+            uint32_t k = size - o < sizeof piece ? size - o : (uint32_t)sizeof piece;
+            for (uint32_t i = 0; i < k; i++) piece[i] = gen(seed, o + i);
+            fc = ng_crc32(fc, piece, k);
+        }
+        snprintf(xf, sizeof xf, "%08X", (unsigned)(fc ^ (xfile_bad ? 1u : 0u)));
+    }
+    snprintf(t, sizeof t, "/api/sd/file?path=%s&offset=%u&size=%u&overwrite=1%s", path, (unsigned)off, (unsigned)size,
+             contig ? "&contig=1" : "");
+    return pcall("PUT", t, b, n, c, off + n == size ? xf : NULL, NULL, NULL);
+}
+
+static void read_back(const char *path, uint32_t size, uint32_t seed)
+{
+    char t[256];
+    uint32_t off = 0;
+    while (off < size) {
+        uint8_t *bin = NULL;
+        uint32_t bl = 0;
+        snprintf(t, sizeof t, "/api/sd/file?path=%s&offset=%u&length=1048576", path, (unsigned)off);
+        if (pcall("GET", t, NULL, 0, NULL, NULL, &bin, &bl) != 200 || !bin || !bl) { put_fail("read back"); free(bin); return; }
+        for (uint32_t i = 0; i < bl; i++)
+            if (bin[i] != gen(seed, off + i)) { put_fail("read back: wrong byte"); free(bin); return; }
+        off += bl;
+        free(bin);
+    }
+    put_done++;
+}
+
+static void fat_check(void)
+{
+    const char *py = getenv("NETGD_FUZZ_PY");
+    char cmd[600];
+    pcall("POST", "/api/session/end", NULL, 0, NULL, NULL, NULL, NULL);
+    um.active = 0;
+    put_checks++;
+    if (!py || !*py) return;
+    snprintf(cmd, sizeof cmd, "%s -c \"import sys; sys.path.insert(0, '../netgd-recv/test'); import fatcheck; "
+             "f = fatcheck.Fat32('%s'); fi = f.fsinfo_free(); "
+             "bad = f.errors or f.fat_mismatch() or f.lost_clusters() or (fi not in (None, 0xFFFFFFFF) and fi != f.free_clusters()); "
+             "print('fatcheck', f.errors[:3], f.fat_mismatch(), f.lost_clusters(), fi, f.free_clusters()) if bad else None; "
+             "sys.exit(1 if bad else 0)\"", py, PUT_IMG);
+    if (system(cmd) != 0) put_fail("FAT check of the card");
+}
+
+static void f_put(void)
+{
+    static const char *const paths[] = { "/F/a.bin", "/F/b%20b.bin", "/G/c.bin", "/F/d.bin" };
+    static const uint32_t M = 1u << 20, K = 128u * 1024u;
+    uint32_t op = rn(100);
+    put_ops++;
+    if (op >= 90) {                                 /* a new upload over the held one (it is dropped) */
+        um.active = 0;
+        op = 0;
+    }
+    if (op < 55) {                                  /* the next range of the model upload (a new one if none) */
+        uint32_t n, rs_[6] = { 16384, 16384, 512, 70001, 131072 + 5, 1u << 20 };
+        int contig = (int)rn(2);
+        if (!um.active) {
+            static const uint32_t sizes[] = { 1u << 20, (1u << 20) - 1, (1u << 20) + 1, (1u << 20) + 128u * 1024u, 3000, 0 };
+            uint32_t k = rn(8);
+            snprintf(um.path, sizeof um.path, "%s", paths[rn(4)]);
+            um.size = k < 5 ? sizes[k] : (k == 5 ? rn(3 * M) + 1 : (k == 6 ? M + rn(4) * K + rn(3) * 512 + rn(2) : rn(300000) + 1));
+            um.seed = rnd();
+            um.have = 0;
+        }
+        n = rn(3) ? rs_[rn(6)] : rn(70000) + 1;
+        if (n > um.size - um.have) n = um.size - um.have;
+        if (!n && um.size) n = 1;
+        int xbad = um.have + n == um.size && !rn(10);
+        put_range(um.path, um.size, um.seed, um.have, n, um.have == 0 && contig, 0, xbad);
+        if (st_last == 507) { um.active = 0; pcall("DELETE", "/api/sd/file?path=/F&recursive=1", NULL, 0, NULL, NULL, NULL, NULL); return; }
+        if (um.have + n == um.size) {
+            if (xbad) {
+                if (st_last != 422 || !jhas("file_crc_mismatch")) put_fail("a wrong X-File-CRC32 must be refused");
+                um.active = 0;
+            } else {
+                if (st_last != 200 && st_last != 201) { put_fail("last range"); um.active = 0; return; }
+                if (!jhas("\"complete\":true")) put_fail("complete");
+                um.active = 0;
+                if (rn(4) == 0 || um.size >= M) read_back(um.path, um.size, um.seed);
+            }
+        } else {
+            if (st_last != 200 || jnum("have") != (long long)(um.have + n)) {
+                put_fail("range");
+                um.active = 0;
+                return;
+            }
+            um.active = 1;
+            um.have += n;
+        }
+    } else if (op < 63) {                           /* a range that does not continue it: nothing changes */
+        uint32_t off = um.active ? (um.have ? um.have - 1 - rn(um.have) % (um.have) : 1) : rn(1000) + 1;
+        if (off == um.have) off++;
+        if (!um.active) { snprintf(um.path, sizeof um.path, "/F/zz.bin"); um.size = M + 5; um.seed = 1; um.have = 0; }
+        if (off + 1 > um.size) off = um.size - 1;
+        if (off == 0) return;
+        put_range(um.path, um.size, um.seed, off, 1, 0, 0, 0);
+        if (st_last != 409 || !jhas("offset_mismatch") || jnum("have") != (long long)(um.active ? um.have : 0))
+            put_fail("offset_mismatch / have");
+    } else if (op < 68) {                           /* a wrong X-CRC32: refused, nothing changes */
+        if (!um.active) return;
+        uint32_t n = um.size - um.have > 1000 ? 1000 : um.size - um.have;
+        put_range(um.path, um.size, um.seed, um.have, n, 0, 1, 0);
+        if (st_last != 422 || !jhas("crc_mismatch")) put_fail("wrong X-CRC32");
+    } else if (op < 72) {                           /* DELETE of the tmp */
+        pcall("DELETE", rn(2) ? "/api/sd/file?path=/F/~NGTMP.$$$" : "/api/sd/file?path=/G/~NGTMP.$$$", NULL, 0, NULL, NULL, NULL, NULL);
+        if (st_last == 200 && um.active && strstr(body_last, um.path[1] == 'F' ? "/F/" : "/G/")) um.active = 0;
+    } else if (op < 75) {                           /* DELETE of a folder, then made again */
+        const char *f = rn(2) ? "F" : "G";
+        char t[96];
+        snprintf(t, sizeof t, "/api/sd/file?path=/%s&recursive=1", f);
+        pcall("DELETE", t, NULL, 0, NULL, NULL, NULL, NULL);
+        if (um.active && um.path[1] == f[0]) um.active = 0;
+        snprintf(t, sizeof t, "/api/sd/mkdir?path=/%s", f);
+        pcall("POST", t, NULL, 0, NULL, NULL, NULL, NULL);
+    } else if (op < 78) {                           /* rename the folder away and back */
+        static const char *const r1 = "{\"from\":\"/F\",\"to\":\"/H\"}", *const r2 = "{\"from\":\"/H\",\"to\":\"/F\"}";
+        pcall("POST", "/api/sd/rename", (const uint8_t *)r1, (uint32_t)strlen(r1), NULL, NULL, NULL, NULL);
+        if (st_last == 200 && um.active && um.path[1] == 'F') um.active = 0;
+        pcall("POST", "/api/sd/rename", (const uint8_t *)r2, (uint32_t)strlen(r2), NULL, NULL, NULL, NULL);
+    } else if (op < 80) {                           /* an image job that empties /G */
+        static const char *const mf = "{\"manifest\":\"NETGD-MANIFEST 1\\nimage G\\ntype cdi\\ndescriptor disc.cdi\\nfile 4 B63CFBCD disc.cdi\\nend\\n\",\"mode\":\"overwrite\"}";
+        char t[96];
+        pcall("POST", "/api/sd/image", (const uint8_t *)mf, (uint32_t)strlen(mf), NULL, NULL, NULL, NULL);
+        /* any upload may go: the job remounts the card first when a folder was deleted (mgr_sd_remount_if_needed) */
+        um.active = 0;
+        const char *j = strstr(body_last, "\"job\":\"");
+        if (j) {
+            char id[40] = "";
+            sscanf(j + 7, "%39[^\"]", id);
+            snprintf(t, sizeof t, "/api/jobs/%s", id);
+            pcall("DELETE", t, NULL, 0, NULL, NULL, NULL, NULL);
+        }
+        pcall("DELETE", "/api/sd/file?path=/G&recursive=1", NULL, 0, NULL, NULL, NULL, NULL);
+        if (um.active && um.path[1] == 'G') um.active = 0;
+        pcall("POST", "/api/sd/mkdir?path=/G", NULL, 0, NULL, NULL, NULL, NULL);
+    } else if (op < 82) {                           /* the session ends (and is armed again) */
+        pcall("POST", "/api/session/end", NULL, 0, NULL, NULL, NULL, NULL);
+        um.active = 0;
+        pcall("POST", "/api/session/arm", NULL, 0, NULL, NULL, NULL, NULL);
+    } else if (op < 90) {
+        pcall("GET", rn(2) ? "/api/sd/ls?path=/F&all=1" : "/api/sd/statfs", NULL, 0, NULL, NULL, NULL, NULL);
+        if (st_last != 200) put_fail("ls / statfs");
+    }
+    if (put_ops % PUT_CHECK == 0) {
+        fat_check();
+        pcall("POST", "/api/session/arm", NULL, 0, NULL, NULL, NULL, NULL);
+        pcall("POST", "/api/sd/mkdir?path=/F", NULL, 0, NULL, NULL, NULL, NULL);
+        pcall("POST", "/api/sd/mkdir?path=/G", NULL, 0, NULL, NULL, NULL, NULL);
+    }
+}
+
+static void put_init(void)
+{
+    remove(PUT_IMG);
+    if (host_mkimage(PUT_IMG, 40, 512) || host_open_card(PUT_IMG)) { printf("no card image\n"); exit(2); }
+    host_quiet = 1;
+    put_on = 1;
+}
+
 int main(int argc, char **argv)
 {
     unsigned iters = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 200000u;
@@ -398,7 +641,11 @@ int main(int argc, char **argv)
     arena_init(&A_OUT);
     arena_init(&A_OUT2);
     snprintf(g_mgr.ip, sizeof g_mgr.ip, "192.168.10.2");
+    put_init();
     mgr_core_init();
+    mgr_thread(mgr_worker_main, NULL, 1024 * 1024);
+    pcall("POST", "/api/sd/mkdir?path=/F", NULL, 0, NULL, NULL, NULL, NULL);
+    pcall("POST", "/api/sd/mkdir?path=/G", NULL, 0, NULL, NULL, NULL, NULL);
     for (g_iter = 0; g_iter < iters; g_iter++) {
         f_head();
         f_urldecode();
@@ -408,7 +655,10 @@ int main(int argc, char **argv)
         f_access();
         f_gdi();
         f_ipbin();
+        if (put_on && g_iter % 25 == 0) f_put();
     }
-    printf("%s: fuzz %u iterations x 8 targets, %d broken promise(s)\n", fails ? "FAILED" : "OK", iters, fails);
+    if (put_on) fat_check();
+    printf("%s: fuzz %u iterations x 8 targets + %u upload steps (%u files read back, %u card checks), %d broken promise(s)\n",
+           fails ? "FAILED" : "OK", iters, put_ops, put_done, put_checks, fails);
     return fails ? 1 : 0;
 }

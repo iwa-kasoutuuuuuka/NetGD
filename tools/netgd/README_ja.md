@@ -166,6 +166,32 @@ c.session_end()
 - Dreamcast の A 待ちになる操作には `on_approval=lambda info: ...` を渡すと、待ちに入ったときに 1 回呼ばれる（`info["prompt"]`）。
 - 一覧は `docs/design/netgd-manager.md` の 14 章。
 
+## exe にする（Python の無い PC で使う、LOG R232）
+
+PyInstaller で GUI とコマンドを **1 つのフォルダ**にまとめる。Python も PySide6 も中に入るので、配る先には何も入れなくてよい。
+
+```
+powershell -ExecutionPolicy Bypass -File tools\netgd\packaging\build_exe.ps1
+```
+
+- 要るもの（作る PC だけ）：Windows の Python（`py -3`）に PySide6 と PyInstaller。無ければスクリプトが導入コマンドを表示して終了 2。
+- 出力：`tools\netgd\dist\netgd\`（`dist\`・`build\` は git に入れない）。最後に `netgd.exe --version` と `netgd-gui.exe --selftest` を自動で試す（`-NoSmoke` で省く）。
+- 設定：`packaging\netgd.spec`（2 つの exe が `_internal\` を共有）、入口は `packaging\netgd_gui_entry.py`・`netgd_cli_entry.py`。
+
+| ファイル | 中身 |
+|----------|------|
+| `netgd-gui.exe` | GUI（`py -3 -m netgd.gui` と同じ。コンソール窓なし）。`--demo`、`--lang en`、`--host`、`--version`、`--selftest` |
+| `netgd.exe` | コマンド（`py -3 -m netgd` と同じ。Qt は読まない）。例：`netgd.exe --host 192.168.10.2 ls /`（共通オプションはサブコマンドの前） |
+| `_internal\` | Python・Qt・`netgd_send` など。**exe だけ取り出しても動かない**。フォルダごと配る |
+
+- 1 ファイル形式にしない理由：起動のたびに Qt 一式を `%TEMP%` に展開する（数秒、ウイルス対策ソフトも毎回調べる）うえ、2 つの exe がそれぞれ Python と Qt を抱えることになる。
+- 大きさを抑えるため、Qt は QtCore／QtGui／QtWidgets だけ（QML・WebEngine・PDF・OpenGL・Direct2D・Qt の翻訳は入れない）。HTTPS は使わないので ssl も外している。Pillow（入っていれば NETGD.ART を JPG などから作れる）は入るが numpy は外す。
+- exe の隣に置くと見つけるもの：`netgd-mgr.cdi`（`install-mgr`）、`netgd-mgr.elf`（`start`／GUI の「起動」）、`dc-tool-ip.exe`。環境変数（`NETGD_MGR_CDI`・`NETGD_MGR_ELF`・`DC_TOOL_IP`）があればそちらが先。dc-tool-ip はその次に DreamSDK、`PATH` の順。
+- exe からは `.py` の dc-tool（テスト用の偽物）は起動できない（`no_dc_tool` で止まる）。
+- 設定・状態の置き場はスクリプト版と同じ（`%APPDATA%\netgd\gui.json`、`%LOCALAPPDATA%\netgd\`）。
+- `--selftest`：疑似 Dreamcast で窓を開き、1.5 秒で閉じて終了 0（エラーの箱が出たら 1）。画面の無い所では `QT_QPA_PLATFORM=offscreen` を付ける。
+- 2026-12-05 に PySide6 6.12.1 + PyInstaller 6.22.3（Python 3.12）でビルド。フォルダ全体 約 61 MB。`netgd.exe` で疑似 DC（`tests\fake_dc.py`）に `info`・`ls`・`mkdir`・`put`・`vmu ls`・`end` が通ること、つながらないときの日本語のエラー（終了 1）、`netgd-gui.exe --selftest`（Windows の画面と offscreen の両方）を確かめた。実機では未確認。
+
 ## テスト
 
 ```

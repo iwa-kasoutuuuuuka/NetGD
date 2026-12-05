@@ -158,6 +158,18 @@ class Fat32(object):
                 n += 1
         return n
 
+    def free_clusters(self):
+        return sum(1 for c in range(2, self.ncl + 2) if self.fat[c] == 0)
+
+    def fsinfo_free(self):
+        """FSInfo's free cluster count (0xFFFFFFFF = unknown), or None when the FSInfo sector is not valid"""
+        b = self.pstart * 512
+        fsi = struct.unpack_from("<H", self.data, b + 48)[0]
+        o = (self.pstart + fsi) * 512
+        if self.data[o:o + 4] != b"RRaA" or self.data[o + 484:o + 488] != b"rrAa":
+            return None
+        return struct.unpack_from("<I", self.data, o + 488)[0]
+
     def fat_mismatch(self):
         return sum(1 for a, b in zip(self.fat, self.fat2) if a != b)
 
@@ -181,10 +193,10 @@ class Fat32(object):
                 if p.startswith(pre) and "/" not in p[len(pre):]}
 
     def visible_images(self):
-        """Folders that hold a .GDI/.CDI file (what the firmware would mount)."""
+        """Folders that hold a .GDI/.CDI/.CUE file (what the firmware would mount; .cue since R222/R230)."""
         out = {}
         for p in self.files:
             low = p.lower()
-            if low.endswith(".gdi") or low.endswith(".cdi"):
+            if low.endswith(".gdi") or low.endswith(".cdi") or low.endswith(".cue"):
                 out.setdefault(p.rsplit("/", 1)[0], []).append(p)
         return out
