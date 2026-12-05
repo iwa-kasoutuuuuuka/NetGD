@@ -119,11 +119,14 @@ static ng_err_t open_next(void)
     return NG_OK;
 }
 
-/* n bytes for files[next] at have[next]: written in pieces that stop at the 8 MiB checkpoints */
-static int feed(const uint8_t *b, uint32_t n)
+/* n bytes for files[next] at have[next]: written in pieces that stop at the 8 MiB checkpoints.  has_bcrc: bcrc is
+   ng_crc32 of the n bytes (a range's checked X-CRC32); a range written in one piece then folds it into the file CRC
+   (ng_crc32_combine) instead of reading the bytes a second time (R231) */
+static int feed(const uint8_t *b, uint32_t n, int has_bcrc, uint32_t bcrc)
 {
     int i = im.next;
     const ng_mfile_t *f = &im.m.files[i];
+    const uint32_t n0 = n;                      /* c == n0: the whole range in one piece */
     ng_err_t e;
     while (n) {
         uint64_t pos = im.have[i], bound = (pos / MGR_CKP_BYTES + 1) * MGR_CKP_BYTES;
@@ -131,7 +134,7 @@ static int feed(const uint8_t *b, uint32_t n)
         if (c > bound - pos) c = (uint32_t)(bound - pos);
         e = ngfs_wfile_write(&im.w, (uint32_t)pos, b, c);
         if (e) return e;
-        im.crc = ng_crc32(im.crc, b, c);
+        im.crc = has_bcrc && c == n0 ? ng_crc32_combine(im.crc, bcrc, c) : ng_crc32(im.crc, b, c);
         lock_st();
         im.have[i] = pos + c;
         unlock_st();
@@ -424,6 +427,8 @@ void api_image_begin(mgr_req_t *rq, mgr_resp_t *rs)
             goto out;
         }
         mgr_session_note_write();
+        /* R231: a plain upload into this folder writes its ~NGTMP.$$$ by sector: forget it before its clusters are freed */
+        mgr_sd_drop_in(im.folder);
         if (action == A_INPLACE) e = ngfs_delete_contents(im.dir);
         else e = ngfs_map((FRESULT)ngfs_mkdir_p(im.dir));
         if (e) { begin_fail(rs, e, "cannot prepare the folder"); fail("failed", err_code(e), "cannot prepare the folder"); goto out; }
@@ -517,7 +522,11 @@ void api_image_data(mgr_req_t *rq, mgr_resp_t *rs)
     if (!rq->blen) { jw_str(rs_err(rs, 400, "bad_param", "empty range"), "param", "offset"); goto out; }
     if (im.src[im.next]) { jw_str(rs_err(rs, 409, "job_state", "this file comes from /pc/: POST .../pull"), "state", jb->state); goto out; }
     mgr_session_note_write();
-    e = feed(rq->body, rq->blen);
+    {
+        int ok;
+        uint32_t bcrc = parse_hex32(rq->xcrc, &ok);     /* sd_body_crc compared it with the body */
+        e = feed(rq->body, rq->blen, ok, bcrc);
+    }
     if (e == E_FILE_CRC) {
         jw_t *j = rs_err(rs, 422, "file_crc_mismatch", "the file's CRC does not match the manifest; send it again from 0");
         jw_int(j, "index", (int)idx);
@@ -567,7 +576,7 @@ static int pull_run(mgr_job_t *jb)
                 got += (uint32_t)r;
             }
             if (got != want) { mgr_pc_close(fd); fail("stopped", "src_io", "short read from the /pc/ source"); goto out; }
-            e = feed(buf, got);
+            e = feed(buf, got, 0, 0);
             if (e) break;
         }
         mgr_pc_close(fd);

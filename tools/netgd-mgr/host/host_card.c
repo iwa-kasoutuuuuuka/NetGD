@@ -160,6 +160,11 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_int(j, "verify_calls", sim_verify_calls);
         jw_u64(j, "verify_bytes", sim_verify_bytes);
         jw_u64(j, "sector_writes", sim_sector_writes);
+        jw_u64(j, "cmd_writes", sim_cmd_writes);
+        jw_u64(j, "cmd_reads", sim_cmd_reads);
+        jw_u64(j, "sector_reads", sim_sector_reads);
+        jw_int(j, "put_direct", (int)mgr_put_direct_uploads);
+        jw_int(j, "put_fil", (int)mgr_put_fil_uploads);
         jw_u64(j, "violations", sim_violations);
         jw_int(j, "dev1_refused", sim_dev1_refused);
     } else if (!strcmp(rq->seg[2], "screen")) {

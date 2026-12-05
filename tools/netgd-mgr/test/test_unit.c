@@ -1074,8 +1074,33 @@ static void t_vmu_date(void)
     CHECK(vc_decode_timestamp(zero, v) == 0);
 }
 
+/* R231: ng_crc32_combine against one pass, for many split points and both the cached and a fresh length */
+static void t_crc_combine(void)
+{
+    static uint8_t buf[70000];
+    uint32_t x = 12345;
+    for (size_t i = 0; i < sizeof buf; i++) { x = x * 1103515245u + 12345u; buf[i] = (uint8_t)(x >> 16); }
+    uint32_t whole = ng_crc32(0, buf, sizeof buf);
+    const size_t cuts[] = { 0, 1, 2, 511, 512, 513, 16384, 16385, 40000, 69999, 70000 };
+    for (size_t k = 0; k < sizeof cuts / sizeof cuts[0]; k++) {
+        size_t c = cuts[k];
+        uint32_t a = ng_crc32(0, buf, c), b = ng_crc32(0, buf + c, sizeof buf - c);
+        CHECK(ng_crc32_combine(a, b, sizeof buf - c) == whole);
+        CHECK(ng_crc32_combine(a, b, sizeof buf - c) == whole);       /* the cached operator */
+    }
+    /* a running CRC made of 16 KiB pieces and a tail, as the PUT ranges are */
+    uint32_t run = 0;
+    for (size_t o = 0; o < sizeof buf; o += 16384) {
+        size_t n = sizeof buf - o < 16384 ? sizeof buf - o : 16384;
+        run = ng_crc32_combine(run, ng_crc32(0, buf + o, n), n);
+    }
+    CHECK(run == whole);
+    CHECK(ng_crc32_combine(0x12345678u, 0, 0) == 0x12345678u);
+}
+
 int main(int argc, char **argv)
 {
+    t_crc_combine();
     const char *img = argc > 1 ? argv[1] : "build/test_unit.img";
     t_paths();
     t_guard();

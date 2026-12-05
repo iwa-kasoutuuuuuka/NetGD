@@ -95,6 +95,11 @@ int ngfs_ckp_read(const char *dir, uint32_t mf_crc, ng_ckp_t *c);
 
 /* ---- allocation and data ---- */
 ng_err_t ngfs_alloc_file(const char *path, uint32_t size, int allow_frag, int *fragmented);
+/* R231: when non-zero, the most FAT sectors the contiguous search of ONE ngfs_alloc_file may scan (lazy steps and
+   rescans) beyond what the run table answers; over it the search gives up as "no contiguous area" (NG_E_FRAG when
+   allow_frag is 0).  0 = no limit (the image job).  netgd-mgr's plain PUT sets it so that its first range never
+   waits for a whole-FAT scan (~21 s on a 128 GB card). */
+extern uint32_t ngfs_find_budget;
 
 typedef struct {
     char path[NG_PATH_BUF];

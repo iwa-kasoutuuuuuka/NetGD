@@ -882,10 +882,15 @@ static int best_run(uint32_t need)
     return bi;
 }
 
-/* Where a run of `need` clusters is free: 1 *at, 0 there is none, -1 error, -2 unknown (use FatFs). */
+uint32_t ngfs_find_budget;
+
+/* Where a run of `need` clusters is free: 1 *at, 0 there is none, -1 error, -2 unknown (use FatFs).
+   With ngfs_find_budget set, a lazy step or a rescan that would take the scanned FAT sectors of this call past it
+   is not done: -2. */
 static int find_run(uint32_t need, uint32_t *at)
 {
     int rescanned = 0, lazy_ticked = 0;
+    uint32_t s0 = ngfs_scan_sectors;
     for (;;) {
         int i = best_run(need);
         if (i >= 0) {
@@ -895,6 +900,7 @@ static int find_run(uint32_t need, uint32_t *at)
         }
         if (g_lazy) {                               /* fast mount: scan on (one chunk) before anything is concluded */
             uint32_t total = fat_total_sectors();
+            if (ngfs_find_budget && ngfs_scan_sectors - s0 + NGFS_SCAN_SECTORS > ngfs_find_budget) return -2;
             if (g_alloc_tick && !lazy_ticked++) g_alloc_tick(g_alloc_ctx, 0, total);
             if (lazy_step()) return -1;
             if (g_alloc_tick) g_alloc_tick(g_alloc_ctx, total - g_lz_left, total);
@@ -902,6 +908,7 @@ static int find_run(uint32_t need, uint32_t *at)
         }
         if (!g_runs_stale && g_runs_evicted < need) return 0;
         if (rescanned) return g_runs_evicted >= need ? -2 : 0;
+        if (ngfs_find_budget && ngfs_scan_sectors - s0 + fat_total_sectors() > ngfs_find_budget) return -2;
         if (scan_fat(g_alloc_tick, g_alloc_ctx, 0)) return -1;
         rescanned = 1;
     }

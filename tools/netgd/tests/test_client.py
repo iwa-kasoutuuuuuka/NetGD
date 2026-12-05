@@ -69,6 +69,24 @@ class FileTest(DcTest):
         self.c.read_file("/A.BIN", out, offset=5000, length=3000)
         self.assertEqual(out.getvalue(), data[5000:8000])
 
+    def test_first_range_of_a_large_file_waits_longer(self):
+        # R231: netgd-mgr allocates a file of 1 MiB or more in one run at offset 0, so that range gets
+        # IMAGE_BEGIN_TIMEOUT; the other ranges (and small files) keep the client's timeout
+        seen = []
+        real = self.c.request
+
+        def spy(method, path, query=None, body=None, headers=None, json_body=None, timeout=None, **kw):
+            if method == "PUT":
+                seen.append((query["offset"], query["size"], timeout))
+            return real(method, path, query, body, headers, json_body, timeout, **kw)
+        self.c.request = spy
+        big = pattern(cl.PUT_CONTIG_MIN + 5000, 4)
+        self.c.write_file("/BIG.BIN", big, len(big))
+        self.c.write_file("/SMALL.BIN", big[:9000], 9000)
+        self.assertEqual(self.dc.read("/BIG.BIN"), big)
+        self.assertEqual(seen[0], (0, len(big), max(self.c.timeout, cl.IMAGE_BEGIN_TIMEOUT)))
+        self.assertTrue(all(t is None for o, s, t in seen[1:]), seen)
+
     def test_empty_and_overwrite(self):
         self.c.write_file("/E.TXT", b"", 0)
         self.assertEqual(self.dc.read("/E.TXT"), b"")
