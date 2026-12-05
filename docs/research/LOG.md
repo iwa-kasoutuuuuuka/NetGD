@@ -3382,6 +3382,26 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - **残ること**：実機では未確認。答えない VMU は KOS から見えないまま（起動を止めないだけ）。待ちが 2 秒を超えるのは maple の探索が終わらないときだけで、普通の起動は今までどおり。
 - 担当：Opus（ブランチ `feat/maple-wait`、ワークツリー `H:\OpenGDEmu-wt-maple`、`build/netgd-b4` の bb72c115 から）。push していない。
 
+### R228 PC 側：GUI と MCP に install-mgr、`send` に Redump の cue/bin（Opus）
+
+- 担当：Opus。ブランチ `feat/pc-install-cue`（worktree `H:\OpenGDEmu-wt-pcfeat`、`build/netgd-b4` の bb72c115 から）。push していない。**実機では何も確かめていない**（疑似 DC `tests/fake_dc.py` だけ）。Sonnet の検証：まだ。
+- 問い：(1) `netgd install-mgr`（R221、CLI だけ）を GUI と MCP からも使えるか。(2) ファームが cue/bin を出せる（R222・R226）のに、PC の `send` は `.gdi`／`.cdi` だけ。変換せずに送れるか。
+- install-mgr：
+  - GUI：「ファイル」メニューと SD の右クリックに「netgd-mgr を SD に入れる...」。CDI を選ぶ（初期値 `launch.find_mgr_cdi()`）→ 番号フォルダ（初期値は最初の空き、02〜9999 の数字だけ）→ ほかの破壊的な操作と同じ確認の窓（目印 `NETGD-MGR.TAG` と A のことを書く）→ 転送の進み具合 → `progress.waiting_approval` で「Dreamcast で A を押してください」の窓 → 完了／「既に netgd-mgr のフォルダ」。DC の `not_mgr` は日本語の文に直す（`adapter.install_mgr`）。
+  - MCP：`sd_install_mgr(cdi_path, slot, confirm, expect, wait_s)`。ほかの破壊的なツールと同じ決まり：プレビュー（`expect=["/NN"]`、フォルダの中身、A の注意）→ 同じ引数で `confirm=true` と `expect`。プレビューは (CDI の大きさ・時刻, フォルダ) とフォルダの中身の名前に結び付き、1 回で使い切り。`slot` を省くとプレビューが最初の空き番号を決め（`ops.choose_slot` の「途中のフォルダを再開」に任せるとプレビューと実行の行き先がずれうるため）、確定ではその番号をバックエンドに明示で渡す。PC の CDI は `NETGD_MCP_ROOTS` の中だけ、ガード（`/01`、マウント中）は送る前に断る、netgd-mgr 自身のフォルダ（guard の `self`）は再確認だけ通す。送信と A 待ちは `_op` のジョブ：送っている間は `running`、A の質問が出たら `pending_approval` → `vmu_event_status`。`Backend.sd_install_mgr`（`core_adapter` は `ops.install_mgr`）。
+- cue/bin（`netgd/cue.py`、`ops.plan_cue`／`_send_cue`）：
+  - 検査はファームの `common/discimg/src/cue.rs` と同じ読み方（`FILE … BINARY`、`AUDIO`／`MODE1/2352`／`MODE1/2048`、`INDEX 00/01`、トラック内の `PREGAP`、`REM HIGH-DENSITY AREA`、大文字小文字・BOM・空行・知らない行）で、ファームが断るものは送る前に断る：ほかのモード・種類、`POSTGAP`、`INDEX 01` なし、ファイルに収まらないトラック、1 ファイルに 2 つのセクタ長、トラックなし、**CD の cue（b4 は r=3）**、11,760 B を超える cue、無い `.bin`。
+  - 名前：ファームは `FILE` の名前をイメージのフォルダの中で探す（`b4_card::Sink::find`：8.3、無ければ長い名前、ASCII の大文字小文字は区別しない）。だから `.bin` は**cue に書かれた名前のまま**送り、8.3 にはしない（`.gdi` の道と違い cue を書き換えない）。名前は ASCII の普通のファイル名（フォルダ部分・FAT で使えない字・127 B 超・`name.txt` などの NetGD の名前・`.gdi`/`.cdi`/`.cue`/`.ngp` の拡張子は断る。netgd-mgr の API のパスが ASCII のため）。`.cue` は中身そのままで `disc.cue`。
+  - 送り方：netgd-mgr のイメージ・ジョブ（と `netgd-recv` の `manifest.c`）は型 `gdi`／`cdi` しか受けず、記述子を `.GDI`／`.CDI` で確定するので使えない。**普通のファイル**として `PUT /api/sd/file`（範囲ごとの CRC、最後に `X-File-CRC32`）で `.bin` → `name.txt`（→ `NETGD.ART`）→ **`disc.cue` を最後**に送る（全部そろうまでフォルダはファームにとってイメージではない）。`verify`（既定）で送ったファイルを `POST /api/sd/verify` で読み戻して比べる。経路は HTTP だけ（`--via pc` は断る、`auto` は HTTP）。`NETGD.MF` は作らない、連続確保もしない（b4 は断片化を読める、R213）。
+  - 再開：同じ大きさ・同じ CRC のファイルは送らない。途中のファイルは `client.write_file(resume=True)` が 1 バイトの範囲（オフセット 1）で DC が持っている位置を聞いて続ける（`offset_mismatch` の `have`、無ければ 0。範囲のデータは本物なので受け付けられても正しい）。`.bin` を送り直すときは先に `disc.cue` を消す。`--slot auto` は、この cue のファイルだけが入っている番号フォルダ（class `other`）を選び直す。`--mode new` は空のフォルダだけ、`overwrite` はフォルダを消してから、`resume` はほかの物があれば `exists`。
+  - 題名：`ops.ip_bin_title` が cue の高密度領域の最初のデータトラックの `INDEX 01` のセクタから IP.BIN を読む（netgd-mgr の `mgr_title.c` と同じ）。
+  - GUI（ドロップと「イメージを送る」で `.cue`、`.bin` を一緒に選んでもよい）と MCP `sd_send_image`（`.cue` の `FILE` も `NETGD_MCP_ROOTS` の中か確かめる）も同じ道。
+- `tools/netgd-send`・`tools/mksdcard` は読んだだけ（変えていない）。
+- Sonnet の検証（de856cce、マージ可・直し 6 点）を受けて直した（2 つ目のコミット）：(1) `resume` で、名前が同じで大きさか CRC の違うファイル（`track01.bin` のような名前の別のディスク）を上書きしていた → 何も書かずに `exists`（`detail: different_disc`、`--mode overwrite` を勧める。`name.txt`・`NETGD.ART` だけは置き換える）。名前どおりのファイルはいつも完成品（途中は `~NGTMP.$$$`）なので「DC の書きかけ」の例外は要らない。`--slot auto` は、入っているファイルが**すべて**大きさ・CRC まで同じフォルダだけ（`disc.cue` が同じ文でも `.bin` が違えば選ばない：generic な名前の cue は別のディスクでも同じ文になる）。確かめたファイルは送るときに読み直さない。(2) 再開した PUT が最後に `file_crc_mismatch` なら、そのファイルを 1 回だけ頭から送り直す。(3) MCP `sd_install_mgr` のバックエンドが CDI の横の `name.txt` も `pc_check`。(4) `slot=1` は最初に `protected`（説明つき）で断る。(5) guard の `self` がリスト（と `self_folders`）でも扱う（`netgd.paths.protected_roots` も）。(6) 根の外を指す `.bin` のシンボリックリンクの試験（Windows で作れなければ skip）。ほかに、`sd_send_image` の overwrite のプレビューの鍵に `.bin`／`.gdi` のトラックの時刻・大きさを入れた。
+- 試験：`tools/netgd` 274 件（1 件 skip：シンボリックリンクを作れない Windows。最初のコミットで 242 → 269：`tests/test_cue.py` 12、`test_mcp_tools.py` +4（`TestInstallMgr`）と cue の 1 か所、`test_mcp_fake_dc.py` +4、`test_gui_models.py` +4、`test_gui_adapter.py` +2、`test_gui_qt.py` +1。直しで +5：別のディスクの同じ名前、CRC の失敗からの頭からの送り直し、overwrite のプレビューとトラック、シンボリックリンク、install-mgr の `name.txt`。offscreen）、`tools/netgd-send` 111 件、すべて成功。cue は合成の cue と模様のバイトだけ（ゲームのデータは使っていない）。
+- 残る危険・未確認：(1) 実機の netgd-mgr で、括弧・空白入りの長い名前の PUT と、オフセット 1 の 1 バイトの範囲の答え（仕様 §PUT では `offset_mismatch {"have"}`、疑似 DC では確認）。(2) netgd-mgr を起動し直すと途中のファイルは頭から（RAM の 1 本だけ）。(3) cue のフォルダは `verify /NN`（`NETGD.MF`）で検査できない。(4) 純正 6.0 は cue を受けない（R222）ので、このフォルダは NetGD のファーム専用。
+- 実機で見ること：(a) GUI と MCP の install-mgr で A の窓が出て目印が付く、B で付かない。(b) `netgd send X.cue --slot N` → GDmenu に出て起動（R226 と同じ確認）、途中で止めて同じコマンドで続きから、`ls --titles` に題名。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3479,3 +3499,4 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 | 2026-12-05 | 32 B の倍数でない DMA は末尾を 0 で埋め、FIFO が空か「埋めだけ残って 2 ms」で終わりにする。PIO でバイト数の上限より長いセクタは上限の長さに分けて送る | コアは 16 語たまらないと DMARQ を出さない（R191 と同じ手）。gdprobe は上限 0x800 で 2,352 B を読む。どちらも純正の細かい動きは未測定で、実機の cdvar で確かめる（R224） | Fable |
 | 2026-12-05 | 先読み（`NETGD_B8_RD=v7` / `v7n`）は普通の読みだけ。CD_READ の変種（R224）は常に v6 の道（先読みなし、CRC は排出待ちの間、v7n なら 0）（R225） | 変種のチャンクの割り方・窓の末尾の生セクタ・埋めが先読みの窓の割り方と合わない。変種はまれなので速さは要らない | Opus |
 | 2026-12-05 | b8 の統合の大きさは機能を外さずに節約：`prev::with` の枠を 1 つに、`discimg`・`gamecfg` を `opt-level = "z"`。製品 113,152 B、残り 1,024 B（R225） | 熱い道は変えない。`NETGD_B4_DIAG=1`（SDW あり）はもう入らないので、診断は SDW なしで作る | Opus |
+| 2026-12-05 | PC の `send` は Redump の GD-ROM の cue/bin を**普通のファイル**として送る（`.bin` は cue の名前のまま、`.cue` は `disc.cue` で最後）。netgd-mgr のイメージ・ジョブ（マニフェストの型）は変えない。MCP の `sd_install_mgr` は空き番号をプレビューで決めて確定に渡す（R228） | DC 側の C を変えると KOS の作り直しと実機が要る。最後に `.cue` を置けば、ファームが途中のフォルダをイメージと見ない。プレビューと実行の行き先を同じにする | Opus（実機未確認） |

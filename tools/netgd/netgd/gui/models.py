@@ -12,7 +12,8 @@ import time
 from . import backend as b
 from .i18n import language, tr
 
-IMAGE_EXTS = (".gdi", ".cdi")
+IMAGE_EXTS = (".gdi", ".cdi", ".cue")
+MULTI_FILE_EXTS = (".gdi", ".cue")     # an image that may come with its track files selected too
 _NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
 
@@ -230,7 +231,14 @@ def _netgd_send():
 
 
 def image_files(image_path):
-    """the local files a send of this image reads (the .gdi and its tracks, or the .cdi)"""
+    """the local files a send of this image reads (the .gdi and its tracks, the .cue and its .bin files, or the
+    .cdi)"""
+    if image_path.lower().endswith(".cue"):
+        try:
+            from netgd import cue as cuemod
+            return [image_path] + [f.path for f in cuemod.read_cue(image_path).files]
+        except Exception:
+            return [image_path]
     ns = _netgd_send()
     if ns is not None:
         try:
@@ -295,8 +303,8 @@ def plan_drop(local_paths, target, next_free):
     if target is not None and not target.protected:
         folder = target.path if target.is_dir else (target.path.rsplit("/", 1)[0] if "/" in target.path else None)
     images = [p for p in paths if p.lower().endswith(IMAGE_EXTS)]
-    # one image (a .gdi may come with its track files selected too)
-    if len(images) == 1 and (len(paths) == 1 or images[0].lower().endswith(".gdi")):
+    # one image (a .gdi / .cue may come with its track files selected too)
+    if len(images) == 1 and (len(paths) == 1 or images[0].lower().endswith(MULTI_FILE_EXTS)):
         img = images[0]
         files = image_files(img)
         total = sum(os.path.getsize(p) for p in files if os.path.isfile(p))

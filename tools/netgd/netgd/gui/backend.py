@@ -228,10 +228,17 @@ class Backend(object):
         raise NotImplementedError
 
     def send_image(self, image_path, folder, progress=None, resume=False):
-        """write a .gdi/.cdi image into SD folder `folder` (e.g. '05'); resume continues a stopped send"""
+        """write a .gdi/.cdi image, or a Redump .cue with its .bin files, into SD folder `folder` (e.g. '05');
+        resume continues a stopped send"""
         raise NotImplementedError
 
     def send_files(self, paths, folder, progress=None, resume=False):
+        raise NotImplementedError
+
+    def install_mgr(self, cdi_path, folder, progress=None):
+        """put netgd-mgr.cdi into the top-level folder `folder` (e.g. '02'; resumable, nothing is sent when it is
+        there) and have the Dreamcast mark it as netgd-mgr's own (NETGD-MGR.TAG): needs the A button
+        (progress.waiting_approval).  -> {"folder", "tagged", "changed"}"""
         raise NotImplementedError
 
     def next_free_folder(self):
