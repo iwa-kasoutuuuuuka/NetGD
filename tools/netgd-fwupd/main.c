@@ -26,7 +26,12 @@
 /* No INIT_CDROM: nothing else may talk to the GD-ROM (primary) device while NetGD is in its
  * updater, and cdrom_init would send BIOS commands to it (same reasoning as tools/gdprobe). INIT_NO_DCLOAD
  * is NOT set: dcload-ip provides /pc/ over the BBA. */
+/* the first maple scan before main() ends after 2 s: a VMU that never answers maple no longer hangs the start
+   (ng_maple_wait.h, LOG R221/R227) */
+#include "../netgd-recv/src/ng_maple_wait.h"
+#define maple_wait_scan ng_maple_wait_scan
 KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#undef maple_wait_scan
 
 /* Folder on the PC as seen through dc-tool-ip's /pc/ (build.ps1 sets HOST_DIR_RAW, e.g.
  * /pc/work/OpenGDEmu/tools/netgd-fwupd/host). No spaces. */
