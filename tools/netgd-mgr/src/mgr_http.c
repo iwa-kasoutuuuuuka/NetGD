@@ -2,7 +2,9 @@
    bodies only (no chunked uploads), every recv() / send() at most MGR_CHUNK = 16 KiB (KOS TCP broke on frames of 32 KiB
    and more, spec D4).  KOS 2.3 TCP sends no window update when recv() frees room, so a body larger than the 20 KiB
    window crawls (R175/R178: 4-6 KB/s); PUT ranges of 16 KiB, one request after the other on one connection, keep it
-   at the NGTP speed: each answer carries the reopened window.  The whole body is read into RAM before the handler runs (at most MGR_MAX_BODY), so a
+   at the NGTP speed: each answer carries the reopened window.  Pipelined requests (R238: a PC keeps MGR_PUT_INFLIGHT
+   ranges in flight) are read and answered strictly in order: what a recv() brought after one request is the start of
+   the next (http_one's *have).  The whole body is read into RAM before the handler runs (at most MGR_MAX_BODY), so a
    range's CRC is checked before anything is written.  The router is a plain function (mgr_route) that the
    unit tests call without sockets. */
 #include <stdio.h>
@@ -596,6 +598,7 @@ static void early(int fd, int status, const char *code, const char *msg, uint32_
 }
 
 static volatile int s_queued;           /* connections waiting for a handler (an idle keep-alive gives way) */
+static volatile uint32_t s_quiet_lines; /* range answers not logged since the last line (a count only: no lock) */
 
 /* One request on fd.  head[0..*have) holds what was received after the previous request (keep-alive); on return it
    holds what came after this one.  1 = the connection may serve another request, 0 = close it. */
@@ -706,7 +709,19 @@ static int http_one(int fd, const char *peer, char *head, int *have, int hb, int
     mgr_route(rq, &rs);
     g_net_requests++;
     mgr_ui_last("%s %s %d", rq->method, rq->path, rs.status);
-    mgr_log("HTTP %s %s?%s %d", rq->method, rq->path, rq->query, rs.status);
+    /* R238: no line for a routine range (rs.quiet: a PUT / image range that did not finish the file, a GET range past
+       offset 0).  Standalone, printf goes to the SCIF at 115200 baud and KOS writes it by busy-waiting: a ~85-character
+       line held the handler about 7 ms, a quarter of a 16 KiB PUT range's time on hardware (R235: ~30 ms a range).
+       The next logged line says how many were left out. */
+    if (rs.quiet) {
+        s_quiet_lines++;
+    } else {
+        uint32_t q = s_quiet_lines;
+        s_quiet_lines = 0;
+        if (q) mgr_log("HTTP %s %s?%s %d (+%u range answers not logged)", rq->method, rq->path, rq->query, rs.status,
+                       (unsigned)q);
+        else mgr_log("HTTP %s %s?%s %d", rq->method, rq->path, rq->query, rs.status);
+    }
     if (rs.exit_after) keep = 0;
     mgr_hb(hb, 's');
     if (send_resp(fd, &rs, keep)) keep = 0;

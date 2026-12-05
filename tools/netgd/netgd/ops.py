@@ -574,6 +574,9 @@ def _drive_job_inner(client, j, plan, total, progress, verify, log):
     jid = j["job"]
     crc_fails = 0
     readers = {}
+    # R238: a file's ranges pipelined on a connection of their own (client.put_depth(); None = one at a time)
+    mk = getattr(client, "put_pipeline", None)
+    pipe = mk() if mk is not None else None
 
     def done_bytes(job):
         return sum(int(f.get("have", 0)) for f in job.get("files", []))
@@ -609,10 +612,17 @@ def _drive_job_inner(client, j, plan, total, progress, verify, log):
             if rd is None:
                 rd = readers[idx] = _Reader(pf)
             off, size = int(fj.get("have", 0)), int(fj["size"])
-            n = min(client.upload_bytes, size - off)
-            data = rd.read(off, n)
             try:
-                j = client.image_put(jid, idx, off, data)
+                if pipe is not None:
+                    def make(o, idx=idx, size=size, rd=rd):
+                        d = rd.read(o, min(client.upload_bytes, size - o))
+                        p, q, h = client.image_query(jid, idx, o, d)
+                        return p, q, h, d
+                    j = pipe.result((jid, idx), off, size, make)
+                else:
+                    n = min(client.upload_bytes, size - off)
+                    data = rd.read(off, n)
+                    j = client.image_put(jid, idx, off, data)
                 crc_fails = 0
             except cl.OffsetMismatch:
                 j = client.job(jid)
@@ -624,6 +634,8 @@ def _drive_job_inner(client, j, plan, total, progress, verify, log):
                     time.sleep(client.backoff_s)
                 j = client.job(jid)
     finally:
+        if pipe is not None:
+            pipe.close()
         for r in readers.values():
             r.close()
 

@@ -472,6 +472,7 @@ void api_sd_file_get(mgr_req_t *rq, mgr_resp_t *rs)
     rs->binlen = (uint32_t)len;
     rs_header(rs, "X-CRC32: %08X\r\nX-File-Size: %llu\r\nX-Offset: %llu\r\n", (unsigned)ng_crc32(0, b, (size_t)len),
               (unsigned long long)fno.fsize, (unsigned long long)off);
+    rs->quiet = off > 0;                        /* R238: the first range of a read is logged, the rest are not */
 out:
     unlock_sd();
 }
@@ -752,6 +753,7 @@ done:
     jw_u64(j, "size", up.size);
     jw_u64(j, "have", up.have);
     jw_bool(j, "complete", 0);
+    rs->quiet = off > 0;                        /* R238: offset 0, errors and the last range are still logged */
 out:
     unlock_sd();
 }

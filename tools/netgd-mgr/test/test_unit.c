@@ -1074,6 +1074,37 @@ static void t_vmu_date(void)
     CHECK(vc_decode_timestamp(zero, v) == 0);
 }
 
+/* R238: the 4-byte-step ng_crc32 against a bit-by-bit CRC-32, at every start alignment and the lengths around the
+   steps, chained from a running value, and over a 16 KiB range */
+static uint32_t crc_bitwise(uint32_t crc, const uint8_t *p, size_t n)
+{
+    crc = ~crc;
+    while (n--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++) crc = (crc & 1) ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+    }
+    return ~crc;
+}
+
+static void t_crc_slices(void)
+{
+    static uint8_t buf[16384 + 16];
+    uint32_t x = 99;
+    int bad = 0;
+    for (size_t i = 0; i < sizeof buf; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; buf[i] = (uint8_t)x; }
+    for (size_t a = 0; a < 8; a++)
+        for (size_t n = 0; n <= 40; n++) {
+            if (ng_crc32(0, buf + a, n) != crc_bitwise(0, buf + a, n)) bad++;
+            if (ng_crc32(0xDEADBEEFu, buf + a, n) != crc_bitwise(0xDEADBEEFu, buf + a, n)) bad++;
+        }
+    for (size_t a = 0; a < 4; a++) {
+        if (ng_crc32(0, buf + a, 16384) != crc_bitwise(0, buf + a, 16384)) bad++;
+        if (ng_crc32(ng_crc32(0, buf + a, 4097), buf + a + 4097, 16384 - 4097) != crc_bitwise(0, buf + a, 16384)) bad++;
+    }
+    CHECK(bad == 0);
+    CHECK(ng_crc32(0, "123456789", 9) == 0xCBF43926u);
+}
+
 /* R231: ng_crc32_combine against one pass, for many split points and both the cached and a fresh length */
 static void t_crc_combine(void)
 {
@@ -1159,6 +1190,7 @@ static void t_crc_combine_random(void)
 
 int main(int argc, char **argv)
 {
+    t_crc_slices();
     t_crc_combine();
     t_crc_combine_random();
     const char *img = argc > 1 ? argv[1] : "build/test_unit.img";

@@ -10,7 +10,11 @@ Test hooks (all thread-safe):
   approval policy:  dc.approval = "approve" | "deny" | "manual" (then dc.press_a() / dc.press_b()); dc.allow_all
   session:          dc.lose_arm(reason), dc.lose_arm_after_bytes = N (image data), dc.fw_sdw = False
   wire faults:      dc.corrupt_puts = N (flip a byte of the next N PUT bodies), dc.drop_responses = N (do the work but
-                    close without answering the next N requests), dc.fragmented = True
+                    close without answering the next N requests), dc.fragmented = True,
+                    dc.cut_puts_after = N (read N more PUT bodies, then close at the next one without doing it),
+                    dc.swallow_answers = N (do the next N requests, answer none of them, keep the connection)
+  keep-alive (R238): dc.keep_alive = True keeps connections open (pipelined requests are read and answered in order,
+                    as netgd-mgr does) and says limits.keep_alive; dc.put_inflight = N adds limits.put_inflight
   card:             dc.add_file(path, data), dc.read(path), dc.exists(path), dc.corrupt(path)
   VMU:              dc.vmus[slot] (bytearray or None), dc.vmu_add(slot, name, data, protected=False)
   log:              dc.requests: [(method, path)]
@@ -180,6 +184,10 @@ class FakeDC(object):
         self.approvals, self.appr_seq, self.waiting = {}, 0, None
         self.events, self.seq = [], 0
         self.corrupt_puts = self.drop_responses = 0
+        self.cut_puts_after = None
+        self.cut_every_put = False
+        self.swallow_answers = 0
+        self.keep_alive, self.put_inflight = False, None
         self.fragmented = False
         self.lose_arm_after_bytes = None
         self._img_bytes = 0
@@ -450,7 +458,15 @@ class FakeDC(object):
                      "guard": self._guard_info(), "approval": {"allow_all": self.allow_all, "waiting": self.waiting},
                      "busy": next((j.id for j in self.jobs.values() if j.state in ("pulling", "verifying", "running")),
                                   None),
-                     "limits": dict(LIMITS, ckp_bytes=self.ckp_bytes), "vmu": vm}
+                     "limits": self._limits(), "vmu": vm}
+
+    def _limits(self):
+        lim = dict(LIMITS, ckp_bytes=self.ckp_bytes)
+        if self.keep_alive:
+            lim["keep_alive"] = True
+        if self.put_inflight is not None:
+            lim["put_inflight"] = self.put_inflight
+        return lim
 
     def r_arm(self, q, h, b):
         self._arm()
@@ -1473,6 +1489,7 @@ class _Handler(BaseHTTPRequestHandler):
         q = dict((k, v[-1]) for k, v in parse_qs(u.query, keep_blank_values=True).items())
         hdr = dict((k.lower(), v) for k, v in self.headers.items())
         body = b""
+        body_read = self.command not in ("PUT", "POST", "PATCH")
         try:
             if self.command in ("PUT", "POST", "PATCH"):
                 if "content-length" not in hdr:
@@ -1488,6 +1505,16 @@ class _Handler(BaseHTTPRequestHandler):
                     parts.append(piece)
                     left -= len(piece)
                 body = b"".join(parts)
+                body_read = left == 0
+            if self.command == "PUT":
+                with dc.lock:
+                    if dc.cut_every_put:
+                        return
+                    if dc.cut_puts_after is not None:
+                        if dc.cut_puts_after <= 0:
+                            dc.cut_puts_after = None
+                            return              # closed (close_connection) without doing it
+                        dc.cut_puts_after -= 1
             res = dc.dispatch(self.command, u.path, q, hdr, body)
         except ApiError as e:
             res = (e.status, e.body())
@@ -1497,16 +1524,21 @@ class _Handler(BaseHTTPRequestHandler):
             if dc.drop_responses > 0:
                 dc.drop_responses -= 1
                 return
+            if dc.swallow_answers > 0:      # done, no answer, the connection stays (for the next pipelined one)
+                dc.swallow_answers -= 1
+                self.close_connection = not dc.keep_alive
+                return
         status, payload = res[0], res[1]
         extra = res[2] if len(res) > 2 else {}
         if isinstance(payload, (bytes, bytearray)):
             data, ctype = bytes(payload), "application/octet-stream"
         else:
             data, ctype = json.dumps(payload).encode("utf-8"), "application/json"
+        keep = dc.keep_alive and body_read and hdr.get("connection", "").lower() != "close"
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "keep-alive" if keep else "close")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Expose-Headers", "ETag, X-CRC32, X-File-Size, X-Offset")
         for k, v in extra.items():
@@ -1514,6 +1546,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         for i in range(0, len(data), CHUNK):
             self.wfile.write(data[i:i + CHUNK])
+        self.close_connection = not keep
 
     def do_OPTIONS(self):
         self.close_connection = True

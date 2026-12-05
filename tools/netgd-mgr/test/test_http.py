@@ -5,6 +5,7 @@ http.client (one request per connection, as the DC answers).  Python 3 standard 
     python test/test_http.py            (after: make -f Makefile.host)
 """
 import http.client
+import io
 import json
 import os
 import shutil
@@ -943,6 +944,132 @@ class HttpTest(unittest.TestCase):
         finally:
             for k in idle:
                 k.close()
+        st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
+        self.assertEqual(st, 200, b)
+
+    def test_17b_pipelined_put(self):
+        """LOG R238: PUT ranges pipelined (2 in flight on one connection): answered in order, a bad range mid-pipeline
+        (the one behind it gets offset_mismatch with the DC's have), a connection cut with a range and a half sent
+        (the whole range is taken, the half is not), resume from `have`; the routine range answers are not logged;
+        and the PC client (tools/netgd) end to end with its pipeline on the direct (>= 1 MiB) and the FIL path."""
+        st, b = self.s.req("POST", "/api/session/arm")
+        self.assertEqual(st, 200, b)
+        st, info = self.s.req("GET", "/api/info")
+        self.assertEqual(info["limits"]["put_inflight"], 2)
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/38")[0], 201)
+        R = 16384
+        data = pattern(70 * R + 777, 38)                # > 1 MiB: the direct path (R231)
+        path = "/38/pipe.bin"
+
+        class Pipe(object):
+            def __init__(self, port):
+                self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+                self.rf = self.sock.makefile("rb")
+
+            def put(self, off, n=None, bad=False, cut=None):
+                n = R if n is None else n
+                chunk = data[off:off + n]
+                c = crc(chunk) ^ (1 if bad else 0)
+                fc = "X-File-CRC32: %s\r\n" % hx(crc(data)) if off + len(chunk) == len(data) else ""
+                head = ("PUT /api/sd/file?path=%s&offset=%d&size=%d HTTP/1.1\r\nHost: 127.0.0.1\r\nX-CRC32: %s\r\n%s"
+                        "Content-Length: %d\r\n\r\n" % (quote(path), off, len(data), hx(c), fc, len(chunk))).encode()
+                msg = head + chunk
+                self.sock.sendall(msg if cut is None else msg[:len(head) + cut])
+
+            def answer(self):
+                line = self.rf.readline()
+                st = int(line.split()[1])
+                n = 0
+                while True:
+                    h = self.rf.readline()
+                    if h in (b"\r\n", b""):
+                        break
+                    k, _, v = h.decode().partition(":")
+                    if k.lower() == "content-length":
+                        n = int(v)
+                return st, json.loads(self.rf.read(n).decode())
+
+            def close(self):
+                self.rf.close()
+                self.sock.close()
+
+        p = Pipe(self.port)
+        p.put(0)
+        st, b = p.answer()
+        self.assertEqual((st, b["have"]), (200, R))
+        p.put(R)
+        p.put(2 * R)                                    # two in flight
+        self.assertEqual(p.answer()[1]["have"], 2 * R)
+        self.assertEqual(p.answer()[1]["have"], 3 * R)
+        p.put(3 * R, bad=True)                          # a bad range, one behind it
+        p.put(4 * R)
+        st, b = p.answer()
+        self.assertEqual((st, b["error"]), (422, "crc_mismatch"))
+        st, b = p.answer()
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 3 * R))
+        p.put(3 * R)                                    # the same connection goes on
+        p.put(4 * R)
+        self.assertEqual(p.answer()[1]["have"], 4 * R)
+        self.assertEqual(p.answer()[1]["have"], 5 * R)
+        p.put(5 * R)
+        p.put(6 * R, cut=R // 2)                        # a range and half of the next, then the PC is gone
+        time.sleep(0.3)
+        p.close()
+        time.sleep(0.3)
+        p = Pipe(self.port)
+        p.put(1, n=1)                                   # where does the DC stand (the resume question)
+        st, b = p.answer()
+        self.assertEqual((st, b["error"], b["have"]), (409, "offset_mismatch", 6 * R))
+        off = 6 * R
+        out = []
+        while off < len(data):                          # the rest, always 2 in flight
+            p.put(off, min(R, len(data) - off))
+            out.append(off)
+            off += R
+            if len(out) >= 2:
+                out.pop(0)
+                st, b = p.answer()
+                self.assertEqual(st, 200, b)
+        st, b = p.answer()
+        self.assertEqual((st, b["complete"], b["crc32"]), (201, True, hx(crc(data))), b)
+        p.close()
+        got = b""
+        while len(got) < len(data):
+            st, body, h = self.s.req("GET", "/api/sd/file?path=%s&offset=%d&length=%d" % (quote(path), len(got), 1 << 20), raw=True)
+            self.assertEqual(st, 200)
+            got += body
+        self.assertEqual(got, data)
+        # routine answers are not logged; the next logged line says how many
+        self.log.flush()
+        with open(self.log.name) as f:
+            text = f.read()
+        self.assertIn("range answers not logged)", text)
+        self.assertNotIn("path=%s&offset=%d&" % (quote(path), 20 * R), text)
+        self.assertIn("path=%s&offset=0&" % quote(path), text)
+        # the PC client: put_depth from /api/info, 2 in flight, direct and FIL path, both read back
+        sys.path.insert(0, os.path.join(REPO, "tools", "netgd"))
+        try:
+            from netgd import client as ncl
+        finally:
+            sys.path.pop(0)
+        c = ncl.NetgdClient("127.0.0.1", self.port, timeout=30, retries=2)
+        made = []
+        orig = c.put_pipeline
+
+        def spy(depth=None):
+            pp = orig(depth)
+            made.append(pp)
+            return pp
+        c.put_pipeline = spy
+        self.assertEqual(c.put_depth(), 2)
+        for name, d in (("cl-big.bin", pattern(2 * 1024 * 1024 + 5, 39)), ("cl-small.bin", pattern(200 * 1024 + 9, 40))):
+            r = c.write_file("/38/" + name, d, len(d), file_crc=crc(d))
+            self.assertTrue(r["complete"])
+            self.assertEqual(made[-1].most, 2)
+            buf = io.BytesIO()
+            c.read_file("/38/" + name, buf)
+            self.assertEqual(buf.getvalue(), d)
+        c.close()
         st, b = self.s.req("POST", "/api/session/end", {"abort": False, "exit": False})
         self.assertEqual(st, 200, b)
 
