@@ -3673,6 +3673,56 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - 実機の確認（R237 の手順に追加）：位置の数え方が変わったので、CRAZY TAXI（15）・0151・cue のフォルダ（174）を 1 つずつ起動してタイトルまで。**実機未確認**。
 - 関連：`tools/netgd-menu/src/{nm_fwpos.c,nm_fwpos.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、`common/psload/examples/fwpos_oracle.rs`、`common/psload/tests/b7rob.rs`、R237・R239。
 
+### R241 実機試験の前のバグ探し：R238 のパイプライン・DC の HTTP の区切り・4 バイトずつの CRC（Opus、Sonnet の独立レビュー）
+
+- 担当：Opus（調べ・試験）、Sonnet（コードだけを渡した独立レビュー）。ブランチ `fix/pre-hw3`（worktree `H:\OpenGDEmu-wt-debug3`、`build/netgd-b4` の 3742dae9 から）。push・マージしていない。実機・BBA・dc-tool-ip には触れていない。
+- 結論：**直すべきバグは見つからなかった**。コードの変更はなし、試験を 2 つ足した。
+- KOS 2.3 の TCP（DreamSDK の `kernel/net/net_tcp.c`）で確かめたこと：
+  - `recv()` は `rcv.wnd` を増やす（1,257 行付近）が ACK は出さない。答えのセグメントは送るときの `rcv.wnd` を載せる（2,077・2,179 行付近）。
+  - DC が範囲 N を読み終えて答えを出すと、PC の知る窓の右端は「N の終わり + 20 KiB」以上になる。範囲（16 KiB + ヘッダ約 300 B）が窓に入る限り、DC が待つ範囲の残りを PC が閉じた窓の前で待つことはない。深さ 2 でも 3・4 でも同じ。
+  - 窓が 0 になる（バッファ 20 KiB が満ち、持続タイマーが動く）のは毎回起こりうる。ただし次の答えが窓を開けるので止まらない。
+  - 捨てのモデル（KOS の窓 + `http_one` の読み方 + PC の深さ D、乱数で 300 回 × 40 範囲）でも止まりはなかった。
+  - PC の一度の送りの最大は、深さ 1 で約 16.7 KiB、深さ 2 で窓いっぱいの **20 KiB**。R178 の「損失なしの上限 20 KiB」の中には入るが、余裕はなくなった（下の残りの心配）。
+  - `close()` は FIN を送り、RST は送らない。早い誤り（400・411・431・403）で読まれずに残った後ろの範囲は、PC から見ると「答えのあと切断」になる。
+- 古い netgd-mgr（1ee48b3d、フォルダ 178）：
+  - `mgr_http.c` は keep-alive が入った 57ed2ba4 から R238 まで、ルート表のほかは同じ。重ねた要求の続き（`*have`・`more`）、本体の読み（`want - bh` までしか読まない）、keep-alive も同じ。
+  - `plat_kos.c` の受信窓 20,480 B（`NM_NET_RCVBUF_DEFAULT`）も同じ。
+  - だから **`put_inflight` の無い keep-alive の DC で既定 2 のままにした**（1 に戻す理由が無い）。
+- HTTP サーバの区切り：
+  - 2 つの要求が 1 回の `recv()` に入る場合：`more` を次の要求の頭へ移す。小さい本体なら次の本体まで入るが、それも正しく扱う。
+  - ヘッダが途中で切れる場合：`got>0` の道で続きを読む。
+  - 範囲 N が `crc_mismatch` や `offset_mismatch` でも、本体は読み終えてから答えるので、流れはずれない。後ろの範囲は順に `offset_mismatch`（`have`）を受ける。
+  - G7 の A の許可は offset 0 だけで、offset 0 は重ねない。
+  - `rearm_needed`・`session_ended`・持ち主の固定は、型つきの誤りとして上がる。
+- PC（`PutPipeline`）：
+  - 失われた答え・後ろの範囲の成功（drain）・使い回しの接続が切れていた場合・ファイルの切り替え（イメージ・ジョブの key）を読んだ。
+  - 範囲を 2 回書く・飛ばす・順を変える道は無い。DC の `up.have == off`（イメージは `im.have[next]`）でしか書かない。
+  - 最後の X-File-CRC32 は、`put_file`・ops のどちらも付けている。
+- CRC（slicing by 4）：
+  - SH4 の `recv_crc32.o` を `sh-elf-objdump` で見た。`mov.l @r10+` は 4 バイト整列のあとの道だけにある（`tst #3` の後）ので、整列していない 32 ビットの読みは無い。
+  - ビッグエンディアンでは `#if` で 1 バイトずつだけになる。
+  - 表を 2 つのスレッドが作っても同じ値を書くだけ。
+- 足した試験：
+  - `test_unit.c` `t_crc_slices`：整列 0〜7 × 長さ 0〜1,024 × 初期値 3 つ、乱数の 2,000 回（始まり・長さ・分け目）を 1 ビットずつの CRC と比べる。
+  - `test_http.py` `test_17c_pipelined_framing`：1 回の送りに丸ごと 3 要求（700 B の範囲）、1〜7 バイトに切った 2 要求（ヘッダの途中で切れる）、CRC 誤りの範囲 + その後ろの範囲 + GET を 1 回で送る（422 → 409 `have` → 200、同じ接続が続く）、残り 4 つで 201・CRC 一致・読み戻し一致。
+- 試験の結果：
+  - netgd-mgr `make -f Makefile.host CC=gcc test`：unit 478、store 27、fuzz 200,000、HTTP 32 件 OK。
+  - quick powercut OK。
+  - tools/netgd 306 件 OK（skip 1）。
+  - netgd-recv `test/run_tests.py` OK。
+  - netgd-menu `test/run_tests.py` 123 件 OK。
+- CDI：
+  - `H:\netgd-test\hwkit\mgr-pipe\` を作り直した（DC のコードは R238 と同じ）。
+  - `netgd-mgr.cdi` の sha256 は `8bd4928024b9dc89e8aeb377fafb8d320dd3d79ca3902ecff8e625209546efd1`。
+  - `netgd-mgr.elf` の sha256 は `2247aec7552dfe601c66ff999235e9a621d9dc8ab1264cc610cdfad2237778fd`。
+- Sonnet のレビュー：must-fix なし。小さい指摘は次の 3 つで、どれも直さなかった。
+  - (1) 403・411・431 は後ろの本体を読まずに閉じる。KOS は FIN なので答えは届く。最悪でも `ConnectError` で数回やり直すだけ。
+  - (2) 使い回しの接続の 1 回のやり直しは、DC の `have` の照合で守られている。
+  - (3) `--put-inflight` 3・4 は利がなく、drain が最大 5 s × 深さになる。上限 4 のまま残した。
+- 残りの心配（実機で見ること）：
+  - 深さ 2 では、PC の一度の送りが窓いっぱい（20 KiB、約 14 セグメント）まで届く。カードの書き（74 ms）の間にも届く。BBA のリングが溢れて順番違いが積まれると（R178）、範囲の CRC で 422 → 切断 → やり直しになる。データは壊れないが遅くなる。
+  - R238 の手順 5（`--put-inflight 1` で比べる）で、遅くなったり止まりが繰り返したりしないかを見る。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
