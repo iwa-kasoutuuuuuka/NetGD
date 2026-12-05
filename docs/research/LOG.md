@@ -3532,6 +3532,13 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - **E（VMU 書き込み）**：捨ててよい VMU が無いので省略。H8・H7：プローブ無しで省略。
 - 残り：netgd-menu に G1 の保護を外す処理（dcload 起動時）、既定を v7n に、PUT のパイプライン化（KOS の受信窓）、試験後のカードの chkdsk（未実施）。
 
+### R236 読みの既定を v7n に、netgd-menu の G1 の保護（Opus、Sonnet 検証）
+
+- **既定を v7n に**（判断メモ §8 の 2、R235 の H1〜H5 合格を受けて、ユーザーの了承）：`common/psload/src/b7.rs` に `Rd::DEFAULT = V7n`、未指定・空は v7n、`v6` は明示。`mcu/netgd/src/b4_srv.rs` の `RD`：未指定で `NETGD_B7_RD=v4` のときだけ v6（v4 は先読みと併用できない）。テスト（psload 34 組）更新。
+- ビルド：b4・b4+resident・v4（未指定 → v6）OK。製品の設定（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto`、b4+resident）text+data 113,072 B（上限 114,176）。`NETGD_B4_DIAG=1 NETGD_B4_SDW=0` は v7n・v6 とも入る。DIAG+SDW は v6 でも入らない（もとからの制限、R218）。
+- **netgd-menu**：`main()` の先頭（画面・BIOS フォントより前、ほかのスレッドが無いうち）で `fw_bus_enable()`。dcload から起動したとき「The drive did not answer 52 00」（R235）だったのは G1 の保護が残っていたため（netgd-mgr は e9eaaac8 で同じ処理）。保護がもう外れていれば何もしない（GDmenu のフォルダ 01 から起動したとき）。ELF に `_fw_bus_enable` を確認。実機未確認。
+- Sonnet の検証：問題なし。指摘（任意）：保護を外しても 3 にならなかったときの表示、古い文書の「既定 v6」→ 追記で対応（`read-mode-default.md`・`read-speed-r223.md`）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3632,3 +3639,4 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 | 2026-12-05 | PC の `send` は Redump の GD-ROM の cue/bin を**普通のファイル**として送る（`.bin` は cue の名前のまま、`.cue` は `disc.cue` で最後）。netgd-mgr のイメージ・ジョブ（マニフェストの型）は変えない。MCP の `sd_install_mgr` は空き番号をプレビューで決めて確定に渡す（R228） | DC 側の C を変えると KOS の作り直しと実機が要る。最後に `.cue` を置けば、ファームが途中のフォルダをイメージと見ない。プレビューと実行の行き先を同じにする | Opus（実機未確認） |
 | 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |
 | 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
+| 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |

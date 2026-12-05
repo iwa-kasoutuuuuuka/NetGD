@@ -2097,14 +2097,18 @@ pub(super) const RD_V4: bool = match option_env!("NETGD_B7_RD") {
         _ => panic!("NETGD_B7_RD: v5 or v4"),
     },
 };
-/// R223: `NETGD_B8_RD` at build time ([`b7r::Rd`]). Unset / `v6`: b7v6's
-/// path (each chunk: SD, push, arm, drain, DMA off). `v7`: the next chunk's
-/// window is read from the card while the host drains the armed one; the
-/// CRC of a chunk with a successor runs while the DMAC pushes it. `v7n`:
-/// `v7` without the DMA read's CRC (`PF b4 x` / `PF b4 r` show 0).
-pub(super) const RD: b7r::Rd = match b7r::Rd::parse(option_env!("NETGD_B8_RD")) {
-    Some(r) => r,
-    None => panic!("NETGD_B8_RD: v6, v7 or v7n"),
+/// R223: `NETGD_B8_RD` at build time ([`b7r::Rd`]). `v6`: b7v6's path (each
+/// chunk: SD, push, arm, drain, DMA off). `v7`: the next chunk's window is
+/// read from the card while the host drains the armed one; the CRC of a chunk
+/// with a successor runs while the DMAC pushes it. `v7n`: `v7` without the DMA
+/// read's CRC (`PF b4 x` / `PF b4 r` show 0). Unset: `v7n` since R236
+/// (hardware H1-H5 passed, R235), except with `NETGD_B7_RD=v4`, which keeps `v6`.
+pub(super) const RD: b7r::Rd = match option_env!("NETGD_B8_RD") {
+    None if RD_V4 => b7r::Rd::V6,
+    v => match b7r::Rd::parse(v) {
+        Some(r) => r,
+        None => panic!("NETGD_B8_RD: v6, v7 or v7n"),
+    },
 };
 const _: () = assert!(!(RD_V4 && RD.prefetch()), "NETGD_B7_RD=v4 goes with NETGD_B8_RD=v6 only");
 /// The read path's name in `PF b4 v5` / `PF b4 tp` (`v4`, `v6`, `v7`, `v7n`;
