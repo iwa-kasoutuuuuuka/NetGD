@@ -638,9 +638,14 @@ class Controller(object):
         host = self.host
 
         def work():
-            names = [e.name for e in self.backend.list_sd().root]
+            listing = self.backend.list_sd()
+            names = [e.name for e in listing.root]
+            # the plan was made on the tree shown: redo it on the card as it is now (a folder gone, a duplicate
+            # number or a name made meanwhile -> refused before anything is written)
+            fresh = plan.rebase([(e.name, e.is_dir, [(c.name, c.is_dir) for c in (e.children or ())],
+                                  e.is_dir and m.rn_fixed(e)) for e in listing.root])
             try:
-                j = rn.Journal.create(plan, jdir, host=host)     # on disk before the first rename
+                j = rn.Journal.create(fresh, jdir, host=host, total_bytes=listing.total)   # before the 1st rename
             except OSError as e:
                 raise _JournalError(e)
             try:
@@ -667,8 +672,10 @@ class Controller(object):
             elif isinstance(cause, b.RearmNeeded):
                 self.state = b.ConnState(self.state.connected, False, self.host, self.state.app)
             self._refresh_conn()
-            self.view.error(tr("rn.failed", error=m.error_message(cause, self.host),
-                               state=m.rn_state_text(e.journal, e.step)))
+            state = m.rn_state_text(e.journal, e.step)
+            if not e.saved:
+                state += "\n" + tr("rn.state.unsaved")
+            self.view.error(tr("rn.failed", error=m.error_message(cause, self.host), state=state))
             if not isinstance(cause, b.NetworkDown):
                 self.runner.post(self.refresh_sd)
         elif isinstance(e, rn.PlanError):
@@ -687,20 +694,27 @@ class Controller(object):
                 return False
             journal = js[0]
         text = tr("rn.resume.text", when=journal.data.get("created", "?"), n=len(journal.steps),
-                  state=m.rn_state_text(journal))
+                  card=m.rn_card_text(journal), state=m.rn_state_text(journal))
         choice = self.view.choose(tr("rn.resume.title"), text, [
             ("forward", tr("rn.resume.forward")), ("undo", tr("rn.resume.undo")), ("forget", tr("rn.resume.forget"))])
         if choice == "forget":
-            journal.data["status"] = "abandoned"
-            journal.save()
-            self.view.info(tr("rn.resume.forgotten", path=journal.path))
-            return True
+            return self._renumber_forget(journal)
         if choice not in ("forward", "undo"):
             return False
         if not self._conn_view().can_write:
             self.view.error(tr("rn.err.arm"))
             return False
 
+        def checked(listing):
+            """the card is read first: another card than the journal's needs an explicit OK"""
+            why = rn.card_mismatch(journal, [e.name for e in listing.root], listing.total)
+            if why and not self.view.confirm(tr("rn.resume.title"), m.rn_mismatch_text(why)):
+                return
+            self.runner.post(lambda: self._renumber_continue(journal, choice))
+
+        return self._run(self.backend.list_sd, checked, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_continue(self, journal, choice):
         def work():
             names = [e.name for e in self.backend.list_sd().root]
             rn.run(journal, self.backend.rename, names, direction=choice)
@@ -711,6 +725,22 @@ class Controller(object):
             self.view.info(tr("rn.done" if choice == "forward" else "rn.undone", n=len(journal.steps)))
 
         return self._run(work, done, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_forget(self, journal):
+        """drop an unfinished journal (the card is not touched): folders still at a temporary name are named,
+        GDmenu does not see them until they are renamed by hand"""
+        tmps = journal.at_tmp()
+        text = tr("rn.forget.confirm.tmp", names="\n".join("  " + t for t in tmps)) if tmps else tr("rn.forget.confirm")
+        if not self.view.confirm(tr("rn.resume.forget"), text):
+            return False
+        journal.data["status"] = "abandoned"
+        try:
+            journal.save()
+        except OSError as e:
+            self.view.error(tr("rn.err.journal", detail=str(e)))
+            return False
+        self.view.info(tr("rn.resume.forgotten", path=journal.path))
+        return True
 
     # ------------------------------------------------------------------------------------------------ VMU
     def _show_vmu(self, slots):

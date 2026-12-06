@@ -1033,6 +1033,96 @@ class RenumberFlowTest(Base):
         self.assertEqual(rows["05"].title, "SAMPLE B")              # stayed
         self.assertEqual(rows["04"].title, "SAMPLE C")              # 09 -> 04
 
+    def _stop_in_phase_2(self):
+        orig = self.be.rename
+        n = [0]
+
+        def flaky(path, new):
+            n[0] += 1
+            if n[0] == 3:
+                raise b.ProtectedError(path, path=path)
+            return orig(path, new)
+        self.be.rename = flaky
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.ctl.renumber()
+        self.be.rename = orig
+
+    def test_resume_on_another_card_needs_ok(self):
+        self._stop_in_phase_2()
+        self.be.total = 64 * 10 ** 9                               # "another card": other capacity
+        self.be._files["OTHER.TXT"] = 1
+        self.be.delete(["02"])                                     # an entry outside the run is gone
+        before = list(self.renames())
+        self.view.choices = ["forward"]
+        self.view.confirms = [False]                               # the warning: No
+        self.ctl.renumber()
+        warn = [x for x in self.view.log if x[0] == "confirm"][-1][2]
+        self.assertIn(i18n.tr("rn.mismatch.head"), warn)
+        self.assertIn("02", warn)
+        self.assertEqual(self.renames(), before)                   # nothing renamed
+        self.assertEqual(len(self.ctl.unfinished_renumber()), 1)
+        self.view.choices = ["forward"]
+        self.view.confirms = [True]                                # explicit OK: goes on
+        self.ctl.renumber()
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+
+    def test_resume_dialog_shows_the_card(self):
+        self._stop_in_phase_2()
+        self.view.choices = [None]
+        self.ctl.renumber()
+        text = [x for x in self.view.log if x[0] == "choose"][-1][2]
+        self.assertIn("192.168.10.2", text)
+        self.assertIn(m.fmt_size(self.be.total), text)
+
+    def test_same_card_resumes_without_warning(self):
+        self._stop_in_phase_2()
+        n_confirms = len([x for x in self.view.log if x[0] == "confirm"])
+        self.view.choices = ["undo"]
+        self.ctl.renumber()
+        self.assertEqual(len([x for x in self.view.log if x[0] == "confirm"]), n_confirms)
+        self.assertEqual(self.names(), ["01", "02", "03", "05", "09"])
+
+    def test_forget_confirm_names_temporary_folders(self):
+        self._stop_in_phase_2()
+        self.view.choices = ["forget"]
+        self.view.confirms = [False]
+        self.assertFalse(self.ctl.renumber())
+        text = [x for x in self.view.log if x[0] == "confirm"][-1][2]
+        self.assertIn("NGRN-05", text)
+        self.assertIn("NGRN-09", text)
+        self.assertIn("GDmenu", text)
+        self.assertEqual(len(self.ctl.unfinished_renumber()), 1)  # declined: kept
+
+    def test_unsaved_journal_reported(self):
+        from netgd import renumber as rn
+        real = rn.Journal.save
+        calls = [0]
+
+        def flaky(j):
+            calls[0] += 1
+            if calls[0] == 4:
+                raise OSError("disk full")
+            real(j)
+        rn.Journal.save = flaky
+        try:
+            self.view.plan_edit = lambda p: p.compact() and True
+            self.ctl.renumber()
+        finally:
+            rn.Journal.save = real
+        self.assertIn(i18n.tr("rn.state.unsaved"), self.view.errors[-1])
+        self.assertIn(i18n.tr("rn.state", new=0, tmp=2, old=0), self.view.errors[-1])
+
+    def test_duplicate_made_behind_the_tree_refused(self):
+        def edit(p):
+            p.compact()
+            self.be.mkdir("004")                                   # 4 made meanwhile (empty): duplicate of the new 04
+            return True
+        self.view.plan_edit = edit
+        self.ctl.renumber()
+        self.assertEqual(self.renames(), [])
+        self.assertIn("004", self.view.errors[-1])
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+
     def test_texts_in_both_languages(self):
         for key in [k for k in i18n.JA if k.startswith("rn.")]:
             self.assertIn(key, i18n.EN)

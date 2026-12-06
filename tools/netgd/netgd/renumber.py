@@ -42,11 +42,12 @@ class PlanError(Exception):
 
 
 class RunError(Exception):
-    """a run stopped: `cause` is the exception, the journal (saved) says where every folder is"""
+    """a run stopped: `cause` is the exception, the journal says where every folder is (in memory always; on disk
+    unless `saved` is False: then the file may be one rename behind, which locate() settles from the card)"""
 
-    def __init__(self, cause, journal, step=None):
+    def __init__(self, cause, journal, step=None, saved=True):
         Exception.__init__(self, str(cause))
-        self.cause, self.journal, self.step = cause, journal, step
+        self.cause, self.journal, self.step, self.saved = cause, journal, step, saved
 
 
 # ------------------------------------------------------------------------------------------------------- names
@@ -211,6 +212,25 @@ class Plan(object):
         """[(Folder, new name)] of the folders that are renamed"""
         return [(f, self.new_name(f)) for f in self.folders if self.new_name(f) != f.name]
 
+    def rebase(self, root, fixed_root=True):
+        """the same edits on a FRESH listing of the card (run time): every planned folder must still be there as a
+        movable folder; folders that appeared meanwhile keep their numbers; then check() (a duplicate number or a
+        name made meanwhile).  -> the new Plan.  Raises PlanError("stale") when the renames would differ."""
+        fresh = Plan(root, width=self.width)
+        for f in self.folders:
+            try:
+                g = fresh.folder(f.name)
+            except PlanError:
+                raise PlanError("stale", names=f.name)
+            if g.fixed and f.target != f.number:
+                raise PlanError("fixed", name=f.name)
+            g.target = f.target
+        fresh.check()
+        if [(f.name, n) for f, n in fresh.changes()] != [(f.name, n) for f, n in self.changes()]:
+            raise PlanError("stale", names=", ".join(sorted({f.name for f, _n in fresh.changes()} ^
+                                                            {f.name for f, _n in self.changes()})) or "?")
+        return fresh
+
     def check(self):
         """the plan must leave every number with one folder (unless the card already had the duplicate and
         neither moved) and no new name may hit an entry that stays"""
@@ -268,16 +288,47 @@ def temp_names(olds, taken):
             if t.lower() not in used and len(t) <= 12:
                 break
             k += 1
-            if k > 26:
-                t = "%s%03d" % ("NGR", i)
+            if k > 26:                          # every suffix taken: NGR000, NGR001 ... whichever is free
+                n = i
+                while True:
+                    t = "NGR%03d" % n
+                    if t.lower() not in used:
+                        break
+                    n += 1
                 break
         used.add(t.lower())
         out.append(t)
     return out
 
 
+def plain_name(n):
+    """a top-level SD name a journal may hold: no path separators, no '.' / '..', no control characters"""
+    return (isinstance(n, str) and 0 < len(n) <= 64 and n not in (".", "..") and not n.startswith(" ")
+            and not any(c in '/\\:*?"<>|' or ord(c) < 0x20 for c in n))
+
+
+def card_mismatch(journal, names, total_bytes=None):
+    """does the card look like the one the journal was written for?  -> [(reason, fmt)] ([] = it does):
+    ("total", {was, now}) another capacity; ("names", {names}) entries that stayed out of the run are gone.
+    A journal without a "card" record (older) gives [("unknown", {})]."""
+    card = journal.data.get("card")
+    if not isinstance(card, dict):
+        return [("unknown", {})]
+    out = []
+    was = card.get("total_bytes") or 0
+    if was and total_bytes and int(was) != int(total_bytes):
+        out.append(("total", {"was": int(was), "now": int(total_bytes)}))
+    have = {n.lower() for n in names}
+    gone = [n for n in card.get("staying") or [] if isinstance(n, str) and n.lower() not in have]
+    if gone:
+        out.append(("names", {"names": ", ".join(gone[:10]) + (" ..." if len(gone) > 10 else "")}))
+    return out
+
+
 class Journal(object):
-    """{"version", "created", "host", "direction", "status", "steps": [{"old", "tmp", "new", "loc"}]}
+    """{"version", "created", "host", "card": {"total_bytes", "staying"}, "direction", "status",
+    "steps": [{"old", "tmp", "new", "loc"}]}; card: which card it was written for (the capacity and the root
+    names the run does not touch)
     status: running | done | undone | failed (stopped; resume or undo)"""
 
     def __init__(self, path, data):
@@ -296,7 +347,7 @@ class Journal(object):
         return self.status in ("running", "failed")
 
     @classmethod
-    def create(cls, plan, directory, host="", clock=time.time):
+    def create(cls, plan, directory, host="", clock=time.time, total_bytes=0):
         plan.check()
         ch = plan.changes()
         if not ch:
@@ -309,8 +360,10 @@ class Journal(object):
         while os.path.exists(path):
             k += 1
             path = os.path.join(directory, "renumber-%s-%d.json" % (stamp, k))
+        moving = {f.name.lower() for f, _n in ch}
+        staying = sorted(n for n, _d, _c, _f in plan.root if n.lower() not in moving)
         data = {"version": JOURNAL_VERSION, "created": stamp, "host": host, "direction": "forward",
-                "status": "running",
+                "status": "running", "card": {"total_bytes": int(total_bytes or 0), "staying": staying},
                 "steps": [{"old": f.name, "tmp": t, "new": n, "loc": "old"} for (f, n), t in zip(ch, tmps)]}
         j = cls(path, data)
         j.save()
@@ -325,7 +378,7 @@ class Journal(object):
         for s in data["steps"]:
             if not all(isinstance(s.get(k), str) and s.get(k) for k in ("old", "tmp", "new", "loc")):
                 raise ValueError("broken journal step in %s" % path)
-            if s["loc"] not in ("old", "tmp", "new"):
+            if s["loc"] not in ("old", "tmp", "new") or not all(plain_name(s[k]) for k in ("old", "tmp", "new")):
                 raise ValueError("broken journal step in %s" % path)
         return cls(path, data)
 
@@ -412,7 +465,10 @@ def run(journal, rename, names, direction="forward", check=None, on_step=None):
     for s, l in zip(journal.steps, locs):
         s["loc"] = l
     journal.data["status"] = "running"
-    journal.save()
+    try:
+        journal.save()
+    except OSError as e:
+        raise RunError(e, journal, None, saved=False)       # nothing renamed
     src, dst = ("old", "new") if direction == "forward" else ("new", "old")
     work = [(s, src) for s in journal.steps if s["loc"] == src] + \
            [(s, "tmp") for s in journal.steps if s["loc"] in (src, "tmp")]
@@ -428,13 +484,23 @@ def run(journal, rename, names, direction="forward", check=None, on_step=None):
         except Exception as e:      # noqa: BLE001 - every failure stops the run with the journal saved
             journal.data["status"] = "failed"
             journal.data["error"] = "%s: %s" % (type(e).__name__, e)
-            journal.save()
+            try:
+                journal.save()
+            except OSError:
+                raise RunError(e, journal, s, saved=False)
             raise RunError(e, journal, s)
         s["loc"] = to
-        journal.save()
+        try:
+            journal.save()
+        except OSError as e:        # the rename went through; the file is one step behind (locate() copes)
+            journal.data["status"] = "failed"
+            raise RunError(e, journal, None, saved=False)
     journal.data["status"] = "done" if direction == "forward" else "undone"
     journal.data.pop("error", None)
-    journal.save()
+    try:
+        journal.save()
+    except OSError as e:
+        raise RunError(e, journal, None, saved=False)
     if on_step:
         on_step(total, total, "")
     return journal

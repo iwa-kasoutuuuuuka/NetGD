@@ -543,3 +543,25 @@ def rn_confirm_text(plan, journal_dir):
     ch = plan.changes()
     lines = ["  %s  ->  %s" % (f.name, new) for f, new in ch]
     return tr("rn.confirm", n=len(ch), lines="\n".join(lines), dir=journal_dir)
+
+
+def rn_card_text(journal):
+    """which card a journal was written for (shown before finish / undo)"""
+    card = journal.data.get("card")
+    host = journal.data.get("host") or "?"
+    if not isinstance(card, dict):
+        return tr("rn.card.unknown", host=host)
+    return tr("rn.card", host=host, size=fmt_size(card.get("total_bytes") or 0), n=len(card.get("staying") or []))
+
+
+def rn_mismatch_text(reasons):
+    lines = [tr("rn.mismatch.head")]
+    for key, fmt in reasons:
+        if key == "total":
+            lines.append("  " + tr("rn.mismatch.total", was=fmt_size(fmt["was"]), now=fmt_size(fmt["now"])))
+        elif key == "names":
+            lines.append("  " + tr("rn.mismatch.names", names=fmt["names"]))
+        else:
+            lines.append("  " + tr("rn.mismatch.unknown"))
+    lines += ["", tr("rn.mismatch.ask")]
+    return "\n".join(lines)

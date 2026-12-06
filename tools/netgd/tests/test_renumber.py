@@ -1,6 +1,7 @@
 """netgd.renumber: plans (gaps, moves, width rules, fixed folders), the journal and the two-phase run with failures,
 resume and undo.  Synthetic folder names only."""
 
+import json
 import os
 import shutil
 import sys
@@ -300,6 +301,98 @@ class RunTest(unittest.TestCase):
         with open(os.path.join(self.dir, "renumber-20000101-000001.json"), "w") as f:
             f.write('{"version": 1, "steps": [{"old": "02", "tmp": "", "new": "03", "loc": "old"}]}')
         self.assertEqual(rn.list_journals(self.dir), [])
+
+
+class ReviewFixTest(unittest.TestCase):
+    """Sonnet review: card fingerprint, journal save errors, temp-name fallback, rebase, journal name checks"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="netgd-rn-")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_temp_name_fallback_checks_used(self):
+        taken = {"ngrn-05"} | {"ngrn-05" + chr(ord("a") + k) for k in range(26)} | {"ngr000", "ngr001"}
+        t = rn.temp_names(["05"], taken)
+        self.assertEqual(t, ["NGR002"])
+        self.assertNotIn(t[0].lower(), taken)
+
+    def test_rebase_on_fresh_listing(self):
+        p = rn.Plan(card("01", "02", "05", "09")).compact()
+        fresh = p.rebase(card("01", "02", "05", "09", "20"))      # a new folder appeared: keeps its number
+        self.assertEqual([(f.name, n) for f, n in fresh.changes()], [("05", "03"), ("09", "04")])
+        with self.assertRaises(rn.PlanError) as c:
+            p.rebase(card("01", "02", "05"))                       # 09 gone
+        self.assertEqual(c.exception.key, "stale")
+        with self.assertRaises(rn.PlanError) as c:
+            p.rebase(card("01", "02", "05", "09", "003"))          # "003" = 3, made meanwhile: duplicate
+        self.assertEqual(c.exception.key, "dup")
+        with self.assertRaises(rn.PlanError) as c:
+            p.rebase(card("01", "02", "05", "09", files=("04",)))  # a file named like a new folder
+        self.assertEqual(c.exception.key, "name_taken")
+        with self.assertRaises(rn.PlanError) as c:
+            p.rebase(card("01", "02", "05", "09", fixed=("05",)))  # protected meanwhile
+        self.assertEqual(c.exception.key, "fixed")
+
+    def test_journal_records_the_card(self):
+        p = rn.Plan(card("01", "02", "05", files=("GDEMU.ini",))).compact()
+        j = rn.Journal.create(p, self.dir, host="h", total_bytes=1000)
+        self.assertEqual(j.data["card"], {"total_bytes": 1000, "staying": ["01", "02", "GDEMU.ini"]})
+        self.assertEqual(rn.card_mismatch(j, ["01", "02", "05", "GDEMU.ini"], 1000), [])
+        self.assertEqual(rn.card_mismatch(j, ["01", "02", "05", "GDEMU.ini"], 0), [])     # capacity unknown
+        why = rn.card_mismatch(j, ["01", "05"], 2000)
+        self.assertEqual([k for k, _f in why], ["total", "names"])
+        self.assertIn("GDEMU.ini", why[1][1]["names"])
+        del j.data["card"]
+        self.assertEqual(rn.card_mismatch(j, [], 1), [("unknown", {})])
+
+    def test_journal_names_must_be_plain(self):
+        for bad in ("../02", "a/b", "a\\b", "..", "", "C:x", " 02"):
+            path = os.path.join(self.dir, "renumber-20000101-000000.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "steps": [{"old": "02", "tmp": "NGRN-02", "new": bad, "loc": "old"}]}, f)
+            with self.assertRaises(ValueError, msg=bad):
+                rn.Journal.load(path)
+        self.assertTrue(rn.plain_name("NGRN-05"))
+
+    def test_save_error_mid_run_is_a_run_error(self):
+        names = ["01", "02", "04", "06"]
+        p = rn.Plan(card(*names)).compact()
+        j = rn.Journal.create(p, self.dir)
+        c = FakeCard(names)
+        saves = [0]
+        real = j.save
+
+        def flaky_save():
+            saves[0] += 1
+            if saves[0] == 3:                                      # after the 2nd rename
+                raise OSError("disk full")
+            real()
+        j.save = flaky_save
+        with self.assertRaises(rn.RunError) as e:
+            rn.run(j, c.rename, c.names)
+        self.assertFalse(e.exception.saved)
+        self.assertIsInstance(e.exception.cause, OSError)
+        self.assertEqual(e.exception.journal.counts(), {"old": 0, "tmp": 2, "new": 0})   # in memory: exact
+        on_disk = rn.Journal.load(j.path)
+        self.assertEqual(on_disk.counts(), {"old": 1, "tmp": 1, "new": 0})              # one step behind
+        self.assertEqual(rn.locate(on_disk, c.names), ["tmp", "tmp"])                   # the card settles it
+        rn.run(on_disk, c.rename, c.names)
+        self.assertEqual(sorted(c.names), ["01", "02", "03", "04"])
+
+    def test_first_save_error_renames_nothing(self):
+        p = rn.Plan(card("01", "03")).compact()
+        j = rn.Journal.create(p, self.dir)
+        c = FakeCard(["01", "03"])
+
+        def broken():
+            raise OSError("read-only")
+        j.save = broken
+        with self.assertRaises(rn.RunError) as e:
+            rn.run(j, c.rename, c.names)
+        self.assertFalse(e.exception.saved)
+        self.assertEqual(c.log, [])
 
 
 if __name__ == "__main__":
