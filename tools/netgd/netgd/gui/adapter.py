@@ -127,6 +127,7 @@ class CoreBackend(b.Backend):
         self.client_factory = client_factory or (lambda host: cl.NetgdClient(host=host))
         self.client = None
         self._info = {}
+        self._icons = {}            # slot -> (etag, {name: VmsInfo}): one VMU image read per changed VMU
 
     # ------------------------------------------------------------------------------------------------ session
     def _c(self):
@@ -396,7 +397,8 @@ class CoreBackend(b.Backend):
                 for f in lst.get("files", []):
                     files.append(b.VmuFile(f.get("name", "?"), int(f.get("blocks") or 0), bool(f.get("protected")),
                                            f.get("type", "data"), f.get("desc", "")))
-            out.append(b.VmuSlot(slot, True, free, files))
+            out.append(b.VmuSlot(slot, True, free, files, (lst.get("etag") if s.get("readable", True) else None)
+                                 or s.get("etag")))
         return out
 
     def _vmu(self):
@@ -436,3 +438,35 @@ class CoreBackend(b.Backend):
     @_guarded
     def vmu_delete(self, slot, name, progress=None):
         return self._vmu().remove(self._c(), slot.lower(), name, self._root(), _approval_cb(progress))
+
+    # ------------------------------------------------------------------------------------------------ firmware update
+    @_guarded
+    def exit_to_dcload(self):
+        """POST /api/session/end {abort, exit}: netgd-mgr leaves the session and (under dcload) returns to
+        dcload-ip; its dc-tool-ip then ends.  -> reset_required"""
+        if self.client is None:
+            return False
+        try:
+            r = self.client.session_end(abort=True, exit=True) or {}
+        finally:
+            self.client = None
+        return bool(r.get("reset_required"))
+
+    def fw_launcher(self):
+        from netgd import launch, ogfrun
+        return ogfrun.Launcher(dc_tool=self.dc_tool, log_dir=os.path.join(launch.state_dir(), "logs"))
+
+    # ------------------------------------------------------------------------------------------------ VMU icons
+    @_guarded
+    def vmu_icons(self, slot, etag=None):
+        """GET /api/vmu/<slot>/image once (128 KiB; netgd-mgr has no partial file read) and take the VMS headers
+        of every file from it; cached by the image's ETag"""
+        from netgd import vmsicon
+        key = slot.upper()
+        got = self._icons.get(key)
+        if got is not None and etag and got[0] == etag:
+            return got[1]
+        data, et = self._c().vmu_image(slot.lower())
+        infos = vmsicon.from_image(data)
+        self._icons[key] = (et or etag, infos)
+        return infos

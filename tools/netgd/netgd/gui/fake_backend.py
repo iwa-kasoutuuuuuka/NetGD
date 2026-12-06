@@ -7,6 +7,9 @@ Knobs (attributes) let tests drive the unhappy paths: `online`, `armed`, `approv
 import os
 import threading
 import time
+import zlib
+
+from netgd import vmsicon
 
 from . import backend as b
 
@@ -40,17 +43,25 @@ class FakeBackend(b.Backend):
     def _populate(self):
         self._mk("01", "GDMENU", {"disc.gdi": 120, "track01.bin": 1425312, "track02.raw": 1589952,
                                    "track03.bin": 52428800}, protected_folder=True)
-        self._mk("02", "CRAZY TAXI", {"disc.gdi": 100, "track01.bin": 1199520, "track02.raw": 1764000,
-                                       "track03.bin": 1185760000, "name.txt": 11})
-        self._mk("03", "SOUL CALIBUR", {"disc.cdi": 734003200, "name.txt": 13})
+        self._mk("02", "SAMPLE RACER", {"disc.gdi": 100, "track01.bin": 1199520, "track02.raw": 1764000,
+                                         "track03.bin": 1185760000, "name.txt": 13})
+        self._mk("03", "DEMO FIGHTER", {"disc.cdi": 734003200, "name.txt": 13})
         self._files["GDEMU.ini"] = 412
         self._files["netgd.bit"] = 368011
+        # made-up saves (no real game's names or data): icons drawn by demo_vms() below
         self.vmu["A1"] = b.VmuSlot("A1", True, 148, [
-            b.VmuFile("CRAZYTAXI", 7, False, "data", "CRAZY TAXI save"),
-            b.VmuFile("SOULCALIB", 22, False, "data", "SOUL CALIBUR"),
-            b.VmuFile("CHAOGARDEN", 50, True, "game", "Chao Adventure"),
+            b.VmuFile("DEMO_RACE_01", 7, False, "data", "DEMO RACE"),
+            b.VmuFile("SAMPLE_RPG", 22, False, "data", "SAMPLE RPG"),
+            b.VmuFile("MINIGAME_X", 50, True, "game", "MINI GAME"),
         ])
         self.vmu["B1"] = b.VmuSlot("B1", True, 200, [])
+        self.vmu["D1"] = b.VmuSlot("D1", True, 193, [
+            b.VmuFile("BROKEN_SAVE", 3, False, "data", ""),
+            b.VmuFile("TEST_MEMO", 4, False, "data", "TEST MEMO"),
+        ])
+        self._vms = {("A1", "DEMO_RACE_01"): demo_vms("flag"), ("A1", "SAMPLE_RPG"): demo_vms("heart"),
+                     ("A1", "MINIGAME_X"): demo_vms("smile"), ("D1", "BROKEN_SAVE"): bytes([0xA5]) * 1536,
+                     ("D1", "TEST_MEMO"): demo_vms("memo")}
 
     def _mk(self, folder, title, files, protected_folder=False):
         self._dirs.add(folder)
@@ -319,7 +330,19 @@ class FakeBackend(b.Backend):
     # ------------------------------------------------------------------------------------------------ VMU
     def vmu_slots(self):
         self._need_online()
+        for v in self.vmu.values():         # a made-up ETag that changes with the files
+            v.etag = "%08x" % (zlib.crc32(repr([(f.name, f.blocks) for f in v.files]).encode()) & 0xFFFFFFFF)
         return [self.vmu.get(s, b.VmuSlot(s, False)) for s in b.VMU_SLOTS]
+
+    def vmu_icons(self, slot, etag=None):
+        self.calls.append(("vmu_icons", slot, etag))
+        self._need_online()
+        v = self._slot(slot)
+        out = {}
+        for f in v.files:
+            data = getattr(self, "_vms", {}).get((slot, f.name), b"")
+            out[f.name] = vmsicon.parse(data, 0x200 if f.kind == "game" else 0, f.kind == "game")
+        return out
 
     def _slot(self, slot):
         v = self.vmu.get(slot)
@@ -388,3 +411,207 @@ class FakeBackend(b.Backend):
         v.files.remove(f)
         v.free_blocks += f.blocks
 
+
+    # ------------------------------------------------------------------------------------------------ firmware update
+    def exit_to_dcload(self):
+        self.calls.append(("exit_to_dcload",))
+        self.connected = False
+        return False
+
+    def fw_launcher(self):
+        if getattr(self, "_fw_launcher", None) is None:
+            self._fw_launcher = FakeOgfLauncher(delay=self.delay)
+        return self._fw_launcher
+
+
+def _frames(kind):
+    """32x32 palette-index pictures for the demo saves (simple shapes, 1-3 frames)"""
+    def grid(fn):
+        return [fn(x, y) for y in range(32) for x in range(32)]
+    if kind == "flag":
+        return [grid(lambda x, y, k=k: 0 if not (4 <= x < 28 and 6 <= y < 26) else
+                     (1 if ((x - 4) // 4 + (y - 6) // 4 + k) % 2 else 2)) for k in (0, 1)]
+    if kind == "heart":
+        out = []
+        for scale in (1.0, 0.85, 0.7):
+            def f(x, y, s=scale):
+                u, v = (x - 15.5) / (13 * s), (13 - y) / (13 * s)
+                inside = (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0
+                return (3 if u * u + (v - 0.3) ** 2 < 0.05 else 4) if inside else 0
+            out.append(grid(f))
+        return out
+    if kind == "smile":
+        def face(wink):
+            def f(x, y):
+                d = (x - 15.5) ** 2 + (y - 15.5) ** 2
+                if d > 14 ** 2:
+                    return 0
+                if d > 12.5 ** 2:
+                    return 1
+                if 10 <= y <= 13 and (10 <= x <= 12 or (19 <= x <= 21 and not wink)):
+                    return 1
+                if wink and y == 12 and 18 <= x <= 22:
+                    return 1
+                if 19 <= y <= 21 and 9 <= x <= 22 and (y - 19) * 4 >= abs(x - 15.5) - 5:
+                    return 1
+                return 5
+            return grid(f)
+        return [face(False), face(True)]
+    return [grid(lambda x, y: 0 if not (6 <= x < 26 and 3 <= y < 29) else
+                 (1 if x in (6, 25) or y in (3, 28) else (6 if y % 5 == 0 and 9 <= x < 23 else 2)))]
+
+
+_PALETTE = [0x0000, 0xF000, 0xFFFF, 0xFFCC, 0xFE24, 0xFFD0, 0xF66A] + [0xF000 | (i * 0x111) for i in range(9)]
+
+
+def demo_vms(kind):
+    """a synthetic VMS file with a made-up description and the pictures above"""
+    text = {"flag": ("DEMO RACE", "Demo race save (made up)"),
+            "heart": ("サンプルRPG", "テスト用のセーブ（架空）"),
+            "smile": ("MINI GAME", "Demo mini game (made up)"),
+            "memo": ("TEST MEMO", "テストメモ")}[kind]
+    return vmsicon.build(text[0], text[1], app_id="NETGD-DEMO", frames=_frames(kind), palette=_PALETTE,
+                         speed={"flag": 15, "heart": 6, "smile": 20}.get(kind, 0), data=b"demo" * 64,
+                         game=(kind == "smile"))
+
+
+class FakeOgfRun(object):
+    """a scripted dc-tool-ip + netgd-ogfput: the console lines of main_kos.c, one per `delay` seconds"""
+
+    def __init__(self, launcher, lines, on_line):
+        self.launcher, self.on_line = launcher, on_line
+        self.returncode = None
+        self.log = None
+        self._stop = threading.Event()
+        self.pad = threading.Event()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._play, args=(lines,), daemon=True)
+        self.thread.start()
+
+    def _play(self, lines):
+        P = "[netgd-ogfput] "
+        try:
+            for ln in lines:
+                if self._stop.is_set():
+                    self.returncode = 1
+                    return
+                if ln == "<pad>":           # the program waits for A / B on the pad
+                    choice = self.launcher.pad
+                    if choice is None:
+                        while not self.pad.wait(0.05):
+                            if self._stop.is_set():
+                                self.returncode = 1
+                                return
+                        choice = self.launcher.pressed
+                    else:
+                        time.sleep(self.launcher.pad_delay)
+                    if choice == "B":
+                        self.on_line(P + "not applied: the card holds the new file; the next power-on installs it")
+                        self.on_line(P + "Press START to exit.")
+                        self.returncode = 0
+                        return
+                    continue
+                if ln.startswith("<exit "):
+                    self.returncode = int(ln[6:-1])
+                    return
+                time.sleep(self.launcher.delay)
+                self.on_line(ln)
+            self.returncode = 0
+        finally:
+            self.done.set()
+
+    @property
+    def running(self):
+        return not self.done.is_set()
+
+    def stop(self):
+        self._stop.set()
+
+    def wait(self, timeout=None):
+        return self.done.wait(timeout)
+
+
+class FakeOgfLauncher(object):
+    """stands in for netgd.ogfrun.Launcher.  scenario: ok | not_netgd | no_dcload | lost; pad: 'A' / 'B' pressed
+    after pad_delay, or None (wait for press())."""
+
+    def __init__(self, delay=0.0, scenario="ok", pad="A", pad_delay=1.5):
+        self.delay, self.scenario, self.pad, self.pad_delay = delay, scenario, pad, pad_delay
+        self.stale_pids = []
+        self.stopped = []
+        self.runs = []
+        self.pressed = None
+        self.current = None
+
+    def find_elf(self):
+        return "netgd-ogfput.elf (demo)"
+
+    def find_dc_tool(self):
+        return "dc-tool-ip.exe (demo)"
+
+    def stale(self):
+        return [(p, "dc-tool-ip.exe") for p in self.stale_pids]
+
+    def check(self, host, ogf_path, elf):
+        from netgd import launch
+        self.checks = getattr(self, "checks", 0) + 1
+        if self.scenario == "no_elf":
+            from netgd.ogfrun import OgfRunError
+            raise OgfRunError("no_elf", "netgd-ogfput.elf not found: %s" % elf)
+        return launch.check_host(host), "dc-tool-ip.exe (demo)", elf
+
+    def stop(self, pid):
+        self.stopped.append(pid)
+        self.stale_pids = [p for p in self.stale_pids if p != pid]
+
+    def press(self, button="A"):
+        self.pressed = button
+        if self.current is not None:
+            self.current.pad.set()
+
+    def script(self, size=114688, sectors=224):
+        P = "[netgd-ogfput] "
+        head = ["dc-tool-ip (demo) -t 192.168.10.2 -x netgd-ogfput.elf", "Upload netgd-ogfput.elf ... done",
+                "Sending execute command (0x8c010000, 0)...done"]
+        if self.scenario == "no_dcload":
+            return head[:1] + ["Error: no response from the Dreamcast", "<exit 1>"]
+        out = head + [P + "NetGD firmware update over the BBA  v0.1",
+                      P + "G1 bus protection: 0 before, 0 now"]
+        if self.scenario == "not_netgd":
+            return out + [P + "52 00: boot 0x00000000 fw 0x01020304",
+                          P + "Drive: not NetGD (a stock GDEMU?): nothing was sent to it",
+                          P + "Nothing was written.", P + "Press START to exit.", "<exit 0>"]
+        out += [P + "Drive: NetGD (NetGD b4 demo), OGDM 1, features 0x10",
+                P + "Card NETGD.OGF: %d bytes in 1 run(s); running app %d bytes" % (size, size - 512),
+                P + "File /pc/NETGD.OGF: %d bytes, version 2, CRC 0badc0de" % size,
+                P + "Writing NETGD.OGF on the card (header last). Do not power off.",
+                P + "invalidating the header"]
+        out += [P + "writing %d / %d" % (i, sectors - 1) for i in range(16, sectors - 1, 16)] + \
+            [P + "writing %d / %d" % (sectors - 1, sectors - 1)]
+        if self.scenario == "lost":
+            return out[:-3] + ["<exit 1>"]
+        out += [P + "verifying (drive reads back)", P + "writing the header",
+                P + "written and verified: %d sectors, CRC 0x0badc0de" % sectors,
+                P + "Written and verified by the drive (%d sectors)." % sectors,
+                P + "Hold A or START to install now (the drive restarts).",
+                P + "B: not now (the next power-on installs it).", "<pad>", P + "applying"]
+        out += [P + "waiting for the new firmware %d / 60000" % (i * 1000) for i in range(1, 5)]
+        out += [P + "the new firmware answers: length %d, trailer 0x12345678" % (size - 512),
+                P + "Installed: the drive runs the new firmware (%d bytes)." % (size - 512),
+                P + "Press START to exit."]
+        return out
+
+    def run(self, host, ogf_path, elf, on_line, pc_path="/pc/NETGD.OGF", expect=None):
+        self.check(host, ogf_path, elf)
+        if expect is not None and os.path.isfile(ogf_path):
+            from netgd import ogfrun
+            folder = ogfrun.stage(ogf_path, pc_path)
+            try:
+                ogfrun.verify_staged(folder, pc_path, expect)
+            finally:
+                import shutil
+                shutil.rmtree(folder, ignore_errors=True)
+        self.runs.append((host, ogf_path, elf))
+        size = os.path.getsize(ogf_path) if os.path.isfile(ogf_path) else 114688
+        self.current = FakeOgfRun(self, self.script(size, size // 512), on_line)
+        return self.current

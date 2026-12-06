@@ -68,7 +68,8 @@ static int dev1_off(void)
     return 0;
 }
 
-int ngdev_probe_slave(uint32_t ms) { (void)ms; return dev1_off() ? -1 : 0; }
+int sim_dev1_silent;                /* device 1 never leaves BSY, even while armed (the probe times out) */
+int ngdev_probe_slave(uint32_t ms) { (void)ms; return sim_dev1_silent || dev1_off() ? -1 : 0; }
 
 int ngdev_init(void) { return img && !dev1_off() ? 0 : -1; }
 

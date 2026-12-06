@@ -25,6 +25,13 @@
 #define MGR_MAX_RANGE          (1024u * 1024u)
 #define MGR_DEF_RANGE          (256u * 1024u)   /* GET ranges (the DC sends; the PC's window is large) */
 #define MGR_PUT_RANGE          16384u           /* PUT ranges: <= the 20 KiB receive window with the head (R178) */
+/* R238: PUT ranges a PC may keep in flight on one keep-alive connection (HTTP pipelining, answered in order; the
+   server has read pipelined requests in order since keep-alive came, 57ed2ba4).  The receive window stays 20 KiB:
+   KOS 2.3 TCP sends no window update on recv() and stacks a segment that follows a lost one as if it were the next
+   (R178: a 64 KiB window broke the stream), so the window must stay about one PC burst.  2 in flight are safe with it:
+   a range (16 KiB + head) fits the window whole, and the DC answers each range after reading it, which carries the
+   reopened window, so the PC never waits on a closed window for the range the DC is waiting for (spec 3.5). */
+#define MGR_PUT_INFLIGHT       2
 #define MGR_MAX_PATH           240
 #define MGR_MAX_NAME           127
 #define MGR_LS_PAGE            512
@@ -82,6 +89,7 @@ typedef struct mgr_resp {
     uint32_t binlen;
     int exit_after;             /* POST /api/session/end exit:true under dcload */
     char cors[128];             /* the request's Origin when it is a trusted one (echoed), else "" */
+    int quiet;                  /* R238: a routine range answer, no "HTTP ..." log line (http_one) */
 } mgr_resp_t;
 
 void rs_init(mgr_resp_t *rs);

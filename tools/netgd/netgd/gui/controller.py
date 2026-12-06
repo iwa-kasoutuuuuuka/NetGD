@@ -10,6 +10,7 @@ import os
 import threading
 import time
 
+from .. import renumber as rn
 from . import backend as b
 from . import models as m
 from .i18n import tr
@@ -33,6 +34,11 @@ class View(object):
     def open_url(self, url): pass
     def reset_notice(self, text): self.info(text)
     def show_title(self, path, title): pass
+    def retranslate_sd(self, tree): self.show_sd(tree)
+    def show_vmu_icons(self, slot, infos): pass      # infos: {name: VmsInfo}, or None while they are fetched
+    def notify(self, ok, title, text): pass     # a transfer ended: the window shows a notification if not active
+    def renumber_dialog(self, plan, titles): return False   # edit the plan, show the preview; True = run it
+    def choose(self, title, text, choices): return None     # choices [(key, label)] -> key or None
 
 
 class SyncRunner(object):
@@ -84,6 +90,9 @@ class Controller(object):
         self._title_queue = []
         self._title_gen = 0
         self._title_inflight = False
+        self._icons = {}                # VMU slot -> (etag, {name: VmsInfo}) (gui-fw-vmu)
+        self._icon_queue = []
+        self._icon_inflight = False
 
     # ------------------------------------------------------------------------------------------------ plumbing
     def _conn_view(self):
@@ -92,6 +101,17 @@ class Controller(object):
 
     def _refresh_conn(self):
         self.view.show_connection(self._conn_view())
+
+    def retranslate(self):
+        """the UI language changed (i18n.set_language): hand the view freshly translated view-models.  Nothing is
+        fetched again and a running operation goes on (its progress texts use the new language from now on)."""
+        if self.tree is not None:
+            self.tree.retranslate()
+            self.view.retranslate_sd(self.tree)
+        if self.vmus:
+            self.vmus = [m.VmuView(v.slot) for v in self.vmus]
+            self.view.show_vmu(self.vmus)
+        self._refresh_conn()
 
     def _run(self, fn, on_ok=None, busy_text="", progress=None, on_err=None, quiet=False):
         """run fn() on the runner; False when another operation is running.  quiet: no error dialog"""
@@ -128,6 +148,8 @@ class Controller(object):
             self.runner.post(self._end_now)
         elif self._title_queue and not self._title_inflight:
             self.runner.post(self._title_next)
+        elif self._icon_queue and not self._icon_inflight:
+            self.runner.post(self._icon_next)
 
     def _handle_error(self, e):
         if isinstance(e, b.NetworkDown):
@@ -176,6 +198,14 @@ class Controller(object):
     def cancel(self):
         if self.progress is not None:
             self.progress.cancel()
+
+    def _xfer_end(self, ok, text, resumable=False, tracker=None, cancelled=False):
+        """a transfer (send, put, download, install) ended: the bar's last text (with size / time / average speed
+        when it went through) and, unless switched off or cancelled here, a notification"""
+        stats = tracker.summary() if (ok and tracker is not None) else ""
+        self.view.transfer_finished(ok, "%s  %s" % (text, stats) if stats else text, resumable)
+        if not cancelled and self.settings["notify"] != "0":
+            self.view.notify(ok, tr("notify.ok" if ok else "notify.err"), "%s\n%s" % (text, stats) if stats else text)
 
     # ------------------------------------------------------------------------------------------------ session
     def set_host(self, host):
@@ -347,6 +377,8 @@ class Controller(object):
 
     def _title_next(self):
         if self._title_inflight or not self._title_queue or self.busy or not self.state.connected:
+            if not self._title_inflight and not self._title_queue:
+                self._icon_next()           # titles first, then VMU icons: one background request at a time
             return
         entry = self._title_queue.pop(0)
         gen, sig = self._title_gen, _folder_sig(entry)
@@ -444,10 +476,10 @@ class Controller(object):
         self.view.transfer_started(tr_)
 
         def done(local):
-            self.view.transfer_finished(True, tr("xfer.done", what=local), False)
+            self._xfer_end(True, tr("xfer.done", what=local), False, tr_)
 
         def failed(e):
-            self.view.transfer_finished(False, m.error_message(e, self.host), False)
+            self._xfer_end(False, m.error_message(e, self.host), False, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(lambda: self.backend.download(entry.path, dest, p), done, progress=p, on_err=failed)
 
@@ -512,14 +544,14 @@ class Controller(object):
         def done(listing):
             self.last_send = None
             self._show_sd(listing)
-            self.view.transfer_finished(True, tr("xfer.done", what=plan.folder), False)
+            self._xfer_end(True, tr("xfer.done", what=plan.folder), False, tracker)
 
         def failed(e):
             resumable = isinstance(e, (b.Cancelled, b.NetworkDown, b.OpTimeout, b.RearmNeeded))
             if not resumable:
                 self.last_send = None
             text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
-            self.view.transfer_finished(False, text, resumable)
+            self._xfer_end(False, text, resumable, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(work, done, progress=p, on_err=failed)
 
@@ -559,19 +591,214 @@ class Controller(object):
             r, listing = rr
             self._show_sd(listing)
             text = tr("mgr.installed" if r.get("changed") else "mgr.already", folder=r.get("folder", folder))
-            self.view.transfer_finished(True, text, False)
+            self._xfer_end(True, text, False, tracker)
             self.view.info(text)
 
         def failed(e):
             text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
-            self.view.transfer_finished(False, text, False)
+            self._xfer_end(False, text, False, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(work, done, progress=p, on_err=failed)
+
+    # ------------------------------------------------------------------------------------------------ renumber
+    # Close gaps / move game folders (netgd.renumber): the plan and its preview in a dialog, an explicit OK, a
+    # journal on the PC before the first rename, the renames in two phases, stop at the first error and say where
+    # every folder is; an unfinished run is finished or undone from its journal.
+    def journal_dir(self):
+        path = getattr(self.settings, "path", os.devnull)
+        if not path or path == os.devnull:
+            return rn.default_dir()
+        return os.path.dirname(os.path.abspath(path))
+
+    def unfinished_renumber(self):
+        return rn.list_journals(self.journal_dir())
+
+    def renumber(self):
+        """the 番号の整理 button: an unfinished run first (finish / undo / forget), else the plan dialog"""
+        if self.unfinished_renumber():
+            return self.renumber_resume()
+        if self.tree is None:
+            return False
+        if not self._conn_view().can_write:
+            self.view.error(tr("rn.err.arm"))
+            return False
+        plan = rn.Plan.from_entries(self.tree.listing.root, fixed=m.rn_fixed)
+        if not plan.movable():
+            self.view.error(tr("rn.err.none"))
+            return False
+        titles = {e.name: e.title or "" for e in self.tree.listing.root if e.is_dir}
+        if not self.view.renumber_dialog(plan, titles):
+            return False
+        return self.renumber_run(plan)
+
+    def renumber_run(self, plan, ask=True):
+        try:
+            plan.check()
+        except rn.PlanError as e:
+            self.view.error(m.rn_error(e))
+            return False
+        if not plan.changes():
+            self.view.error(tr("rn.err.nochange"))
+            return False
+        jdir = self.journal_dir()
+        if ask and not self.view.confirm(tr("rn.title"), m.rn_confirm_text(plan, jdir)):
+            return False
+        host = self.host
+
+        def work():
+            listing = self.backend.list_sd()
+            names = [e.name for e in listing.root]
+            # the plan was made on the tree shown: redo it on the card as it is now (a folder gone, a duplicate
+            # number or a name made meanwhile -> refused before anything is written)
+            fresh = plan.rebase([(e.name, e.is_dir, [(c.name, c.is_dir) for c in (e.children or ())],
+                                  e.is_dir and m.rn_fixed(e)) for e in listing.root])
+            try:
+                j = rn.Journal.create(fresh, jdir, host=host, total_bytes=listing.total)   # before the 1st rename
+            except OSError as e:
+                raise _JournalError(e)
+            try:
+                rn.run(j, self.backend.rename, names)
+            except rn.PlanError:
+                j.data["status"] = "refused"                    # nothing was renamed: not a run to resume
+                j.save()
+                raise
+            return j, self.backend.list_sd()
+
+        def done(rr):
+            j, listing = rr
+            self._show_sd(listing)
+            self.view.info(tr("rn.done", n=len(j.steps)))
+
+        return self._run(work, done, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_failed(self, e):
+        """a run stopped: what happened and where every folder is now"""
+        if isinstance(e, rn.RunError):
+            cause = e.cause
+            if isinstance(cause, b.NetworkDown):
+                self.state = b.ConnState(False, False, self.host)
+            elif isinstance(cause, b.RearmNeeded):
+                self.state = b.ConnState(self.state.connected, False, self.host, self.state.app)
+            self._refresh_conn()
+            state = m.rn_state_text(e.journal, e.step)
+            if not e.saved:
+                state += "\n" + tr("rn.state.unsaved")
+            self.view.error(tr("rn.failed", error=m.error_message(cause, self.host), state=state))
+            if not isinstance(cause, b.NetworkDown):
+                self.runner.post(self.refresh_sd)
+        elif isinstance(e, rn.PlanError):
+            self.view.error(m.rn_error(e))
+        elif isinstance(e, _JournalError):
+            self.view.error(tr("rn.err.journal", detail=str(e.cause)))
+        else:
+            self._handle_error(e)
+
+    def renumber_resume(self, journal=None):
+        """an unfinished run: finish it, undo it, or forget its journal"""
+        if journal is None:
+            js = self.unfinished_renumber()
+            if not js:
+                self.view.info(tr("rn.resume.none"))
+                return False
+            journal = js[0]
+        text = tr("rn.resume.text", when=journal.data.get("created", "?"), n=len(journal.steps),
+                  card=m.rn_card_text(journal), state=m.rn_state_text(journal))
+        choice = self.view.choose(tr("rn.resume.title"), text, [
+            ("forward", tr("rn.resume.forward")), ("undo", tr("rn.resume.undo")), ("forget", tr("rn.resume.forget"))])
+        if choice == "forget":
+            return self._renumber_forget(journal)
+        if choice not in ("forward", "undo"):
+            return False
+        if not self._conn_view().can_write:
+            self.view.error(tr("rn.err.arm"))
+            return False
+
+        def checked(listing):
+            """the card is read first: another card than the journal's needs an explicit OK"""
+            why = rn.card_mismatch(journal, [e.name for e in listing.root], listing.total)
+            if why and not self.view.confirm(tr("rn.resume.title"), m.rn_mismatch_text(why)):
+                return
+            self.runner.post(lambda: self._renumber_continue(journal, choice))
+
+        return self._run(self.backend.list_sd, checked, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_continue(self, journal, choice):
+        def work():
+            names = [e.name for e in self.backend.list_sd().root]
+            rn.run(journal, self.backend.rename, names, direction=choice)
+            return self.backend.list_sd()
+
+        def done(listing):
+            self._show_sd(listing)
+            self.view.info(tr("rn.done" if choice == "forward" else "rn.undone", n=len(journal.steps)))
+
+        return self._run(work, done, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_forget(self, journal):
+        """drop an unfinished journal (the card is not touched): folders still at a temporary name are named,
+        GDmenu does not see them until they are renamed by hand"""
+        tmps = journal.at_tmp()
+        text = tr("rn.forget.confirm.tmp", names="\n".join("  " + t for t in tmps)) if tmps else tr("rn.forget.confirm")
+        if not self.view.confirm(tr("rn.resume.forget"), text):
+            return False
+        journal.data["status"] = "abandoned"
+        try:
+            journal.save()
+        except OSError as e:
+            self.view.error(tr("rn.err.journal", detail=str(e)))
+            return False
+        self.view.info(tr("rn.resume.forgotten", path=journal.path))
+        return True
 
     # ------------------------------------------------------------------------------------------------ VMU
     def _show_vmu(self, slots):
         self.vmus = [m.VmuView(s) for s in slots]
         self.view.show_vmu(self.vmus)
+        self._start_icons(slots)
+
+    # ------------------------------------------------------------------------------------------------ VMU icons
+    # The icons and descriptions come from the VMS headers.  netgd-mgr reads no part of a file, so the backend
+    # reads each changed VMU's image once (128 KiB) and caches it by the listing's ETag: in the background after
+    # the listing, one VMU at a time, after the folder titles, never while an operation runs.
+    def _start_icons(self, slots):
+        self._icon_queue = []
+        for s in slots:
+            if not s.present or not s.files:
+                continue
+            got = self._icons.get(s.slot)
+            if got is not None and s.etag and got[0] == s.etag:
+                self.view.show_vmu_icons(s.slot, got[1])
+            else:
+                self.view.show_vmu_icons(s.slot, None)
+                self._icon_queue.append((s.slot, s.etag))
+        self._icon_next()
+
+    def _icon_next(self):
+        if (self._icon_inflight or not self._icon_queue or self.busy or not self.state.connected
+                or self._title_inflight or self._title_queue):
+            return
+        slot, etag = self._icon_queue.pop(0)
+        self._icon_inflight = True
+
+        def ok(infos):
+            self._icon_inflight = False
+            self._icons[slot] = (etag, infos or {})
+            self.view.show_vmu_icons(slot, infos or {})
+            self._icon_next()
+
+        def err(e):
+            self._icon_inflight = False
+            if isinstance(e, (NotImplementedError, b.NetworkDown)):
+                self._icon_queue = []           # an older backend, or the DC is gone: no icons
+                return
+            if isinstance(e, b.Busy):
+                self._icon_queue.insert(0, (slot, etag))
+                return
+            self._icons[slot] = (etag, {})      # unreadable now: the fallback icons, no retry until it changes
+            self.view.show_vmu_icons(slot, {})
+            self._icon_next()
+
+        self.runner.submit(lambda: self.backend.vmu_icons(slot, etag), ok, err)
 
     def refresh_vmu(self):
         return self._run(self.backend.vmu_slots, self._show_vmu)
@@ -638,6 +865,48 @@ class Controller(object):
             self.view.error(tr("vmu.workbench.none"))
             return False
         return True
+
+    # ------------------------------------------------------------------------------------------------ firmware update
+    def fw_card_size(self):
+        """the size of NETGD.OGF in the SD root from the last listing, or None"""
+        if self.tree is None:
+            return None
+        for r in self.tree.rows:
+            e = getattr(r, "entry", None)
+            if e is not None and not e.is_dir and e.path.lower() == "netgd.ogf":
+                return e.size
+        return None
+
+    def fw_prepare(self, on_ready):
+        """before the firmware update dialog: netgd-mgr must not run at the same time.  Not connected:
+        on_ready(None) at once.  Connected: ask, end the session with a return to dcload-ip, then
+        on_ready(<i18n key of what to tell the user>).  False when the user said no or something runs."""
+        if self.busy:
+            self.view.error(tr("err.busy"))
+            return False
+        if not self.state.connected:
+            on_ready(None)
+            return True
+        if not self.view.confirm(tr("fw.title"), tr("fw.end_session.ask")):
+            return False
+
+        def done(reset_required):
+            self.state = b.ConnState(False, False, self.host)
+            self.tree = None
+            self._stop_titles()
+            self.hint = "reset" if reset_required else None
+            self._refresh_conn()
+            on_ready("fw.end_session.reset" if reset_required else "fw.end_session.dcload")
+
+        return self._run(self.backend.exit_to_dcload, done)
+
+
+class _JournalError(Exception):
+    """the renumber journal could not be written: nothing was renamed"""
+
+    def __init__(self, cause):
+        Exception.__init__(self, str(cause))
+        self.cause = cause
 
 
 def _folder_sig(entry):

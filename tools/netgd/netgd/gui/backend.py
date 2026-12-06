@@ -132,10 +132,11 @@ class VmuFile(object):
 
 
 class VmuSlot(object):
-    __slots__ = ("slot", "present", "free_blocks", "files")
+    __slots__ = ("slot", "present", "free_blocks", "files", "etag")
 
-    def __init__(self, slot, present=False, free_blocks=0, files=None):
+    def __init__(self, slot, present=False, free_blocks=0, files=None, etag=None):
         self.slot, self.present, self.free_blocks, self.files = slot, present, free_blocks, list(files or [])
+        self.etag = etag        # the VMU image's ETag from the listing (icons are cached by it), or None
 
 
 class Progress(object):
@@ -265,4 +266,20 @@ class Backend(object):
 
     def vmu_delete(self, slot, name, progress=None):
         """needs approval"""
+        raise NotImplementedError
+
+    # firmware update (gui-fw-vmu): netgd-ogfput under dc-tool-ip, see netgd.ogfrun
+    def exit_to_dcload(self):
+        """end the netgd-mgr session and let netgd-mgr return to dcload-ip (it must not run during the firmware
+        update) -> True when the SD card was written in this session (then the Dreamcast must be reset)"""
+        raise NotImplementedError
+
+    def fw_launcher(self):
+        """-> an object like netgd.ogfrun.Launcher (find_elf, find_dc_tool, stale, stop, run)"""
+        raise NotImplementedError
+
+    # VMU icons (gui-fw-vmu)
+    def vmu_icons(self, slot, etag=None):
+        """-> {file name: netgd.vmsicon.VmsInfo} for the VMU in `slot` (descriptions and icons from the VMS
+        headers).  etag: the listing's ETag; the same ETag as last time may be answered from a cache"""
         raise NotImplementedError

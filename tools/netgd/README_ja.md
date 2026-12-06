@@ -37,7 +37,7 @@ py -3 -m netgd info
 
 ## コマンド
 
-共通：`--host IP`（既定 192.168.10.2、`NETGD_HOST`）、`--lang en`（英語。`NETGD_LANG=en` でも）、`--json`（機械向けの出力）、`-q`（進み具合を出さない）、`--timeout 秒`、`--retries N`。
+共通：`--host IP`（既定 192.168.10.2、`NETGD_HOST`）、`--lang en`（英語。`NETGD_LANG=en` でも）、`--json`（機械向けの出力）、`-q`（進み具合を出さない）、`--timeout 秒`、`--retries N`、`--put-inflight N`（アップロードの範囲を答えを待たずにいくつ送るか。既定は Dreamcast の `limits` の値（2）、`1` で R238 より前と同じ 1 つずつ。`NETGD_PUT_INFLIGHT` でも）。
 
 | コマンド | 内容 |
 |----------|------|

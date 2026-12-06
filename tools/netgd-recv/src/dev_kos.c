@@ -72,20 +72,72 @@ int ngdev_probe_slave(uint32_t ms)
     return rc;
 }
 
+/* KOS g1_ata_init's scan sends IDENTIFY to device 1 and then waits for BSY to clear with no limit: a device 1 that
+   takes the command and never answers (NetGD b4 while its SD session is not armed, R236) hangs the caller for good.
+   Ask first, with a limit: BSY clear before the command (0xFF = nothing there), then IDENTIFY, then BSY clear with
+   DRQ within `ms`; the 256 words are read and dropped.  -1: g1_ata_init is not called.  A command left pending
+   here stays BSY on device 1 (b4's next ARM ends it with ABRT); nothing else is sent to it. */
+#define NGDEV_IDENT_MS 3000
+static int identify_probe(uint32_t ms)
+{
+    volatile uint8_t *alt = (volatile uint8_t *)0xA05F7018, *stat = (volatile uint8_t *)0xA05F709C;
+    volatile uint8_t *dsel = (volatile uint8_t *)0xA05F7098, *cmd = (volatile uint8_t *)0xA05F709C;
+    volatile uint16_t *data = (volatile uint16_t *)0xA05F7080;
+    uint64_t t0;
+    uint8_t st = 0xFF;
+    int rc = -1, ready = 0;
+    if (g1_ata_mutex_lock() != 0) return -1;
+    *dsel = 0xF0;                                       /* the slave, LBA (as g1_ata_scan) */
+    thd_sleep(1);                                       /* the status is the slave's only 400 ns after the select */
+    t0 = timer_ms_gettime64();
+    while (timer_ms_gettime64() - t0 < ms) {
+        st = *alt;
+        if (st != 0xFF && !(st & 0x80)) { ready = 1; break; }
+    }
+    if (ready) {
+        *(volatile uint8_t *)0xA05F7088 = 0;            /* sector count, LBA low / mid / high: 0 (as g1_ata_scan) */
+        *(volatile uint8_t *)0xA05F708C = 0;
+        *(volatile uint8_t *)0xA05F7090 = 0;
+        *(volatile uint8_t *)0xA05F7094 = 0;
+        *cmd = 0xEC;                                    /* IDENTIFY DEVICE */
+        thd_sleep(1);                                   /* well past the 400 ns before BSY is valid */
+        t0 = timer_ms_gettime64();
+        while (timer_ms_gettime64() - t0 < ms) {
+            st = *alt;
+            if (st == 0xFF || (st & 0x80)) continue;
+            if (st & 0x21) break;                       /* ERR / DF: not an ATA disk (an ATAPI device aborts IDENTIFY) */
+            if (st & 0x08) {                            /* DRQ: the data is there */
+                for (int i = 0; i < 256; i++) (void)*data;
+                rc = 0;
+                break;
+            }
+        }
+        (void)*stat;                                    /* STATUS (not ALT): clears a pending INTRQ */
+    }
+    *dsel = 0xA0;                                       /* back to the master (the unlock does it on retail units only) */
+    g1_ata_mutex_unlock();
+    if (rc) dbglog(DBG_WARNING, "netgd-recv: device 1 IDENTIFY: no answer within %u ms (status %02x)\n", (unsigned)ms, st);
+    return rc;
+}
+
 int ngdev_init(void)
 {
     kos_blockdev_t bd;
     uint64_t cnt;
     if (inited) return 0;
+    if (identify_probe(NGDEV_IDENT_MS) != 0) return -1;
     if (g1_ata_init() != 0) return -1;
-    if (g1_ata_blockdev_for_device(0, &bd) != 0) return -1;
+    if (g1_ata_blockdev_for_device(0, &bd) != 0) {
+        g1_ata_shutdown();                              /* scanned with no device: the next ngdev_init scans again */
+        return -1;
+    }
     cnt = bd.count_blocks(&bd);
     free(bd.dev_data);
     /* KOS g1ata: block_count = max_lba + 1, but IDENTIFY's "max_lba" (words 60..61 / 100..103) is already
        the NUMBER of user sectors, and g1ata itself refuses sector + count > max_lba: one sector too many. */
     nsectors = cnt ? (uint32_t)(cnt - 1) : 0;
     bounce = (uint8_t *)memalign(32, 256 * 512);
-    if (!bounce) return -1;
+    if (!bounce) { g1_ata_shutdown(); return -1; }
     start_watch();
     inited = 1;
     return 0;

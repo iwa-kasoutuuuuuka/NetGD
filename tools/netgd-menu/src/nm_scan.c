@@ -91,7 +91,7 @@ static int scan_folder(nm_game_t *g)
     static uint8_t buf[SMALL_MAX];
     char dir[NG_PATH_BUF], path[NG_PATH_BUF + 16];
     char gdi_name[NG_FNAME_BUF] = "";
-    int has_gdi = 0, has_cdi = 0, has_ngp = 0, has_ckp = 0, has_cfg = 0, has_nametxt = 0;
+    int has_gdi = 0, has_cdi = 0, has_cue = 0, has_ngp = 0, has_ckp = 0, has_cfg = 0, has_nametxt = 0;
     DIR d;
     FILINFO fi;
     UINT got;
@@ -111,12 +111,13 @@ static int scan_folder(nm_game_t *g)
             if (!has_gdi) snprintf(gdi_name, sizeof gdi_name, "%s", fi.fname);
             has_gdi = 1;
         } else if (ieq(ext_of(fi.fname), "CDI")) has_cdi = 1;
+        else if (ieq(ext_of(fi.fname), "CUE")) has_cue = 1;                 /* b4 serves cue/bin (R230) */
         else if (ieq(ext_of(fi.fname), "NGP")) has_ngp = 1;
     }
     f_closedir(&d);
 
-    g->kind = has_gdi ? NM_KIND_GDI : has_cdi ? NM_KIND_CDI : NM_KIND_UNKNOWN;
-    if (has_gdi || has_cdi) g->state = NM_ST_COMPLETE;
+    g->kind = has_gdi ? NM_KIND_GDI : has_cdi ? NM_KIND_CDI : has_cue ? NM_KIND_CUE : NM_KIND_UNKNOWN;
+    if (has_gdi || has_cdi || has_cue) g->state = NM_ST_COMPLETE;
     else if (has_ngp || has_ckp) g->state = NM_ST_PARTIAL;
     else g->state = NM_ST_EMPTY;
 

@@ -153,6 +153,10 @@ struct Srv {
     goto: Option<u16>,
     rst_pend: Option<u32>,
 }
+/// R242: a host `52 82` switch's ms | 1 (0: none) until the next DC_RSTn
+/// fall (`b7ini::rst_skip`: the handoff's reset keeps the new disc). A
+/// static, not in `Srv`: smaller code.
+static T_GD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static mut SRV: Srv = Srv {
     d: e::Drv { di: 0, drv: 0, head: 0, sense: [0; 3], mode: [0; e::MODE_SET], ntur: 0, t_tur0: 0, seen: 0, nsec: 0 },
     var: 0,
@@ -758,8 +762,12 @@ fn health() -> R<()> {
             sw_closed(now, 1);
             sv.sw_dirty = true;
         }
-        // b7v4: back to `reset_goto` in the loop's next pass (`rst_goto`).
-        if sv.goto.is_some() {
+        // b7v4: back to `reset_goto` in the loop's next pass (`rst_goto`);
+        // R242: not the first fall just after a host `52 82` switch.
+        let t_gd = T_GD.swap(0, core::sync::atomic::Ordering::Relaxed);
+        if b7ini::rst_skip(sv.goto, if t_gd != 0 { Some(t_gd) } else { None }, now) {
+            info!("PF b4 rst goto skip after gd");
+        } else if sv.goto.is_some() {
             sv.rst_pend = Some(now);
         }
     }
@@ -981,8 +989,15 @@ fn serve(k: u32, p: &Pkt) -> R<()> {
         ha = h::HAct::E2(e::check(&mut sv.d, e::SENSE_ILLEGAL, e::ASC_BAD_FIELD, 0));
     }
     if let h::HAct::Gdemu(g) = ha {
-        ha = h::HAct::E2(gdemu_switch(g));
-        LAST_RD.store(ms(), core::sync::atomic::Ordering::Relaxed);
+        let a = gdemu_switch(g);
+        let now = ms();
+        LAST_RD.store(now, core::sync::atomic::Ordering::Relaxed);
+        // R242: a `52 82` that answers GOOD (mounted, or already served)
+        // marks the time for the handoff's reset (`health`).
+        if matches!(g, h::Gd::Mount(_)) && a == e::GOOD {
+            T_GD.store(now | 1, core::sync::atomic::Ordering::Relaxed);
+        }
+        ha = h::HAct::E2(a);
     }
     // R224: a read outside the 2048-byte form (`psload::cdrd`). Untyped on a
     // Mode 2 track: the first data sector's form decides (Form 1 with no
@@ -2404,12 +2419,17 @@ pub fn log_sum() {
     {
         use core::sync::atomic::Ordering::Relaxed;
         // B7: the window's multi-block reads (gathers' card reads, sectors,
-        // gathers read again by CMD17).
+        // gathers read again by CMD17); R239: CMD18 on now, its strikes,
+        // the times it came back.
+        let g18 = card::sd18_stats();
         info!(
-            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32}",
+            "PF b4 sdm nrd={=u32} nsec={=u32} fallback={=u32} on={=bool} strikes={=u8} back={=u32}",
             card::SD_NRD.load(Relaxed),
             card::SD_NSEC.load(Relaxed),
-            card::SD_FALLBACK.load(Relaxed)
+            card::SD_FALLBACK.load(Relaxed),
+            g18.on(),
+            g18.strikes,
+            g18.n_back
         );
         // B7 §2.5: file maps built, of them too fragmented to be held whole
         // (windowed), and window refills (each a short FAT walk).

@@ -714,6 +714,7 @@ void api_info(mgr_req_t *rq, mgr_resp_t *rs)
     jw_u64(j, "max_range_bytes", MGR_MAX_RANGE);
     jw_u64(j, "default_range_bytes", MGR_DEF_RANGE);
     jw_u64(j, "put_range_bytes", MGR_PUT_RANGE);
+    jw_int(j, "put_inflight", MGR_PUT_INFLIGHT);        /* R238 (absent: a PC assumes 2 when keep_alive is true) */
     jw_bool(j, "keep_alive", 1);
     jw_int(j, "max_path_bytes", MGR_MAX_PATH);
     jw_int(j, "max_name_bytes", MGR_MAX_NAME);
