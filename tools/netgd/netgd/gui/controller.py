@@ -651,6 +651,40 @@ class Controller(object):
             return False
         return True
 
+    # ------------------------------------------------------------------------------------------------ firmware update
+    def fw_card_size(self):
+        """the size of NETGD.OGF in the SD root from the last listing, or None"""
+        if self.tree is None:
+            return None
+        for r in self.tree.rows:
+            e = getattr(r, "entry", None)
+            if e is not None and not e.is_dir and e.path.lower() == "netgd.ogf":
+                return e.size
+        return None
+
+    def fw_prepare(self, on_ready):
+        """before the firmware update dialog: netgd-mgr must not run at the same time.  Not connected:
+        on_ready(None) at once.  Connected: ask, end the session with a return to dcload-ip, then
+        on_ready(<i18n key of what to tell the user>).  False when the user said no or something runs."""
+        if self.busy:
+            self.view.error(tr("err.busy"))
+            return False
+        if not self.state.connected:
+            on_ready(None)
+            return True
+        if not self.view.confirm(tr("fw.title"), tr("fw.end_session.ask")):
+            return False
+
+        def done(reset_required):
+            self.state = b.ConnState(False, False, self.host)
+            self.tree = None
+            self._stop_titles()
+            self.hint = "reset" if reset_required else None
+            self._refresh_conn()
+            on_ready("fw.end_session.reset" if reset_required else "fw.end_session.dcload")
+
+        return self._run(self.backend.exit_to_dcload, done)
+
 
 def _folder_sig(entry):
     """what changes when a folder's image changes: its file names and sizes"""

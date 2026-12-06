@@ -436,3 +436,20 @@ class CoreBackend(b.Backend):
     @_guarded
     def vmu_delete(self, slot, name, progress=None):
         return self._vmu().remove(self._c(), slot.lower(), name, self._root(), _approval_cb(progress))
+
+    # ------------------------------------------------------------------------------------------------ firmware update
+    @_guarded
+    def exit_to_dcload(self):
+        """POST /api/session/end {abort, exit}: netgd-mgr leaves the session and (under dcload) returns to
+        dcload-ip; its dc-tool-ip then ends.  -> reset_required"""
+        if self.client is None:
+            return False
+        try:
+            r = self.client.session_end(abort=True, exit=True) or {}
+        finally:
+            self.client = None
+        return bool(r.get("reset_required"))
+
+    def fw_launcher(self):
+        from netgd import launch, ogfrun
+        return ogfrun.Launcher(dc_tool=self.dc_tool, log_dir=os.path.join(launch.state_dir(), "logs"))

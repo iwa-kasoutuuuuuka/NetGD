@@ -23,7 +23,7 @@ with open(os.path.join(NETGD, "netgd", "__init__.py"), encoding="utf-8") as f:
 NETGD_SEND = ["netgd_send", "netgd_send.estimate", "netgd_send.image", "netgd_send.job", "netgd_send.manifest",
               "netgd_send.push", "netgd_send.art", "netgd_send.ngtp"]
 CORE = ["netgd.client", "netgd.ops", "netgd.vmu", "netgd.launch", "netgd.paths", "netgd.vmufs", "netgd.cue",
-        "netgd.msg"]
+        "netgd.msg", "netgd.ogf", "netgd.ogfrun"]
 
 # The GUI uses QtCore, QtGui and QtWidgets only: leave every other PySide6 module (and its Qt DLLs) out.
 import PySide6                                        # noqa: E402
@@ -66,7 +66,7 @@ def _version(desc, internal):
 gui = Analysis(
     [os.path.join(HERE, "netgd_gui_entry.py")],
     pathex=[NETGD, SEND],
-    hiddenimports=CORE + NETGD_SEND + ["netgd.gui.adapter", "netgd.gui.fake_backend"],
+    hiddenimports=CORE + NETGD_SEND + ["netgd.gui.adapter", "netgd.gui.fake_backend", "netgd.gui.fw_dialog"],
     excludes=COMMON_EXCLUDES + QT_EXCLUDES,
     noarchive=False,
 )

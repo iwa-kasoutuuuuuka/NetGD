@@ -234,6 +234,10 @@ class MainWindow(QMainWindow, View):
         self.act_install_mgr.triggered.connect(self._install_mgr)
         self.act_install_mgr.setEnabled(False)
         mf.addAction(self.act_install_mgr)
+        self.act_fw = QAction(self)     # gui-fw-vmu
+        self._bind(self.act_fw.setText, "fw.menu")
+        self.act_fw.triggered.connect(self._fw_update)
+        mf.addAction(self.act_fw)
         mf.addSeparator()
         a = QAction(self)
         self._bind(a.setText, "menu.quit")
@@ -448,6 +452,27 @@ class MainWindow(QMainWindow, View):
             b_.setEnabled(cv.can_read and present)
 
     # ------------------------------------------------------------------------------------------------ menu actions
+    def _fw_update(self):
+        """File -> Firmware update... (gui-fw-vmu): netgd-mgr is ended first when connected (the controller asks)"""
+        if self.ctl is None:
+            return False
+        card = self.ctl.fw_card_size()
+        return self.ctl.fw_prepare(lambda note: self.open_fw_dialog(card, note))
+
+    def open_fw_dialog(self, card_size=None, note_key=None, modal=True):
+        from .fw_dialog import FirmwareDialog
+        dlg = FirmwareDialog(self.ctl.backend.fw_launcher(), self.settings, self.ip.text().strip() or
+                             self.settings["host"], card_size, note_key, self)
+        self._fw_dialog = dlg
+        if not modal:
+            dlg.show()
+            return dlg
+        try:
+            dlg.exec()
+        finally:
+            self._fw_dialog = None
+        return dlg
+
     def _settings(self):
         dlg = SettingsDialog(self.settings, self)
         if dlg.exec() == QDialog.Accepted:
@@ -517,6 +542,8 @@ class MainWindow(QMainWindow, View):
         if self._approval is not None:
             self._approval.setWindowTitle(tr("vmu.approve.title"))
             self._approval.button(QMessageBox.Cancel).setText(tr("cancel"))
+        if getattr(self, "_fw_dialog", None) is not None:
+            self._fw_dialog.retranslate()
         if self.ctl is not None:
             self.ctl.retranslate()          # status / ARM labels, SD tree tool tips and free space, VMU texts
         else:

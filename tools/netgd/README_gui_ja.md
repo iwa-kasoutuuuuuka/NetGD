@@ -92,6 +92,39 @@ VMU Workbench のフォルダと URL）。メニュー「ファイル → 設定
 - **VMU Workbench で開く**：`http://localhost:8765/` が開いていればそれを、無ければ設定のフォルダ
   （既定 `H:\DC\tools\vmu-workbench`）で `node serve.js` を起動してブラウザで開く。
 
+### ファームウェア更新（ファイル → ファームウェア更新...）
+
+GDEMU 6.0 の NetGD（b4、BBA 更新つき）のファームウェアを、BBA 経由で `tools/netgd-ogfput`（`netgd-ogfput.elf`）を使って入れ替える。
+今まで手で `dc-tool-ip -x netgd-ogfput.elf` していた作業を、ファイルの検査から結果の表示まで 1 つの窓で行う。
+
+![ファームウェア更新（スクリーンショット予定）](docs/img/gui-fw.png)
+
+1. **更新ファイル（.ogf）を選ぶ**：PC 側で netgd-ogfput と同じ検査をする（`netgd/ogf.py`、`ogfput.c` `ogp_check_image` の移植：
+   形式 3・16 KB 配置・SAM3U2E のアプリ 1 個・長さが上限 0x1BE00 以下・ヘッダ / データ / 記述子 NGAP / 末尾の CRC・
+   イメージがファイルいっぱい）。通ればバージョン・CRC・大きさを表示、だめなら理由を赤字で表示して「開始」できない。
+   SD の一覧に `NETGD.OGF` が出ていれば、その大きさとも比べる（違えば使えない）。
+2. **netgd-ogfput.elf**：設定に覚える。既定は環境変数 `NETGD_OGFPUT_ELF`、exe の隣、`tools/netgd-ogfput/netgd-ogfput.elf` の順。
+   dc-tool-ip は「起動」と同じ探し方（設定 → `DC_TOOL_IP` → exe の隣 → DreamSDK → `PATH`）。
+3. netgd-mgr とつながっているときは、先に確認してセッションを終了し、netgd-mgr を dcload-ip に戻す（同時には動かせない）。
+   SD に書き込みがあったセッションなら、Dreamcast をリセットして GDmenu から DCLOAD-IP を起動するよう表示する。
+4. **開始**：確認のあと、動いている dc-tool-ip があれば（PID を表示して）止めてよいか聞く。
+   選んだファイルを一時フォルダに `NETGD.OGF` としてコピーし、そのフォルダに `subst` で空いているドライブ文字（Z: から下）を付けて、
+   そこで `dc-tool-ip -t <IP> -x netgd-ogfput.elf` を起動する。dc-tool-ip は Windows では `/pc/…` を「今のドライブのルート」として
+   出すため（`-c` は無い。dc-bba-tools の `dc_run.ps1` も起動フォルダのドライブが `/pc/`）。終わればドライブ文字と一時フォルダは消す。
+   実際のドライブのルートには何も書かない。
+5. dc-tool-ip の出力（`[netgd-ogfput] …`）をそのまま下の欄に流し、手順と案内を切り替える：
+   「GDmenu で DCLOAD-IP を起動」→ 転送・確認 → 書き込み（進捗。**電源を切らない**）→「**Dreamcast で A を長押し**」→ 完了。
+   結果は行から判断：`Installed:`＝完了、`Nothing was written`＝何も書いていない（直前の行が理由）、
+   `already runs this firmware`＝既に同じ、`not applied`＝B で今は入れない（次の電源投入で入る）、
+   `The running firmware is unchanged`＝書き込み失敗（もう一度）、`did not answer in time`＝確認できず（電源を入れ直して確認）。
+   最後に Dreamcast で START を押すとプログラムが終わり、dc-tool-ip も終わる。
+6. 書き込み中・A 待ち・インストール中は窓を閉じられない（dc-tool-ip を止めると Dreamcast 側のコンソール出力が止まるため）。
+
+ERASE や常駐部（ブートローダー）の書き込みはこの窓からはできない（netgd-ogfput が書くのは SD の `NETGD.OGF` の中身だけ。
+最初の 1 回は詰めた `NETGD.OGF` を PC で SD のルートにコピーしておく：`tools/netgd-ogfput/README_ja.md`）。
+dc-tool-ip の出力は `%LOCALAPPDATA%\netgd\logs\ogfput_<日時>.log` にも残る。`--demo` では台本どおりに動く疑似の dc-tool-ip で試せる。
+**実機ではまだ試していない**（netgd-ogfput 自体も実機未確認）。
+
 ## エラーの表示
 
 | 状況 | 表示 |
@@ -113,10 +146,14 @@ netgd/gui/
   fake_backend.py  メモリ内の疑似 Dreamcast（テストと --demo）
   models.py        表示用のモデル（ツリー、削除の確認、ドロップの計画、ETA、VMU、設定、エラー文）
   controller.py    画面の操作 → 作業スレッドで backend → 結果を画面へ（Qt なし、テスト対象）
+  fwmodel.py       ファームウェア更新の案内（netgd-ogfput の行 → 手順・文言、Qt なし）
+  fw_dialog.py     ファームウェア更新の窓（Qt）
   workers.py       Qt の作業スレッド（QThreadPool、結果は UI スレッドへシグナルで）
   window.py        Qt の画面（受け身の View）
   i18n.py          日本語 / 英語の文字列（実行中に切り替え可。キーは両方の表に必ずある：テストで確認）
   theme.py         ライト / ダーク / システム（判定ロジックは Qt なしでテスト済み）
+netgd/ogf.py       NETGD.OGF の検査（netgd-ogfput の ogp_check_image の移植、Qt なし）
+netgd/ogfrun.py    netgd-ogfput の起動（一時フォルダ + subst で /pc/、dc-tool-ip の出力を 1 行ずつ、行の分類）
 packaging/
   netgd.spec       PyInstaller（1 フォルダ、netgd-gui.exe と netgd.exe）
   build_exe.ps1    ビルドと起動の確認

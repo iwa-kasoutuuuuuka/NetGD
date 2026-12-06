@@ -388,3 +388,139 @@ class FakeBackend(b.Backend):
         v.files.remove(f)
         v.free_blocks += f.blocks
 
+
+    # ------------------------------------------------------------------------------------------------ firmware update
+    def exit_to_dcload(self):
+        self.calls.append(("exit_to_dcload",))
+        self.connected = False
+        return False
+
+    def fw_launcher(self):
+        if getattr(self, "_fw_launcher", None) is None:
+            self._fw_launcher = FakeOgfLauncher(delay=self.delay)
+        return self._fw_launcher
+
+
+class FakeOgfRun(object):
+    """a scripted dc-tool-ip + netgd-ogfput: the console lines of main_kos.c, one per `delay` seconds"""
+
+    def __init__(self, launcher, lines, on_line):
+        self.launcher, self.on_line = launcher, on_line
+        self.returncode = None
+        self.log = None
+        self._stop = threading.Event()
+        self.pad = threading.Event()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._play, args=(lines,), daemon=True)
+        self.thread.start()
+
+    def _play(self, lines):
+        P = "[netgd-ogfput] "
+        try:
+            for ln in lines:
+                if self._stop.is_set():
+                    self.returncode = 1
+                    return
+                if ln == "<pad>":           # the program waits for A / B on the pad
+                    choice = self.launcher.pad
+                    if choice is None:
+                        while not self.pad.wait(0.05):
+                            if self._stop.is_set():
+                                self.returncode = 1
+                                return
+                        choice = self.launcher.pressed
+                    else:
+                        time.sleep(self.launcher.pad_delay)
+                    if choice == "B":
+                        self.on_line(P + "not applied: the card holds the new file; the next power-on installs it")
+                        self.on_line(P + "Press START to exit.")
+                        self.returncode = 0
+                        return
+                    continue
+                if ln.startswith("<exit "):
+                    self.returncode = int(ln[6:-1])
+                    return
+                time.sleep(self.launcher.delay)
+                self.on_line(ln)
+            self.returncode = 0
+        finally:
+            self.done.set()
+
+    @property
+    def running(self):
+        return not self.done.is_set()
+
+    def stop(self):
+        self._stop.set()
+
+    def wait(self, timeout=None):
+        return self.done.wait(timeout)
+
+
+class FakeOgfLauncher(object):
+    """stands in for netgd.ogfrun.Launcher.  scenario: ok | not_netgd | no_dcload | lost; pad: 'A' / 'B' pressed
+    after pad_delay, or None (wait for press())."""
+
+    def __init__(self, delay=0.0, scenario="ok", pad="A", pad_delay=1.5):
+        self.delay, self.scenario, self.pad, self.pad_delay = delay, scenario, pad, pad_delay
+        self.stale_pids = []
+        self.stopped = []
+        self.runs = []
+        self.pressed = None
+        self.current = None
+
+    def find_elf(self):
+        return "netgd-ogfput.elf (demo)"
+
+    def find_dc_tool(self):
+        return "dc-tool-ip.exe (demo)"
+
+    def stale(self):
+        return [(p, "dc-tool-ip.exe") for p in self.stale_pids]
+
+    def stop(self, pid):
+        self.stopped.append(pid)
+        self.stale_pids = [p for p in self.stale_pids if p != pid]
+
+    def press(self, button="A"):
+        self.pressed = button
+        if self.current is not None:
+            self.current.pad.set()
+
+    def script(self, size=114688, sectors=224):
+        P = "[netgd-ogfput] "
+        head = ["dc-tool-ip (demo) -t 192.168.10.2 -x netgd-ogfput.elf", "Upload netgd-ogfput.elf ... done",
+                "Sending execute command (0x8c010000, 0)...done"]
+        if self.scenario == "no_dcload":
+            return head[:1] + ["Error: no response from the Dreamcast", "<exit 1>"]
+        out = head + [P + "NetGD firmware update over the BBA  v0.1",
+                      P + "G1 bus protection: 0 before, 0 now"]
+        if self.scenario == "not_netgd":
+            return out + [P + "52 00: boot 0x00000000 fw 0x01020304",
+                          P + "Drive: not NetGD (a stock GDEMU?): nothing was sent to it",
+                          P + "Nothing was written.", P + "Press START to exit.", "<exit 0>"]
+        out += [P + "Drive: NetGD (NetGD b4 demo), OGDM 1, features 0x10",
+                P + "Card NETGD.OGF: %d bytes in 1 run(s); running app %d bytes" % (size, size - 512),
+                P + "File /pc/NETGD.OGF: %d bytes, version 2, CRC 0badc0de" % size,
+                P + "Writing NETGD.OGF on the card (header last). Do not power off.",
+                P + "invalidating the header"]
+        out += [P + "writing %d / %d" % (i, sectors - 1) for i in range(16, sectors - 1, 16)] + \
+            [P + "writing %d / %d" % (sectors - 1, sectors - 1)]
+        if self.scenario == "lost":
+            return out[:-3] + ["<exit 1>"]
+        out += [P + "verifying (drive reads back)", P + "writing the header",
+                P + "written and verified: %d sectors, CRC 0x0badc0de" % sectors,
+                P + "Written and verified by the drive (%d sectors)." % sectors,
+                P + "Hold A or START to install now (the drive restarts).",
+                P + "B: not now (the next power-on installs it).", "<pad>", P + "applying"]
+        out += [P + "waiting for the new firmware %d / 60000" % (i * 1000) for i in range(1, 5)]
+        out += [P + "the new firmware answers: length %d, trailer 0x12345678" % (size - 512),
+                P + "Installed: the drive runs the new firmware (%d bytes)." % (size - 512),
+                P + "Press START to exit."]
+        return out
+
+    def run(self, host, ogf_path, elf, on_line, pc_path="/pc/NETGD.OGF"):
+        self.runs.append((host, ogf_path, elf))
+        size = os.path.getsize(ogf_path) if os.path.isfile(ogf_path) else 114688
+        self.current = FakeOgfRun(self, self.script(size, size // 512), on_line)
+        return self.current
