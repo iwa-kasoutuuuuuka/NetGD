@@ -296,11 +296,12 @@ static void sim_summary(void)
 {
     printf("SIM cmd_writes=%llu sector_writes=%llu begin=%d end=%d unsess=%d violations=%llu rcmds=%llu rsecs=%llu "
            "mounted=%d gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d "
-           "arm=%d disarm=%d info=%d dev1_refused=%d\n",
+           "arm=%d disarm=%d info=%d dev1_refused=%d status=%d\n",
            (unsigned long long)sim_cmd_writes, (unsigned long long)sim_sector_writes, sim_begin_calls, sim_end_calls,
            sim_unsessioned_writes, (unsigned long long)sim_violations, (unsigned long long)sim_cmd_reads,
            (unsigned long long)sim_sector_reads, sim_mounted_number, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
-           sim_end_name[0] ? sim_end_name : "-", sim_session, sim_arm_calls, sim_disarm_calls, sim_info_calls, sim_dev1_refused);
+           sim_end_name[0] ? sim_end_name : "-", sim_session, sim_arm_calls, sim_disarm_calls, sim_info_calls, sim_dev1_refused,
+           sim_status_calls);
 }
 
 static nm_ui_t ui;
@@ -734,7 +735,7 @@ static int serve_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--confirm") && i + 1 < argc) { i++; serve_confirm = !strcmp(argv[i], "allow") ? 1 : !strcmp(argv[i], "zero") ? 3 : 2; }
         else if (!strcmp(argv[i], "--ua")) { sim_ua_mode = 1; sim_ua_pending = 1; }
         else if (!strcmp(argv[i], "--failend2")) sim_fail_end2 = 1;
-        else if (!strcmp(argv[i], "--failend") && i + 1 < argc) sim_fail_end = !strcmp(argv[++i], "stuck") ? 2 : 1;
+        else if (!strcmp(argv[i], "--failend") && i + 1 < argc) sim_fail_end = !strcmp(argv[++i], "stuck") ? 2 : 1;   /* b4: the DISARM */
         else if (!strcmp(argv[i], "--hold-b-ms") && i + 1 < argc) nm_host_b_hold_ms = (uint32_t)atol(argv[++i]);
         else if (!strcmp(argv[i], "--caps") && i + 1 < argc) sim_caps = (uint8_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nobba")) nm_host_net_nodev = 1;

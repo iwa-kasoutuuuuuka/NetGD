@@ -14,7 +14,8 @@ int sim_end_calls = 0, sim_end_mode = -1, sim_begin_calls = 0;
 char sim_end_name[128];
 int sim_ua_mode;                    /* a UNIT ATTENTION is raised at start and after every END / MOUNT */
 int sim_ua_pending, sim_ua_served;
-int sim_fail_end;                   /* END of any mode fails: 1 = the session ends anyway, 2 = it stays open */
+int sim_fail_end;                   /* END of any mode (b4: DISARM) fails: 1 = the session ends anyway, 2 = it stays open */
+int sim_status_calls;               /* STATUS (E0 08) packets seen; NetGD b4 (no FW_CAP_SESSION) refuses them */
 int sim_fail_end2;                  /* END mode 2 fails (ILLEGAL REQUEST) but still ends the session */
 int sim_default_mounts, sim_named_mounts, sim_packets;
 
@@ -97,8 +98,10 @@ static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, ui
     case 0x11:
         if (!key) { *err = 0x50; return -1; }
         sim_disarm_calls++;
+        if (sim_fail_end == 2) { *err = 0x50; return -1; }  /* fails and the session stays armed */
         if (sim_session) sdw_end = 1;
         sim_session = 0;
+        if (sim_fail_end == 1) { *err = 0x50; return -1; }  /* fails after the session ended */
         return 0;
     case 0x12: {
         uint32_t lba = rd32(pkt + 2), bytes = rd32(pkt + 6), done = 0, l = lba;
@@ -330,6 +333,9 @@ static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t 
     case 8: {                                   /* STATUS */
         uint8_t b[48];
         uint32_t v;
+        sim_status_calls++;
+        /* b4 has no STATUS: E0 08 is not one of its E0 commands (b4_ogf.rs b8::decode -> Cmd::Bad, ILLEGAL REQUEST) */
+        if (!(sim_caps & FW_CAP_SESSION)) { *err = 0x50; return -1; }
         memset(b, 0, sizeof b);
         memcpy(b, "NGST", 4);
         b[4] = (uint8_t)((sim_session ? FW_ST_SESSION : 0) | (sim_last_ok ? FW_ST_LASTOK : 0));

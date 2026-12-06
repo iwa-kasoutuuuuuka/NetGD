@@ -685,6 +685,22 @@ static void net_start(nm_ui_t *ui)
     ui->state = NM_S_NET_IDLE;
 }
 
+/* After a failed end command: is the write session still open?  1 = open or no answer (the card is not safe to read),
+   0 = closed.  The F6 firmwares answer STATUS (E0 08).  NetGD b4 (nm_fw_positional: OGFW / SDW) has no STATUS: E0 08 ends
+   in ILLEGAL REQUEST there (b4_ogf.rs: Cmd::Bad), so asking it always gave the FATAL screen.  b4's session is the SD write
+   session, whose INFO (E0 13) says whether it is still armed; a b4 without SDW has nothing to ask (and opens no session). */
+static int session_still_open(const nm_ui_t *ui)
+{
+    if (nm_fw_positional(ui->fw.caps)) {
+        ng_sdwinfo_t in;
+        if (!(ui->fw.caps & FW_CAP_SDW)) return 1;
+        return fw_sdw_info(&in) != 0 || (in.flags & FW_SDW_INFO_ARMED);
+    } else {
+        ng_fwstatus_t st;
+        return fw_status(&st) != 0 || (st.flags & FW_ST_SESSION);
+    }
+}
+
 /* Leave the transfer screen: close the session if it is open, stop the network, read the card again. */
 static void net_close(nm_ui_t *ui)
 {
@@ -696,8 +712,7 @@ static void net_close(nm_ui_t *ui)
         /* The end command failed, but the failure may have come after the firmware closed the session (the mode 2 mount of a
            folder, a lost answer): ask it.  Closed = the card is the console's again, so go back to the list; still open or no
            answer = the card is not safe to read (R104 C). */
-        ng_fwstatus_t st;
-        if (fw_status(&st) != 0 || (st.flags & FW_ST_SESSION)) {
+        if (session_still_open(ui)) {
             snprintf(ui->fatal, sizeof ui->fatal, "Could not close the session: reset the console");
             ui->state = NM_S_FATAL;
             return;
