@@ -68,7 +68,17 @@ The stock figure comes from 64 PIO reads of 16 sectors (LOG R119, R124), so the 
 
 The plan and priorities for what remains (image formats, `CD_READ` variants, robustness, and read speed still below stock) are in [`docs/research/ag16k-b7-plan.md`](docs/research/ag16k-b7-plan.md) (B7, Japanese).
 
+## 使い方の説明書 / User guides
+
+初めての方向けのやさしい説明書です（日本語と英語を併記）。 / Friendly guides for newcomers (Japanese and English side by side).
+
+- [導入方法 / Installation](docs/guide/install.md) — 必要なもの、ERASE の注意、ビルド、SWD での書き込み、SD カード、更新 / what you need, the ERASE warning, building, SWD flashing, the SD card, updates
+- [使い方 / Using it with the Dreamcast](docs/guide/usage.md) — SD の置き方、イメージの形式、GDmenu、ボタン、`GDEMU.ini`、既知の制限 / SD layout, image formats, GDmenu, the button, `GDEMU.ini`, known limits
+- [パソコンソフトの使い方 / PC software](docs/guide/pc-software.md) — `netgd` のコマンド・GUI・MCP、VMU、トラブルシューティング / the `netgd` command, GUI and MCP, VMUs, troubleshooting
+
 ## クイックスタート / Quick start
+
+詳しい手順は上の[導入方法](docs/guide/install.md)にあります。以下は要点です。 / The full procedure is in the [installation guide](docs/guide/install.md) above; this is the short version.
 
 **必要なもの / You need:** GDEMU 6.0 基板（ATSAM3U2E + EP2C5）、SWD プローブ（Raspberry Pi Pico に `debugprobe` を入れたもの）、Rust、Quartus II 13.0 SP1、FAT32 の SD カード。 / A GDEMU 6.0 board (ATSAM3U2E + EP2C5), an SWD probe (a Raspberry Pi Pico running `debugprobe`), Rust, Quartus II 13.0 SP1, and a FAT32 SD card.
 
