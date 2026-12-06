@@ -34,6 +34,7 @@ class View(object):
     def reset_notice(self, text): self.info(text)
     def show_title(self, path, title): pass
     def retranslate_sd(self, tree): self.show_sd(tree)
+    def show_vmu_icons(self, slot, infos): pass      # infos: {name: VmsInfo}, or None while they are fetched
 
 
 class SyncRunner(object):
@@ -85,6 +86,9 @@ class Controller(object):
         self._title_queue = []
         self._title_gen = 0
         self._title_inflight = False
+        self._icons = {}                # VMU slot -> (etag, {name: VmsInfo}) (gui-fw-vmu)
+        self._icon_queue = []
+        self._icon_inflight = False
 
     # ------------------------------------------------------------------------------------------------ plumbing
     def _conn_view(self):
@@ -140,6 +144,8 @@ class Controller(object):
             self.runner.post(self._end_now)
         elif self._title_queue and not self._title_inflight:
             self.runner.post(self._title_next)
+        elif self._icon_queue and not self._icon_inflight:
+            self.runner.post(self._icon_next)
 
     def _handle_error(self, e):
         if isinstance(e, b.NetworkDown):
@@ -359,6 +365,8 @@ class Controller(object):
 
     def _title_next(self):
         if self._title_inflight or not self._title_queue or self.busy or not self.state.connected:
+            if not self._title_inflight and not self._title_queue:
+                self._icon_next()           # titles first, then VMU icons: one background request at a time
             return
         entry = self._title_queue.pop(0)
         gen, sig = self._title_gen, _folder_sig(entry)
@@ -584,6 +592,51 @@ class Controller(object):
     def _show_vmu(self, slots):
         self.vmus = [m.VmuView(s) for s in slots]
         self.view.show_vmu(self.vmus)
+        self._start_icons(slots)
+
+    # ------------------------------------------------------------------------------------------------ VMU icons
+    # The icons and descriptions come from the VMS headers.  netgd-mgr reads no part of a file, so the backend
+    # reads each changed VMU's image once (128 KiB) and caches it by the listing's ETag: in the background after
+    # the listing, one VMU at a time, after the folder titles, never while an operation runs.
+    def _start_icons(self, slots):
+        self._icon_queue = []
+        for s in slots:
+            if not s.present or not s.files:
+                continue
+            got = self._icons.get(s.slot)
+            if got is not None and s.etag and got[0] == s.etag:
+                self.view.show_vmu_icons(s.slot, got[1])
+            else:
+                self.view.show_vmu_icons(s.slot, None)
+                self._icon_queue.append((s.slot, s.etag))
+        self._icon_next()
+
+    def _icon_next(self):
+        if (self._icon_inflight or not self._icon_queue or self.busy or not self.state.connected
+                or self._title_inflight or self._title_queue):
+            return
+        slot, etag = self._icon_queue.pop(0)
+        self._icon_inflight = True
+
+        def ok(infos):
+            self._icon_inflight = False
+            self._icons[slot] = (etag, infos or {})
+            self.view.show_vmu_icons(slot, infos or {})
+            self._icon_next()
+
+        def err(e):
+            self._icon_inflight = False
+            if isinstance(e, (NotImplementedError, b.NetworkDown)):
+                self._icon_queue = []           # an older backend, or the DC is gone: no icons
+                return
+            if isinstance(e, b.Busy):
+                self._icon_queue.insert(0, (slot, etag))
+                return
+            self._icons[slot] = (etag, {})      # unreadable now: the fallback icons, no retry until it changes
+            self.view.show_vmu_icons(slot, {})
+            self._icon_next()
+
+        self.runner.submit(lambda: self.backend.vmu_icons(slot, etag), ok, err)
 
     def refresh_vmu(self):
         return self._run(self.backend.vmu_slots, self._show_vmu)

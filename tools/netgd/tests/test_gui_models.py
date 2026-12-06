@@ -644,9 +644,9 @@ class ControllerVmuTest(Base):
         a1 = self.view.vmus[0]
         self.assertTrue(a1.present)
         self.assertIn("148", a1.header)
-        self.assertEqual([r.name for r in a1.rows], ["CRAZYTAXI", "SOULCALIB", "CHAOGARDEN"])
+        self.assertEqual([r.name for r in a1.rows], ["DEMO_RACE_01", "SAMPLE_RPG", "MINIGAME_X"])
         self.assertEqual(a1.rows[2].protect, i18n.tr("yes"))
-        self.assertFalse(a1.can_delete("CHAOGARDEN"))
+        self.assertFalse(a1.can_delete("MINIGAME_X"))
         self.assertFalse(self.view.vmus[4].present)                # C1
         self.assertIn(i18n.tr("vmu.empty"), self.view.vmus[4].header)
 

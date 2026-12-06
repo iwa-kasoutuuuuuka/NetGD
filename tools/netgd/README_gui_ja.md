@@ -84,7 +84,14 @@ VMU Workbench のフォルダと URL）。メニュー「ファイル → 設定
 
 ![VMU（スクリーンショット予定）](docs/img/gui-vmu.png)
 
-- スロット A1〜D2 と、選んだ VMU のファイル（名前、ブロック数、コピー禁止）。
+- スロット A1〜D2 と、選んだ VMU のファイル（**アイコン**、名前、ブロック数、コピー禁止、説明）。
+- **アイコンと説明**：各セーブの VMS ヘッダ（データファイルは先頭、ゲームファイルは 2 ブロック目 = 0x200）から
+  アイコンの 1 枚目（32×32、16 色 ARGB4444）を一覧に、選んだファイルは下の欄に 3 倍の大きさで表示する。
+  アイコンが 2 枚以上あれば、選んでいる間だけアニメーションする（速度はヘッダの値、1/30 秒単位）。
+  下の欄には VMS の説明（16 バイト）・DC の説明（32 バイト、Shift-JIS）・作成したソフト・アイコン枚数・CRC の状態も出る。
+  netgd-mgr にはファイルの一部だけ読む API が無いので、一覧の後に裏で VMU 1 台につき 1 回だけ 128 KiB のイメージを読み、
+  一覧の ETag ごとに覚えておく（変わっていない VMU は読み直さない。フォルダのゲーム名の取得の後、操作中は読まない）。
+  ヘッダが無い・壊れているファイルは「?」の代わりのアイコンと「VMS ヘッダがありません」（落ちない）。
 - **PC にバックアップ**：128 KiB のイメージを `VMU バックアップの保存先\<スロット>\YYYYMMDD-HHMMSS.vmu` に保存（履歴）。
 - **バックアップから復元 / セーブを追加 / ファイルを削除**：確認のあと、Dreamcast の画面に許可が出る。
   「**Dreamcast で A を押してください**」の表示中に A で実行、B で取り消し、60 秒で時間切れ（どちらも何も変わらない）。
@@ -148,11 +155,13 @@ netgd/gui/
   controller.py    画面の操作 → 作業スレッドで backend → 結果を画面へ（Qt なし、テスト対象）
   fwmodel.py       ファームウェア更新の案内（netgd-ogfput の行 → 手順・文言、Qt なし）
   fw_dialog.py     ファームウェア更新の窓（Qt）
+  vmu_icons_qt.py  VMU アイコンの QPixmap 化と代わりのアイコン（Qt）
   workers.py       Qt の作業スレッド（QThreadPool、結果は UI スレッドへシグナルで）
   window.py        Qt の画面（受け身の View）
   i18n.py          日本語 / 英語の文字列（実行中に切り替え可。キーは両方の表に必ずある：テストで確認）
   theme.py         ライト / ダーク / システム（判定ロジックは Qt なしでテスト済み）
 netgd/ogf.py       NETGD.OGF の検査（netgd-ogfput の ogp_check_image の移植、Qt なし）
+netgd/vmsicon.py   VMS ヘッダ（説明・パレット・アイコン）の読み取り、VMU イメージ全体からの一括取得（Qt なし、壊れた入力に強い）
 netgd/ogfrun.py    netgd-ogfput の起動（一時フォルダ + subst で /pc/、dc-tool-ip の出力を 1 行ずつ、行の分類）
 packaging/
   netgd.spec       PyInstaller（1 フォルダ、netgd-gui.exe と netgd.exe）

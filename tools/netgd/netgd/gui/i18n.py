@@ -151,6 +151,21 @@ JA = {
     "rearm.ask": "SD の書き込みセッション（ARM）が切れています。いま再 ARM しますか？\n（送信は「再開」で続きから送れます）",
     "rearm.done": "再 ARM しました。もう一度実行してください。",
 
+    # gui-fw-vmu: VMU icons and the preview under the file list
+    "vmu.col.desc": "説明",
+    "vmu.info.none": "ファイルを選ぶと、ここにアイコンと説明が出ます。",
+    "vmu.info.loading": "アイコンと説明を読み込んでいます...",
+    "vmu.info.noheader": "VMS ヘッダがありません（アイコン・説明なし）。",
+    "vmu.info.kind.data": "セーブデータ",
+    "vmu.info.kind.game": "ゲーム",
+    "vmu.info.blocks": "{n} ブロック",
+    "vmu.info.desc": "VMS の説明: {text}",
+    "vmu.info.dcdesc": "DC の説明: {text}",
+    "vmu.info.app": "作成したソフト: {text}",
+    "vmu.info.icons": "アイコン {n} 枚・アニメ速度 {speed}",
+    "vmu.info.crc.ok": "CRC: 正常",
+    "vmu.info.crc.bad": "CRC: 一致しません",
+    "vmu.info.crc.none": "CRC: 確かめられません",
     # gui-fw-vmu: firmware update (File -> Firmware update...)
     "fw.menu": "ファームウェア更新...",
     "fw.title": "NetGD ファームウェア更新（BBA）",
@@ -381,6 +396,21 @@ EN = {
     "rearm.ask": "The SD write session (ARM) was lost. ARM again now?\n(Resume continues a stopped send.)",
     "rearm.done": "Armed again. Run the operation once more.",
 
+    # gui-fw-vmu: VMU icons and the preview under the file list
+    "vmu.col.desc": "Description",
+    "vmu.info.none": "Select a file to see its icon and descriptions here.",
+    "vmu.info.loading": "Reading the icons and descriptions...",
+    "vmu.info.noheader": "No VMS header (no icon or description).",
+    "vmu.info.kind.data": "save data",
+    "vmu.info.kind.game": "game",
+    "vmu.info.blocks": "{n} blocks",
+    "vmu.info.desc": "VMS description: {text}",
+    "vmu.info.dcdesc": "DC description: {text}",
+    "vmu.info.app": "Made by: {text}",
+    "vmu.info.icons": "{n} icon frame(s), animation speed {speed}",
+    "vmu.info.crc.ok": "CRC: OK",
+    "vmu.info.crc.bad": "CRC: mismatch",
+    "vmu.info.crc.none": "CRC: cannot be checked",
     # gui-fw-vmu: firmware update (File -> Firmware update...)
     "fw.menu": "Firmware update...",
     "fw.title": "NetGD firmware update (BBA)",

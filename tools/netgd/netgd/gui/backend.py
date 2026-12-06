@@ -132,10 +132,11 @@ class VmuFile(object):
 
 
 class VmuSlot(object):
-    __slots__ = ("slot", "present", "free_blocks", "files")
+    __slots__ = ("slot", "present", "free_blocks", "files", "etag")
 
-    def __init__(self, slot, present=False, free_blocks=0, files=None):
+    def __init__(self, slot, present=False, free_blocks=0, files=None, etag=None):
         self.slot, self.present, self.free_blocks, self.files = slot, present, free_blocks, list(files or [])
+        self.etag = etag        # the VMU image's ETag from the listing (icons are cached by it), or None
 
 
 class Progress(object):
@@ -275,4 +276,10 @@ class Backend(object):
 
     def fw_launcher(self):
         """-> an object like netgd.ogfrun.Launcher (find_elf, find_dc_tool, stale, stop, run)"""
+        raise NotImplementedError
+
+    # VMU icons (gui-fw-vmu)
+    def vmu_icons(self, slot, etag=None):
+        """-> {file name: netgd.vmsicon.VmsInfo} for the VMU in `slot` (descriptions and icons from the VMS
+        headers).  etag: the listing's ETag; the same ETag as last time may be answered from a cache"""
         raise NotImplementedError

@@ -20,6 +20,7 @@ from .controller import View
 from .i18n import tr
 
 ROLE_ENTRY = Qt.UserRole + 1
+ROLE_VMS = Qt.UserRole + 2          # a VMU row's netgd.vmsicon.VmsInfo (gui-fw-vmu)
 
 
 def plain_tip(text):
@@ -328,12 +329,15 @@ class MainWindow(QMainWindow, View):
         self.slots.currentRowChanged.connect(self._vmu_slot_changed)
         h.addWidget(self.slots)
         self.vmu_files = QTreeWidget()
-        self.vmu_files.setColumnCount(3)
+        self.vmu_files.setColumnCount(4)
         self._bind(lambda _t: self.vmu_files.setHeaderLabels(
-            [tr("vmu.col.name"), tr("vmu.col.blocks"), tr("vmu.col.protect")]), "vmu.col.name")
+            [tr("vmu.col.name"), tr("vmu.col.blocks"), tr("vmu.col.protect"), tr("vmu.col.desc")]), "vmu.col.name")
         self.vmu_files.setRootIsDecorated(False)
+        self.vmu_files.setIconSize(QSize(32, 32))       # the saves' own icons (gui-fw-vmu)
+        self.vmu_files.currentItemChanged.connect(lambda *_a: self._vmu_preview())
         h.addWidget(self.vmu_files, 1)
         v.addLayout(h, 1)
+        v.addWidget(self._build_vmu_preview())
         btns = QHBoxLayout()
         self.btn_backup = QPushButton()
         self.btn_restore = QPushButton()
@@ -432,17 +436,106 @@ class MainWindow(QMainWindow, View):
         self.ctl.vmu_delete(self._slot(), it.data(0, ROLE_ENTRY))
 
     def _vmu_slot_changed(self, row):
+        cur = self.vmu_files.currentItem()
+        keep = cur.text(0) if cur is not None else None
         self.vmu_files.clear()
         if 0 <= row < len(self.vmu_views):
             v = self.vmu_views[row]
+            infos = self._vmu_icons.get(VMU_SLOTS[row]) if row < len(VMU_SLOTS) else None
             for r in v.rows:
-                it = QTreeWidgetItem([r.name, r.blocks, r.protect])
+                info = infos.get(r.name) if infos else None
+                desc = info.desc if info is not None and info.valid else r.file.comment
+                it = QTreeWidgetItem([r.name, r.blocks, r.protect, desc])
                 it.setData(0, ROLE_ENTRY, r.file)
+                it.setData(0, ROLE_VMS, info)
+                it.setIcon(0, self._vmu_icon(info, infos is None))
+                it.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+                if info is not None and info.dc_desc:
+                    it.setToolTip(0, plain_tip(info.dc_desc))
                 if r.file.copy_protect:
-                    it.setIcon(0, self._lock)
-                    it.setToolTip(0, tr("sd.locked"))
+                    it.setIcon(2, self._lock)
+                    it.setToolTip(2, tr("sd.locked"))
                 self.vmu_files.addTopLevelItem(it)
+                if r.name == keep:
+                    self.vmu_files.setCurrentItem(it)
+            self.vmu_files.resizeColumnToContents(0)
+        self._vmu_preview()
         self._update_vmu_buttons()
+
+    # ---- VMU icons and the preview (gui-fw-vmu)
+    def _build_vmu_preview(self):
+        self._vmu_icons = {}            # slot -> {name: VmsInfo}, or None while they are read
+        self._vmu_frame = 0
+        self._vmu_anim = QTimer(self)
+        self._vmu_anim.timeout.connect(self._vmu_animate)
+        box = QWidget()
+        hb = QHBoxLayout(box)
+        hb.setContentsMargins(0, 4, 0, 4)
+        self.vmu_big = QLabel()
+        self.vmu_big.setFixedSize(100, 100)
+        self.vmu_big.setAlignment(Qt.AlignCenter)
+        self.vmu_big.setStyleSheet("border: 1px solid %s" % self._colors["muted"])
+        hb.addWidget(self.vmu_big)
+        self.vmu_info = _plain(QLabel())
+        self.vmu_info.setWordWrap(True)
+        self.vmu_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.vmu_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        hb.addWidget(self.vmu_info, 1)
+        return box
+
+    def _vmu_icon(self, info, loading=False, frame=0, size=32):
+        from .vmu_icons_qt import fallback_pixmap, frame_pixmap
+        pm = frame_pixmap(info, frame, size)
+        return QIcon(pm if pm is not None else fallback_pixmap(size, loading, self._colors["muted"]))
+
+    def show_vmu_icons(self, slot, infos):
+        """the VMS headers of one VMU arrived (controller, in the background), or None: being read"""
+        self._vmu_icons[slot] = infos
+        if 0 <= self.slots.currentRow() < len(VMU_SLOTS) and VMU_SLOTS[self.slots.currentRow()] == slot:
+            self._vmu_slot_changed(self.slots.currentRow())
+
+    def _vmu_preview(self):
+        from .vmu_icons_qt import fallback_pixmap, frame_pixmap
+        self._vmu_anim.stop()
+        self._vmu_frame = 0
+        it = self.vmu_files.currentItem()
+        if it is None:
+            self.vmu_big.clear()
+            self.vmu_info.setText(tr("vmu.info.none"))
+            return
+        info = it.data(0, ROLE_VMS)
+        vf = it.data(0, ROLE_ENTRY)
+        row = self.slots.currentRow()
+        loading = 0 <= row < len(VMU_SLOTS) and self._vmu_icons.get(VMU_SLOTS[row]) is None
+        pm = frame_pixmap(info, 0, 96)
+        self.vmu_big.setPixmap(pm if pm is not None else fallback_pixmap(96, loading, self._colors["muted"]))
+        kind = tr("vmu.info.kind." + ("game" if vf is not None and vf.kind == "game" else "data"))
+        lines = ["%s  (%s, %s)" % (it.text(0), kind, tr("vmu.info.blocks", n=it.text(1)))]
+        if loading:
+            lines.append(tr("vmu.info.loading"))
+        elif info is None or not info.valid:
+            lines.append(tr("vmu.info.noheader"))
+        else:
+            lines.append(tr("vmu.info.desc", text=info.desc or "-"))
+            lines.append(tr("vmu.info.dcdesc", text=info.dc_desc or "-"))
+            lines.append(tr("vmu.info.app", text=info.app_id or "-"))
+            lines.append(tr("vmu.info.icons", n=info.icon_count, speed=info.anim_speed) + "   " +
+                         tr("vmu.info.crc." + info.crc_state))
+            if info.has_icon and len(info.frames) > 1 and info.frame_interval_ms():
+                self._vmu_anim.start(info.frame_interval_ms())
+        self.vmu_info.setText("\n".join(lines))
+
+    def _vmu_animate(self):
+        """the selected save's icon frames, in the preview and in its row"""
+        it = self.vmu_files.currentItem()
+        info = it.data(0, ROLE_VMS) if it is not None else None
+        if info is None or not info.has_icon or len(info.frames) < 2:
+            self._vmu_anim.stop()
+            return
+        from .vmu_icons_qt import frame_pixmap
+        self._vmu_frame = (self._vmu_frame + 1) % len(info.frames)
+        self.vmu_big.setPixmap(frame_pixmap(info, self._vmu_frame, 96))
+        it.setIcon(0, self._vmu_icon(info, frame=self._vmu_frame))
 
     def _update_vmu_buttons(self):
         cv = self.ctl._conn_view() if self.ctl else m.ConnectionView()
@@ -519,6 +612,8 @@ class MainWindow(QMainWindow, View):
         for c, a in self.theme_actions.items():
             a.setChecked(c == theme.current())
         self.lbl_hint.setStyleSheet("color: %s" % self._colors["muted"])
+        self.vmu_big.setStyleSheet("border: 1px solid %s" % self._colors["muted"])
+        self._vmu_slot_changed(self.slots.currentRow())     # the fallback icons' color
         self.show_connection(self.ctl._conn_view() if self.ctl else m.ConnectionView())
         locked = QColor(self._colors["locked"])
         for it in self._all_sd_items():

@@ -7,6 +7,9 @@ Knobs (attributes) let tests drive the unhappy paths: `online`, `armed`, `approv
 import os
 import threading
 import time
+import zlib
+
+from netgd import vmsicon
 
 from . import backend as b
 
@@ -45,12 +48,20 @@ class FakeBackend(b.Backend):
         self._mk("03", "SOUL CALIBUR", {"disc.cdi": 734003200, "name.txt": 13})
         self._files["GDEMU.ini"] = 412
         self._files["netgd.bit"] = 368011
+        # made-up saves (no real game's names or data): icons drawn by demo_vms() below
         self.vmu["A1"] = b.VmuSlot("A1", True, 148, [
-            b.VmuFile("CRAZYTAXI", 7, False, "data", "CRAZY TAXI save"),
-            b.VmuFile("SOULCALIB", 22, False, "data", "SOUL CALIBUR"),
-            b.VmuFile("CHAOGARDEN", 50, True, "game", "Chao Adventure"),
+            b.VmuFile("DEMO_RACE_01", 7, False, "data", "DEMO RACE"),
+            b.VmuFile("SAMPLE_RPG", 22, False, "data", "SAMPLE RPG"),
+            b.VmuFile("MINIGAME_X", 50, True, "game", "MINI GAME"),
         ])
         self.vmu["B1"] = b.VmuSlot("B1", True, 200, [])
+        self.vmu["D1"] = b.VmuSlot("D1", True, 193, [
+            b.VmuFile("BROKEN_SAVE", 3, False, "data", ""),
+            b.VmuFile("TEST_MEMO", 4, False, "data", "TEST MEMO"),
+        ])
+        self._vms = {("A1", "DEMO_RACE_01"): demo_vms("flag"), ("A1", "SAMPLE_RPG"): demo_vms("heart"),
+                     ("A1", "MINIGAME_X"): demo_vms("smile"), ("D1", "BROKEN_SAVE"): bytes([0xA5]) * 1536,
+                     ("D1", "TEST_MEMO"): demo_vms("memo")}
 
     def _mk(self, folder, title, files, protected_folder=False):
         self._dirs.add(folder)
@@ -319,7 +330,19 @@ class FakeBackend(b.Backend):
     # ------------------------------------------------------------------------------------------------ VMU
     def vmu_slots(self):
         self._need_online()
+        for v in self.vmu.values():         # a made-up ETag that changes with the files
+            v.etag = "%08x" % (zlib.crc32(repr([(f.name, f.blocks) for f in v.files]).encode()) & 0xFFFFFFFF)
         return [self.vmu.get(s, b.VmuSlot(s, False)) for s in b.VMU_SLOTS]
+
+    def vmu_icons(self, slot, etag=None):
+        self.calls.append(("vmu_icons", slot, etag))
+        self._need_online()
+        v = self._slot(slot)
+        out = {}
+        for f in v.files:
+            data = getattr(self, "_vms", {}).get((slot, f.name), b"")
+            out[f.name] = vmsicon.parse(data, 0x200 if f.kind == "game" else 0, f.kind == "game")
+        return out
 
     def _slot(self, slot):
         v = self.vmu.get(slot)
@@ -399,6 +422,57 @@ class FakeBackend(b.Backend):
         if getattr(self, "_fw_launcher", None) is None:
             self._fw_launcher = FakeOgfLauncher(delay=self.delay)
         return self._fw_launcher
+
+
+def _frames(kind):
+    """32x32 palette-index pictures for the demo saves (simple shapes, 1-3 frames)"""
+    def grid(fn):
+        return [fn(x, y) for y in range(32) for x in range(32)]
+    if kind == "flag":
+        return [grid(lambda x, y, k=k: 0 if not (4 <= x < 28 and 6 <= y < 26) else
+                     (1 if ((x - 4) // 4 + (y - 6) // 4 + k) % 2 else 2)) for k in (0, 1)]
+    if kind == "heart":
+        out = []
+        for scale in (1.0, 0.85, 0.7):
+            def f(x, y, s=scale):
+                u, v = (x - 15.5) / (13 * s), (13 - y) / (13 * s)
+                inside = (u * u + v * v - 1) ** 3 - u * u * v ** 3 <= 0
+                return (3 if u * u + (v - 0.3) ** 2 < 0.05 else 4) if inside else 0
+            out.append(grid(f))
+        return out
+    if kind == "smile":
+        def face(wink):
+            def f(x, y):
+                d = (x - 15.5) ** 2 + (y - 15.5) ** 2
+                if d > 14 ** 2:
+                    return 0
+                if d > 12.5 ** 2:
+                    return 1
+                if 10 <= y <= 13 and (10 <= x <= 12 or (19 <= x <= 21 and not wink)):
+                    return 1
+                if wink and y == 12 and 18 <= x <= 22:
+                    return 1
+                if 19 <= y <= 21 and 9 <= x <= 22 and (y - 19) * 4 >= abs(x - 15.5) - 5:
+                    return 1
+                return 5
+            return grid(f)
+        return [face(False), face(True)]
+    return [grid(lambda x, y: 0 if not (6 <= x < 26 and 3 <= y < 29) else
+                 (1 if x in (6, 25) or y in (3, 28) else (6 if y % 5 == 0 and 9 <= x < 23 else 2)))]
+
+
+_PALETTE = [0x0000, 0xF000, 0xFFFF, 0xFFCC, 0xFE24, 0xFFD0, 0xF66A] + [0xF000 | (i * 0x111) for i in range(9)]
+
+
+def demo_vms(kind):
+    """a synthetic VMS file with a made-up description and the pictures above"""
+    text = {"flag": ("DEMO RACE", "Demo race save (made up)"),
+            "heart": ("サンプルRPG", "テスト用のセーブ（架空）"),
+            "smile": ("MINI GAME", "Demo mini game (made up)"),
+            "memo": ("TEST MEMO", "テストメモ")}[kind]
+    return vmsicon.build(text[0], text[1], app_id="NETGD-DEMO", frames=_frames(kind), palette=_PALETTE,
+                         speed={"flag": 15, "heart": 6, "smile": 20}.get(kind, 0), data=b"demo" * 64,
+                         game=(kind == "smile"))
 
 
 class FakeOgfRun(object):
