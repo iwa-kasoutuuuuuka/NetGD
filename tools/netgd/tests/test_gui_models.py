@@ -33,6 +33,9 @@ class FakeView(View):
         self.finished = []
         self.approvals = 0
         self.progress = []
+        self.notes = []             # notify(ok, title, text)
+        self.plan_edit = None       # renumber_dialog: fn(plan) -> True to run
+        self.choices = []           # answers for choose()
 
     def confirm(self, title, text):
         self.log.append(("confirm", title, text))
@@ -62,6 +65,17 @@ class FakeView(View):
 
     def transfer_finished(self, ok, text, resumable):
         self.finished.append((ok, text, resumable))
+
+    def notify(self, ok, title, text):
+        self.notes.append((ok, title, text))
+
+    def renumber_dialog(self, plan, titles):
+        self.log.append(("renumber", [r["old"] for r in plan.rows()], dict(titles)))
+        return bool(self.plan_edit and self.plan_edit(plan))
+
+    def choose(self, title, text, choices):
+        self.log.append(("choose", title, text, [k for k, _l in choices]))
+        return self.choices.pop(0) if self.choices else None
 
     def approval_wait(self, text):
         self.approvals += 1
@@ -336,6 +350,42 @@ class SdTreeTest(Base):
         self.assertIn("空き", t.free_text)
         self.assertEqual([r.name for r in t.game_folders()], ["01", "02", "03"])
 
+    def test_gdmenu_positions(self):
+        lst = b.SdListing([
+            b.SdEntry("01", True, children=[b.SdEntry("01/disc.gdi", False, 10)]),
+            b.SdEntry("05", True, children=[b.SdEntry("05/disc.cdi", False, 10)]),
+            b.SdEntry("02", True, children=[b.SdEntry("02/name.txt", False, 10)]),
+            b.SdEntry("003", True, children=[b.SdEntry("003/a.cue", False, 10)]),
+            b.SdEntry("03", True, children=[b.SdEntry("03/a.gdi", False, 10)]),
+            b.SdEntry("GDEMU.ini", False, 5)])
+        t = m.SdTree(lst)
+        rows = {r.name: r for r in t.rows}
+        self.assertEqual((rows["01"].pos_text, rows["01"].pos_state), ("1", "ok"))
+        self.assertEqual((rows["02"].pos_text, rows["02"].pos_state), (i18n.tr("sd.pos.skip"), "noimage"))
+        self.assertEqual(rows["003"].pos_state, "shift")                  # first in directory order for 3
+        self.assertEqual(rows["003"].pos_text, i18n.tr("sd.pos.shift", pos=2, num="003"))
+        self.assertEqual(rows["03"].pos_state, "dup")
+        self.assertIn("003", rows["03"].pos_tip)
+        self.assertEqual(rows["05"].pos_text, i18n.tr("sd.pos.shift", pos=3, num="05"))
+        self.assertEqual(rows["GDEMU.ini"].pos_text, "")
+        i18n.set_language("en")
+        try:
+            t.retranslate()
+            self.assertEqual(rows["02"].pos_text, "skipped")
+            self.assertEqual(rows["03"].pos_text, "duplicate")
+        finally:
+            i18n.set_language("ja")
+
+    def test_positions_follow_sends(self):
+        self.connect()
+        self.assertEqual({r.name: r.pos_text for r in self.view.tree.rows if r.pos}, {"01": "1", "02": "2", "03": "3"})
+
+        self.be.mkdir("04")                                   # an empty folder: skipped
+        self.ctl.drop([self.make_image()], None)              # into the next free folder (05)
+        rows = {r.name: r for r in self.view.tree.rows}
+        self.assertEqual(rows["04"].pos_state, "noimage")
+        self.assertEqual(rows["05"].pos_text, i18n.tr("sd.pos.shift", pos=4, num="05"))
+
     def test_numeric_sort(self):
         lst = b.SdListing([b.SdEntry("100", True), b.SdEntry("10", True), b.SdEntry("9", True),
                            b.SdEntry("abc", True), b.SdEntry("z.txt", False, 3)])
@@ -421,6 +471,79 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(t.percent, 30)
         self.assertAlmostEqual(t.eta(), 700 / t.rate)
         self.assertIn("30%", t.label())
+
+
+class TrackerDetailTest(unittest.TestCase):
+    def test_label_parts(self):
+        i18n.set_language("ja")
+        now = [0.0]
+        t = m.TransferTracker("05", clock=lambda: now[0])
+        t.update(0, 100 * 1024 * 1024)
+        self.assertIn(i18n.tr("xfer.measuring"), t.label())
+        for i in range(1, 6):
+            now[0] = float(i)
+            t.update(i * 2 * 1024 * 1024, 100 * 1024 * 1024)
+        lab = t.label()
+        self.assertIn("10%", lab)
+        self.assertIn("10.0 MiB / 100.0 MiB", lab)
+        self.assertIn("2.0 MiB/s", lab)
+        self.assertIn(i18n.tr("xfer.eta", eta=m.fmt_duration(45)), lab)
+        self.assertIn("2.0 MiB/s", t.summary())
+        i18n.set_language("en")
+        try:
+            self.assertIn("left", t.label())
+            self.assertIn("average", t.summary())
+        finally:
+            i18n.set_language("ja")
+
+    def test_summary_empty_without_measure(self):
+        t = m.TransferTracker("05", clock=lambda: 0.0)
+        self.assertEqual(t.summary(), "")
+
+
+class NotifyTest(Base):
+    def test_send_notifies_with_stats(self):
+        self.connect()
+        self.assertTrue(self.ctl.drop([self.make_image()], None))
+        self.assertEqual(len(self.view.notes), 1)
+        ok, title, _text = self.view.notes[0]
+        self.assertTrue(ok)
+        self.assertEqual(title, i18n.tr("notify.ok"))
+
+    def test_error_notifies_cancel_does_not(self):
+        self.connect()
+        self.be.online = False
+        self.ctl.drop([self.make_image()], None)
+        self.assertEqual([n[0] for n in self.view.notes], [False])
+        self.assertEqual(self.view.notes[0][1], i18n.tr("notify.err"))
+        self.be.online = True
+        self.ctl.connect()
+        self.view.notes = []
+        orig = self.be._send
+
+        def cancelled(*a, **k):
+            raise b.Cancelled()
+        self.be._send = cancelled
+        self.ctl.resume()
+        self.be._send = orig
+        self.assertEqual(self.view.notes, [])
+        self.assertEqual(self.view.finished[-1][1], i18n.tr("xfer.cancelled"))
+
+    def test_setting_off(self):
+        self.connect()
+        self.settings["notify"] = "0"
+        self.ctl.download(self.ctl.tree.find("03"), os.path.join(self.tmp, "dl"))
+        self.assertTrue(self.view.finished[-1][0])
+        self.assertEqual(self.view.notes, [])
+        self.settings["notify"] = "1"
+        self.ctl.download(self.ctl.tree.find("03"), os.path.join(self.tmp, "dl"))
+        self.assertEqual(len(self.view.notes), 1)
+
+    def test_setting_saved_as_string(self):
+        self.settings["notify"] = "0"
+        self.settings.save()
+        self.assertEqual(m.Settings(self.settings.path).load()["notify"], "0")
+        self.assertEqual(m.Settings(os.path.join(self.tmp, "none.json")).load()["notify"], "1")
 
 
 class ControllerSdTest(Base):
@@ -743,3 +866,263 @@ class SessionTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RenumberFlowTest(Base):
+    """the renumber dialog's flow end to end on the FakeBackend (synthetic folders)"""
+
+    def setUp(self):
+        Base.setUp(self)
+        self.be = FakeBackend(populate=False)
+        gdi = {"disc.gdi": 100, "track01.bin": 1000}
+        self.be._mk("01", "MENU", gdi, protected_folder=True)
+        self.be._mk("02", "SAMPLE A", gdi)
+        self.be._mk("03", None, {"notes.txt": 5})              # no image
+        self.be._mk("05", "SAMPLE B", {"disc.cdi": 1000})
+        self.be._mk("09", "SAMPLE C", {"x.cue": 10, "x.bin": 1000})
+        self.ctl = Controller(self.be, self.view, settings=self.settings, url_probe=lambda u: False,
+                              starter=lambda d: None)
+        self.connect()
+
+    def names(self):
+        return sorted(r.name for r in self.view.tree.rows)
+
+    def renames(self):
+        return [c[1:] for c in self.be.calls if c[0] == "rename"]
+
+    def test_compact_end_to_end(self):
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.assertTrue(self.ctl.renumber())
+        self.assertEqual(self.names(), ["01", "02", "03", "04", "05"])
+        rows = {r.name: r for r in self.view.tree.rows}
+        self.assertEqual(rows["04"].title, "SAMPLE B")
+        self.assertEqual(rows["05"].pos_text, i18n.tr("sd.pos.shift", pos=4, num="05"))
+        # two phases: every rename goes to a free name
+        self.assertEqual(self.renames(), [("05", "NGRN-05"), ("09", "NGRN-09"), ("NGRN-05", "04"), ("NGRN-09", "05")])
+        confirm = [x for x in self.view.log if x[0] == "confirm"][-1]
+        self.assertIn("05  ->  04", confirm[2])
+        self.assertIn("09  ->  05", confirm[2])
+        self.assertIn(self.tmp, confirm[2])                         # the journal folder is named
+        js = [n for n in os.listdir(self.tmp) if n.startswith("renumber-")]
+        self.assertEqual(len(js), 1)
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+        self.assertTrue(self.view.infos and "2" in self.view.infos[-1])
+
+    def test_dialog_declined_or_confirm_declined(self):
+        self.view.plan_edit = lambda p: False
+        self.assertFalse(self.ctl.renumber())
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.view.confirms = [False]
+        self.assertFalse(self.ctl.renumber())
+        self.assertEqual(self.renames(), [])
+        self.assertFalse([n for n in os.listdir(self.tmp) if n.startswith("renumber-")])
+
+    def test_dialog_gets_fixed_rows_and_titles(self):
+        self.view.plan_edit = lambda p: False
+        self.ctl.renumber()
+        _k, olds, titles = [x for x in self.view.log if x[0] == "renumber"][0]
+        self.assertEqual(olds, ["01", "02", "03", "05", "09"])
+        self.assertEqual(titles["05"], "SAMPLE B")
+
+    def test_needs_arm(self):
+        self.be.armed = False
+        self.ctl.state = self.be.state()
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.assertFalse(self.ctl.renumber())
+        self.assertEqual(self.view.errors[-1], i18n.tr("rn.err.arm"))
+
+    def test_move_up_to_number(self):
+        def edit(p):
+            p.move("09", -1)                                         # 09 <-> 05
+            return True
+        self.view.plan_edit = edit
+        self.ctl.renumber()
+        rows = {r.name: r for r in self.view.tree.rows}
+        self.assertEqual(rows["05"].title, "SAMPLE C")
+        self.assertEqual(rows["09"].title, "SAMPLE B")
+
+    def test_failure_in_phase_2_then_finish(self):
+        orig = self.be.rename
+        n = [0]
+
+        def flaky(path, new):
+            n[0] += 1
+            if n[0] == 3:
+                self.be.armed = False
+                raise b.RearmNeeded("session not armed")
+            return orig(path, new)
+        self.be.rename = flaky
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.ctl.renumber()
+        err = self.view.errors[-1]
+        self.assertIn(i18n.tr("rn.state", new=0, tmp=2, old=0), err)
+        self.assertIn("NGRN-05, NGRN-09", err)
+        self.assertIn("NGRN-05", err)
+        self.assertFalse(self.view.conn.armed)
+        self.assertEqual(sorted(self.be._dirs), ["01", "02", "03", "NGRN-05", "NGRN-09"])
+        # the button now offers the unfinished run; ARM again and finish it
+        self.be.rename = orig
+        self.ctl.rearm()
+        self.view.choices = ["forward"]
+        self.assertTrue(self.ctl.renumber())
+        self.assertEqual([x[3] for x in self.view.log if x[0] == "choose"], [["forward", "undo", "forget"]])
+        self.assertEqual(self.names(), ["01", "02", "03", "04", "05"])
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+
+    def test_failure_then_undo(self):
+        orig = self.be.rename
+        n = [0]
+
+        def flaky(path, new):
+            n[0] += 1
+            if n[0] == 4:
+                raise b.NetworkDown("link lost")
+            return orig(path, new)
+        self.be.rename = flaky
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.ctl.renumber()
+        self.assertEqual(sorted(self.be._dirs), ["01", "02", "03", "04", "NGRN-09"])
+        self.be.rename = orig
+        self.connect()
+        self.view.choices = ["undo"]
+        self.assertTrue(self.ctl.renumber())
+        self.assertEqual(self.names(), ["01", "02", "03", "05", "09"])
+        self.assertEqual(self.view.infos[-1], i18n.tr("rn.undone", n=2))
+
+    def test_forget(self):
+        orig = self.be.rename
+
+        def broken(path, new):
+            raise b.ProtectedError(path, path=path)
+        self.be.rename = broken
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.ctl.renumber()
+        self.assertEqual(len(self.ctl.unfinished_renumber()), 1)
+        self.be.rename = orig
+        self.view.choices = ["forget"]
+        self.assertTrue(self.ctl.renumber())
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+        self.view.choices = [None]
+        self.assertFalse(self.ctl.renumber_resume())
+
+    def test_stale_card_nothing_renamed(self):
+        def edit(p):
+            p.compact()
+            self.be.delete(["09"])                                   # changed behind the dialog's back
+            return True
+        self.view.plan_edit = edit
+        self.ctl.renumber()
+        self.assertEqual(self.renames(), [])
+        self.assertIn("09", self.view.errors[-1])
+        self.assertEqual(self.ctl.unfinished_renumber(), [])          # a refused plan is not a run to resume
+
+    def test_netgd_mgr_folder_is_fixed(self):
+        self.be._files["05/NETGD-MGR.TAG"] = 0
+        orig = self.be._is_protected
+        self.be._is_protected = lambda p: p.endswith("NETGD-MGR.TAG") or orig(p)
+        self.ctl.refresh_sd()
+
+        def edit(p):
+            self.assertTrue(p.folder("05").fixed)
+            p.compact()
+            return True
+        self.view.plan_edit = edit
+        self.ctl.renumber()
+        self.assertEqual(self.names(), ["01", "02", "03", "04", "05"])
+        rows = {r.name: r for r in self.view.tree.rows}
+        self.assertEqual(rows["05"].title, "SAMPLE B")              # stayed
+        self.assertEqual(rows["04"].title, "SAMPLE C")              # 09 -> 04
+
+    def _stop_in_phase_2(self):
+        orig = self.be.rename
+        n = [0]
+
+        def flaky(path, new):
+            n[0] += 1
+            if n[0] == 3:
+                raise b.ProtectedError(path, path=path)
+            return orig(path, new)
+        self.be.rename = flaky
+        self.view.plan_edit = lambda p: p.compact() and True
+        self.ctl.renumber()
+        self.be.rename = orig
+
+    def test_resume_on_another_card_needs_ok(self):
+        self._stop_in_phase_2()
+        self.be.total = 64 * 10 ** 9                               # "another card": other capacity
+        self.be._files["OTHER.TXT"] = 1
+        self.be.delete(["02"])                                     # an entry outside the run is gone
+        before = list(self.renames())
+        self.view.choices = ["forward"]
+        self.view.confirms = [False]                               # the warning: No
+        self.ctl.renumber()
+        warn = [x for x in self.view.log if x[0] == "confirm"][-1][2]
+        self.assertIn(i18n.tr("rn.mismatch.head"), warn)
+        self.assertIn("02", warn)
+        self.assertEqual(self.renames(), before)                   # nothing renamed
+        self.assertEqual(len(self.ctl.unfinished_renumber()), 1)
+        self.view.choices = ["forward"]
+        self.view.confirms = [True]                                # explicit OK: goes on
+        self.ctl.renumber()
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+
+    def test_resume_dialog_shows_the_card(self):
+        self._stop_in_phase_2()
+        self.view.choices = [None]
+        self.ctl.renumber()
+        text = [x for x in self.view.log if x[0] == "choose"][-1][2]
+        self.assertIn("192.168.10.2", text)
+        self.assertIn(m.fmt_size(self.be.total), text)
+
+    def test_same_card_resumes_without_warning(self):
+        self._stop_in_phase_2()
+        n_confirms = len([x for x in self.view.log if x[0] == "confirm"])
+        self.view.choices = ["undo"]
+        self.ctl.renumber()
+        self.assertEqual(len([x for x in self.view.log if x[0] == "confirm"]), n_confirms)
+        self.assertEqual(self.names(), ["01", "02", "03", "05", "09"])
+
+    def test_forget_confirm_names_temporary_folders(self):
+        self._stop_in_phase_2()
+        self.view.choices = ["forget"]
+        self.view.confirms = [False]
+        self.assertFalse(self.ctl.renumber())
+        text = [x for x in self.view.log if x[0] == "confirm"][-1][2]
+        self.assertIn("NGRN-05", text)
+        self.assertIn("NGRN-09", text)
+        self.assertIn("GDmenu", text)
+        self.assertEqual(len(self.ctl.unfinished_renumber()), 1)  # declined: kept
+
+    def test_unsaved_journal_reported(self):
+        from netgd import renumber as rn
+        real = rn.Journal.save
+        calls = [0]
+
+        def flaky(j):
+            calls[0] += 1
+            if calls[0] == 4:
+                raise OSError("disk full")
+            real(j)
+        rn.Journal.save = flaky
+        try:
+            self.view.plan_edit = lambda p: p.compact() and True
+            self.ctl.renumber()
+        finally:
+            rn.Journal.save = real
+        self.assertIn(i18n.tr("rn.state.unsaved"), self.view.errors[-1])
+        self.assertIn(i18n.tr("rn.state", new=0, tmp=2, old=0), self.view.errors[-1])
+
+    def test_duplicate_made_behind_the_tree_refused(self):
+        def edit(p):
+            p.compact()
+            self.be.mkdir("004")                                   # 4 made meanwhile (empty): duplicate of the new 04
+            return True
+        self.view.plan_edit = edit
+        self.ctl.renumber()
+        self.assertEqual(self.renames(), [])
+        self.assertIn("004", self.view.errors[-1])
+        self.assertEqual(self.ctl.unfinished_renumber(), [])
+
+    def test_texts_in_both_languages(self):
+        for key in [k for k in i18n.JA if k.startswith("rn.")]:
+            self.assertIn(key, i18n.EN)

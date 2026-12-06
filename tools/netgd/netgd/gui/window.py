@@ -3,15 +3,16 @@
 import html
 import os
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
-    QPushButton, QSplitter, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSplitter, QStyle, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
+from .. import renumber as rn
 from . import i18n
 from . import models as m
 from . import theme
@@ -21,6 +22,11 @@ from .i18n import tr
 
 ROLE_ENTRY = Qt.UserRole + 1
 ROLE_VMS = Qt.UserRole + 2          # a VMU row's netgd.vmsicon.VmsInfo (gui-fw-vmu)
+# SD tree columns
+COL_NAME, COL_POS, COL_TITLE, COL_SIZE = range(4)
+SD_COLS = 4
+POS_COLOR = {"shift": "warn", "noimage": "muted", "dup": "error"}      # theme.COLORS key per GDmenu # state
+TRAY_LINGER_MS = 30000          # the tray icon of a notification goes away after this (or when the window is activated)
 
 
 def plain_tip(text):
@@ -113,6 +119,9 @@ class SettingsDialog(QDialog):
             self.theme.addItem(tr("set.theme." + code), code)
         self.theme.setCurrentIndex(theme.THEMES.index(theme.normalize(settings["theme"])))
         form.addRow(tr("set.theme"), self.theme)
+        self.notify = QCheckBox(tr("set.notify"))
+        self.notify.setChecked(settings["notify"] != "0")
+        form.addRow("", self.notify)
         self.initial = {"language": self.lang.currentData(), "theme": self.theme.currentData()}
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
@@ -124,6 +133,147 @@ class SettingsDialog(QDialog):
             self.settings[k] = e.text().strip()
         self.settings["language"] = self.lang.currentData()
         self.settings["theme"] = self.theme.currentData()
+        self.settings["notify"] = "1" if self.notify.isChecked() else "0"
+
+
+class RenumberDialog(QDialog):
+    """gui-sd: edit a renumber.Plan (close gaps, move up / down / to a number) with the full preview old -> new and
+    the GDmenu positions before -> after; Run is enabled only when something changes (the controller then asks once
+    more with the list of renames)"""
+    COLS = ("rn.col.old", "rn.col.new", "rn.col.pos_before", "rn.col.pos_after", "rn.col.title")
+
+    def __init__(self, plan, titles, colors, lock, parent=None):
+        QDialog.__init__(self, parent)
+        self.plan, self.titles, self.colors, self.lock = plan, titles, colors, lock
+        self.resize(720, 520)
+        v = QVBoxLayout(self)
+        self.lbl_help = _plain(QLabel())
+        self.lbl_help.setWordWrap(True)
+        self.lbl_help.setStyleSheet("color: %s" % colors["muted"])
+        v.addWidget(self.lbl_help)
+        self.table = QTreeWidget()
+        self.table.setColumnCount(len(self.COLS))
+        self.table.setRootIsDecorated(False)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.header().setSectionResizeMode(len(self.COLS) - 1, QHeaderView.Stretch)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        v.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.btn_compact, self.btn_up, self.btn_down, self.btn_to, self.btn_reset = (QPushButton() for _i in range(5))
+        for b_ in (self.btn_compact, self.btn_up, self.btn_down, self.btn_to):
+            row.addWidget(b_)
+        row.addStretch(1)
+        row.addWidget(self.btn_reset)
+        v.addLayout(row)
+        self.lbl_summary = _plain(QLabel())
+        v.addWidget(self.lbl_summary)
+        self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        v.addWidget(self.bb)
+        self.btn_compact.clicked.connect(lambda: self._edit(lambda: self.plan.compact()))
+        self.btn_up.clicked.connect(lambda: self._edit(lambda: self.plan.move(self._need_selected(), -1)))
+        self.btn_down.clicked.connect(lambda: self._edit(lambda: self.plan.move(self._need_selected(), 1)))
+        self.btn_to.clicked.connect(self._move_to)
+        self.btn_reset.clicked.connect(lambda: self._edit(self.plan.reset))
+        self.errors = []                # PlanError messages shown (tests read them)
+        self.retranslate()
+
+    def retranslate(self):
+        self.setWindowTitle(tr("rn.title"))
+        self.lbl_help.setText(tr("rn.help"))
+        self.table.setHeaderLabels([tr(k) for k in self.COLS])
+        for b_, key in ((self.btn_compact, "rn.compact"), (self.btn_up, "rn.up"), (self.btn_down, "rn.down"),
+                        (self.btn_to, "rn.to"), (self.btn_reset, "rn.reset")):
+            b_.setText(tr(key))
+        self.bb.button(QDialogButtonBox.Ok).setText(tr("rn.run"))
+        self.bb.button(QDialogButtonBox.Cancel).setText(tr("cancel"))
+        self.refresh()
+
+    def selected(self):
+        it = self.table.currentItem()
+        return it.data(0, ROLE_ENTRY) if it is not None and it.isSelected() else None
+
+    def _need_selected(self):
+        name = self.selected()
+        if name is None:
+            raise rn.PlanError("select")
+        return name
+
+    def select(self, name):
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            if it.data(0, ROLE_ENTRY) == name:
+                if not it.flags() & Qt.ItemIsSelectable:
+                    return False                # 01 / protected: fixed
+                self.table.setCurrentItem(it)
+                it.setSelected(True)
+                return True
+        return False
+
+    def _edit(self, fn):
+        keep = self.selected()
+        try:
+            fn()
+        except rn.PlanError as e:
+            self._error(m.rn_error(e))
+        self.refresh()
+        if keep:
+            self.select(keep)
+
+    def _error(self, text):
+        self.errors.append(text)
+        _plain(QMessageBox(QMessageBox.Warning, tr("rn.title"), text, QMessageBox.Ok, self)).exec()
+
+    def ask_number(self, name, current):
+        n, ok = QInputDialog.getInt(self, tr("rn.title"), tr("rn.to.prompt", name=name, lo=rn.MIN_NUMBER,
+                                                             hi=rn.MAX_NUMBER), current, rn.MIN_NUMBER, rn.MAX_NUMBER)
+        return n if ok else None
+
+    def _move_to(self):
+        name = self.selected()
+        if name is None:
+            self._error(tr("rn.err.select"))
+            return
+        n = self.ask_number(name, self.plan.folder(name).target)
+        if n is not None:
+            self._edit(lambda: self.plan.move_to(name, n))
+
+    def refresh(self):
+        self.table.clear()
+        rows = self.plan.rows()
+        bold = None
+        for r in rows:
+            new = ("%s  (%s)" % (r["new"], tr("rn.fixed"))) if r["fixed"] else r["new"]
+            it = QTreeWidgetItem([r["old"], new, m.rn_pos_text(r["pos_before"], r["status_before"]),
+                                  m.rn_pos_text(r["pos_after"], r["status_after"]), self.titles.get(r["old"], "")])
+            it.setData(0, ROLE_ENTRY, r["old"])
+            for c in (2, 3):
+                it.setTextAlignment(c, Qt.AlignCenter)
+            if r["fixed"]:
+                it.setIcon(0, self.lock)
+                for c in range(len(self.COLS)):
+                    it.setForeground(c, QColor(self.colors["locked"]))
+                it.setFlags(it.flags() & ~Qt.ItemIsSelectable)
+            elif r["changed"] or r["pos_before"] != r["pos_after"]:
+                if bold is None:
+                    bold = it.font(1)
+                    bold.setBold(True)
+                for c in (1, 3):
+                    it.setFont(c, bold)
+                    it.setForeground(c, QColor(self.colors["warn"]))
+            self.table.addTopLevelItem(it)
+        for c in range(len(self.COLS) - 1):
+            self.table.resizeColumnToContents(c)
+        n = len(self.plan.changes())
+        self.lbl_summary.setText(tr("rn.summary", n=n) if n else tr("rn.summary.none"))
+        self.bb.button(QDialogButtonBox.Ok).setEnabled(n > 0)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        sel = self.selected() is not None
+        for b_ in (self.btn_up, self.btn_down, self.btn_to):
+            b_.setEnabled(sel)
 
 
 class MainWindow(QMainWindow, View):
@@ -139,6 +289,8 @@ class MainWindow(QMainWindow, View):
         self._binds = []                # (setter, key, fmt): texts redone by retranslate()
         self._colors = theme.colors()
         self._lock = lock_icon()
+        self._tray = None               # QSystemTrayIcon, only while a notification is up
+        self._tray_timer = None
         st = self.style()
         self._dir_icon = st.standardIcon(QStyle.SP_DirIcon)
         self._file_icon = st.standardIcon(QStyle.SP_FileIcon)
@@ -286,17 +438,21 @@ class MainWindow(QMainWindow, View):
         self.btn_sd_refresh = QPushButton()
         self._bind(self.btn_sd_refresh.setText, "sd.refresh")
         top.addWidget(self.btn_send)
+        self.btn_renumber = QPushButton()
+        self._bind(self.btn_renumber.setText, "rn.button")
+        self.btn_renumber.setEnabled(False)
+        top.addWidget(self.btn_renumber)
         top.addWidget(self.btn_sd_refresh)
         v.addLayout(top)
         self.sd = SdTreeWidget()
-        self.sd.setColumnCount(3)
-        self._bind(lambda _t: self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.title"), tr("sd.col.size")]),
-                   "sd.col.name")
+        self.sd.setColumnCount(SD_COLS)
+        self._bind(lambda _t: self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.pos"), tr("sd.col.title"),
+                                                       tr("sd.col.size")]), "sd.col.name")
         self.sd.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.sd.setContextMenuPolicy(Qt.CustomContextMenu)
         self.sd.customContextMenuRequested.connect(self._sd_menu)
         self.sd.filesDropped.connect(lambda paths, entry: self.ctl.drop(paths, entry))
-        self.sd.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.sd.header().setSectionResizeMode(COL_TITLE, QHeaderView.Stretch)
         self.sd.setIconSize(QSize(16, 16))
         v.addWidget(self.sd, 1)
         self.lbl_hint = hint = QLabel()
@@ -306,6 +462,7 @@ class MainWindow(QMainWindow, View):
         v.addWidget(hint)
         self.btn_sd_refresh.clicked.connect(lambda: self.ctl.refresh_sd())
         self.btn_send.clicked.connect(self._send_dialog)
+        self.btn_renumber.clicked.connect(lambda: self.ctl.renumber())
         return w
 
     def _build_vmu(self):
@@ -381,6 +538,8 @@ class MainWindow(QMainWindow, View):
         a.setEnabled(entry is not None)
         a = menu.addAction(tr("sd.verify"), lambda: self.ctl.verify(entry))
         a.setEnabled(entry is not None)
+        a = menu.addAction(tr("rn.button"), lambda: self.ctl.renumber())
+        a.setEnabled(writable)
         menu.addSeparator()
         a = menu.addAction(tr("mgr.install"), self._install_mgr)
         a.setEnabled(writable)
@@ -619,8 +778,9 @@ class MainWindow(QMainWindow, View):
         for it in self._all_sd_items():
             e = it.data(0, ROLE_ENTRY)
             if e is not None and e.protected:
-                for c in range(3):
+                for c in range(SD_COLS):
                     it.setForeground(c, locked)
+        self._color_positions()
 
     def retranslate(self):
         """the language changed (i18n.set_language): redo every text the window shows.  A running transfer or
@@ -668,6 +828,7 @@ class MainWindow(QMainWindow, View):
         if self.ctl is not None and self.ctl.busy:
             self.ctl.cancel()
         theme.remove_listener(self._theme_changed)
+        self._tray_hide()
         QMainWindow.closeEvent(self, ev)
 
     # ------------------------------------------------------------------------------------------------ View
@@ -712,6 +873,7 @@ class MainWindow(QMainWindow, View):
         self.btn_start.setEnabled(cv.can_start)
         self.btn_end.setEnabled(cv.can_end)
         self.btn_send.setEnabled(cv.can_write)
+        self.btn_renumber.setEnabled(cv.can_write)
         self.act_install_mgr.setEnabled(cv.can_write)
         self.btn_sd_refresh.setEnabled(cv.can_read)
         self.btn_vmu_refresh.setEnabled(cv.can_read)
@@ -719,13 +881,15 @@ class MainWindow(QMainWindow, View):
         self._update_vmu_buttons()
 
     def _item(self, row):
-        it = QTreeWidgetItem([row.name, row.title, row.size_text])
+        it = QTreeWidgetItem([row.name, row.pos_text, row.title, row.size_text])
         it.setData(0, ROLE_ENTRY, row.entry)
-        it.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+        it.setData(COL_POS, ROLE_ENTRY, row)
+        it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
         it.setToolTip(0, plain_tip(row.tooltip))
+        self._set_pos(it, row)
         if row.locked:
             it.setIcon(0, self._lock)
-            for c in range(3):
+            for c in range(SD_COLS):
                 it.setForeground(c, QColor(self._colors["locked"]))
         else:
             it.setIcon(0, self._dir_icon if row.is_dir else self._file_icon)
@@ -739,8 +903,29 @@ class MainWindow(QMainWindow, View):
         for r in tree.rows:
             self.sd.addTopLevelItem(self._item(r))
         self.lbl_free.setText(tree.free_text)
-        for c in (0, 2):
+        for c in (COL_NAME, COL_POS, COL_SIZE):
             self.sd.resizeColumnToContents(c)
+
+    def _set_pos(self, it, row):
+        """the "GDmenu #" cell: position, or why the folder is skipped / booted by another number (gdpos)"""
+        it.setText(COL_POS, row.pos_text)
+        it.setToolTip(COL_POS, plain_tip(row.pos_tip))
+        it.setTextAlignment(COL_POS, Qt.AlignCenter)
+        key = POS_COLOR.get(row.pos_state)
+        if key and not row.locked:
+            it.setForeground(COL_POS, QColor(self._colors[key]))
+        elif not row.locked:
+            it.setData(COL_POS, Qt.ForegroundRole, None)
+        f = it.font(COL_POS)
+        f.setBold(row.pos_state in ("shift", "dup"))
+        it.setFont(COL_POS, f)
+
+    def _color_positions(self):
+        for i in range(self.sd.topLevelItemCount()):
+            it = self.sd.topLevelItem(i)
+            row = it.data(COL_POS, ROLE_ENTRY)
+            if row is not None:
+                self._set_pos(it, row)
 
     def retranslate_sd(self, tree):
         """language change: the free space and the tool tips; the tree itself (expanded folders, selection,
@@ -751,6 +936,7 @@ class MainWindow(QMainWindow, View):
             e = it.data(0, ROLE_ENTRY)
             if e is not None:
                 it.setToolTip(0, plain_tip(m.sd_tooltip(e)))
+        self._color_positions()         # the rows' pos texts were redone by tree.retranslate()
 
     def show_title(self, path, title):
         """a folder's game title arrived (fetched in the background after the listing)"""
@@ -758,7 +944,7 @@ class MainWindow(QMainWindow, View):
             it = self.sd.topLevelItem(i)
             e = it.data(0, ROLE_ENTRY)
             if e is not None and e.path == path:
-                it.setText(1, title)
+                it.setText(COL_TITLE, title)
                 return
 
     def show_vmu(self, views):
@@ -791,6 +977,64 @@ class MainWindow(QMainWindow, View):
         self.lbl_xfer.setText(text or (tr("xfer.idle")))
         self.btn_cancel.setEnabled(False)
         self.btn_resume.setEnabled(resumable)
+
+    # ---- renumber (gui-sd)
+    def renumber_dialog(self, plan, titles):
+        dlg = RenumberDialog(plan, titles, self._colors, self._lock, self)
+        return dlg.exec() == QDialog.Accepted
+
+    def choose(self, title, text, choices):
+        box = _plain(QMessageBox(QMessageBox.Question, title, text, QMessageBox.NoButton, self))
+        keys = {}
+        for key, label in choices:
+            keys[box.addButton(label, QMessageBox.AcceptRole)] = key
+        box.addButton(tr("cancel"), QMessageBox.RejectRole)
+        box.exec()
+        return keys.get(box.clickedButton())
+
+    # ---- end-of-transfer notification (gui-sd)
+    def notify(self, ok, title, text):
+        """a transfer ended: a Windows notification when the window is not in front (the controller checked the
+        setting).  The tray icon exists only while the message is up."""
+        if self.isActiveWindow() and not self.isMinimized():
+            return False
+        return self._tray_message(ok, title, text)
+
+    def _tray_message(self, ok, title, text):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return False
+        if self._tray is None:
+            icon = self.windowIcon()
+            if icon.isNull():
+                icon = self.style().standardIcon(QStyle.SP_DriveNetIcon)
+            self._tray = QSystemTrayIcon(icon, self)
+            self._tray.messageClicked.connect(self._tray_clicked)
+            self._tray.activated.connect(lambda _reason: self._tray_clicked())
+            self._tray_timer = QTimer(self)
+            self._tray_timer.setSingleShot(True)
+            self._tray_timer.timeout.connect(self._tray_hide)
+        self._tray.setToolTip(tr("app.title"))
+        self._tray.show()
+        self._tray.showMessage(title, text, QSystemTrayIcon.Information if ok else QSystemTrayIcon.Warning, 10000)
+        self._tray_timer.start(TRAY_LINGER_MS)
+        return True
+
+    def _tray_clicked(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._tray_hide()
+
+    def _tray_hide(self):
+        if self._tray is not None:
+            self._tray.hide()
+            if self._tray_timer is not None:
+                self._tray_timer.stop()
+
+    def changeEvent(self, ev):
+        if ev.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._tray_hide()
+        QMainWindow.changeEvent(self, ev)
 
     def approval_wait(self, text):
         if self._approval is None:
