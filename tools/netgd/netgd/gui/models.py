@@ -497,3 +497,49 @@ def workbench_action(settings, probe):
     if d and os.path.isfile(os.path.join(d, "index.html")):
         return ("open", "file:///" + os.path.join(d, "index.html").replace("\\", "/"))
     return ("none",)
+
+
+# ------------------------------------------------------------------------------------------------------- renumber (gui-sd)
+
+def rn_fixed(entry):
+    """a folder the renumber never moves (besides 01): protected, or holding a protected file (netgd-mgr's own)"""
+    return bool(entry.protected) or _has_protected(entry)
+
+
+def rn_pos_text(pos, status):
+    if pos is not None:
+        return str(pos)
+    if status == gdpos.NOIMAGE:
+        return tr("sd.pos.skip")
+    if status == gdpos.DUP:
+        return tr("sd.pos.dup")
+    return "-"
+
+
+def rn_error(e):
+    """renumber.PlanError -> message"""
+    return tr("rn.err." + e.key, **e.fmt)
+
+
+def rn_state_text(journal, step=None):
+    """where the folders of a stopped run are (from its journal)"""
+    c = journal.counts()
+    lines = [tr("rn.state", new=c.get("new", 0), tmp=c.get("tmp", 0), old=c.get("old", 0))]
+    tmps = journal.at_tmp()
+    if tmps:
+        lines.append(tr("rn.state.tmp", names=", ".join(tmps)))
+    if step is not None:
+        frm = step["loc"]
+        if journal.data.get("direction") == "forward":
+            to = "tmp" if frm == "old" else "new"
+        else:
+            to = "tmp" if frm == "new" else "old"
+        lines.append(tr("rn.state.step", frm=step[frm], to=step[to]))
+    lines.append(tr("rn.state.journal", path=journal.path))
+    return "\n".join(lines)
+
+
+def rn_confirm_text(plan, journal_dir):
+    ch = plan.changes()
+    lines = ["  %s  ->  %s" % (f.name, new) for f, new in ch]
+    return tr("rn.confirm", n=len(ch), lines="\n".join(lines), dir=journal_dir)

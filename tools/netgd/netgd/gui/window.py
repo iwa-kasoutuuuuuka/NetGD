@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from .. import renumber as rn
 from . import i18n
 from . import models as m
 from . import theme
@@ -132,6 +133,146 @@ class SettingsDialog(QDialog):
         self.settings["language"] = self.lang.currentData()
         self.settings["theme"] = self.theme.currentData()
         self.settings["notify"] = "1" if self.notify.isChecked() else "0"
+
+
+class RenumberDialog(QDialog):
+    """gui-sd: edit a renumber.Plan (close gaps, move up / down / to a number) with the full preview old -> new and
+    the GDmenu positions before -> after; Run is enabled only when something changes (the controller then asks once
+    more with the list of renames)"""
+    COLS = ("rn.col.old", "rn.col.new", "rn.col.pos_before", "rn.col.pos_after", "rn.col.title")
+
+    def __init__(self, plan, titles, colors, lock, parent=None):
+        QDialog.__init__(self, parent)
+        self.plan, self.titles, self.colors, self.lock = plan, titles, colors, lock
+        self.resize(720, 520)
+        v = QVBoxLayout(self)
+        self.lbl_help = _plain(QLabel())
+        self.lbl_help.setWordWrap(True)
+        self.lbl_help.setStyleSheet("color: %s" % colors["muted"])
+        v.addWidget(self.lbl_help)
+        self.table = QTreeWidget()
+        self.table.setColumnCount(len(self.COLS))
+        self.table.setRootIsDecorated(False)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.header().setSectionResizeMode(len(self.COLS) - 1, QHeaderView.Stretch)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        v.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.btn_compact, self.btn_up, self.btn_down, self.btn_to, self.btn_reset = (QPushButton() for _i in range(5))
+        for b_ in (self.btn_compact, self.btn_up, self.btn_down, self.btn_to):
+            row.addWidget(b_)
+        row.addStretch(1)
+        row.addWidget(self.btn_reset)
+        v.addLayout(row)
+        self.lbl_summary = _plain(QLabel())
+        v.addWidget(self.lbl_summary)
+        self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        v.addWidget(self.bb)
+        self.btn_compact.clicked.connect(lambda: self._edit(lambda: self.plan.compact()))
+        self.btn_up.clicked.connect(lambda: self._edit(lambda: self.plan.move(self._need_selected(), -1)))
+        self.btn_down.clicked.connect(lambda: self._edit(lambda: self.plan.move(self._need_selected(), 1)))
+        self.btn_to.clicked.connect(self._move_to)
+        self.btn_reset.clicked.connect(lambda: self._edit(self.plan.reset))
+        self.errors = []                # PlanError messages shown (tests read them)
+        self.retranslate()
+
+    def retranslate(self):
+        self.setWindowTitle(tr("rn.title"))
+        self.lbl_help.setText(tr("rn.help"))
+        self.table.setHeaderLabels([tr(k) for k in self.COLS])
+        for b_, key in ((self.btn_compact, "rn.compact"), (self.btn_up, "rn.up"), (self.btn_down, "rn.down"),
+                        (self.btn_to, "rn.to"), (self.btn_reset, "rn.reset")):
+            b_.setText(tr(key))
+        self.bb.button(QDialogButtonBox.Ok).setText(tr("rn.run"))
+        self.bb.button(QDialogButtonBox.Cancel).setText(tr("cancel"))
+        self.refresh()
+
+    def selected(self):
+        it = self.table.currentItem()
+        return it.data(0, ROLE_ENTRY) if it is not None and it.isSelected() else None
+
+    def _need_selected(self):
+        name = self.selected()
+        if name is None:
+            raise rn.PlanError("select")
+        return name
+
+    def select(self, name):
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            if it.data(0, ROLE_ENTRY) == name:
+                if not it.flags() & Qt.ItemIsSelectable:
+                    return False                # 01 / protected: fixed
+                self.table.setCurrentItem(it)
+                it.setSelected(True)
+                return True
+        return False
+
+    def _edit(self, fn):
+        keep = self.selected()
+        try:
+            fn()
+        except rn.PlanError as e:
+            self._error(m.rn_error(e))
+        self.refresh()
+        if keep:
+            self.select(keep)
+
+    def _error(self, text):
+        self.errors.append(text)
+        _plain(QMessageBox(QMessageBox.Warning, tr("rn.title"), text, QMessageBox.Ok, self)).exec()
+
+    def ask_number(self, name, current):
+        n, ok = QInputDialog.getInt(self, tr("rn.title"), tr("rn.to.prompt", name=name, lo=rn.MIN_NUMBER,
+                                                             hi=rn.MAX_NUMBER), current, rn.MIN_NUMBER, rn.MAX_NUMBER)
+        return n if ok else None
+
+    def _move_to(self):
+        name = self.selected()
+        if name is None:
+            self._error(tr("rn.err.select"))
+            return
+        n = self.ask_number(name, self.plan.folder(name).target)
+        if n is not None:
+            self._edit(lambda: self.plan.move_to(name, n))
+
+    def refresh(self):
+        self.table.clear()
+        rows = self.plan.rows()
+        bold = None
+        for r in rows:
+            new = ("%s  (%s)" % (r["new"], tr("rn.fixed"))) if r["fixed"] else r["new"]
+            it = QTreeWidgetItem([r["old"], new, m.rn_pos_text(r["pos_before"], r["status_before"]),
+                                  m.rn_pos_text(r["pos_after"], r["status_after"]), self.titles.get(r["old"], "")])
+            it.setData(0, ROLE_ENTRY, r["old"])
+            for c in (2, 3):
+                it.setTextAlignment(c, Qt.AlignCenter)
+            if r["fixed"]:
+                it.setIcon(0, self.lock)
+                for c in range(len(self.COLS)):
+                    it.setForeground(c, QColor(self.colors["locked"]))
+                it.setFlags(it.flags() & ~Qt.ItemIsSelectable)
+            elif r["changed"] or r["pos_before"] != r["pos_after"]:
+                if bold is None:
+                    bold = it.font(1)
+                    bold.setBold(True)
+                for c in (1, 3):
+                    it.setFont(c, bold)
+                    it.setForeground(c, QColor(self.colors["warn"]))
+            self.table.addTopLevelItem(it)
+        for c in range(len(self.COLS) - 1):
+            self.table.resizeColumnToContents(c)
+        n = len(self.plan.changes())
+        self.lbl_summary.setText(tr("rn.summary", n=n) if n else tr("rn.summary.none"))
+        self.bb.button(QDialogButtonBox.Ok).setEnabled(n > 0)
+        self._update_buttons()
+
+    def _update_buttons(self):
+        sel = self.selected() is not None
+        for b_ in (self.btn_up, self.btn_down, self.btn_to):
+            b_.setEnabled(sel)
 
 
 class MainWindow(QMainWindow, View):
@@ -292,6 +433,10 @@ class MainWindow(QMainWindow, View):
         self.btn_sd_refresh = QPushButton()
         self._bind(self.btn_sd_refresh.setText, "sd.refresh")
         top.addWidget(self.btn_send)
+        self.btn_renumber = QPushButton()
+        self._bind(self.btn_renumber.setText, "rn.button")
+        self.btn_renumber.setEnabled(False)
+        top.addWidget(self.btn_renumber)
         top.addWidget(self.btn_sd_refresh)
         v.addLayout(top)
         self.sd = SdTreeWidget()
@@ -312,6 +457,7 @@ class MainWindow(QMainWindow, View):
         v.addWidget(hint)
         self.btn_sd_refresh.clicked.connect(lambda: self.ctl.refresh_sd())
         self.btn_send.clicked.connect(self._send_dialog)
+        self.btn_renumber.clicked.connect(lambda: self.ctl.renumber())
         return w
 
     def _build_vmu(self):
@@ -384,6 +530,8 @@ class MainWindow(QMainWindow, View):
         a.setEnabled(entry is not None)
         a = menu.addAction(tr("sd.verify"), lambda: self.ctl.verify(entry))
         a.setEnabled(entry is not None)
+        a = menu.addAction(tr("rn.button"), lambda: self.ctl.renumber())
+        a.setEnabled(writable)
         menu.addSeparator()
         a = menu.addAction(tr("mgr.install"), self._install_mgr)
         a.setEnabled(writable)
@@ -603,6 +751,7 @@ class MainWindow(QMainWindow, View):
         self.btn_start.setEnabled(cv.can_start)
         self.btn_end.setEnabled(cv.can_end)
         self.btn_send.setEnabled(cv.can_write)
+        self.btn_renumber.setEnabled(cv.can_write)
         self.act_install_mgr.setEnabled(cv.can_write)
         self.btn_sd_refresh.setEnabled(cv.can_read)
         self.btn_vmu_refresh.setEnabled(cv.can_read)
@@ -706,6 +855,20 @@ class MainWindow(QMainWindow, View):
         self.lbl_xfer.setText(text or (tr("xfer.idle")))
         self.btn_cancel.setEnabled(False)
         self.btn_resume.setEnabled(resumable)
+
+    # ---- renumber (gui-sd)
+    def renumber_dialog(self, plan, titles):
+        dlg = RenumberDialog(plan, titles, self._colors, self._lock, self)
+        return dlg.exec() == QDialog.Accepted
+
+    def choose(self, title, text, choices):
+        box = _plain(QMessageBox(QMessageBox.Question, title, text, QMessageBox.NoButton, self))
+        keys = {}
+        for key, label in choices:
+            keys[box.addButton(label, QMessageBox.AcceptRole)] = key
+        box.addButton(tr("cancel"), QMessageBox.RejectRole)
+        box.exec()
+        return keys.get(box.clickedButton())
 
     # ---- end-of-transfer notification (gui-sd)
     def notify(self, ok, title, text):

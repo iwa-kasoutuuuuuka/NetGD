@@ -10,6 +10,7 @@ import os
 import threading
 import time
 
+from .. import renumber as rn
 from . import backend as b
 from . import models as m
 from .i18n import tr
@@ -35,6 +36,8 @@ class View(object):
     def show_title(self, path, title): pass
     def retranslate_sd(self, tree): self.show_sd(tree)
     def notify(self, ok, title, text): pass     # a transfer ended: the window shows a notification if not active
+    def renumber_dialog(self, plan, titles): return False   # edit the plan, show the preview; True = run it
+    def choose(self, title, text, choices): return None     # choices [(key, label)] -> key or None
 
 
 class SyncRunner(object):
@@ -589,6 +592,126 @@ class Controller(object):
 
         return self._run(work, done, progress=p, on_err=failed)
 
+    # ------------------------------------------------------------------------------------------------ renumber
+    # Close gaps / move game folders (netgd.renumber): the plan and its preview in a dialog, an explicit OK, a
+    # journal on the PC before the first rename, the renames in two phases, stop at the first error and say where
+    # every folder is; an unfinished run is finished or undone from its journal.
+    def journal_dir(self):
+        path = getattr(self.settings, "path", os.devnull)
+        if not path or path == os.devnull:
+            return rn.default_dir()
+        return os.path.dirname(os.path.abspath(path))
+
+    def unfinished_renumber(self):
+        return rn.list_journals(self.journal_dir())
+
+    def renumber(self):
+        """the 番号の整理 button: an unfinished run first (finish / undo / forget), else the plan dialog"""
+        if self.unfinished_renumber():
+            return self.renumber_resume()
+        if self.tree is None:
+            return False
+        if not self._conn_view().can_write:
+            self.view.error(tr("rn.err.arm"))
+            return False
+        plan = rn.Plan.from_entries(self.tree.listing.root, fixed=m.rn_fixed)
+        if not plan.movable():
+            self.view.error(tr("rn.err.none"))
+            return False
+        titles = {e.name: e.title or "" for e in self.tree.listing.root if e.is_dir}
+        if not self.view.renumber_dialog(plan, titles):
+            return False
+        return self.renumber_run(plan)
+
+    def renumber_run(self, plan, ask=True):
+        try:
+            plan.check()
+        except rn.PlanError as e:
+            self.view.error(m.rn_error(e))
+            return False
+        if not plan.changes():
+            self.view.error(tr("rn.err.nochange"))
+            return False
+        jdir = self.journal_dir()
+        if ask and not self.view.confirm(tr("rn.title"), m.rn_confirm_text(plan, jdir)):
+            return False
+        host = self.host
+
+        def work():
+            names = [e.name for e in self.backend.list_sd().root]
+            try:
+                j = rn.Journal.create(plan, jdir, host=host)     # on disk before the first rename
+            except OSError as e:
+                raise _JournalError(e)
+            try:
+                rn.run(j, self.backend.rename, names)
+            except rn.PlanError:
+                j.data["status"] = "refused"                    # nothing was renamed: not a run to resume
+                j.save()
+                raise
+            return j, self.backend.list_sd()
+
+        def done(rr):
+            j, listing = rr
+            self._show_sd(listing)
+            self.view.info(tr("rn.done", n=len(j.steps)))
+
+        return self._run(work, done, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
+    def _renumber_failed(self, e):
+        """a run stopped: what happened and where every folder is now"""
+        if isinstance(e, rn.RunError):
+            cause = e.cause
+            if isinstance(cause, b.NetworkDown):
+                self.state = b.ConnState(False, False, self.host)
+            elif isinstance(cause, b.RearmNeeded):
+                self.state = b.ConnState(self.state.connected, False, self.host, self.state.app)
+            self._refresh_conn()
+            self.view.error(tr("rn.failed", error=m.error_message(cause, self.host),
+                               state=m.rn_state_text(e.journal, e.step)))
+            if not isinstance(cause, b.NetworkDown):
+                self.runner.post(self.refresh_sd)
+        elif isinstance(e, rn.PlanError):
+            self.view.error(m.rn_error(e))
+        elif isinstance(e, _JournalError):
+            self.view.error(tr("rn.err.journal", detail=str(e.cause)))
+        else:
+            self._handle_error(e)
+
+    def renumber_resume(self, journal=None):
+        """an unfinished run: finish it, undo it, or forget its journal"""
+        if journal is None:
+            js = self.unfinished_renumber()
+            if not js:
+                self.view.info(tr("rn.resume.none"))
+                return False
+            journal = js[0]
+        text = tr("rn.resume.text", when=journal.data.get("created", "?"), n=len(journal.steps),
+                  state=m.rn_state_text(journal))
+        choice = self.view.choose(tr("rn.resume.title"), text, [
+            ("forward", tr("rn.resume.forward")), ("undo", tr("rn.resume.undo")), ("forget", tr("rn.resume.forget"))])
+        if choice == "forget":
+            journal.data["status"] = "abandoned"
+            journal.save()
+            self.view.info(tr("rn.resume.forgotten", path=journal.path))
+            return True
+        if choice not in ("forward", "undo"):
+            return False
+        if not self._conn_view().can_write:
+            self.view.error(tr("rn.err.arm"))
+            return False
+
+        def work():
+            names = [e.name for e in self.backend.list_sd().root]
+            rn.run(journal, self.backend.rename, names, direction=choice)
+            return self.backend.list_sd()
+
+        def done(listing):
+            self._show_sd(listing)
+            self.view.info(tr("rn.done" if choice == "forward" else "rn.undone", n=len(journal.steps)))
+
+        return self._run(work, done, tr("rn.running"), on_err=self._renumber_failed, quiet=True)
+
     # ------------------------------------------------------------------------------------------------ VMU
     def _show_vmu(self, slots):
         self.vmus = [m.VmuView(s) for s in slots]
@@ -659,6 +782,14 @@ class Controller(object):
             self.view.error(tr("vmu.workbench.none"))
             return False
         return True
+
+
+class _JournalError(Exception):
+    """the renumber journal could not be written: nothing was renamed"""
+
+    def __init__(self, cause):
+        Exception.__init__(self, str(cause))
+        self.cause = cause
 
 
 def _folder_sig(entry):

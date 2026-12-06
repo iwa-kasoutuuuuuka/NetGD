@@ -287,3 +287,81 @@ class SdPositionColumn(unittest.TestCase):
         self.assertEqual(win.settings["notify"], "0")
         dlg.close()
         win.close()
+
+    def test_renumber_dialog_end_to_end(self):
+        """the real dialog on the --demo backend: close gaps, move a folder, run, the tree shows the new numbers"""
+        from netgd.gui import i18n
+        from PySide6.QtWidgets import QDialogButtonBox
+        from netgd.gui.window import COL_POS, RenumberDialog
+        win, ctl, be, errors = self.make()
+        be._mk("04", None, {"notes.txt": 5})
+        be._mk("07", "SAMPLE DISC", {"disc.cdi": 4096})
+        t02 = be._titles["02"]
+        ctl.connect("192.168.10.2")
+        self.assertTrue(win.btn_renumber.isEnabled())
+        seen = {}
+
+        def drive(plan, titles):
+            dlg = RenumberDialog(plan, titles, win._colors, win._lock, win)
+            dlg._error = dlg.errors.append                      # no modal box in the test
+            ok = dlg.bb.button(QDialogButtonBox.Ok)
+            self.assertFalse(ok.isEnabled())                    # nothing changes yet
+            self.assertEqual(dlg.lbl_summary.text(), i18n.tr("rn.summary.none"))
+            self.assertFalse(dlg.btn_up.isEnabled())
+            dlg.btn_compact.click()
+            texts = {dlg.table.topLevelItem(i).text(0): dlg.table.topLevelItem(i) for i in range(dlg.table.topLevelItemCount())}
+            self.assertEqual(texts["07"].text(1), "05")
+            self.assertIn(i18n.tr("rn.fixed"), texts["01"].text(1))
+            self.assertEqual(texts["07"].text(2), "4")           # GDmenu # before
+            self.assertEqual(texts["07"].text(3), "4")           # and after: 04 has no image either way
+            self.assertTrue(ok.isEnabled())
+            self.assertEqual(dlg.lbl_summary.text(), i18n.tr("rn.summary", n=1))
+            self.assertFalse(dlg.select("01"))                  # fixed rows cannot be selected
+            self.assertFalse(dlg.btn_up.isEnabled())            # nothing selected
+            self.assertFalse(dlg.btn_to.isEnabled())
+            self.assertTrue(dlg.select("07"))
+            dlg.btn_up.click()                                  # 07 (now 05) <-> 04 (empty)
+            texts = {dlg.table.topLevelItem(i).text(0): dlg.table.topLevelItem(i) for i in range(dlg.table.topLevelItemCount())}
+            self.assertEqual((texts["07"].text(1), texts["04"].text(1)), ("04", "05"))
+            self.assertEqual(dlg.selected(), "07")              # the selection follows the folder
+            dlg.ask_number = lambda name, cur: 2
+            dlg.btn_to.click()                                  # 07 -> 02: 02 -> 03, 03 -> 04 ripple
+            texts = {dlg.table.topLevelItem(i).text(0): dlg.table.topLevelItem(i) for i in range(dlg.table.topLevelItemCount())}
+            self.assertEqual([texts[n].text(1) for n in ("02", "03", "07")], ["03", "04", "02"])
+            self.assertEqual(texts["07"].text(3), "2")
+            i18n.set_language("en")
+            try:
+                dlg.retranslate()
+                self.assertEqual(dlg.btn_compact.text(), "Close gaps")
+                self.assertEqual(dlg.table.headerItem().text(2), "GDmenu # before")
+            finally:
+                i18n.set_language("ja")
+                dlg.retranslate()
+            self.assertEqual(dlg.errors, [])
+            seen["rows"] = len(plan.rows())
+            dlg.accept()
+            return True
+
+        win.renumber_dialog = drive
+        win.btn_renumber.click()
+        self.assertEqual(errors, [])
+        rows = {win.sd.topLevelItem(i).text(0): win.sd.topLevelItem(i) for i in range(win.sd.topLevelItemCount())}
+        self.assertEqual(rows["02"].text(2), "SAMPLE DISC")
+        self.assertEqual(rows["02"].text(COL_POS), "2")
+        self.assertEqual(rows["03"].text(2), t02)                 # the old 02 moved up by one
+        self.assertNotIn("07", rows)
+        self.assertEqual(seen["rows"], 5)
+        win.close()
+
+    def test_choose_box_returns_key(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QMessageBox
+        win, ctl, be, errors = self.make()
+
+        def click():
+            box = next(w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible())
+            btn = next(b_ for b_ in box.buttons() if b_.text() == "B")
+            btn.click()
+        QTimer.singleShot(50, click)
+        self.assertEqual(win.choose("t", "x", [("a", "A"), ("b", "B")]), "b")
+        win.close()
