@@ -33,6 +33,7 @@ class FakeView(View):
         self.finished = []
         self.approvals = 0
         self.progress = []
+        self.notes = []             # notify(ok, title, text)
 
     def confirm(self, title, text):
         self.log.append(("confirm", title, text))
@@ -62,6 +63,9 @@ class FakeView(View):
 
     def transfer_finished(self, ok, text, resumable):
         self.finished.append((ok, text, resumable))
+
+    def notify(self, ok, title, text):
+        self.notes.append((ok, title, text))
 
     def approval_wait(self, text):
         self.approvals += 1
@@ -457,6 +461,79 @@ class TrackerTest(unittest.TestCase):
         self.assertEqual(t.percent, 30)
         self.assertAlmostEqual(t.eta(), 700 / t.rate)
         self.assertIn("30%", t.label())
+
+
+class TrackerDetailTest(unittest.TestCase):
+    def test_label_parts(self):
+        i18n.set_language("ja")
+        now = [0.0]
+        t = m.TransferTracker("05", clock=lambda: now[0])
+        t.update(0, 100 * 1024 * 1024)
+        self.assertIn(i18n.tr("xfer.measuring"), t.label())
+        for i in range(1, 6):
+            now[0] = float(i)
+            t.update(i * 2 * 1024 * 1024, 100 * 1024 * 1024)
+        lab = t.label()
+        self.assertIn("10%", lab)
+        self.assertIn("10.0 MiB / 100.0 MiB", lab)
+        self.assertIn("2.0 MiB/s", lab)
+        self.assertIn(i18n.tr("xfer.eta", eta=m.fmt_duration(45)), lab)
+        self.assertIn("2.0 MiB/s", t.summary())
+        i18n.set_language("en")
+        try:
+            self.assertIn("left", t.label())
+            self.assertIn("average", t.summary())
+        finally:
+            i18n.set_language("ja")
+
+    def test_summary_empty_without_measure(self):
+        t = m.TransferTracker("05", clock=lambda: 0.0)
+        self.assertEqual(t.summary(), "")
+
+
+class NotifyTest(Base):
+    def test_send_notifies_with_stats(self):
+        self.connect()
+        self.assertTrue(self.ctl.drop([self.make_image()], None))
+        self.assertEqual(len(self.view.notes), 1)
+        ok, title, _text = self.view.notes[0]
+        self.assertTrue(ok)
+        self.assertEqual(title, i18n.tr("notify.ok"))
+
+    def test_error_notifies_cancel_does_not(self):
+        self.connect()
+        self.be.online = False
+        self.ctl.drop([self.make_image()], None)
+        self.assertEqual([n[0] for n in self.view.notes], [False])
+        self.assertEqual(self.view.notes[0][1], i18n.tr("notify.err"))
+        self.be.online = True
+        self.ctl.connect()
+        self.view.notes = []
+        orig = self.be._send
+
+        def cancelled(*a, **k):
+            raise b.Cancelled()
+        self.be._send = cancelled
+        self.ctl.resume()
+        self.be._send = orig
+        self.assertEqual(self.view.notes, [])
+        self.assertEqual(self.view.finished[-1][1], i18n.tr("xfer.cancelled"))
+
+    def test_setting_off(self):
+        self.connect()
+        self.settings["notify"] = "0"
+        self.ctl.download(self.ctl.tree.find("03"), os.path.join(self.tmp, "dl"))
+        self.assertTrue(self.view.finished[-1][0])
+        self.assertEqual(self.view.notes, [])
+        self.settings["notify"] = "1"
+        self.ctl.download(self.ctl.tree.find("03"), os.path.join(self.tmp, "dl"))
+        self.assertEqual(len(self.view.notes), 1)
+
+    def test_setting_saved_as_string(self):
+        self.settings["notify"] = "0"
+        self.settings.save()
+        self.assertEqual(m.Settings(self.settings.path).load()["notify"], "0")
+        self.assertEqual(m.Settings(os.path.join(self.tmp, "none.json")).load()["notify"], "1")
 
 
 class ControllerSdTest(Base):

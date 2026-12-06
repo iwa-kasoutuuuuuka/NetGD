@@ -263,3 +263,27 @@ class SdPositionColumn(unittest.TestCase):
         self.assertEqual(rows["04"].text(COL_POS), "4")
         self.assertEqual(errors, [])
         win.close()
+
+    def test_notification_only_when_not_in_front(self):
+        win, ctl, be, errors = self.make()
+        sent = []
+        win._tray_message = lambda ok, title, text: sent.append((ok, title, text)) or True
+        win.isActiveWindow = lambda: True
+        win.isMinimized = lambda: False
+        self.assertFalse(win.notify(True, "t", "x"))
+        win.isActiveWindow = lambda: False
+        self.assertTrue(win.notify(False, "t", "x"))
+        self.assertEqual(sent, [(False, "t", "x")])
+        win._tray_hide()                        # no tray yet: nothing to hide, no error
+        win.close()
+
+    def test_settings_notify_checkbox(self):
+        from netgd.gui.window import SettingsDialog
+        win, ctl, be, errors = self.make()
+        dlg = SettingsDialog(win.settings, win)
+        self.assertTrue(dlg.notify.isChecked())
+        dlg.notify.setChecked(False)
+        dlg.apply()
+        self.assertEqual(win.settings["notify"], "0")
+        dlg.close()
+        win.close()

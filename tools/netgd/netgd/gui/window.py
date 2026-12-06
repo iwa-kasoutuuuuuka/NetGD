@@ -3,12 +3,12 @@
 import html
 import os
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
-    QPushButton, QSplitter, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSplitter, QStyle, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import __version__
@@ -24,6 +24,7 @@ ROLE_ENTRY = Qt.UserRole + 1
 COL_NAME, COL_POS, COL_TITLE, COL_SIZE = range(4)
 SD_COLS = 4
 POS_COLOR = {"shift": "warn", "noimage": "muted", "dup": "error"}      # theme.COLORS key per GDmenu # state
+TRAY_LINGER_MS = 30000          # the tray icon of a notification goes away after this (or when the window is activated)
 
 
 def plain_tip(text):
@@ -116,6 +117,9 @@ class SettingsDialog(QDialog):
             self.theme.addItem(tr("set.theme." + code), code)
         self.theme.setCurrentIndex(theme.THEMES.index(theme.normalize(settings["theme"])))
         form.addRow(tr("set.theme"), self.theme)
+        self.notify = QCheckBox(tr("set.notify"))
+        self.notify.setChecked(settings["notify"] != "0")
+        form.addRow("", self.notify)
         self.initial = {"language": self.lang.currentData(), "theme": self.theme.currentData()}
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
@@ -127,6 +131,7 @@ class SettingsDialog(QDialog):
             self.settings[k] = e.text().strip()
         self.settings["language"] = self.lang.currentData()
         self.settings["theme"] = self.theme.currentData()
+        self.settings["notify"] = "1" if self.notify.isChecked() else "0"
 
 
 class MainWindow(QMainWindow, View):
@@ -142,6 +147,8 @@ class MainWindow(QMainWindow, View):
         self._binds = []                # (setter, key, fmt): texts redone by retranslate()
         self._colors = theme.colors()
         self._lock = lock_icon()
+        self._tray = None               # QSystemTrayIcon, only while a notification is up
+        self._tray_timer = None
         st = self.style()
         self._dir_icon = st.standardIcon(QStyle.SP_DirIcon)
         self._file_icon = st.standardIcon(QStyle.SP_FileIcon)
@@ -551,6 +558,7 @@ class MainWindow(QMainWindow, View):
         if self.ctl is not None and self.ctl.busy:
             self.ctl.cancel()
         theme.remove_listener(self._theme_changed)
+        self._tray_hide()
         QMainWindow.closeEvent(self, ev)
 
     # ------------------------------------------------------------------------------------------------ View
@@ -698,6 +706,50 @@ class MainWindow(QMainWindow, View):
         self.lbl_xfer.setText(text or (tr("xfer.idle")))
         self.btn_cancel.setEnabled(False)
         self.btn_resume.setEnabled(resumable)
+
+    # ---- end-of-transfer notification (gui-sd)
+    def notify(self, ok, title, text):
+        """a transfer ended: a Windows notification when the window is not in front (the controller checked the
+        setting).  The tray icon exists only while the message is up."""
+        if self.isActiveWindow() and not self.isMinimized():
+            return False
+        return self._tray_message(ok, title, text)
+
+    def _tray_message(self, ok, title, text):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return False
+        if self._tray is None:
+            icon = self.windowIcon()
+            if icon.isNull():
+                icon = self.style().standardIcon(QStyle.SP_DriveNetIcon)
+            self._tray = QSystemTrayIcon(icon, self)
+            self._tray.messageClicked.connect(self._tray_clicked)
+            self._tray.activated.connect(lambda _reason: self._tray_clicked())
+            self._tray_timer = QTimer(self)
+            self._tray_timer.setSingleShot(True)
+            self._tray_timer.timeout.connect(self._tray_hide)
+        self._tray.setToolTip(tr("app.title"))
+        self._tray.show()
+        self._tray.showMessage(title, text, QSystemTrayIcon.Information if ok else QSystemTrayIcon.Warning, 10000)
+        self._tray_timer.start(TRAY_LINGER_MS)
+        return True
+
+    def _tray_clicked(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._tray_hide()
+
+    def _tray_hide(self):
+        if self._tray is not None:
+            self._tray.hide()
+            if self._tray_timer is not None:
+                self._tray_timer.stop()
+
+    def changeEvent(self, ev):
+        if ev.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._tray_hide()
+        QMainWindow.changeEvent(self, ev)
 
     def approval_wait(self, text):
         if self._approval is None:

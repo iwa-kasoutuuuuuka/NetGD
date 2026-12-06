@@ -9,7 +9,7 @@ import re
 import sys
 import time
 
-from .. import gdpos
+from .. import gdpos, xferrate
 
 from . import backend as b
 from . import theme
@@ -80,6 +80,7 @@ class Settings(object):
         "download_dir": "",
         "workbench_dir": r"H:\DC\tools\vmu-workbench" if sys.platform == "win32" else "",
         "workbench_url": "http://localhost:8765/",
+        "notify": "1",              # Windows notification when a transfer ends while the window is not active
     }
 
     def __init__(self, path=None):
@@ -372,33 +373,41 @@ def plan_drop(local_paths, target, next_free):
 
 
 class TransferTracker(object):
-    """percent / rate / ETA from progress reports (smoothed rate, falls back to the model's ETA early on)"""
+    """percent / speed / ETA of the running transfer from its progress reports: the speed is a moving average
+    (netgd.xferrate.RateMeter, last 8 s); before it is measured the ETA comes from the model (netgd_send.estimate)"""
+
+    ETA_SPAN = 2.0          # seconds of measured progress before the measured ETA replaces the model's
 
     def __init__(self, what="", model_eta=None, clock=time.monotonic):
         self.what, self.model_eta, self.clock = what, model_eta, clock
+        self.meter = xferrate.RateMeter(clock=clock)
         self.t0 = clock()
-        self.done = self.total = 0
-        self.rate = 0.0
-        self._last = (self.t0, 0)
         self.text = ""
 
     def update(self, done, total, text=""):
-        now = self.clock()
-        t_last, d_last = self._last
-        if now - t_last >= 0.5 and done >= d_last:
-            inst = (done - d_last) / (now - t_last)
-            self.rate = inst if self.rate == 0 else 0.7 * self.rate + 0.3 * inst
-            self._last = (now, done)
-        self.done, self.total, self.text = done, total, text or self.text
+        self.meter.update(done, total)
+        self.text = text or self.text
+
+    @property
+    def done(self):
+        return self.meter.done
+
+    @property
+    def total(self):
+        return self.meter.total
+
+    @property
+    def rate(self):
+        return self.meter.rate or 0.0
 
     @property
     def percent(self):
-        return int(100 * self.done / self.total) if self.total else 0
+        return self.meter.percent
 
     def eta(self):
         left = max(0, self.total - self.done)
-        if self.rate > 0 and self.clock() - self.t0 > 2:
-            return left / self.rate
+        if self.meter.rate and self.meter.span >= self.ETA_SPAN:
+            return left / self.meter.rate
         if self.model_eta is not None and self.total:
             return self.model_eta * left / self.total
         return None
@@ -407,10 +416,20 @@ class TransferTracker(object):
         parts = ["%s  %d%%  %s / %s" % (self.what, self.percent, fmt_size(self.done), fmt_size(self.total))]
         if self.rate > 0:
             parts.append(tr("xfer.rate", rate=fmt_size(self.rate)))
+        elif self.done < self.total:
+            parts.append(tr("xfer.measuring"))
         e = self.eta()
         if e is not None and self.done < self.total:
             parts.append(tr("xfer.eta", eta=fmt_duration(e)))
         return "  ".join(parts)
+
+    def summary(self):
+        """for the end: bytes moved, time taken and the average speed ('' when nothing was measured)"""
+        avg = self.meter.average
+        if not self.done or avg is None:
+            return ""
+        return tr("xfer.stats", size=fmt_size(self.done), time=fmt_duration(self.clock() - self.t0),
+                  rate=fmt_size(avg))
 
 
 # ------------------------------------------------------------------------------------------------------- VMU

@@ -160,6 +160,12 @@ JA = {
     "sd.pos.tip.shift": "フォルダ番号は {num} ですが、GDmenu では {pos} 番目です。\nNetGD b4 は番号ではなく位置で起動します（前にイメージのないフォルダがあるか、番号が飛んでいます）。",
     "sd.pos.tip.skip": "フォルダ {num} には GDI / CDI / CUE がないため、GDmenu では数えられません。\n後ろのフォルダの位置が 1 つずつ前にずれます。",
     "sd.pos.tip.dup": "同じ番号のフォルダ「{other}」が先にあるため、フォルダ {num} は起動されません。",
+    # gui-sd: transfer progress / notifications
+    "xfer.measuring": "速度を計測中",
+    "xfer.stats": "（{size}、{time}、平均 {rate}/s）",
+    "notify.ok": "NetGD: 転送が終わりました",
+    "notify.err": "NetGD: 転送が止まりました",
+    "set.notify": "転送が終わったら Windows の通知で知らせる（ウィンドウが前面にないとき）",
 }
 
 EN = {
@@ -313,6 +319,12 @@ EN = {
     "sd.pos.tip.shift": "Folder number {num}, but entry {pos} in GDmenu.\nNetGD b4 boots by position, not by number (a folder before it has no image, or numbers are missing).",
     "sd.pos.tip.skip": "Folder {num} has no GDI / CDI / CUE, so GDmenu does not count it.\nEvery folder after it moves up by one.",
     "sd.pos.tip.dup": "Folder \"{other}\" has the same number and comes first: folder {num} is never booted.",
+    # gui-sd: transfer progress / notifications
+    "xfer.measuring": "measuring speed",
+    "xfer.stats": "({size}, {time}, average {rate}/s)",
+    "notify.ok": "NetGD: transfer finished",
+    "notify.err": "NetGD: transfer stopped",
+    "set.notify": "Show a Windows notification when a transfer ends (window not in front)",
 }
 
 TABLES = {"ja": JA, "en": EN}

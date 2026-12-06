@@ -34,6 +34,7 @@ class View(object):
     def reset_notice(self, text): self.info(text)
     def show_title(self, path, title): pass
     def retranslate_sd(self, tree): self.show_sd(tree)
+    def notify(self, ok, title, text): pass     # a transfer ended: the window shows a notification if not active
 
 
 class SyncRunner(object):
@@ -188,6 +189,14 @@ class Controller(object):
     def cancel(self):
         if self.progress is not None:
             self.progress.cancel()
+
+    def _xfer_end(self, ok, text, resumable=False, tracker=None, cancelled=False):
+        """a transfer (send, put, download, install) ended: the bar's last text (with size / time / average speed
+        when it went through) and, unless switched off or cancelled here, a notification"""
+        stats = tracker.summary() if (ok and tracker is not None) else ""
+        self.view.transfer_finished(ok, "%s  %s" % (text, stats) if stats else text, resumable)
+        if not cancelled and self.settings["notify"] != "0":
+            self.view.notify(ok, tr("notify.ok" if ok else "notify.err"), "%s\n%s" % (text, stats) if stats else text)
 
     # ------------------------------------------------------------------------------------------------ session
     def set_host(self, host):
@@ -456,10 +465,10 @@ class Controller(object):
         self.view.transfer_started(tr_)
 
         def done(local):
-            self.view.transfer_finished(True, tr("xfer.done", what=local), False)
+            self._xfer_end(True, tr("xfer.done", what=local), False, tr_)
 
         def failed(e):
-            self.view.transfer_finished(False, m.error_message(e, self.host), False)
+            self._xfer_end(False, m.error_message(e, self.host), False, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(lambda: self.backend.download(entry.path, dest, p), done, progress=p, on_err=failed)
 
@@ -524,14 +533,14 @@ class Controller(object):
         def done(listing):
             self.last_send = None
             self._show_sd(listing)
-            self.view.transfer_finished(True, tr("xfer.done", what=plan.folder), False)
+            self._xfer_end(True, tr("xfer.done", what=plan.folder), False, tracker)
 
         def failed(e):
             resumable = isinstance(e, (b.Cancelled, b.NetworkDown, b.OpTimeout, b.RearmNeeded))
             if not resumable:
                 self.last_send = None
             text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
-            self.view.transfer_finished(False, text, resumable)
+            self._xfer_end(False, text, resumable, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(work, done, progress=p, on_err=failed)
 
@@ -571,12 +580,12 @@ class Controller(object):
             r, listing = rr
             self._show_sd(listing)
             text = tr("mgr.installed" if r.get("changed") else "mgr.already", folder=r.get("folder", folder))
-            self.view.transfer_finished(True, text, False)
+            self._xfer_end(True, text, False, tracker)
             self.view.info(text)
 
         def failed(e):
             text = tr("xfer.cancelled") if isinstance(e, b.Cancelled) else m.error_message(e, self.host)
-            self.view.transfer_finished(False, text, False)
+            self._xfer_end(False, text, False, cancelled=isinstance(e, b.Cancelled))
 
         return self._run(work, done, progress=p, on_err=failed)
 
