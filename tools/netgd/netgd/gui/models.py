@@ -9,8 +9,11 @@ import re
 import sys
 import time
 
+from .. import gdpos, xferrate
+
 from . import backend as b
-from .i18n import language, tr
+from . import theme
+from .i18n import TABLES, language, tr
 
 IMAGE_EXTS = (".gdi", ".cdi", ".cue")
 MULTI_FILE_EXTS = (".gdi", ".cue")     # an image that may come with its track files selected too
@@ -71,11 +74,13 @@ class Settings(object):
     DEFAULTS = {
         "host": "192.168.10.2",
         "language": "ja",
+        "theme": "system",          # system | light | dark (theme.py)
         "dc_tool": "",
         "history_dir": "",
         "download_dir": "",
         "workbench_dir": r"H:\DC\tools\vmu-workbench" if sys.platform == "win32" else "",
         "workbench_url": "http://localhost:8765/",
+        "notify": "1",              # Windows notification when a transfer ends while the window is not active
     }
 
     def __init__(self, path=None):
@@ -98,6 +103,11 @@ class Settings(object):
                 self.values.update({k: v for k, v in data.items() if isinstance(v, str)})
         except (OSError, ValueError):
             pass
+        # an older gui.json has no "theme" (the default stays); a value from a newer / hand-edited file that this
+        # version does not know falls back to the default instead of reaching the window
+        self.values["theme"] = theme.normalize(self.values.get("theme"))
+        if self.values.get("language") not in TABLES:
+            self.values["language"] = self.DEFAULTS["language"]
         return self
 
     def save(self):
@@ -143,10 +153,30 @@ def _folder_key(name):
     return (0, int(name), name) if name.isdigit() else (1, 0, name.lower())
 
 
-class SdRow(object):
-    __slots__ = ("entry", "name", "title", "size", "size_text", "locked", "is_dir", "children", "tooltip")
+def sd_tooltip(entry):
+    return tr("sd.locked") if entry.protected else entry.path
 
-    def __init__(self, entry):
+
+def pos_texts(fp, dup_of=""):
+    """(cell text, tool tip, state) of the "GDmenu #" column for a FolderPos (None: not a numbered folder).
+    state: "" | "ok" | "shift" (booted by another number than its own) | "noimage" (skipped) | "dup" (never booted)"""
+    if fp is None:
+        return "", "", ""
+    num = fp.name
+    if fp.status == gdpos.DUP:
+        return tr("sd.pos.dup"), tr("sd.pos.tip.dup", num=num, other=dup_of), "dup"
+    if fp.status == gdpos.NOIMAGE:
+        return tr("sd.pos.skip"), tr("sd.pos.tip.skip", num=num), "noimage"
+    if fp.shifted:
+        return tr("sd.pos.shift", pos=fp.position, num=num), tr("sd.pos.tip.shift", pos=fp.position, num=num), "shift"
+    return str(fp.position), tr("sd.pos.tip.ok", pos=fp.position), "ok"
+
+
+class SdRow(object):
+    __slots__ = ("entry", "name", "title", "size", "size_text", "locked", "is_dir", "children", "tooltip",
+                 "pos", "pos_text", "pos_tip", "pos_state", "dup_of")
+
+    def __init__(self, entry, pos=None):
         self.entry = entry
         self.name = entry.name
         self.is_dir = entry.is_dir
@@ -154,22 +184,48 @@ class SdRow(object):
         self.size = entry.total_size()
         self.size_text = fmt_size(self.size) if (self.size or not entry.is_dir) else ""
         self.locked = bool(entry.protected)
-        self.tooltip = tr("sd.locked") if self.locked else entry.path
+        self.tooltip = sd_tooltip(entry)
+        self.pos = pos                  # gdpos.FolderPos of a numbered top-level folder, else None
+        self.dup_of = ""
+        self.pos_text = self.pos_tip = self.pos_state = ""
         kids = sorted(entry.children, key=lambda e: (not e.is_dir, _folder_key(e.name)))
         self.children = [SdRow(c) for c in kids]
+
+    def retranslate(self):
+        self.tooltip = sd_tooltip(self.entry)
+        self.pos_text, self.pos_tip, self.pos_state = pos_texts(self.pos, self.dup_of)
 
 
 class SdTree(object):
     def __init__(self, listing):
         self.listing = listing
+        # GDmenu positions from the root in directory order (the firmware's order for duplicate numbers)
+        self.positions = gdpos.from_entries(listing.root)
         top = sorted(listing.root, key=lambda e: (not e.is_dir, _folder_key(e.name)))
-        self.rows = [SdRow(e) for e in top]
-        self.free_text = tr("sd.free", free=fmt_size(listing.free), total=fmt_size(listing.total))
+        self.rows = [SdRow(e, self.positions.get(e.name) if e.is_dir else None) for e in top]
+        owner = {}
+        for fp in self.positions.values():
+            if fp.status != gdpos.DUP:
+                owner[fp.number] = fp.name
+        for r in self.rows:
+            if r.pos is not None and r.pos.status == gdpos.DUP:
+                r.dup_of = owner.get(r.pos.number, "")
+        self.free_text = ""
+        self.retranslate()
         self._index = {}
         stack = list(self.rows)
         while stack:
             r = stack.pop()
             self._index[r.entry.path] = r.entry
+            stack.extend(r.children)
+
+    def retranslate(self):
+        """the UI language changed: redo the texts (the listing is not fetched again)"""
+        self.free_text = tr("sd.free", free=fmt_size(self.listing.free), total=fmt_size(self.listing.total))
+        stack = list(self.rows)
+        while stack:
+            r = stack.pop()
+            r.retranslate()
             stack.extend(r.children)
 
     def find(self, path):
@@ -317,33 +373,41 @@ def plan_drop(local_paths, target, next_free):
 
 
 class TransferTracker(object):
-    """percent / rate / ETA from progress reports (smoothed rate, falls back to the model's ETA early on)"""
+    """percent / speed / ETA of the running transfer from its progress reports: the speed is a moving average
+    (netgd.xferrate.RateMeter, last 8 s); before it is measured the ETA comes from the model (netgd_send.estimate)"""
+
+    ETA_SPAN = 2.0          # seconds of measured progress before the measured ETA replaces the model's
 
     def __init__(self, what="", model_eta=None, clock=time.monotonic):
         self.what, self.model_eta, self.clock = what, model_eta, clock
+        self.meter = xferrate.RateMeter(clock=clock)
         self.t0 = clock()
-        self.done = self.total = 0
-        self.rate = 0.0
-        self._last = (self.t0, 0)
         self.text = ""
 
     def update(self, done, total, text=""):
-        now = self.clock()
-        t_last, d_last = self._last
-        if now - t_last >= 0.5 and done >= d_last:
-            inst = (done - d_last) / (now - t_last)
-            self.rate = inst if self.rate == 0 else 0.7 * self.rate + 0.3 * inst
-            self._last = (now, done)
-        self.done, self.total, self.text = done, total, text or self.text
+        self.meter.update(done, total)
+        self.text = text or self.text
+
+    @property
+    def done(self):
+        return self.meter.done
+
+    @property
+    def total(self):
+        return self.meter.total
+
+    @property
+    def rate(self):
+        return self.meter.rate or 0.0
 
     @property
     def percent(self):
-        return int(100 * self.done / self.total) if self.total else 0
+        return self.meter.percent
 
     def eta(self):
         left = max(0, self.total - self.done)
-        if self.rate > 0 and self.clock() - self.t0 > 2:
-            return left / self.rate
+        if self.meter.rate and self.meter.span >= self.ETA_SPAN:
+            return left / self.meter.rate
         if self.model_eta is not None and self.total:
             return self.model_eta * left / self.total
         return None
@@ -352,10 +416,20 @@ class TransferTracker(object):
         parts = ["%s  %d%%  %s / %s" % (self.what, self.percent, fmt_size(self.done), fmt_size(self.total))]
         if self.rate > 0:
             parts.append(tr("xfer.rate", rate=fmt_size(self.rate)))
+        elif self.done < self.total:
+            parts.append(tr("xfer.measuring"))
         e = self.eta()
         if e is not None and self.done < self.total:
             parts.append(tr("xfer.eta", eta=fmt_duration(e)))
         return "  ".join(parts)
+
+    def summary(self):
+        """for the end: bytes moved, time taken and the average speed ('' when nothing was measured)"""
+        avg = self.meter.average
+        if not self.done or avg is None:
+            return ""
+        return tr("xfer.stats", size=fmt_size(self.done), time=fmt_duration(self.clock() - self.t0),
+                  rate=fmt_size(avg))
 
 
 # ------------------------------------------------------------------------------------------------------- VMU
@@ -423,3 +497,71 @@ def workbench_action(settings, probe):
     if d and os.path.isfile(os.path.join(d, "index.html")):
         return ("open", "file:///" + os.path.join(d, "index.html").replace("\\", "/"))
     return ("none",)
+
+
+# ------------------------------------------------------------------------------------------------------- renumber (gui-sd)
+
+def rn_fixed(entry):
+    """a folder the renumber never moves (besides 01): protected, or holding a protected file (netgd-mgr's own)"""
+    return bool(entry.protected) or _has_protected(entry)
+
+
+def rn_pos_text(pos, status):
+    if pos is not None:
+        return str(pos)
+    if status == gdpos.NOIMAGE:
+        return tr("sd.pos.skip")
+    if status == gdpos.DUP:
+        return tr("sd.pos.dup")
+    return "-"
+
+
+def rn_error(e):
+    """renumber.PlanError -> message"""
+    return tr("rn.err." + e.key, **e.fmt)
+
+
+def rn_state_text(journal, step=None):
+    """where the folders of a stopped run are (from its journal)"""
+    c = journal.counts()
+    lines = [tr("rn.state", new=c.get("new", 0), tmp=c.get("tmp", 0), old=c.get("old", 0))]
+    tmps = journal.at_tmp()
+    if tmps:
+        lines.append(tr("rn.state.tmp", names=", ".join(tmps)))
+    if step is not None:
+        frm = step["loc"]
+        if journal.data.get("direction") == "forward":
+            to = "tmp" if frm == "old" else "new"
+        else:
+            to = "tmp" if frm == "new" else "old"
+        lines.append(tr("rn.state.step", frm=step[frm], to=step[to]))
+    lines.append(tr("rn.state.journal", path=journal.path))
+    return "\n".join(lines)
+
+
+def rn_confirm_text(plan, journal_dir):
+    ch = plan.changes()
+    lines = ["  %s  ->  %s" % (f.name, new) for f, new in ch]
+    return tr("rn.confirm", n=len(ch), lines="\n".join(lines), dir=journal_dir)
+
+
+def rn_card_text(journal):
+    """which card a journal was written for (shown before finish / undo)"""
+    card = journal.data.get("card")
+    host = journal.data.get("host") or "?"
+    if not isinstance(card, dict):
+        return tr("rn.card.unknown", host=host)
+    return tr("rn.card", host=host, size=fmt_size(card.get("total_bytes") or 0), n=len(card.get("staying") or []))
+
+
+def rn_mismatch_text(reasons):
+    lines = [tr("rn.mismatch.head")]
+    for key, fmt in reasons:
+        if key == "total":
+            lines.append("  " + tr("rn.mismatch.total", was=fmt_size(fmt["was"]), now=fmt_size(fmt["now"])))
+        elif key == "names":
+            lines.append("  " + tr("rn.mismatch.names", names=fmt["names"]))
+        else:
+            lines.append("  " + tr("rn.mismatch.unknown"))
+    lines += ["", tr("rn.mismatch.ask")]
+    return "\n".join(lines)

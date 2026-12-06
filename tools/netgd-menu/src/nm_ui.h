@@ -9,6 +9,7 @@
 #include "nm_scan.h"
 #include "nm_launch.h"
 #include "nm_art.h"
+#include "nm_sd.h"
 #include "ngtp_srv.h"
 #include "fwctl.h"
 #include "ng_btnguard.h"
@@ -41,7 +42,8 @@ typedef enum {
     NM_S_FATAL                          /* a terminal message (the write session could not be closed) */
 } nm_state_id_t;
 
-typedef enum { NM_DLG_NOIMAGE = 0, NM_DLG_INCOMPLETE, NM_DLG_FWERR, NM_DLG_NOTREADY } nm_dialog_t;
+/* NM_DLG_NOPOS: NetGD b4 (positional 52 82) cannot be given this folder (fw_pos_err: the NM_FWPOS_* reason) */
+typedef enum { NM_DLG_NOIMAGE = 0, NM_DLG_INCOMPLETE, NM_DLG_FWERR, NM_DLG_NOTREADY, NM_DLG_NOPOS } nm_dialog_t;
 
 typedef struct {
     int state;
@@ -93,10 +95,13 @@ typedef struct {
     uint32_t confirm_max_ms;            /* no answer: refused after this long */
 
     int sd_mounted;                     /* the light mount is active */
+    nm_sd_t sd;                         /* how the card is opened for reading (b4: the keyed ARM, nm_sd.h) */
     nm_art_t art;                       /* the box art of the game under the cursor (step 11) */
     int art_layout;                     /* a picture has been shown: the list rows keep clear of the art block from now on */
     nm_launch_t launch;
     int dialog;                         /* nm_dialog_t */
+    int fw_pos_err;                     /* NM_DLG_NOPOS: the NM_FWPOS_* code (0: a named folder) */
+    unsigned fw_pos;                    /* the 52 82 position of the last launch on b4 (0: by number / name) */
     unsigned dlg_number;
     char dlg_folder[NM_FOLDER_MAX + 1];
     char start_msg[NM_COLS + 1];        /* HANDOFF: the line shown */

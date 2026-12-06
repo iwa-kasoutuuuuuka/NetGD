@@ -6,6 +6,8 @@
         events: U D L R A B X Y S LT RT (press and release), hold:A:1200, t:500, scan, step, dump, rflipall, ua,
                 nocontroller, controller, stuck, unstuck (--b-stuck: B reads down until "unstuck"),
                 stuckA, stuckS, stuckR (A, START, A+B+X+Y+START read down until "unstuck")
+                sdwtimeout (b4 ends the armed SD session by itself), sdwrefuse (ARM refused from now on)
+        --caps 48: NetGD b4 (OGFW + SDW: device 1 only while armed); --sdw-refuse: every ARM is refused
         --no-prearm: the guards of A, B and START start as on the console (a release is needed first)
    Nothing here runs on a Dreamcast. */
 #include <stdio.h>
@@ -29,6 +31,9 @@
 #include "plat_host.h"
 #include "ngdev.h"
 #include "simdisk.h"
+#include "nm_fwpos.h"
+#include "ngfs.h"
+#include "ff.h"
 
 static int bad;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); bad++; } } while (0)
@@ -290,11 +295,13 @@ static void u7_input(void)
 static void sim_summary(void)
 {
     printf("SIM cmd_writes=%llu sector_writes=%llu begin=%d end=%d unsess=%d violations=%llu rcmds=%llu rsecs=%llu "
-           "gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d\n",
+           "mounted=%d gdemu_mounts=%d named_mounts=%d mount_in_session=%d packets=%d endmode=%d endname=%s session=%d "
+           "arm=%d disarm=%d info=%d dev1_refused=%d status=%d\n",
            (unsigned long long)sim_cmd_writes, (unsigned long long)sim_sector_writes, sim_begin_calls, sim_end_calls,
            sim_unsessioned_writes, (unsigned long long)sim_violations, (unsigned long long)sim_cmd_reads,
-           (unsigned long long)sim_sector_reads, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
-           sim_end_name[0] ? sim_end_name : "-", sim_session);
+           (unsigned long long)sim_sector_reads, sim_mounted_number, sim_gdemu_mounts, sim_named_mounts, sim_mount_in_session, sim_packets, sim_end_mode,
+           sim_end_name[0] ? sim_end_name : "-", sim_session, sim_arm_calls, sim_disarm_calls, sim_info_calls, sim_dev1_refused,
+           sim_status_calls);
 }
 
 static nm_ui_t ui;
@@ -370,6 +377,8 @@ static void run_event(char *ev)
     if (!strcmp(ev, "rflipboth")) { sim_rflip_every = 1; sim_rflipn_every = 1; return; }
     if (!strcmp(ev, "rflipoff")) { sim_rflip_every = 0; sim_rflipn_every = 0; return; }
     if (!strcmp(ev, "ua")) { sim_ua_mode = 1; sim_ua_pending = 1; return; }
+    if (!strcmp(ev, "sdwtimeout")) { sim_sdw_timeout(); return; }              /* b4 ended the SD session by itself */
+    if (!strcmp(ev, "sdwrefuse")) { sim_sdw_refuse = 1; return; }               /* from now on ARM is refused */
     if (!strcmp(ev, "nocontroller")) { nm_host_controller = 0; return; }
     if (!strcmp(ev, "controller")) { nm_host_controller = 1; return; }
     if (!strcmp(ev, "stuck")) { pad_stuck = 1; return; }
@@ -424,6 +433,13 @@ static int ui_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--notready") && i + 1 < argc) sim_notready_polls = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nofw")) sim_fw_dead = 1;
         else if (!strcmp(argv[i], "--caps") && i + 1 < argc) sim_caps = (uint8_t)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--sdw-refuse")) sim_sdw_refuse = 1;
+        else if (!strcmp(argv[i], "--dev1-silent")) sim_dev1_silent = 1;
+        else if (!strcmp(argv[i], "--fwlist") && i + 1 < argc) {      /* b4's positional 52 82: the firmware's folder order */
+            char *s = argv[++i], *p;
+            int m = 0;
+            for (p = strtok(s, ","); p && m < 255; p = strtok(NULL, ",")) sim_fw_list[m++] = atoi(p);
+        }
         else if (!strcmp(argv[i], "--noimg")) noimg = 1;
         else if (!strcmp(argv[i], "--rflip") && i + 1 < argc) sim_rflip_cmd = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--rflip-all")) sim_rflip_every = 1;
@@ -719,7 +735,7 @@ static int serve_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--confirm") && i + 1 < argc) { i++; serve_confirm = !strcmp(argv[i], "allow") ? 1 : !strcmp(argv[i], "zero") ? 3 : 2; }
         else if (!strcmp(argv[i], "--ua")) { sim_ua_mode = 1; sim_ua_pending = 1; }
         else if (!strcmp(argv[i], "--failend2")) sim_fail_end2 = 1;
-        else if (!strcmp(argv[i], "--failend") && i + 1 < argc) sim_fail_end = !strcmp(argv[++i], "stuck") ? 2 : 1;
+        else if (!strcmp(argv[i], "--failend") && i + 1 < argc) sim_fail_end = !strcmp(argv[++i], "stuck") ? 2 : 1;   /* b4: the DISARM */
         else if (!strcmp(argv[i], "--hold-b-ms") && i + 1 < argc) nm_host_b_hold_ms = (uint32_t)atol(argv[++i]);
         else if (!strcmp(argv[i], "--caps") && i + 1 < argc) sim_caps = (uint8_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--nobba")) nm_host_net_nodev = 1;
@@ -1003,11 +1019,45 @@ static int selftest(void)
     return bad ? 1 : 0;
 }
 
+/* R240: nm_fw_position for every root folder (the property test against the firmware's own rules, run_tests.py
+   TestFwPosProperty): one line per directory, in FatFs directory order:
+     P <8.3 name>|<name as listed (fname)>|<number from the listed name>|<NM_FWPOS_* result>|<position> */
+static int fwpos_cmd(int argc, char **argv)
+{
+    static char sname[512][13], lname[512][256];
+    char why[96];
+    int n = 0;
+    DIR d;
+    FILINFO fi;
+    (void)argc;
+    if (sim_open(argv[2], (uint32_t)strtoul(argv[3], NULL, 10))) { printf("cannot open image\n"); return 2; }
+    if (ngdev_init() != 0 || ngfs_mount_light(why, sizeof why) != NG_OK) { printf("mount: %s\n", why); return 2; }
+    if (f_opendir(&d, "0:/") != FR_OK) return 2;
+    for (;;) {
+        fi.fname[0] = 0;
+        if (f_readdir(&d, &fi) != FR_OK) return 2;
+        if (!fi.fname[0]) break;
+        if (!(fi.fattrib & AM_DIR) || n == 512) continue;
+        snprintf(sname[n], sizeof sname[n], "%s", fi.altname[0] ? fi.altname : fi.fname);
+        snprintf(lname[n], sizeof lname[n], "%s", fi.fname);
+        n++;
+    }
+    f_closedir(&d);
+    for (int i = 0; i < n; i++) {
+        unsigned num = nm_slot_number(lname[i]), pos = 0;
+        int r = nm_fw_position(num, lname[i], &pos);
+        printf("P %s|%s|%u|%d|%u\n", sname[i], lname[i], num, r, r == NM_FWPOS_OK ? pos : 0);
+    }
+    ngfs_unmount();
+    return sim_dev1_refused ? 3 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "selftest")) return selftest();
     if (argc >= 4 && !strcmp(argv[1], "ui")) return ui_cmd(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "serve")) return serve_cmd(argc, argv);
+    if (argc >= 4 && !strcmp(argv[1], "fwpos")) return fwpos_cmd(argc, argv);
     fprintf(stderr, "usage: menu_host selftest | ui <img> <sectors> --script \"<events>\" [options]\n");
     return 2;
 }

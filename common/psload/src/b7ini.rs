@@ -196,6 +196,24 @@ pub const fn reset_act(target: Option<u16>, cur: u16, empty: bool) -> RstAct {
     }
 }
 
+/// R242: after a host disc switch (`52 82`, GOOD) the first DC_RSTn fall
+/// within this many ms is the host handing off to the new disc (netgd-menu
+/// started from GDmenu: KOS `arch_menu` / `arch_reboot` end in a hard
+/// reset), not a reset back to `reset_goto`. 8 s: the KOS exit and the
+/// reset come well within it after the `52 82` reply; a reset pressed in
+/// the new game's first 8 s boots that game again (once).
+pub const GD_GRACE_MS: u32 = 8_000;
+
+/// A DC_RSTn fall at `t_fall` (ms, wrapping) skips the reset switch: armed
+/// (`goto`), a host switch at `t_gd` not yet followed by a fall (the caller
+/// clears it on every fall), and within [`GD_GRACE_MS`].
+pub const fn rst_skip(goto: Option<u16>, t_gd: Option<u32>, t_fall: u32) -> bool {
+    match (goto, t_gd) {
+        (Some(_), Some(t)) => t_fall.wrapping_sub(t) < GD_GRACE_MS,
+        _ => false,
+    }
+}
+
 // ---- the flash record's button word (`b4::FR_BTN` bits 24..31) ------------------------------------
 
 /// `FR_BTN` bits 24..31 (b7v4): 24 GDEMU.INI found, 25 the reset switch

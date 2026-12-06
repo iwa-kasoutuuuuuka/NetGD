@@ -14,7 +14,8 @@ int sim_end_calls = 0, sim_end_mode = -1, sim_begin_calls = 0;
 char sim_end_name[128];
 int sim_ua_mode;                    /* a UNIT ATTENTION is raised at start and after every END / MOUNT */
 int sim_ua_pending, sim_ua_served;
-int sim_fail_end;                   /* END of any mode fails: 1 = the session ends anyway, 2 = it stays open */
+int sim_fail_end;                   /* END of any mode (b4: DISARM) fails: 1 = the session ends anyway, 2 = it stays open */
+int sim_status_calls;               /* STATUS (E0 08) packets seen; NetGD b4 (no FW_CAP_SESSION) refuses them */
 int sim_fail_end2;                  /* END mode 2 fails (ILLEGAL REQUEST) but still ends the session */
 int sim_default_mounts, sim_named_mounts, sim_packets;
 
@@ -44,6 +45,9 @@ int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
 uint32_t sim_verify_bytes;
 static uint32_t v_crc, v_next = 0xFFFFFFFFu;
 static uint8_t sdw_why, sdw_end;
+int sim_info_calls;
+int sim_fw_list[256];                /* NetGD b4: the folders with an image in the firmware's order (0-terminated) */
+void sim_sdw_timeout(void) { if (sim_session) sdw_end = 2; sim_session = 0; }
 
 uint32_t sim_bus_status = 3;                /* G1 bus protection (fwxfer.h): 3 passed; fw_bus_enable passes it */
 fw_bus_info_t fw_bus_last;
@@ -94,8 +98,10 @@ static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, ui
     case 0x11:
         if (!key) { *err = 0x50; return -1; }
         sim_disarm_calls++;
+        if (sim_fail_end == 2) { *err = 0x50; return -1; }  /* fails and the session stays armed */
         if (sim_session) sdw_end = 1;
         sim_session = 0;
+        if (sim_fail_end == 1) { *err = 0x50; return -1; }  /* fails after the session ended */
         return 0;
     case 0x12: {
         uint32_t lba = rd32(pkt + 2), bytes = rd32(pkt + 6), done = 0, l = lba;
@@ -121,6 +127,7 @@ static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, ui
     }
     case 0x13: {
         uint8_t b[48];
+        sim_info_calls++;
         memset(b, 0, sizeof b);
         memcpy(b, "NGSW", 4);
         b[4] = 1;
@@ -245,6 +252,17 @@ static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t 
         }
         if (pkt[1] != 0x81 && pkt[1] != 0x82) { *err = 0x50; return -1; }
         if (sim_session) { sim_mount_in_session++; *err = 0x50; return -1; }
+        if (pkt[1] == 0x82 && (sim_caps & (FW_CAP_OGFW | FW_CAP_SDW)) && sim_fw_list[0]) {
+            /* b4 (run6h.rs gd_target, B5v5): 52 82 n = the n-th folder with an image; none: refused, the disc stays */
+            int n = pkt[2] | pkt[3] << 8, cnt = 0;
+            while (cnt < 255 && sim_fw_list[cnt]) cnt++;
+            if (n < 1 || n > cnt) { *err = 0x50; return -1; }
+            sim_mounted_number = sim_fw_list[n - 1];
+            sim_gdemu_mounts++;
+            raise_ua();
+            notready_left = sim_notready_polls;
+            return 0;
+        }
         if (pkt[1] == 0x82) {
             int n = pkt[2] | pkt[3] << 8;
             if (n == 0) { sim_mounted_number = 0; sim_gdemu_mounts++; raise_ua(); notready_left = sim_notready_polls; return 0; }
@@ -315,6 +333,9 @@ static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t 
     case 8: {                                   /* STATUS */
         uint8_t b[48];
         uint32_t v;
+        sim_status_calls++;
+        /* b4 has no STATUS: E0 08 is not one of its E0 commands (b4_ogf.rs b8::decode -> Cmd::Bad, ILLEGAL REQUEST) */
+        if (!(sim_caps & FW_CAP_SESSION)) { *err = 0x50; return -1; }
         memset(b, 0, sizeof b);
         memcpy(b, "NGST", 4);
         b[4] = (uint8_t)((sim_session ? FW_ST_SESSION : 0) | (sim_last_ok ? FW_ST_LASTOK : 0));

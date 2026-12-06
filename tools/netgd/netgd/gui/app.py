@@ -2,6 +2,8 @@
 
   --demo        an in-memory Dreamcast (no network): try the window without hardware
   --lang ja|en  UI language for this run (default: the saved setting, Japanese at first)
+  --theme system|light|dark
+                colors for this run (default: the saved setting, "system" = follow Windows' light / dark mode)
   --host IP     the Dreamcast's address (default: the saved setting, 192.168.10.2)
   --version     show the version and exit
   --selftest    open the window on the in-memory Dreamcast, close it after a moment (packaging check, exit 0)
@@ -11,7 +13,7 @@ import argparse
 import os
 import sys
 
-from . import i18n
+from . import i18n, theme
 from .models import Settings
 
 INSTALL_HINT = {
@@ -41,6 +43,7 @@ def _parse(argv):
                     help="open the window on the in-memory Dreamcast, close it after a moment, exit 0")
     ap.add_argument("--demo", action="store_true", help="in-memory Dreamcast (no hardware)")
     ap.add_argument("--lang", choices=("ja", "en"))
+    ap.add_argument("--theme", choices=theme.THEMES)
     ap.add_argument("--host")
     ap.add_argument("--settings", help="settings file (default %%APPDATA%%\\netgd\\gui.json)")
     return ap.parse_args(argv)
@@ -110,6 +113,7 @@ def main(argv=None):
         f = app.font()
         f.setFamily("Yu Gothic UI")
         app.setFont(f)
+    theme.apply(args.theme or os.environ.get("NETGD_THEME") or settings["theme"], app)
     win = MainWindow(settings)
     errors = []
     if args.selftest:       # an error box would wait for a click: count it and let the timer close everything

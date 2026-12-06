@@ -101,7 +101,7 @@ RECV_EXE = os.path.join(RECV, "build", "test_host.exe" if os.name == "nt" else "
 
 MENU_SRCS = ["src/nm_text.c", "src/nm_slot.c", "src/nm_cfgparse.c", "src/nm_ipbin.c", "src/nm_list.c", "src/nm_input.c",
              "src/nm_screen.c", "src/nm_scan.c", "src/nm_launch.c", "src/nm_disc.c", "src/nm_art.c", "src/ngtp_frame.c", "src/ngtp_srv.c", "src/nm_ui.c",
-             "src/nm_netup.c"]
+             "src/nm_netup.c", "src/nm_sd.c", "src/nm_fwpos.c"]
 # the netgd-recv core and its test doubles (a disk image file, a packet-level firmware model); never main.c, xport_pc.c,
 # dev_kos.c, fwxfer_kos.c, plat_kos.c
 RECV_SRCS = ["src/crc32.c", "src/manifest.c", "src/ngblk.c", "src/fwctl.c", "src/ngfs.c", "src/recv_core.c", "src/diskio.c",
@@ -636,6 +636,463 @@ class TestLaunch(UiBase):
     def test_nofw_start_goes_to_the_bios_at_once(self):
         run = self.ui(self.games(), "step step S", "--nofw")
         self.assertEqual(run.handoff, ["bios"])
+
+
+class TestSdwArm(UiBase):
+    """R237: NetGD b4 (VERSION caps 0x30 = OGFW + SDW) shows the SD card as device 1 only while its keyed SD session is
+    armed (E0 10 "NGSW"), and refuses a disc switch while armed.  The menu ARMs before reading, keeps the session with INFO,
+    ARMs again when the firmware ended it, and DISARMs before a launch / the BIOS.  In the model a device-1 access while not
+    armed is refused and counted (dev1_refused): on the console it would hang in KOS g1ata."""
+    B4 = ("--caps", "48")
+    ARM = "E0 10 4E 47 53 57 2C 01 00 00 00 00"      # "NGSW", 300 s
+    INFO = "E0 13 00 00 00 00 00 00 00 00 00 00"
+    DISARM = "E0 11 4E 47 53 57 00 00 00 00 00 00"
+
+    def games(self):
+        return self.card({"/02/DISC.GDI": GDI3, "/03/DISC.CDI": b"cdi", "/03/NAME.TXT": b"Third\r\n"})
+
+    def sdw(self, run):
+        return [p for p in run.packets if p.startswith("E0 1") or p.startswith("52 8")]
+
+    def test_arm_then_scan(self):
+        run = self.ui(self.games(), "scan dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.packets[:4][2:], [self.ARM, self.INFO], run.text)
+        self.assertEqual([p[:5] for p in run.packets[:2]], ["52 00", "E0 03"])
+        self.assertEqual(run.head["state"], "3", run.text)                       # NM_S_LIST
+        self.assertEqual(run.head["count"], "2")
+        self.assertIn("Third", "\n".join(run.rows))
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("dev1_refused"), run.n("cmd_writes")), (1, 0, 0, 0))
+        self.assertGreater(run.n("rcmds"), 0)
+        self.assertEqual(run.n("session"), 1)                                     # still armed while the list is up
+
+    def test_info_screen_names_sdw(self):
+        run = self.ui(self.games(), "scan X dump", "--slots", "2,3", *self.B4)
+        self.assertIn("features 0x30 sdw", "\n".join(run.rows))
+
+    def test_arm_refused_is_an_error_screen_not_a_hang(self):
+        run = self.ui(self.games(), "step step dump S", "--slots", "2,3", "--sdw-refuse", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)                       # NM_S_NOSD
+        self.assertIn("SD card not available (ARM failed: why=5)", "\n".join(run.rows))
+        self.assertIn("NetGD did not open the SD card for reading.", "\n".join(run.rows))
+        self.assertEqual((run.n("rcmds"), run.n("dev1_refused")), (0, 0), run.text)   # the card was never touched
+        self.assertEqual((run.n("disarm"), run.n("session")), (1, 0))             # a failed ARM always DISARMs (no-op here)
+        self.assertEqual(run.handoff, ["bios"])
+
+    def test_armed_but_device_1_silent_is_an_error_screen(self):
+        run = self.ui(self.games(), "step step dump S", "--slots", "2,3", "--dev1-silent", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)
+        rows = "\n".join(run.rows)
+        self.assertIn("SD card not available (ARM: device 1 silent)", rows)    # fits the row (no cut-off)
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("session"), run.n("rcmds")), (1, 1, 0, 0), run.text)
+        self.assertEqual(run.handoff, ["bios"])
+
+    def test_session_is_ended_before_the_launch(self):
+        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3", "--fwlist", "2,3", *self.B4)
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual(self.sdw(run), [self.ARM, self.INFO, self.DISARM, "52 82 02 00 00 00 00 00 00 00 00 00"], run.text)   # 03 is the 2nd image (positional)
+        self.assertEqual((run.n("gdemu_mounts"), run.n("mounted"), run.n("mount_in_session"), run.n("session")), (1, 3, 0, 0))
+        self.assertEqual((run.n("dev1_refused"), run.n("cmd_writes")), (0, 0))
+
+    def test_bios_hand_off_ends_the_session(self):
+        run = self.ui(self.games(), "scan S A t:500", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual((run.n("disarm"), run.n("session"), run.n("gdemu_mounts")), (1, 0, 0))
+
+    def test_failed_launch_arms_again_for_the_list(self):
+        run = self.ui(self.games(), "scan A dump A t:100 dump D t:3000 dump", "--slots", "3", *self.B4)   # 02 cannot mount
+        self.assertEqual(run.screens[0][0]["state"], "6", run.text)               # the dialog
+        self.assertEqual(run.screens[1][0]["state"], "3")                         # the list again
+        self.assertEqual(run.screens[2][0]["state"], "3")
+        self.assertEqual((run.n("arm"), run.n("disarm"), run.n("session"), run.n("dev1_refused")), (2, 1, 1, 0), run.text)
+        self.assertEqual(run.n("mount_in_session"), 0)
+
+    def test_keepalive_and_arm_again_after_the_firmware_ended_it(self):
+        run = self.ui(self.games(), "scan t:25000 dump", "--slots", "2,3", *self.B4)
+        self.assertGreaterEqual(run.n("info"), 2, run.text)                      # the ARM's INFO, then a keepalive
+        self.assertEqual(run.n("arm"), 1)
+        run = self.ui(self.games(), "scan t:3000 sdwtimeout t:21000 D t:3000 dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.head["state"], "3", run.text)
+        self.assertEqual((run.n("arm"), run.n("session"), run.n("dev1_refused")), (2, 1, 0), run.text)
+
+    def test_arm_refused_later_leaves_the_list_without_a_hang(self):
+        run = self.ui(self.games(), "scan t:3000 sdwrefuse sdwtimeout t:21000 dump D dump", "--slots", "2,3", *self.B4)
+        self.assertEqual(run.rc, 0, run.text)
+        self.assertEqual(run.head["state"], "2", run.text)
+        self.assertIn("SD card not available (ARM failed: why=5)", "\n".join(run.rows))
+        self.assertEqual(run.n("dev1_refused"), 0, run.text)
+
+    def test_old_firmware_never_arms(self):
+        run = self.ui(self.games(), "scan D A t:2000", "--slots", "2,3")           # caps 7: device 1 always there
+        self.assertEqual(run.handoff, ["bios"], run.text)
+        self.assertEqual([p for p in run.packets if p.startswith("E0 1")], [], run.text)
+        self.assertEqual(run.n("gdemu_mounts"), 1)
+
+    def test_firmware_without_sdw_gets_no_arm(self):
+        """b4 built with NETGD_B4_SDW=0 (caps 0x10): no ARM; device 1 does not answer -> "no disk", never a hang."""
+        run = self.ui(self.games(), "step step dump", "--slots", "2,3", "--caps", "16", "--noimg")
+        self.assertEqual(run.head["state"], "2", run.text)
+        self.assertIn("SD card: no disk", "\n".join(run.rows))
+        self.assertEqual([p for p in run.packets if p.startswith("E0 1")], [])
+
+
+class TestB4Positional(UiBase):
+    """R237 HW: on NetGD b4 `52 82 n` mounts the n-th folder WITH AN IMAGE in ascending order (run6h.rs gd_target, B5v5), not
+    folder n.  A card like the user's (01..06, 07 without an image, 08..17, 150, 0151, 160, 174 cue, 176) where position and
+    number differ.  The model mounts by position over the firmware's own order (--fwlist), so `mounted` is the folder the
+    console would really boot."""
+    B4 = ("--caps", "48")
+    FW = "1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,150,151,160,174,176"     # the firmware's list: 07 has no image
+
+    def users_card(self, extra=None):
+        files = {"/01/MENU.CDI": b"menu", "/07/README.TXT": b"none", "/150/DISC.GDI": GDI3, "/0151/DISC.GDI": GDI3,
+                 "/160/DISC.CDI": b"cdi", "/174/DISC.CUE": b"FILE x.bin BINARY\r\n", "/174/X.BIN": b"x", "/176/MGR.CDI": b"cdi",
+                 "/15/GAME.CFG": b'title = "CRAZY TAXI"\r\n'}
+        for n in list(range(2, 7)) + list(range(8, 18)):
+            files["/%02d/DISC.GDI" % n] = GDI3
+        files.update(extra or {})
+        return self.card(files)
+
+    def launch(self, img, index, *extra):
+        script = "scan " + "D " * index + "dump A t:2000"
+        return self.ui(img, script, "--slots", "1", "--fwlist", self.FW, *self.B4, *extra)
+
+    def mounts(self, run):
+        return [p for p in run.packets if p.startswith("52 8")]
+
+    def test_folder_15_is_position_14(self):
+        run = self.launch(self.users_card(), 13)                                  # list: 02..07 (6 rows), 08.. -> 15 is row 13
+        self.assertIn("CRAZY TAXI", run.rows[2 + 13], run.text)
+        self.assertEqual(self.mounts(run), ["52 82 0E 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual((run.n("mounted"), run.handoff), (15, ["bios"]))
+        self.assertEqual((run.n("mount_in_session"), run.n("dev1_refused"), run.n("cmd_writes")), (0, 0, 0))
+
+    def test_four_digit_folder_and_cue_folder(self):
+        img = self.users_card()
+        run = self.launch(img, 17)                                                # 0151
+        self.assertEqual(self.mounts(run), ["52 82 12 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 151)
+        run = self.launch(img, 19)                                                # 174: a cue/bin folder
+        self.assertEqual(self.mounts(run), ["52 82 14 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 174)
+
+    def test_cue_folder_is_listed_as_a_game(self):
+        run = self.ui(self.card({"/02/DISC.CUE": b"FILE x.bin BINARY\r\n", "/02/X.BIN": b"x"}), "scan dump", *self.B4)
+        self.assertTrue(run.rows[2].rstrip().endswith("CUE"), run.rows[2])
+
+    def test_named_folder_is_refused_on_b4(self):
+        run = self.ui(self.card({"/MYGAME/DISC.GDI": GDI3}), "scan A dump A t:100 dump", "--fwlist", "2", *self.B4)
+        self.assertEqual(run.screens[0][0]["state"], "6", run.text)               # the dialog, nothing sent
+        self.assertIn("Cannot start MYGAME on this firmware", "\n".join(run.screens[0][1]))
+        self.assertIn("NetGD b4 starts numbered folders only.", "\n".join(run.screens[0][1]))
+        self.assertEqual([p for p in run.packets if p.startswith("52 8") or p.startswith("E0 05") or p.startswith("E0 02")], [])
+        self.assertEqual(run.screens[1][0]["state"], "3")                         # back in the list, still armed
+        self.assertEqual((run.n("session"), run.n("disarm")), (1, 0))
+
+    def test_duplicate_number_counts_once(self):
+        """two names for one number (08 and 008): the firmware takes the first in directory order, counts it once"""
+        run = self.launch(self.users_card({"/008/DISC.GDI": GDI3}), 13)
+        self.assertEqual(self.mounts(run), ["52 82 0E 00 00 00 00 00 00 00 00 00"], run.text)
+        self.assertEqual(run.n("mounted"), 15)
+
+    def test_duplicate_number_chosen_one_is_not_the_firmwares(self):
+        """008 comes first in the directory (the firmware boots it for number 8), the menu lists 08: refused, not a wrong disc"""
+        run = self.ui(self.users_card({"/008/DISC.GDI": GDI3}), "scan " + "D " * 6 + "dump A dump", "--fwlist", self.FW, *self.B4)
+        self.assertTrue(run.screens[0][1][2 + 6].startswith(">0008"), run.text)
+        self.assertEqual(run.screens[1][0]["state"], "6", run.text)
+        self.assertIn("Another folder has the same number", "\n".join(run.screens[1][1]))
+        self.assertEqual([p for p in run.packets if p.startswith("52 8")], [])
+
+    def test_old_firmware_still_mounts_by_number(self):
+        run = self.ui(self.users_card(), "scan " + "D " * 13 + "A t:2000", "--slots", "15")
+        self.assertEqual(self.mounts(run), ["52 82 0F 00 00 00 00 00 00 00 00 00"], run.text)
+
+
+# ---- R240: the menu's position for `52 82` against the firmware's own rules (property test) ----
+
+PSLOAD = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "common", "psload")
+
+
+def fwpos_oracle_exe():
+    """common/psload/examples/fwpos_oracle.rs (b4_card.rs's root walk + run6h::gd_target); None when cargo is missing"""
+    exe = os.path.join(PSLOAD, "target", "debug", "examples", "fwpos_oracle" + (".exe" if os.name == "nt" else ""))
+    if shutil.which("cargo") is None:
+        return exe if os.path.exists(exe) else None
+    r = run_child(["cargo", "build", "--quiet", "--example", "fwpos_oracle"], cwd=PSLOAD, timeout=max(CHILD_TIMEOUT, 900))
+    if r.returncode:
+        raise RuntimeError("cargo build --example fwpos_oracle failed:\n" + r.stdout + r.stderr)
+    return exe
+
+
+def sfn_checksum(n11):
+    s = 0
+    for b in n11:
+        s = (((s & 1) << 7) | (s >> 1)) + b & 0xFF
+    return s
+
+
+def dirent(n11, attr, cl=0, ntres=0, size=0):
+    e = bytearray(32)
+    e[0:11] = n11
+    e[11] = attr
+    e[12] = ntres
+    struct.pack_into("<HH", e, 20, cl >> 16, 0)
+    struct.pack_into("<HI", e, 26, cl & 0xFFFF, size)
+    return bytes(e)
+
+
+def lfn_entries(name, n11):
+    """the LFN entries (in directory order) that go before the SFN entry n11"""
+    u = [ord(c) for c in name] + [0]
+    u += [0xFFFF] * (-len(u) % 13)
+    parts = [u[i:i + 13] for i in range(0, len(u), 13)]
+    ck = sfn_checksum(n11)
+    out = []
+    for i in range(len(parts), 0, -1):
+        p = parts[i - 1]
+        e = bytearray(32)
+        e[0] = i | (0x40 if i == len(parts) else 0)
+        e[11], e[13] = 0x0F, ck
+        for k, off in enumerate([1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]):
+            struct.pack_into("<H", e, off, p[k])
+        out.append(bytes(e))
+    return out
+
+
+class RawFat32(object):
+    """Raw directory entries on a test_host mkimage card (MBR + FAT32): whatever an OS or a careless tool could leave,
+    written without FatFs (hidden / system folders, LFN, case bits, deleted entries, duplicates, long root chains)."""
+    def __init__(self, path):
+        self.f = open(path, "r+b")
+        mbr = self.rd(0)
+        self.part = struct.unpack_from("<I", mbr, 446 + 8)[0]
+        b = self.rd(self.part)
+        self.spc = b[13]
+        rsvd, = struct.unpack_from("<H", b, 14)
+        self.nfats = b[16]
+        self.fatsz, self.root = struct.unpack_from("<I", b, 36)[0], struct.unpack_from("<I", b, 44)[0]
+        self.fat = self.part + rsvd
+        self.data = self.fat + self.nfats * self.fatsz
+        self.next = self.root + 1
+
+    def close(self):
+        self.f.close()
+
+    def rd(self, lba):
+        self.f.seek(lba * 512)
+        return self.f.read(512)
+
+    def wr(self, lba, data):
+        self.f.seek(lba * 512)
+        self.f.write(data)
+
+    def set_fat(self, cl, v):
+        for k in range(self.nfats):
+            self.f.seek((self.fat + k * self.fatsz) * 512 + cl * 4)
+            self.f.write(struct.pack("<I", v))
+
+    def chain(self, n, first=None):
+        cls = ([first] if first else []) + list(range(self.next, self.next + n - (1 if first else 0)))
+        self.next += n - (1 if first else 0)
+        for a, b in zip(cls, cls[1:] + [None]):
+            self.set_fat(a, b if b else 0x0FFFFFFF)
+        return cls
+
+    def write_dir(self, entries, first=None, cls=None):
+        """entries (32-byte each) into a new chain (or the root's when first is given); returns the first cluster"""
+        per = self.spc * 512 // 32
+        n = max(1, (len(entries) + per - 1) // per)
+        cls = cls or self.chain(n, first)
+        raw = b"".join(entries).ljust(n * self.spc * 512, b"\0")
+        for i, cl in enumerate(cls):
+            self.wr(self.data + (cl - 2) * self.spc, raw[i * self.spc * 512:(i + 1) * self.spc * 512])
+        return cls[0]
+
+
+def n11_of(base, ext=""):
+    return base.upper().ljust(8).encode("ascii")[:8] + ext.upper().ljust(3).encode("ascii")[:3]
+
+
+def random_card(rng, path):
+    """random root folders on the card at path (raw); returns a description for messages"""
+    fs = RawFat32(path)
+    used, used_fatfs, root, desc = set(), set(), [], []
+    titles = iter("Game%d" % i for i in range(10000))
+    if rng.random() < 0.3:
+        root.append(dirent(n11_of("NETGDCARD"[:8], "X"), 0x08))                     # a volume label
+    nf = rng.choice([rng.randint(0, 6), rng.randint(8, 24), rng.randint(25, 60)])
+    for _ in range(nf):
+        k = rng.random()
+        ext = ""
+        if k < 0.8:
+            v = rng.choice([rng.randint(1, 20), rng.randint(1, 40), rng.randint(1, 300), rng.randint(1, 9999)])
+            width = rng.choice([2, 2, 3, 4])
+            base = str(v).zfill(width)
+            if len(base) > 4:
+                continue
+        elif k < 0.9:
+            base = rng.choice(["0", "00", "000", "0000", "1", "9", "12345", "GAME", "01A", "CRAZYT~1", "0X", "1 2", "01 5", "0 12", "12 3"])     # spaces: FatFs drops them
+        else:
+            base, ext = str(rng.randint(1, 99)).zfill(2), rng.choice(["OLD", "GDI", "1"])
+        n11 = n11_of(base, ext)
+        if n11 in used or n11.replace(b" ", b"") in used_fatfs:
+            continue                                                                 # (FatFs could not tell them apart)
+        used.add(n11)
+        used_fatfs.add(n11.replace(b" ", b""))
+        attr = 0x10 | rng.choice([0, 0, 0, 0x02, 0x04, 0x06, 0x01, 0x20])
+        if rng.random() < 0.04:
+            attr = rng.choice([0x18, 0x1A, 0x1F, 0x3F])                              # VOL with DIR: FatFs lists it, the firmware skips it
+        files = [dirent(n11_of("."), 0x10), dirent(n11_of(".."), 0x10)]
+        has = []
+        for _f in range(rng.choice([0, 1, 1, 2, 3, 5])):
+            fx = rng.choice(["GDI", "CDI", "CUE", "BIN", "RAW", "TXT", "CFG", "GD", "NGP", "ART", "G I"])
+            fb = rng.choice(["DISC", "TRACK01", "GAME", "A"]) + str(_f)
+            fattr = rng.choice([0x20, 0x20, 0x00, 0x21, 0x22, 0x10])                # 0x10: a folder named like an image
+            fn11 = n11_of(fb, fx)
+            if rng.random() < 0.2:
+                files += lfn_entries((fb + "." + fx).lower(), fn11)
+            e = dirent(fn11, fattr, ntres=rng.choice([0, 0, 0x08, 0x18]))
+            if rng.random() < 0.08:
+                e = b"\xE5" + e[1:]                                                  # deleted
+            files.append(e)
+            has.append(fx if fattr != 0x10 and e[0] != 0xE5 else "-")
+        if rng.random() < 0.1:
+            files.append(b"\0" * 32)                                                 # the end: entries after it do not count
+            files.append(dirent(n11_of("LATE", "GDI"), 0x20))
+        cl = fs.write_dir(files)
+        ents = []
+        if rng.random() < 0.15:
+            ents += lfn_entries(next(titles), n11)                                   # an LFN unlike the 8.3 name
+        elif rng.random() < 0.15:
+            ents += lfn_entries(base.lower() + ("." + ext.lower() if ext else ""), n11)
+        e = dirent(n11, attr, cl if rng.random() > 0.03 else 0, ntres=rng.choice([0, 0, 0x08]))   # cluster 0: FatFs opens the root
+        if rng.random() < 0.05:
+            e = b"\xE5" + e[1:]
+        ents.append(e)
+        root.append(ents)
+        desc.append("%s%s attr=%02X %s" % (base, "." + ext if ext else "", attr, ",".join(has)))
+    flat = []
+    order = list(range(len(root)))
+    rng.shuffle(order)
+    for i in order:
+        x = root[i]
+        flat += x if isinstance(x, list) else [x]
+        fn11 = n11_of(str(rng.randint(10, 99)))
+        if rng.random() < 0.05 and fn11.replace(b" ", b"") not in used_fatfs:
+            used_fatfs.add(fn11.replace(b" ", b""))
+            flat.append(dirent(fn11, 0x20))                                          # a FILE named like a folder number
+    if rng.random() < 0.1:
+        flat.append(b"\0" * 32)
+        flat.append(dirent(n11_of("77"), 0x10, fs.write_dir([dirent(n11_of("A", "GDI"), 0x20)])))
+    fs.write_dir(flat, cls=fs.chain(max(1, (len(flat) + fs.spc * 16 - 1) // (fs.spc * 16)), fs.root))
+    fs.close()
+    return desc
+
+
+class TestFwPosProperty(UiBase):
+    """R240: random cards (raw entries) -> for every root folder the menu could list, nm_fw_position (menu_host fwpos) must
+    give exactly the `52 82` position at which the firmware boots THAT folder (fwpos_oracle: b4_card.rs's walk and
+    run6h::gd_target), and refuse exactly when the firmware cannot boot it."""
+    ROUNDS = int(os.environ.get("NETGD_FWPOS_ROUNDS", "150"))
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        build_recv_tool()
+        cls.oracle = fwpos_oracle_exe()
+
+    oks = 0
+
+    def check_card(self, img, desc, seed):
+        if self.oracle is None:
+            self.skipTest("cargo not found (the oracle is Rust)")
+        o = run_child([self.oracle, img])
+        self.assertEqual(o.returncode, 0, o.stdout + o.stderr)
+        fw = {}
+        lst = []
+        for line in o.stdout.splitlines():
+            p = line.split("|") if line.startswith("E|") else line.split(" ")
+            if p[0] == "E":
+                fw[p[1].upper()] = (None if p[2] == "-" else int(p[2]), p[3] == "1", p[4] == "1")
+            elif p[0] == "L":
+                lst = [int(x) for x in p[1:] if x]
+        m = run_child([EXE, "fwpos", img, str(self.SECTORS)])
+        self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
+        ctx = "seed %d\n%s\nfw list %s\n%s" % (seed, "\n".join(desc), lst, m.stdout)
+        seen = 0
+        for line in m.stdout.splitlines():
+            if not line.startswith("P "):
+                continue
+            sname, lname, num, r, pos = line[2:].split("|")
+            num, r, pos = int(num), int(r), int(pos)
+            if num == 0:
+                self.assertEqual(r, -2, ctx)                                         # NOTNUM: never a guess
+                continue
+            seen += 1
+            n, first, has = fw.get(sname.upper(), (None, False, False))
+            if n == num and first and has:
+                self.assertIn(num, lst, ctx)                                         # the oracle agrees with itself
+                self.assertEqual((r, pos), (0, lst.index(num) + 1), "%s: %s" % (lname, ctx))
+                self.assertEqual(lst[pos - 1], num, ctx)
+                self.oks += 1
+            else:
+                self.assertNotEqual(r, 0, "%s would boot another folder or none: %s" % (lname, ctx))
+                self.assertIn(r, (-2, -3, -5), ctx)                                  # a healthy card: no read error, a reason
+                if n == num and not first:
+                    self.assertIn(r, (-5, -2), ctx)
+                elif n == num:
+                    self.assertIn(r, (-3, -2), ctx)                                  # -2: first cluster 0
+        return seen
+
+    def test_random_cards(self):
+        seen = 0
+        img0 = os.path.join(self.work, "base.img")
+        r = run_child([RECV_EXE, "mkimage", img0, str(self.SECTORS), "512"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        img = os.path.join(self.work, "card.img")
+        for seed in range(self.ROUNDS):
+            shutil.copyfile(img0, img)
+            desc = random_card(random.Random(seed), img)
+            seen += self.check_card(img, desc, seed)
+        self.assertGreater(seen, self.ROUNDS)                                       # the cards had numbered folders
+        self.assertGreater(self.oks, self.ROUNDS)                                   # and many were placed (not all refused)
+
+    def test_entries_fatfs_reads_otherwise(self):
+        """R240 bug: the old count went through FatFs's names.  "01 5" (FatFs: "015", the firmware: folder 01), a folder with
+        attribute 0x18 (FatFs lists it, the firmware skips it) and one whose first cluster is 0 (FatFs opens the root, which
+        holds a GDI; the firmware sees no image): 07 is the 5th image for the firmware, the old count said 6 (another disc)."""
+        img = os.path.join(self.work, "card.img")
+        r = run_child([RECV_EXE, "mkimage", img, str(self.SECTORS), "512"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        fs = RawFat32(img)
+        gdi = lambda: fs.write_dir([dirent(n11_of("DISC", "GDI"), 0x20)])
+        ents = [dirent(n11_of("01 5"), 0x10, gdi()), dirent(n11_of("02"), 0x10, gdi()), dirent(n11_of("03"), 0x10, gdi()),
+                dirent(n11_of("04"), 0x18, gdi()), dirent(n11_of("05"), 0x10, gdi()), dirent(n11_of("06"), 0x10, 0),
+                dirent(n11_of("X", "GDI"), 0x20), dirent(n11_of("07"), 0x10, gdi())]
+        fs.write_dir(ents, cls=[fs.root])
+        fs.close()
+        self.check_card(img, ["01 5", "02", "03", "04 (0x18)", "05", "06 (cluster 0)", "X.GDI", "07"], -2)
+        m = run_child([EXE, "fwpos", img, str(self.SECTORS)])
+        got = dict((l[2:].split("|")[1], l[2:].split("|")[3:]) for l in m.stdout.splitlines() if l.startswith("P "))
+        self.assertEqual((got["07"], got["05"], got["015"], got["04"], got["06"]),
+                         (["0", "5"], ["0", "4"], ["-2", "0"], ["-2", "0"], ["-2", "0"]), m.stdout)
+
+    def test_more_than_a_batch_with_duplicates_and_hidden(self):
+        """64 folders (4 of run6h's GD_BATCH = 16 batches), every 5th hidden, 008 before 08, 0100 before 100"""
+        img = os.path.join(self.work, "card.img")
+        r = run_child([RECV_EXE, "mkimage", img, str(self.SECTORS), "512"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        fs = RawFat32(img)
+        ents = []
+        names = ["008", "0100"] + ["%02d" % i for i in range(1, 63)] + ["100"]
+        for i, nm in enumerate(names):
+            body = [dirent(n11_of("DISC", "GDI" if i % 7 else "TXT"), 0x20)]
+            ents.append(dirent(n11_of(nm), 0x10 | (0x02 if i % 5 == 0 else 0), fs.write_dir(body)))
+        fs.write_dir(ents, cls=fs.chain((len(ents) + 15) // 16, fs.root))
+        fs.close()
+        self.assertGreater(self.check_card(img, names, -1), 60)
 
 
 NGT_HELLO, NGT_STATFS, NGT_LIST, NGT_PUT, NGT_DATA, NGT_DELETE, NGT_VERIFY, NGT_FINISH, NGT_PING = range(1, 10)
@@ -1866,6 +2323,44 @@ class TestR104LowItems(NetBase):
         srv.finish(check=False)
         self.assertIn("SERVE-END state=12", srv.text)
         self.assertIn("Could not close the session", srv.text)
+        self.assertGreater(int(srv.sim["status"]), 0)                            # the F6 firmware is asked with STATUS (E0 08)
+
+    # NetGD b4 (caps 0x30) has no STATUS: E0 08 ends in ILLEGAL REQUEST, so asking it always gave the FATAL screen.  Its session
+    # is the SD write session; INFO (E0 13) says whether it is still armed.  --failend makes the DISARM fail.
+    def test_c_b4_disarm_fails_but_info_says_disarmed(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--failend", "closed", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=3", srv.text)                             # the list, not NM_S_FATAL (12)
+        self.assertIn("session is closed", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)                    # no E0 08 to b4
+        self.assertEqual(int(srv.sim["dev1_refused"]), 0, srv.text)
+        self.assertEqual(int(srv.sim["session"]), 1, srv.text)                   # armed again by the menu for reading the list
+
+    def test_c_b4_disarm_fails_and_info_says_still_armed(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--failend", "stuck", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=12", srv.text)
+        self.assertIn("Could not close the session", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)
+
+    def test_c_b4_normal_close_sends_no_status(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=3", srv.text)
+        self.assertNotIn("session is closed", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)
 
     def test_d_b_that_stopped_an_operation_does_not_also_leave_the_screen(self):
         img = self.card({"/02/DISC.GDI": GDI3})

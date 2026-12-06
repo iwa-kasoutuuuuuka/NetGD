@@ -3135,8 +3135,7 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：コードとホスト試験。実機は未確認。Sonnet の再レビューが必要。
 - 関連：`mcu/netgd/src/{b4_sdw,b4_srv}.rs`、`common/psload/src/sdw.rs`、`common/psload/tests/sdw.rs`、`tools/netgd-recv/src/recv_core.c`、`docs/research/ag16k-b8-bba-sdwrite-plan.md`。
 
-- **実機（2026-12-04、R215/R216 の T1）**：`NETGD-b8sdw2.OGF` を BBA 更新で入れた（「Installed」、末尾 0x4384aef7）。`netgd-send prepare gd_b0hello/disc.gdi --job H:
-etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ付きの道を扱えない）、dc_run で `netgd-recv.elf`。**デバイス 1 が実機で初めて動いた**：ARM → 6 ファイル（1,043,967 B）を `NGD:DONE 0001 ok`・`NGD:FINISH ok`、`PF b4 sdw end=1 wr_cmds=195 wr_sec=2166 rd_sec=62868 refused=0 io_err=0`、ファイルごとの VERIFY はすべて ok（2.2 MB/s）。ドライブのカード書き込みは `wr_kbps=1224`（card_us の大半）、全体は `rate≈37 KB/s`（`/pc/` 読みか KOS g1ata の PIO が律速、未切り分け）。リセット後 GDmenu にフォルダ 160 が出てカラーバー。PC で 6 ファイルとも元とバイト一致（`DISC.GDI` は大文字・`NETGD.MF` が増える、日付は 1998-12-02＝KOS の時計）、他のファイルの一覧・ハッシュは前と同じ、chkdsk 問題なし。残り：全体の速さ（1 GB で数時間）、T2〜T4。
+- **実機（2026-12-04、R215/R216 の T1）**：`NETGD-b8sdw2.OGF` を BBA 更新で入れた（「Installed」、末尾 0x4384aef7）。`netgd-send prepare gd_b0hello/disc.gdi --job H:\netgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ付きの道を扱えない）、dc_run で `netgd-recv.elf`。**デバイス 1 が実機で初めて動いた**：ARM → 6 ファイル（1,043,967 B）を `NGD:DONE 0001 ok`・`NGD:FINISH ok`、`PF b4 sdw end=1 wr_cmds=195 wr_sec=2166 rd_sec=62868 refused=0 io_err=0`、ファイルごとの VERIFY はすべて ok（2.2 MB/s）。ドライブのカード書き込みは `wr_kbps=1224`（card_us の大半）、全体は `rate≈37 KB/s`（`/pc/` 読みか KOS g1ata の PIO が律速、未切り分け）。リセット後 GDmenu にフォルダ 160 が出てカラーバー。PC で 6 ファイルとも元とバイト一致（`DISC.GDI` は大文字・`NETGD.MF` が増える、日付は 1998-12-02＝KOS の時計）、他のファイルの一覧・ハッシュは前と同じ、chkdsk 問題なし。残り：全体の速さ（1 GB で数時間）、T2〜T4。
 
 ### R217 BBA → SD 書き込みの速さ：`/pc/` の stdio、マウントの FAT 全走査、時間の内訳（Opus）
 
@@ -3502,11 +3501,8 @@ etgd\dc1 --slot 160`（Windows の Python で。msys の Python はドライブ�
 - 担当：Opus。ブランチ `feat/hwprep`（worktree `H:\OpenGDEmu-wt-hwprep`、`build/netgd-b4` の cb9584eb から）。push・マージしていない。**実機は使っていない**（BBA・dc-tool-ip・probe・SD カードには触れていない）。
 - 問い：実機の確認待ち（R227 maple の上限、R229、R230 cue のイメージ・ジョブ、R231 大きい PUT、R232 exe、判断メモ read-mode-default.md §7 の H1〜H5・H8、VMU の試験）を 1 回の座り作業で、リセットとファームの入れ替えを少なく片づけられるか。
 - 作ったもの：
-  - `tools/netgd/hwtest/build-hwkit.ps1`：`H:
-etgd-test\hwkit\`（リポジトリの外。中にあれば断る）に、新しい netgd-mgr の CDI／ELF、netgd-menu.elf（dcload 用）、製品の設定の v7n の OGF（`b4,resident`、`NETGD_B4_DIR=01 NETGD_B4_NOP=auto NETGD_B8_RD=v7n`、ほかの `NETGD_*` は消して既定、`DEFMT_RTT_BUFFER_SIZE=4096`、タグ `b8i7n`、fwimage `--layout 16k seal` → `build --format 3`（大きさの確認）→ `--fill`）、任意の H8 の試験ビルド、戻し用の OGF の写し（b8i-v7n・b8i-v6・b7v14）、OGF ごとの netgd-ogfput（`OGF_PATH=/pc/netgd-test/hwkit/fw/…`）、exe（`build_exe.ps1`、隣に netgd-mgr.cdi／.elf）、乱数の試験ファイル（1 GiB と 2 MiB、種つき、同じなら作り直さない）、`MANIFEST.txt`（commit・大きさ・sha256・CRC32）。何度でも走らせられる（マージの後に本流で作り直す）。
-  - `tools/netgd/hwtest/hw-session.ps1`（PowerShell 5.1）：区切り A0（旧 netgd-mgr 176 で info・カードの一覧・`NETGD.OGF` のハッシュ）→ A1（旧の PUT）→ A2（178 に install-mgr、A2 に VMU を挿して起動）→ A3（新の PUT）→ A4（`verify --crc32`、`-ReadBack` で GET）→ A5（古い PC のふり：`contig` なし・30 s で 400／600 MiB の最初の範囲だけ）→ A9（`/NGHWTEST` を消す）→ D（exe・GUI）→ E（`vmu-write-test.ps1`）→ A6（cue を 179 へ、150 s で止め、netgd-mgr を起動し直して `--json` の `resumed: true`、`verify /179`、GDmenu から起動）→ C（netgd-menu を dcload から、A2 に VMU）→ B（ハッシュが v7n なら何もしない、違えば `-AllowFlash` のときだけ netgd-ogfput）→ H（H1〜H5 を問いで記録）→ H8（任意）、R（戻す）。`-Section`／`-From` で続きから。書くのは自分で作るフォルダ（178・179・`/NGHWTEST`）だけで、A0 の時点であったフォルダと `01 150 0151 0152 160〜163 170 172〜177` は断る。消すのは `/NGHWTEST` だけ。記録は `H:
-etgd-test\hw-session-<日時>.txt` と `hwkit\session
-esults.txt`。
+  - `tools/netgd/hwtest/build-hwkit.ps1`：`H:\netgd-test\hwkit\`（リポジトリの外。中にあれば断る）に、新しい netgd-mgr の CDI／ELF、netgd-menu.elf（dcload 用）、製品の設定の v7n の OGF（`b4,resident`、`NETGD_B4_DIR=01 NETGD_B4_NOP=auto NETGD_B8_RD=v7n`、ほかの `NETGD_*` は消して既定、`DEFMT_RTT_BUFFER_SIZE=4096`、タグ `b8i7n`、fwimage `--layout 16k seal` → `build --format 3`（大きさの確認）→ `--fill`）、任意の H8 の試験ビルド、戻し用の OGF の写し（b8i-v7n・b8i-v6・b7v14）、OGF ごとの netgd-ogfput（`OGF_PATH=/pc/netgd-test/hwkit/fw/…`）、exe（`build_exe.ps1`、隣に netgd-mgr.cdi／.elf）、乱数の試験ファイル（1 GiB と 2 MiB、種つき、同じなら作り直さない）、`MANIFEST.txt`（commit・大きさ・sha256・CRC32）。何度でも走らせられる（マージの後に本流で作り直す）。
+  - `tools/netgd/hwtest/hw-session.ps1`（PowerShell 5.1）：区切り A0（旧 netgd-mgr 176 で info・カードの一覧・`NETGD.OGF` のハッシュ）→ A1（旧の PUT）→ A2（178 に install-mgr、A2 に VMU を挿して起動）→ A3（新の PUT）→ A4（`verify --crc32`、`-ReadBack` で GET）→ A5（古い PC のふり：`contig` なし・30 s で 400／600 MiB の最初の範囲だけ）→ A9（`/NGHWTEST` を消す）→ D（exe・GUI）→ E（`vmu-write-test.ps1`）→ A6（cue を 179 へ、150 s で止め、netgd-mgr を起動し直して `--json` の `resumed: true`、`verify /179`、GDmenu から起動）→ C（netgd-menu を dcload から、A2 に VMU）→ B（ハッシュが v7n なら何もしない、違えば `-AllowFlash` のときだけ netgd-ogfput）→ H（H1〜H5 を問いで記録）→ H8（任意）、R（戻す）。`-Section`／`-From` で続きから。書くのは自分で作るフォルダ（178・179・`/NGHWTEST`）だけで、A0 の時点であったフォルダと `01 150 0151 0152 160〜163 170 172〜177` は断る。消すのは `/NGHWTEST` だけ。記録は `H:\netgd-test\hw-session-<日時>.txt` と `hwkit\session\results.txt`。
   - `tools/netgd/hwtest/hwkit_util.py`：試験ファイルの生成、sha256／CRC32、カードの一覧（読むだけ：種類・題名・高密度域の音声トラック＝ CD-DA の候補・高密度域の 2352 B のデータトラック＝ MvC2 の形）、古い PC の最初の範囲。
   - `docs/research/hw-session-2026-12.md`：ユーザー向けの順番つきの手順書（区切りごとの操作・期待する画面・合否・時間・戻し方・開いている問い）。
 - 分かったこと：
@@ -3515,8 +3511,7 @@ esults.txt`。
   - netgd-mgr は `NETGD.OGF` に書けない（R219 の保護）ので、「SD の自動更新を netgd-mgr で置いて」はできない。ファームは netgd-ogfput（dcload）か、PC で SD に置くかだけ。
   - 以前の計画の「フォルダ 150 = Crazy Taxi」は誤り：150 は gd_b0hello の細切れ（R213）、0151 が細切れの Crazy Taxi。普通の Crazy Taxi・MvC2・CD-DA のゲームの番号は A0 の一覧で決める（b7 の計画では 16・17）。
   - netgd-menu は dcload から走らせられる（一覧と起動だけ、README）ので、フォルダ 01 を入れ替えずに C ができる。
-- 試験：キットのビルドを 1 回通した（261 s、`H:
-etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 DC（`tests/fake_dc.py`、標準入力で答え）に向けて A0・A1・A2・A3・A4・A5・A6（合成の cue/bin、8 s で止めて続き、`verify /179`）・A9・B を通し、フォルダの守り（176・0151 を断る、150 が既にあれば止まる）を確かめた。D（GUI が開く）・C・H・H8・R は実機の手順だけ。
+- 試験：キットのビルドを 1 回通した（261 s、`H:\netgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 DC（`tests/fake_dc.py`、標準入力で答え）に向けて A0・A1・A2・A3・A4・A5・A6（合成の cue/bin、8 s で止めて続き、`verify /179`）・A9・B を通し、フォルダの守り（176・0151 を断る、150 が既にあれば止まる）を確かめた。D（GUI が開く）・C・H・H8・R は実機の手順だけ。
 - 残ること：実機で手順書のとおりに行う（ユーザー）。fix/pre-hw の直しのマージの後、本流で `build-hwkit.ps1` を走らせ直す。B で書くとき・H8・R は書き込み前のレビュー（Sonnet）の後で `-AllowFlash`。
 
 ### R235 まとめての実機試験（2026-12-05 夜、hw-session の手順、ファームは b8i-v7n のまま）
@@ -3538,6 +3533,257 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 - ビルド：b4・b4+resident・v4（未指定 → v6）OK。製品の設定（`NETGD_B4_DIR=01 NETGD_B4_NOP=auto`、b4+resident）text+data 113,072 B（上限 114,176）。`NETGD_B4_DIAG=1 NETGD_B4_SDW=0` は v7n・v6 とも入る。DIAG+SDW は v6 でも入らない（もとからの制限、R218）。
 - **netgd-menu**：`main()` の先頭（画面・BIOS フォントより前、ほかのスレッドが無いうち）で `fw_bus_enable()`。dcload から起動したとき「The drive did not answer 52 00」（R235）だったのは G1 の保護が残っていたため（netgd-mgr は e9eaaac8 で同じ処理）。保護がもう外れていれば何もしない（GDmenu のフォルダ 01 から起動したとき）。ELF に `_fw_bus_enable` を確認。実機未確認。
 - Sonnet の検証：問題なし。指摘（任意）：保護を外しても 3 にならなかったときの表示、古い文書の「既定 v6」→ 追記で対応（`read-mode-default.md`・`read-speed-r223.md`）。
+- **実機（2026-12-05 深夜、dcload から kit の netgd-menu.elf、ファーム b8i-v7n）**：「did not answer 52 00」は出なくなり、「Looking for the NetGD firmware ...」で止まった（30 s 以上）。dcload の出力は 2 回目の `vid_set_mode` まで＝ `fw_bus_enable` は戻っている。コードから：52 00 と E0 03 の問い合わせには時間の上限がある（`fw_probe_netgd`）ので、止まったのはその先の `ngdev_init` → KOS `g1_ata_init`（device 1 = SD のセカンダリ）と見る。b4 の製品ファームは device 1 を鍵つきの E0 ARM（SDW）のあとにしか出さない（netgd-mgr・netgd-recv は ARM してから使う）が、netgd-menu は ARM しない（b0 世代の前提のまま）。**G1 の保護の修正は効いた。netgd-menu は製品ファーム（b4）では SD を読めない（既存の制限、未対応）**。直すなら netgd-menu に読みだけの ARM を入れる。
+
+### R237 netgd-menu を製品ファーム b4 で動かす：読みだけの SDW ARM、デバイス 1 の待ちに上限（Opus、Sonnet レビュー）
+
+- 担当：Opus（実装・ホスト試験・ビルド）、Sonnet（レビュー）。ブランチ feat/menu-arm（build/netgd-b4 c1f04b44 から、push しない）。実機・BBA には触れていない。
+- 問い：R236 の実機で netgd-menu が「Looking for the NetGD firmware ...」で止まる。原因は `ngdev_init` → KOS `g1_ata_init` の IDENTIFY：b4 は ARM していないデバイス 1 のコマンドに答えず（`b4_sdw.rs` `dev1`、BSY のまま）、g1ata の `g1_ata_wait_nbsy` には上限が無い。
+- プロトコルの確認（`b4_sdw.rs`・`b4_srv.rs`）：ARM `E0 10 "NGSW" t_lo t_hi`（t 秒無通信で終わる、0 = 120 s。E0 10..13 とデバイス 1 のコマンドが通信に数える）、DISARM `E0 11 "NGSW"`（ARM していなければ何もしない）、INFO `E0 13`（48 B、flags bit0 armed、end 1 DISARM / 2 timeout / 3 reset / 4 stop）。ARM の間は `52 82`／`52 81`（ディスク切替）と CD-DA の再生を断る（CHECK 5/24/00）、ボタンの切替も止める。DC リセットで終わる。b4 は名前でのマウント（E0 02/05）を持たない。読むだけならファームのカードの見方は変わらないのでリセットは要らない（reset_required は書き込みのときだけ）。前に残ったデバイス 1 のコマンドは次の ARM が ABRT で終わらせる。
+- 結論（設計）：
+  - 新しい `tools/netgd-menu/src/nm_sd.c`：VERSION の caps に `FW_CAP_SDW` があれば ARM 方式、無ければ従来どおり（デバイス 1 は常にある）。**ARM**：最初のカード読みの前（`boot_work`）と、一覧に戻るとき（失敗した起動のダイアログの後、ネットワーク画面の後：`sd_remount`）。ARM（300 s）→ INFO で armed を確認 → `ngdev_probe_slave`（3 s）→ `ngdev_init`。失敗はどれも DISARM して「SD card not available (ARM failed: ...)」の画面（START で BIOS）、止まらない。**維持**：マウント中は毎フレーム、カードを読む前に `nm_sd_keepalive`（20 s ごとに INFO、ファームが終わらせていたら ARM し直す、ARM できなければマウントを I/O なしで捨ててエラー画面）。**END（DISARM）**：ゲームの起動（`52 82`／名前）の直前、BIOS へ戻る前、エラー画面から START、ネットワーク画面に入る前（netgd-recv のセッションが自分で ARM する）。いずれもマウントを外した後。
+  - 読みだけ：`ngfs_mount_light`（`ngblk_readonly`、書き込みコマンドを出さない、外すときも flush しない）、走査と箱絵は `FA_READ` だけ、メニューはカーソルや INI を保存しない。
+  - `tools/netgd-recv/src/dev_kos.c` `ngdev_init`（netgd-recv・netgd-mgr と共通）：`g1_ata_init` の前に上限つきの IDENTIFY（デバイス選択の後 1 ms、BSY 解除 3 s、IDENTIFY、DRQ／ERR を 3 s、256 語を読み捨て、STATUS を読んで INTRQ を消す、マスターに戻す）。答えなければ `g1_ata_init` を呼ばない。デバイスが見つからなかったときは `g1_ata_shutdown` で次にもう一度探せるようにする。
+- Sonnet のレビュー（must-fix なし）を受けた修正：失敗した ARM は必ず DISARM（keepalive の INFO が一度失敗した後に古いセッションが残らないように）、長すぎる文言を短く（「ARM: device 1 silent」）、IDENTIFY の前の 400 ns 待ちとマスターへの明示的な戻し（retail 以外の機種）、`hk_before_session` でも解放、memalign 失敗時の shutdown。
+- 試験：netgd-menu ホスト 116 件（+11 `TestSdwArm`：ARM → 走査、情報画面に sdw、ARM 拒否 → エラー画面、ARM 後もデバイス 1 無応答、起動前の DISARM（`52 82` の前に `E0 11`、mount_in_session 0）、BIOS 前の DISARM、起動失敗 → 一覧で再 ARM、keepalive とファームのタイムアウト後の再 ARM、一覧中の再 ARM 拒否、旧ファームは ARM しない、SDW=0 の b4 は「no disk」）。どれも未 ARM のデバイス 1 アクセス（実機なら停止）0。DISARM や keepalive を外すと 4 件が失敗することを確認。netgd-recv・netgd-mgr のホスト試験も通過。
+- ビルド：DreamSDK R4 で `netgd-menu.elf`、警告なし。`_nm_sd_open`・`_nm_sd_keepalive`・`_nm_sd_end`・`_fw_sdw_arm`・`_fw_sdw_disarm`・`_fw_sdw_info`・`_ngdev_probe_slave`・`_fw_bus_enable` を確認。sha256 `b3525c1aa61b797e…`（kit の `H:\netgd-test\hwkit\menu\netgd-menu.elf` に上書き）。
+- 信頼度：ホスト試験とコード。**実機未確認**（上限つき IDENTIFY の実際の時間、b4 の INFO による維持）。
+- 実機の確認手順（ファーム b8i-v7n のまま）：GDmenu → dcload-ip → dc-tool-ip で `netgd-menu.elf` → (1) 一覧が出る（「Looking for ...」で止まらない。X の情報画面の features に `sdw`）、(2) 30 s 以上一覧に置いてからカーソルを動かす（箱絵が出る、止まらない）、(3) ゲームを選んで A → 起動してタイトルまで（ARM が残っていれば「Firmware error ... sense key 5」になる）、(4) 本体リセット → GDmenu が普段どおり（一覧・起動）。エラー画面が出たら文言を記録。
+- 未決：ネットワーク画面（Y）で SDW の書き込みをした後はファームのフォルダ表が古いまま（リセットが要る）、`net_close` の失敗時の確認は b4 に無い `E0 08` を使う（FATAL になる、安全側）。
+- 関連：`tools/netgd-menu/src/{nm_sd.c,nm_sd.h,nm_fwpos.c,nm_fwpos.h,nm_ui.c,nm_ui.h,nm_scan.c}`、`tools/netgd-recv/src/{dev_kos.c,ngdev.h}`、`tools/netgd-recv/test/{fwctl_sim.c,dev_file.c,simdisk.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、R215・R236。
+- **実機（2026-12-06、cf0d894f として build/netgd-b4 にマージしたもの、dcload から、ファーム b8i-v7n）**：ARM は効いて一覧が出た。ところが CRAZY TAXI（一覧の 15 番目）を選ぶと GDmenu が起動した（dcload の最後は「arch: exiting the system to the BIOS menu」、エラー画面なし）。原因：b4 の `52 82 n` は**位置**（`run6h.rs` `gd_target`、B5v5：画像のある番号フォルダを昇順に並べた n 番目、0 = 起動フォルダ、無ければ断って今のディスクのまま）。netgd-menu はフォルダ番号を送っていた（旧ファーム `ide.rs` と同じ前提）。利用者のカードは 07 に画像が無く 150・0151・160〜 と飛ぶので、番号と位置がずれて別のディスク（またはメニュー自身の 01）になった。
+- **修正（R237 追補）**：新しい `nm_fwpos.c`。VERSION の caps に OGFW か SDW があれば（b4 だけが立てる、旧ファームは 0x07）、起動の直前（カードがまだマウント中・ARM 中）にカードをファームと同じ規則で数え直す：ルートのディレクトリで 8.3 の短い名前が 2〜4 桁の数字（1〜9999、属性は問わない＝隠しフォルダも数える）、同じ番号は**ディレクトリ順で最初のもの**、その中に拡張子 GDI・CDI・CUE のファイルがあれば画像あり（`b4_card.rs` `folder_no`・`folder_has_image`）。メニューの一覧（01 を隠す、重複は桁の少ない方、CUE を知らなかった）は使わない。位置 = 1 +（番号がより小さく画像のあるフォルダの数）。決められないとき（名前だけのフォルダ：b4 には名前でのマウントが無い、読み誤り、ファームが画像なしと見る、同じ番号の別フォルダが先にある、番号フォルダ 2048 超）は「Cannot start … on this firmware」のダイアログで、`52 82` は送らない（推測で別のディスクを起動しない）。マウント後に今のフォルダを確かめる問い合わせは b4 に無い（`52 00` は起動語、E0 13 はセッション、`P_GD` は内部記録）ので、事前の数え直しだけで守る。CUE は製品の既定（`NETGD_B4_CUE=1`）を前提（VERSION にビットが無い）。あわせて一覧が CUE のフォルダを「CUE」のゲームとして出す（以前は「(empty)」で起動できなかった）。
+- 試験の追加：`TestB4Positional` 7 件（利用者と同じ形のカード 01〜06・07 空・08〜17・150・0151・160・174 cue・176：15 → `52 82 0E`、0151 → `12`、174 → `14`、モデルは `--fwlist` の位置で実際に入るフォルダを返し `mounted` で確認。CUE の一覧表示、名前フォルダは断る、重複番号は 1 回だけ数える、選んだ方がファームの選ぶ方でなければ断る、旧ファームは番号のまま）。`TestSdwArm` の起動の試験を位置に合わせて更新。ホスト試験：netgd-menu 123 件、netgd-recv 67 件、netgd-mgr すべて通過。
+- ELF（DreamSDK、警告なし、`_nm_fw_position` を確認）：sha256 `9b860a90fa6d2c8b82a29da62e06701e8d43e6c004b35fbc67dbca61ac0ca05c`、kit に上書き。Sonnet レビュー：ファームの規則と一致、指摘 2 件（重複番号で選んだフォルダとファームの選ぶフォルダが違うと黙って別のディスク → 断るように修正、CUE の前提 → 注記）。
+- 実機の確認（再）：dcload から新しい ELF → CRAZY TAXI（15）を選んでタイトルまで、0151 と cue のフォルダ（174 など）も 1 つずつ、07 は「No image」のダイアログ、リセット → GDmenu が普段どおり。**実機未確認**。
+
+### R238 BBA の PUT を速く：範囲を 2 つ重ねて送る（パイプライン）、範囲ごとのログ行をやめる、CRC を 4 バイトずつ（Opus、Sonnet レビュー、実機未確認）
+
+- 担当：Opus（分析・実装）、Sonnet（レビュー）。ブランチ `feat/put-pipeline`（worktree `H:\OpenGDEmu-wt-pipe`、`build/netgd-b4` の cf0d894f から）、コミット e054dede・d4c78589。push・マージしていない。**実機未確認**（ホストの試験と DreamSDK のビルドだけ）。
+- 問い：R235 の実機で 512 MiB の普通の PUT が 534 KiB/s（R231 の後）。カードだけなら 256 セクタの書きで 1,731 KiB/s（R217）。PC は 16 KiB の範囲を 1 つ送って答えを待ってから次を送る。受信窓・範囲の大きさ・パイプラインのどれで速くできるか。
+- KOS の TCP（DreamSDK の KOS 2.3 `kernel/net/net_tcp.c`。netgd-mgr は直していない素の TCP をリンク。tcpfix は netgd-menu・g2bench だけ）で読んだこと：
+  - `SO_RCVBUF` は 256〜65,535 B に丸める（`setsockopt`、1,600 行付近）。**窓の拡大（window scaling）は無い**（SYN のオプションは MSS だけ、2,080 行付近）。listen の前に付けると accept したソケットが受け継ぐ（`rcvbuf_sz`）。netgd-mgr は `plat_kos.c` の `mgr_sock_listen` で 20,480 B（`NM_NET_RCVBUF_DEFAULT`）。
+  - **遅延 ACK は無い**：データのセグメントごとに、その時の `rcv.wnd` で ACK を 1 つ返す（`process_pkt`、2,690 行付近）。`recv()` で窓が開いても ACK を送らない（R178 の不具合 2）。順番違いのセグメントを続きとして積む（R178 の不具合 1）。送信はすぐ出る（`net_tcp_sendto` → `tcp_send_data`）、送信バッファは既定 8 KiB。
+  - BBA の受信リング 16 KiB は割り込みの中で取り出す（`broadband_adapter.c` の `rx_finish_enq` が `thd_schedule(true)`）ので、アプリの CPU の使い方では溢れない。溢れるのは PC が窓いっぱいを一気に送るとき（R178：窓 20 KiB ≈ 14 セグメントが損失なしの上限、窓 64 KiB で壊れた）。
+- 1 範囲（16 KiB）の時間の内訳（実機で測っていない推定。534 KiB/s = **30 ms/範囲**）：
+  - ネット：R189 の 16 KiB × 1（CRC なし）2,050 KB/s → 約 8 ms（往復込み）。
+  - 範囲の CRC（`X-CRC32` の照合、1 バイトずつの表）：R189 の CRC あり・なしの差 → 約 2.8 ms。
+  - カードの書き：128 KiB を 1,731 KiB/s で 74 ms、8 範囲に 1 回 → 平均 9.2 ms。
+  - **ログ 1 行**：単体起動（GDmenu から）では KOS の dbgio が SCIF（115,200 bps、フロー制御なし、`scif_write` は FIFO の空きを空回りで待つ）。範囲ごとの `HTTP PUT /api/sd/file?path=...&offset=...&size=... 200`（約 85 文字）で約 **7 ms** ハンドラが止まる（FIFO 16 文字を引いて約 6 ms）。dcload から起動したときは dbgio を切っているので無い。
+  - 残り約 4 ms：HTTP の解析、本体の malloc・コピー、PC の折り返し（Python）、スレッドの切り替え（KOS の `thd_sleep(1)` で待つ受信）。
+- 退けたこと：
+  - **受信窓を 64 KiB に**：素の KOS では PC の一気送りがリングを溢れさせ、順番違いを積んでストリームが壊れる（R178）。tcpfix をリンクしても、実機の生のネットは 16 KiB × 1 の 2,050 → 64 KiB × 2 の 2,305 KB/s（+12%、R189）しか伸びず、製品では未試験。
+  - **範囲を 64 KiB に**：窓より大きい本体は窓の更新が無いので止まりかける（R175/R178：4〜6 KB/s）。tcpfix なしでは不可。
+- 変えたこと：
+  1. **PC のパイプライン**（`tools/netgd/netgd/client.py` の `PutPipeline`・`_PipeConn`、`ops.py` のイメージ・ジョブ）：ファイルのアップロードの `offset>0` の範囲と、イメージ・ジョブの範囲を、専用の keep-alive の接続で **2 つまで答えを待たずに**送る（http.client は答えの前に次を送れないので生のソケット、答えは 1 つの読みバッファで順に読む）。`offset=0`（確保・G7 の許可）と再開の問い合わせは今までどおり 1 つずつ。成功でない答え・違う `have`・切れた接続では、後ろの答えを読み切り（後ろの範囲を DC が受け取っていればその成功を使う）、接続を閉じて、今までの扱いに戻る。数は `GET /api/info` の `limits.put_inflight`、無い DC は `keep_alive` が true なら 2（keep-alive の版はどれも続けて届いた要求を順に処理する：57ed2ba4 から。古い netgd-mgr でも効く）。`--put-inflight N`・`NETGD_PUT_INFLIGHT`（1 で今までどおり）。
+     - 窓 20 KiB のままで 2 つ重ねて安全な理由：範囲（16 KiB + ヘッダ）1 つは窓に丸ごと入る。DC は範囲を読み終えてから答え（窓の知らせを兼ねる）を出し、PC の 3 つ目はその答えの後。だから DC が待っている範囲の残りを、PC が閉じた窓の前で待つことはない（持続タイマー待ちにならない）。PC の一気送りは窓（20 KiB）以下のままで、リングの条件は今と同じ。Sonnet も KOS のソースで同じ結論。
+  2. **DC：範囲ごとのログ行をやめた**（`mgr_http.c`、`rs->quiet`）：ファイルを終えない `offset>0` の PUT・イメージの範囲、`offset>0` の GET の範囲。`offset=0`・最後の範囲・エラーは今までどおり書き、次に書く行に `(+N range answers not logged)`。`limits.put_inflight = 2`（`mgr.h` の `MGR_PUT_INFLIGHT`）。
+  3. **CRC を 4 バイトずつ**（`netgd-recv/src/crc32.c`、slicing by 4、表 4 KiB、値は同じ。リトルエンディアンのとき、整列までは 1 バイトずつ）。netgd-recv を使う全ツールに入る。SH4 の `ng_crc32` は 0x170 B（4 段の版が入ったことを `sh-elf-nm` で確認）。
+  4. 仕様 `docs/design/netgd-manager.md` §3.1・§3.5（`put_inflight`）・§3.6（新設）・§14、`tools/netgd/README_ja.md`。
+- 期待（推定、実機で測っていない）：ログ行で −6 ms、CRC で −1.5 ms 前後、パイプラインで次の範囲の受信（約 8 ms）と PC の折り返しが DC の処理の裏に入る（ただし 74 ms のカード書きの間に先に入れられるのは窓 1 つ分）。1 範囲 30 ms → 15〜20 ms、**約 800〜1,050 KiB/s（534 の 1.5〜2 倍）**。古い netgd-mgr（ログ行あり）に新しい PC だけなら、パイプラインの分だけ（+10〜25%）。この後の律速は 128 KiB ごとのカードの書き（74 ms）で、次の手はカードの書きと受信を重ねる（書きのスレッドと 2 つのバッファ。`g_sd` の扱いの設計が要る）。
+- DC → PC（GET・読み戻し）：範囲 256 KiB、DC の送信バッファは KOS の既定 8 KiB のまま（`SO_SNDBUF` は変えていない、未計測）。`offset>0` の GET の範囲のログ行は無くなった。verify は DC の中だけ（ネットを使わない）。
+- Sonnet のレビュー（e054dede）：カードのデータを壊す道・窓の止まりは見つからず。指摘を直した（d4c78589）：(1) **最後から 2 つ目の範囲の答えが失われ、最後の範囲は後ろで受け取られてファイルが完成していると、送り直しが `have 0` を受けて offset 0 からやり直す**（上書きなしなら `exists` で失敗）→ パイプラインの深さ分の終わり近くでも「もう全部あるか」（stat・大きさ・verify）を確かめる。(2) DC が閉じた使い回しの接続で 1 回分の再試行を使う → 何も答えのないまま切れたら 1 回だけ黙って開き直す（`_once` と同じ）。(3) 後ろの答えの待ちは 1 つ 5 s まで。
+- 試験：netgd-mgr `make -f Makefile.host CC=gcc test`：unit 478（+5 `t_crc_slices`：1 ビットずつの CRC と、整列 0〜7・長さ 0〜40・16 KiB・続けた計算で一致）、store 27、fuzz 200,000、HTTP 31 件 OK（CDI ありで skip なし。新しい `test_17b_pipelined_put`：生のソケットで 2 つ重ね、途中の CRC 誤り → 後ろが `offset_mismatch`（`have`）、1 範囲と半分を送って切断 → 丸ごとの範囲だけ受け取り、再開の問い合わせで `have`、残りを 2 つ重ねて 201・CRC 一致・読み戻し一致、ログに `range answers not logged`、PC のクライアントで 2 MiB（連続の道）と 200 KiB（FIL の道）を `put_depth()==2`・最大 2 つ重ねで送って読み戻し一致）。`make -f Makefile.host powercut`（既定のスイープ、e054dede の DC 側）：8 件 OK（2,238 s）。netgd-recv `py -3 test/run_tests.py` 67 件 OK。tools/netgd 306 件（1 skip）OK（新しい `tests/test_pipeline.py` 17 件：DC の `limits` からの数・古い DC は 1 つずつ・小さいファイルは重ねない・途中の CRC 誤り・切断・答えの喪失・最後の答えの喪失・最後の 2 つの答えの喪失・再開・全体 CRC の誤りからのやり直し・再試行の上限・使い回しの接続の切断・イメージ・ジョブ（重ね・途中の切断・途中の CRC 誤り）。偽の DC に keep-alive のモード、`cut_puts_after`・`cut_every_put`・`swallow_answers`）。DreamSDK で `build.ps1 -Cdi`：警告なし。CDI・ELF を `H:\netgd-test\hwkit\mgr-pipe\`（リポジトリの外、SD には置いていない）：`netgd-mgr.cdi` sha256 9a420e0d…、`netgd-mgr.elf` 47a9130a…、`name.txt`、`NETGD-MGR.TAG`。ゲームのデータは使っていない。
+- 実機で測ること（R235 と同じカード・同じ合成ファイル `H:\netgd-test\hwkit\files\big-512MiB.bin`、crc32 50C4453B。PC は worktree の新しいクライアント：`cd H:\OpenGDEmu-wt-pipe\tools\netgd`）：
+  1. 新しい netgd-mgr を空きフォルダへ：旧 netgd-mgr（178）を起動して `py -3 -m netgd install-mgr H:\netgd-test\hwkit\mgr-pipe\netgd-mgr.cdi --slot <空き番号>`（A で許可）→ Dreamcast をリセットしてそのフォルダから起動（単体起動、ログ行の効果は単体起動でだけ出る）。
+  2. `Measure-Command { py -3 -m netgd put H:\netgd-test\hwkit\files\big-512MiB.bin /<フォルダ>/speed.bin --overwrite }` → KiB/s を R235 の 534 と比べる。
+  3. 同じ DC で `py -3 -m netgd --put-inflight 1 put ...`（重ねない）も測り、パイプラインの分とログ・CRC の分を分ける。できれば旧 netgd-mgr（178）に新しい PC（`--put-inflight 2`）も。
+  4. `py -3 -m netgd verify /<フォルダ>/speed.bin --crc32 50C4453B`で一致。2 MiB（`rnd-2MiB.bin`）の PUT とイメージ・ジョブ（cue の送信）も 1 回ずつ流して止まらないこと・verify OK。
+  5. 遅くなった・途中で止まった（数秒の停止が繰り返す）なら、窓の止まり（持続タイマー待ち）の疑い：`--put-inflight 1` で元の速さに戻るかを見て、結果を LOG に。
+- 関連ファイル：`tools/netgd/netgd/client.py`・`ops.py`・`cli.py`、`tools/netgd/tests/test_pipeline.py`・`fake_dc.py`、`tools/netgd-mgr/src/mgr.h`・`mgr_http.c`・`mgr_sd.c`・`mgr_image.c`・`mgr_core.c`、`tools/netgd-mgr/test/test_http.py`・`test_unit.c`、`tools/netgd-recv/src/crc32.c`、`docs/design/netgd-manager.md`。
+
+### R239 SD の読み誤りのあと CMD18 に戻す（上限つきの戻し・段階的な待ち）（Opus、Sonnet レビュー）
+
+- 担当：Opus（設計・実装・ホスト試験・ビルド）、Sonnet（レビュー）。ブランチ fix/cmd18-recover（build/netgd-b4 cf0d894f から、push しない）。実機・probe-rs・dc-tool-ip には触れていない。
+- 問い：自動モードでは、まとめ読み（CMD18、`card::read_sectors`）が 1 回失敗する（HSMCI の DCRCE / DTOE / OVRE / UNRE、CMD18 の応答の CRC）と、電源を切るまで CMD17 に落ちたままになる（`SD18_OFF`、R214 T2 `fallback=2218`、`read-mode-default.md` §4.3・§8 の 4）。一時的な誤りが 1 回あるだけで、そのセッションはずっと 1 ブロック読みの速さになる。
+- 結論（設計）：純粋部 `psload::b7rob::Sd18`（状態機械）をファームが使う。
+  - 誤りによる停止は「1 打」と数える。CMD17 で誤りなく **128 / 512 / 2,048 セクタ**（打数 1 / 2 / 3）読んだら CMD18 に戻す。**4 打目**でこの電源投入の間は止めたまま。
+  - CMD18 が止まっている間に CMD17 が失敗すると、待ちは最初から数え直す。
+  - CMD18 に戻ってから誤りのないまとめ読みが **4,096 回**続いたら、次の誤りの前に打数を 0 に戻す。まれな誤りしか出ないカードは、ずっと CMD17 にはならない。
+  - 遅いまとめ読みの見張り（`b7::gather_slow`）が止めたときは、これまでどおり止めたまま。
+  - データの道は変えていない。失敗したまとめ読みは、すぐにそのセクタを CMD17 で読み直す。`SdRec` の読み直し・再初期化、`win_load_rec` / `win_rec` の意味も同じ。
+  - 速い道：誤りがなければ `SD18_OFF` を 1 回見るだけで、これまでと同じ。フックは停止の分岐と CMD17 の腕（止まっている間・トラックの端）にだけある。機械語はレジスタの割り当てが変わるが、`win_load` は 20 命令短くなった。
+  - トラックに入っていないセクタの CMD17 の失敗は、カードのせいではないので待ちを戻さない。
+- スイッチ：
+  - `NETGD_B7_SD18_REC=0`：これまでのふるまい（A/B 用）。
+  - `NETGD_B7_SDERR_MAX=N`：注入を最初の N 回だけにする（`inj_due_cap`）。`win_load_rec` と `win_prefetch` は同じ判定を使う。
+  - 注入で失敗させた読みは、本物の誤りと同じようにゲートに効く。CMD18 が動いていれば 1 打、止まっていれば CMD17 の失敗として待ちを数え直す（`sd18_inj`）。生セクタの読み（`var()`）では効かせない。
+- 行：`PF b4 sdm off strikes= wait= back=`（停止のたび）、`PF b4 sdm back n= strikes=`（戻ったとき）。要約の `PF b4 sdm …` に `on= strikes= back=`。
+- 試験：psload `tests/b7rob.rs` に 11 件を足した（全 23 件、psload 全体も通過）。
+  - `Sd18` の単体試験：誤りがなければ何も変わらない。SD=17 は戻らない。待ちは 128/512/2048 で 4 打目に止まる。CMD17 の失敗で数え直す。遅いときと `REC=0` は止めたまま。4,096 回で許す（境目と数の一周も）。注入の上限。
+  - 窓の読みのモデル `Sim`（`win_load` ＋ `read_sectors` ＋ `win_load_rec` の注入を `read_with_rec` で再現。読み直しと再初期化も本当に読む）では、全セクタのデータが毎回正しいことを確かめた：
+    - 誤りなし：すべて CMD18。
+    - 一時的な誤り 1 回：旧ではずっと CMD17、新では 129 セクタ後に CMD18 に戻る。
+    - CMD18 がずっと壊れている：失敗するまとめ読みは 4 回だけ。
+    - 5,000 回に 1 回の誤り：毎回戻る。
+    - 注入 N=50：2 回戻ったあと、3 打目の待ち（2,048）が次の注入で毎回やり直しになり、止まったまま。N=100 なら 4 打目で止める。
+    - N=50 MAX=2：戻る（CMD17 は 128+60+512 セクタ）。同じ注入で `REC=0` なら最後まで CMD17。
+- Sonnet のレビュー（must-fix なし）を受けて直したこと：
+  - モデルが注入の読み直しを再現していなかった → `read_with_rec` で回すようにした。
+  - 注入の読み直しで読めた CMD17 セクタが待ちに数えられていた → 注入で失敗させるたびに待ちを数え直す。
+  - トラックの外で待ちが戻っていた。
+  - 生セクタの読みに注入が効いていた。
+  - 残したこと：`strikes` を 0 に戻すのは次の停止のときなので、要約の値は古いことがある（表示だけ）。
+- 大きさ（`b4,resident`、DIR=01 NOP=auto RD=v7n、RTT 4096）：
+  - イメージ 113,152 → **113,664 B**（512 B の 1 段、上限 114,176、残り 512 B）。text+data（Berkeley）113,056 → 113,568。
+  - コードは `sd18_trip` 約 210 B、`sd18_cmd17` 約 180 B、要約の行が 78 B 増えた。bss は +16 B。
+  - b4 単体 92,396、注入ビルド（SDERR_N=50 DIAG SDW=0）108,464（イメージ 108,544）。
+- 試験用 OGF：`H:\netgd-test\hwkit\fw-cmd18\`（リポジトリの外、114,688 B に詰めたもの、OK for SAM3U2E）。
+  - `NETGD-cmd18.OGF`：製品の設定、タグ cmd18。sha256 `0d28416e9b80c777…`
+  - `NETGD-cmd18-inj2.OGF`：SDERR_N=50、SDERR_MAX=2、DIAG、SDW=0。sha256 `e00684b064db5931…`
+  - `NETGD-cmd18-inj2-old.OGF`：上と同じで REC=0。sha256 `efd2735344800ae8…`
+  - `NETGD-cmd18-inj50.OGF`：SDERR_N=50、上限なし。sha256 `b6a58284bda397e7…`
+  - 書き込みはしていない。
+- 実機の確認（RTT なしで見える形。まだ試していない）：
+  - 注入の 2 回は、窓の読みの 50 回目と 100 回目、つまり GDmenu の一覧か起動の早いうちに来る。ファームは DC のリセットでは初期化されないので、旧のふるまいならその後のゲームはずっと CMD17 になる。
+  - 手順：(A) `cmd18-inj2-old`、(B) `cmd18-inj2`、(C) `cmd18` を順に BBA（netgd-ogfput）で入れる。どれも電源を入れ直してから、同じゲーム（Crazy Taxi など、ロードの長いもの）を GDmenu から起動し、タイトルが出るまでと、ゲームの中の 1 回のロードの時間をストップウォッチで 2 回ずつ測る。
+  - 期待：B ≒ C、A は目に見えて遅い。B で 2 回目の注入は再初期化（約 120 ms）を通るが、止まらない。
+  - 任意：`cmd18-inj50` では止まらないこと（8 回目ごとの「救わない」注入で約 10 s の待ちが出るのは R214 のとおり）。
+  - 最後に製品の OGF に戻す。
+- 信頼度：ホスト試験とビルドで確認。**実機未確認**（本物の CMD18 の誤りのあとで戻ったときのふるまい、R214 T2 で再初期化のあと CMD18 が失敗し続けたかどうか。そうなら 4 打で止まる）。
+- 関連：`common/psload/src/b7rob.rs`、`common/psload/tests/b7rob.rs`、`mcu/netgd/src/{b4_card,b4_srv}.rs`、`docs/research/read-mode-default.md` §4.3・§8、R214・R226。
+
+### R240 実機試験の前のバグ探し：R237 の netgd-menu（位置・ARM）と R239 の CMD18 の戻し（Opus、Sonnet レビュー）
+
+- 担当：Opus（調査・修正・試験・ビルド）、Sonnet（レビュー）。ブランチ fix/pre-hw2（build/netgd-b4 62d00648 から、push しない）。実機・BBA・dc-tool-ip・probe-rs には触れていない。
+- **見つけたバグ（1 件、修正）**：`nm_fwpos.c` の位置の数え方が FatFs の名前を通していたため、ファームと違うカードがあった。
+  - FatFs は 8.3 名の途中の空白を落とす（「01 5」→「015」、ファームはフォルダ 01 と読む）。属性 0x08 を含むディレクトリ（0x18・0x1F など）を FatFs は一覧に出すが、ファームは飛ばす。最初のクラスタが 0 のフォルダを FatFs はルートとして開く（ルートに GDI があれば「画像あり」）。
+  - どれも数がずれると**別のディスクが起動する**（例：01 5（画像あり）・02・03・04（0x18）・05・06（クラスタ 0）・ルートに X.GDI・07 のカードで、07 はファームでは 5 番目、旧コードは 6 を送る）。普通の OS が作るカードでは起きない（壊れた・特殊なエントリだけ）。重さ：中（まれだが結果が誤起動）。
+  - 修正：ルートとフォルダをセクタ単位で生のまま読む（`b4_card.rs` の `walk_dir`・`folder_no`・`folder_has_image`、`fat.rs` `fat_next`、`geom.rs` `link`・`dir_max_hops` の移植）。メニューのフォルダは FatFs で開いた最初のクラスタで突き合わせる（番号がファームと違えば「番号フォルダでない」、先に同じ番号があれば「同じ番号」で断る）。FatFs が名前で開けないフォルダ（「015」）は読み誤りではなく「番号フォルダでない」。書き込みは無し（`ngblk_read` だけ）。
+- **性質の試験（新規）**：`common/psload/examples/fwpos_oracle.rs`（ファームの歩き方の写しと `run6h::gd_target` そのもの）を正解とし、`run_tests.py` `TestFwPosProperty` で生のエントリを書いたランダムなカード（隠し・システム・LFN・大小文字ビット・削除・0x00 の終わり・重複番号・桁の違う同じ番号・16 を超えるフォルダ（GD_BATCH の数回分）・空白入りの名前・0x18 類・クラスタ 0・番号のようなファイル名）で、メニューの全フォルダについて「OK なら位置 n でファームが起動するのがまさにそのフォルダ」「ファームが起動できるのに断らない」を確かめる。3,000 枚で通過（既定 150 枚）。旧コードは 2 件とも失敗（読み誤りと誤った位置）。`menu_host fwpos` を追加。
+- **調べて問題なしとしたもの（R237）**：
+  - ARM/DISARM：52 82・BIOS・ネットワーク画面・エラー画面の START のどの道でもマウントを外して DISARM。ダイアログ中も keepalive は続く。keepalive（20 s）とファームの無通信タイムアウト（300 s、INFO も通信に数える）。ファームがセッションを終えるのは DISARM・タイムアウト・リセット・ARM 失敗だけなので、走査や箱絵の途中で切れることはない。
+  - `dev_kos.c` の上限つき IDENTIFY：ERR/DRQ まで待ち、STATUS で INTRQ を消し、マスターに戻す。g1 のセマフォを持つ間だけ。KOS の cdrom は割り込みを使わない。netgd-mgr（ARM ごとの probe → 初回だけ ngdev_init）・netgd-recv（ARM → probe → ngdev_init）とも順序は変わらない。`g1_ata_shutdown` は装置があるときだけ FLUSH CACHE（データの書き込みではない、失敗の道だけ）。
+  - 読みだけ：FatFs が CTRL_SYNC を出すのは書きの道だけ、`ngfs_unmount` は readonly なら flush しない、`ngblk_write` は -1。
+  - 未決のまま：b4 で `net_close` の失敗時に `E0 08` を使うので FATAL（安全側、R237 の未決のとおり）。
+- **R239（CMD18 の戻し）**：バグなし。
+  - `G18` は main だけ（割り込みからの読みは無い）。数の一周は `wrapping_sub`。`gather_slow` は永久停止のまま。`REC=0` の製品ビルドは旧と同じ。注入ビルドの `REC=0` は注入を本物の誤りとして扱う（A/B のための設計どおり）。データの道（失敗した窓は空）は変わらない。
+  - 試験：`tests/b7rob.rs` に `Sim2`（CMD17 の誤りも、本物の失敗も `read_with_rec` を通す）で 7 件を足した。連続した誤り、戻った直後の誤り（4 打で止まる）、待ちの最後のセクタの CMD17 の誤り、4,095 / 4,096 の境目、CMD17 と CMD18 が交互に失敗、300 種のランダム（打数の上限・止まったら戻らない・誤りなしなら何も変わらない）、`REC=0`。全部通過（b7rob 30 件、psload 全体も通過）。
+- Sonnet のレビュー：must-fix なし（C の歩き方はファームの正確な移植、誤った OK は見つからない、読みだけ）。should-fix のうち、試験で OK になった数の下限（全部断る壊れ方を見逃さない）を追加、`Sim2` の意味のない `g_while_off` の確認を削除。残したこと：オラクルと `Sim2` はファームの写しなので、ファームが変わったら追従が要る。FAT の鎖の異常・読み誤り・複数クラスタのフォルダはランダム試験に無い。
+- 試験：netgd-menu 126 件（+3）、netgd-recv 67 件、netgd-mgr ホスト、psload `cargo test`、`tools/ci-local/run.sh --only builds,tests`。
+- ビルド：
+  - `netgd-menu.elf` sha256 `dd7d1b3542f5efddb8fb29ac3b29d308f88494d7d88ecc07626188a6c1501ad9`（3,204,972 B、kit の `H:\netgd-test\hwkit\menu\` に上書き）。
+  - `netgd-mgr.cdi` sha256 `9779b957a37c1a34…`（6,338,537 B、ソースの変更なし、kit は置き換えていない）。
+  - ファームは変更なし。製品の設定（b4,resident、DIR=01 NOP=auto RD=v7n）でイメージ 113,664 B（上限 114,176）。R239 の 4 つの OGF も作り直して大きさを確認（同じ大きさ、ビルドは同一バイトにはならない）。kit の `fw-cmd18\` は置き換えていない。
+- 実機の確認（R237 の手順に追加）：位置の数え方が変わったので、CRAZY TAXI（15）・0151・cue のフォルダ（174）を 1 つずつ起動してタイトルまで。**実機未確認**。
+- 関連：`tools/netgd-menu/src/{nm_fwpos.c,nm_fwpos.h}`、`tools/netgd-menu/test/{menu_host.c,run_tests.py}`、`common/psload/examples/fwpos_oracle.rs`、`common/psload/tests/b7rob.rs`、R237・R239。
+
+### R241 実機試験の前のバグ探し：R238 のパイプライン・DC の HTTP の区切り・4 バイトずつの CRC（Opus、Sonnet の独立レビュー）
+
+- 担当：Opus（調べ・試験）、Sonnet（コードだけを渡した独立レビュー）。ブランチ `fix/pre-hw3`（worktree `H:\OpenGDEmu-wt-debug3`、`build/netgd-b4` の 3742dae9 から）。push・マージしていない。実機・BBA・dc-tool-ip には触れていない。
+- 結論：**直すべきバグは見つからなかった**。コードの変更はなし、試験を 2 つ足した。
+- KOS 2.3 の TCP（DreamSDK の `kernel/net/net_tcp.c`）で確かめたこと：
+  - `recv()` は `rcv.wnd` を増やす（1,257 行付近）が ACK は出さない。答えのセグメントは送るときの `rcv.wnd` を載せる（2,077・2,179 行付近）。
+  - DC が範囲 N を読み終えて答えを出すと、PC の知る窓の右端は「N の終わり + 20 KiB」以上になる。範囲（16 KiB + ヘッダ約 300 B）が窓に入る限り、DC が待つ範囲の残りを PC が閉じた窓の前で待つことはない。深さ 2 でも 3・4 でも同じ。
+  - 窓が 0 になる（バッファ 20 KiB が満ち、持続タイマーが動く）のは毎回起こりうる。ただし次の答えが窓を開けるので止まらない。
+  - 捨てのモデル（KOS の窓 + `http_one` の読み方 + PC の深さ D、乱数で 300 回 × 40 範囲）でも止まりはなかった。
+  - PC の一度の送りの最大は、深さ 1 で約 16.7 KiB、深さ 2 で窓いっぱいの **20 KiB**。R178 の「損失なしの上限 20 KiB」の中には入るが、余裕はなくなった（下の残りの心配）。
+  - `close()` は FIN を送り、RST は送らない。早い誤り（400・411・431・403）で読まれずに残った後ろの範囲は、PC から見ると「答えのあと切断」になる。
+- 古い netgd-mgr（1ee48b3d、フォルダ 178）：
+  - `mgr_http.c` は keep-alive が入った 57ed2ba4 から R238 まで、ルート表のほかは同じ。重ねた要求の続き（`*have`・`more`）、本体の読み（`want - bh` までしか読まない）、keep-alive も同じ。
+  - `plat_kos.c` の受信窓 20,480 B（`NM_NET_RCVBUF_DEFAULT`）も同じ。
+  - だから **`put_inflight` の無い keep-alive の DC で既定 2 のままにした**（1 に戻す理由が無い）。
+- HTTP サーバの区切り：
+  - 2 つの要求が 1 回の `recv()` に入る場合：`more` を次の要求の頭へ移す。小さい本体なら次の本体まで入るが、それも正しく扱う。
+  - ヘッダが途中で切れる場合：`got>0` の道で続きを読む。
+  - 範囲 N が `crc_mismatch` や `offset_mismatch` でも、本体は読み終えてから答えるので、流れはずれない。後ろの範囲は順に `offset_mismatch`（`have`）を受ける。
+  - G7 の A の許可は offset 0 だけで、offset 0 は重ねない。
+  - `rearm_needed`・`session_ended`・持ち主の固定は、型つきの誤りとして上がる。
+- PC（`PutPipeline`）：
+  - 失われた答え・後ろの範囲の成功（drain）・使い回しの接続が切れていた場合・ファイルの切り替え（イメージ・ジョブの key）を読んだ。
+  - 範囲を 2 回書く・飛ばす・順を変える道は無い。DC の `up.have == off`（イメージは `im.have[next]`）でしか書かない。
+  - 最後の X-File-CRC32 は、`put_file`・ops のどちらも付けている。
+- CRC（slicing by 4）：
+  - SH4 の `recv_crc32.o` を `sh-elf-objdump` で見た。`mov.l @r10+` は 4 バイト整列のあとの道だけにある（`tst #3` の後）ので、整列していない 32 ビットの読みは無い。
+  - ビッグエンディアンでは `#if` で 1 バイトずつだけになる。
+  - 表を 2 つのスレッドが作っても同じ値を書くだけ。
+- 足した試験：
+  - `test_unit.c` `t_crc_slices`：整列 0〜7 × 長さ 0〜1,024 × 初期値 3 つ、乱数の 2,000 回（始まり・長さ・分け目）を 1 ビットずつの CRC と比べる。
+  - `test_http.py` `test_17c_pipelined_framing`：1 回の送りに丸ごと 3 要求（700 B の範囲）、1〜7 バイトに切った 2 要求（ヘッダの途中で切れる）、CRC 誤りの範囲 + その後ろの範囲 + GET を 1 回で送る（422 → 409 `have` → 200、同じ接続が続く）、残り 4 つで 201・CRC 一致・読み戻し一致。
+- 試験の結果：
+  - netgd-mgr `make -f Makefile.host CC=gcc test`：unit 478、store 27、fuzz 200,000、HTTP 32 件 OK。
+  - quick powercut OK。
+  - tools/netgd 306 件 OK（skip 1）。
+  - netgd-recv `test/run_tests.py` OK。
+  - netgd-menu `test/run_tests.py` 123 件 OK。
+- CDI：
+  - `H:\netgd-test\hwkit\mgr-pipe\` を作り直した（DC のコードは R238 と同じ）。
+  - `netgd-mgr.cdi` の sha256 は `8bd4928024b9dc89e8aeb377fafb8d320dd3d79ca3902ecff8e625209546efd1`。
+  - `netgd-mgr.elf` の sha256 は `2247aec7552dfe601c66ff999235e9a621d9dc8ab1264cc610cdfad2237778fd`。
+- Sonnet のレビュー：must-fix なし。小さい指摘は次の 3 つで、どれも直さなかった。
+  - (1) 403・411・431 は後ろの本体を読まずに閉じる。KOS は FIN なので答えは届く。最悪でも `ConnectError` で数回やり直すだけ。
+  - (2) 使い回しの接続の 1 回のやり直しは、DC の `have` の照合で守られている。
+  - (3) `--put-inflight` 3・4 は利がなく、drain が最大 5 s × 深さになる。上限 4 のまま残した。
+- 残りの心配（実機で見ること）：
+  - 深さ 2 では、PC の一度の送りが窓いっぱい（20 KiB、約 14 セグメント）まで届く。カードの書き（74 ms）の間にも届く。BBA のリングが溢れて順番違いが積まれると（R178）、範囲の CRC で 422 → 切断 → やり直しになる。データは壊れないが遅くなる。
+  - R238 の手順 5（`--put-inflight 1` で比べる）で、遅くなったり止まりが繰り返したりしないかを見る。
+
+### R242 netgd-menu の引き渡しのリセットで GDmenu に戻る：`52 82` のあとの最初の DC_RSTn は `reset_goto` にしない（Opus）
+
+- 担当：Opus。ブランチ `fix/rst-grace`（worktree `H:\OpenGDEmu-rst`、`build/netgd-b4` の 219a6fda から）。push・マージしていない。実機・probe・dcload には触れていない。
+- 実機で見たこと（2026-12-06）：
+  - netgd-menu（`tools/netgd-menu`、GDmenu から dcload-ip で起動した KOS）が `52 82 15` を送って OK を受ける。そのあと KOS の `arch_menu()` でも `arch_reboot()`（0xA0000000 へ飛ぶ）でも、選んだゲームでなく **GDmenu（フォルダ 01）** が起動した。
+  - START →「BIOS メニューへ」（`52 82` なし）でも GDmenu が自動で起動した。
+  - カードの GDEMU.ini は `reset_goto = 1`。
+- 原因：
+  - 引き渡しで DC_RSTn が落ちる（ラッパーの W_RST 0x16 の数）。`health()` が `rst_pend` を立て、`rst_goto` が `reset_goto` のフォルダ 01 をマウントし直していた。
+  - GDmenu のフックの下で起動した KOS の `arch_menu` は、システムのベクタを通ってハードのリセットになると考えている（R208：GDmenu から起動したゲームの ABXY+Start は DC_RSTn、直接起動したゲームでは DC_RSTn なし）。
+  - GDmenu 自身の起動は DC_RSTn を出さない（R208）ので、今まで問題にならなかった。
+- 直し方（案 a）：
+  - `52 82` が GOOD で答えたとき（マウントした、または同じフォルダで GOOD）、その時刻を覚える（`T_GD`、`serve` の `gdemu_switch` の後）。
+  - 次の DC_RSTn の落ちが 8 s 以内なら `reset_goto` に戻さない。ログは `PF b4 rst goto skip after gd`。
+  - 覚えた時刻は DC_RSTn の落ちのたびに消す。だから 2 回目のリセット（ゲーム中のリセット → GDmenu）は今までどおり。
+  - 判定は純粋な関数 `psload::b7ini::rst_skip(goto, t_gd, t_fall)`、窓は `GD_GRACE_MS = 8_000`。
+  - `52 81`（GDmenu の一覧の送り）と、失敗した `52 82`（CHECK）では覚えない。
+- 8 s にした理由：
+  - KOS の終わりとリセットは `52 82` の答えから 1 s もかからないはず（実測はしていない）。
+  - 新しいゲームの最初の 8 s に人がリセットを押すと、そのゲームがもう一度起動する（1 回だけ）。
+  - 49.7 日（ms の数の一周）リセットが無いまま残った印は、窓に入ると 1 回だけ飛ばしうる。実害はないので消す道は足していない。
+- リセットの道のほかの処理は変えていない：
+  - `srst`：CD-DA の停止、SECNR の書き直し、RESET_SEEN の消去。
+  - `health`：SD 書き込みセッションの終わり（`sdw::on_dc_reset`）、ボタンの窓の取り消し（`sw.cancel`、`52 82` が `sw.clear` 済みなので普通は何もしない）。
+  - 飛ばしたときは `rst_goto` を通らないので、窓・UNIT ATTENTION・ディスク交換の知らせは出ない。
+  - ドライブは `52 82` の `drv_new`（standby、sense なし、電源投入と同じ形）のまま。BIOS は電源投入のときと同じように新しいディスクを読む。
+- 大きさ（製品の設定：`b4,resident`、`NETGD_B4_DIR=01`、`NETGD_B4_NOP=auto`、`NETGD_B8_RD=v7n`、`DEFMT_RTT_BUFFER_SIZE=4096`）：
+  - 前（219a6fda）：.text 106,120 B、.data 904 B、イメージ 113,664 B。
+  - 後：.text 106,180 B（+60）、.data 904 B、イメージ 113,664 B（上限 114,176 B、残り 512 B のまま）。
+  - 最初の形（印を `Srv` の `Option<u32>` に置き、`gdemu_switch` の中の 2 か所で立てる）は `run_inner` が +200 B 太って、イメージが 114,176 B（残り 0）になった。印を静的変数にして、`serve` の 1 か所で立てる形にした。
+- 試験：
+  - `common/psload/tests/b7ini.rs` `rst_skip_after_host_switch`：窓の中・外・ms の一周・2 回目のリセット・切り替えなし・`reset_goto` なし。
+  - psload の全試験 413 件 OK。
+  - ci-local `--only builds,tests`：19 件 OK、FAIL 0（build-netgd* 6 構成、test-common-psload を含む）。
+- 実機用（書き込みはしていない）：
+  - `H:\netgd-test\hwkit\fw\NETGD-rstgrace.OGF`（114,688 B、詰め物あり）。sha256 は `553a60179f05a6a9e08b0b68062617d9886d035b51d756d2bac007c1d3069c53`。
+  - `H:\netgd-test\hwkit\ogfput\netgd-ogfput-rstgrace.elf`（`/pc/netgd-test/hwkit/fw/NETGD-rstgrace.OGF` を読む）。sha256 は `7140e8b594d8b3fe75c765ee7d1e4cb6db60904c44c8d46ef9f4de169ec99af6`。
+- 実機で見ること：
+  - netgd-menu で別のフォルダを選ぶ → `arch_menu`／`arch_reboot` → 選んだゲームが起動する。ログに `PF b4 rst goto skip after gd`。
+  - そのゲームの中でリセット（8 s より後）→ GDmenu に戻る。
+  - START →「BIOS メニューへ」（`52 82` なし）→ 今までどおり GDmenu（直していない）。
+  - 引き渡しで DC_RSTn が 2 回、別々の `health` に分かれて落ちると、2 回目で GDmenu に戻る。ログの `PF b4 rstn n=` の数で確かめる。
+
+### R243 HW session 2026-12-06：R238 のパイプラインの PUT・netgd-menu の起動（ハンドオフで GDmenu に戻る）（ユーザー、Opus が記録）
+
+- 番号について：初めは R242 で書いたが、`fix/rst-grace` の R242（reset の猶予）が先に `build/netgd-b4` に入ったので R243 に振り直した。
+- 記録：Opus（ブランチ `prep/hw-next`、worktree `H:\OpenGDEmu-hwprep`）。実機の作業はユーザー。この項の記録のときは実機・dcload・probe に触れていない。
+- **R238 パイプラインの netgd-mgr**（`H:\netgd-test\hwkit\mgr-pipe\`、cdi sha256 `8bd49280…`）：
+  - `install-mgr` で SD のフォルダ **180**（GDmenu の **#33**）に入れた（Dreamcast で A）。
+  - PUT 2 MiB：**3.5 s = 592 KiB/s**（旧 netgd-mgr 422 KiB/s）。
+  - PUT 512 MiB（`big-512MiB.bin`、crc32 50C4453B）：**643.2 s = 815 KiB/s**（旧 netgd-mgr 496、R231 の後 534 → **+53%**）。
+  - DC 側の `verify --crc32`：2 本とも OK（2 本で 236 s）。
+  - `/NGHWTEST`（`PIPEBIG.BIN`・`PIPE2M.BIN`）はカードに残したまま（次の座り作業で、ユーザーの了承のあとに消す）。
+  - R241 の心配（深さ 2 で窓いっぱい → 422 のやり直し）が速さを落とした様子はない。`--put-inflight 1` との比べ（R238 の手順 5）はしていない。
+- **netgd-menu（R240 のビルド、dcload-ip から）**：
+  - 一覧は OK。CRAZY TAXI（フォルダ 16、位置 15）を選ぶ → **GDmenu が開いた**（ゲームが起動しない）。
+  - START →「Go to the BIOS menu」（起動の要求なし）→ GDmenu が自動で起動した。
+  - Info → ハンドオフを「restart the console」（`arch_reboot`）にして CRAZY TAXI → やはり GDmenu。
+  - 結論：**KOS のどのハンドオフでも DC_RSTn が落ち**、b4 の RESET_GOTO（`GDEMU.ini` の `reset_goto=1`）がフォルダ 01 をマウントし直す。`52 82 n` の位置の数え方（R237・R240）のせいではない（位置を送っていない START の道でも同じ）。
+  - 仮説（調べのメモ `handoff-notes.md`）：GDmenu のブートローダーがシステムコールのベクタ（In-Game Reset）をつなぎ替え、GDmenu から起動した dcload-ip がそれを引き継ぐ。KOS の `arch_menu` → `syscall_system_bios_menu()` → GDmenu のフック → ハードのリセット → DC_RSTn。R208（GDmenu から起動したゲームの ABXY+Start で DC_RSTn）と合う。
+  - 直し：R242（`fix/rst-grace`、7b478cbb で `build/netgd-b4` に入った）。ホストの `52 82` のあと 8 s の中の**最初の** DC_RSTn では reset_goto をしない。START の道（`52 82` なし）は直していない（今までどおり GDmenu）。試験用の OGF：`H:\netgd-test\hwkit\fw\NETGD-rstgrace.OGF`（sha256 `553a6017…`）。
+- しなかったこと：R239 の CMD18 の A/B（`fw-cmd18` の 3 本）、GUI の新しい機能（GDmenu # 列・VMU のアイコン・番号の整理・ファームの更新）の実機の確認。
+- 次の座り作業：手順書 `docs/research/hw-session-next.md`、PC 側のスクリプト `tools/netgd/hwtest/hw-session-next.ps1`（rstgrace の書き込み → netgd-menu の起動とリセット → GUI → CMD18 の A/B → 最後のファームの選択）。
+- 準備で足したもの（`prep/hw-next`）：`hwkit_util.py` の `positions`（ファームと同じ数え方で GDmenu の位置の表、`--save` でカードの一覧）と `diffsnap`（2 つの一覧を比べ、許したフォルダの外の変化で exit 1：GUI の番号の整理の試験の守り）、試験 `tests/test_hwkit_util.py`（4 件）。GUI のファームの更新に要る汎用の `netgd-ogfput.elf`（`/pc/NETGD.OGF` を読む）をビルドしてキットの `ogfput\` に置いた（sha256 `d649f345…`）。GUI の番号の整理は 900 以上の試験用フォルダ（イメージなし）だけで行い、「詰める」はプレビューだけと決めた。
+- Sonnet のレビュー（7db098c3）を受けて直したこと：スクリプトの変数 `$fw`（局所）が表 `$Fw` を隠していた（PowerShell の名前は大小を区別しない）→ F で書けない・カードのファームが unknown になるところだった。表を `$FwKit` に、局所を `$cardfw` に。状態のファイルを P0 ごとのフォルダに分け、G0 はカードの一覧を自分で読み直して守りを決める、G4 は中身が `NGRNTEST.TXT` だけのときだけ消す、書く前に OGF の sha256 を期待の値と比べる、C の途中で止めたときは注入ビルドが残る（R で戻す）と表示。
+- 関連：R237・R238・R239・R240・R241・R242、`docs/research/hw-session-2026-12.md`。
 
 ## 判断の記録（Decisions）
 
@@ -3640,3 +3886,5 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 | 2026-12-05 | cue/bin はイメージ・ジョブの型 `cue`（記述子 `disc.cue` は `.NGP` で書いて確定で `.CUE`、`.bin` は cue の名前のまま）。DC は `/api/info` の `image_types` で知らせ、PC は無ければ R228 の普通のファイルに戻す。cue の組では短い別名の形の名前と 2 つ目の記述子を断る（R230） | チェックポイント・`NETGD.MF`・フォルダの verify・連続確保を gdi と同じにする。古い netgd-mgr でも送れるようにする。ファームの 8.3 先の探し方と `.gdi` → `.cdi` → `.cue` の順で取り違えないため | Opus（実機未確認） |
 | 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
 | 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |
+| 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
+| 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（実機未確認） |

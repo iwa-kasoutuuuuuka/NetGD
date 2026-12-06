@@ -203,3 +203,26 @@ fn flash_word_bits() {
     // b7v3's bits stay below 24.
     assert_eq!(psload::b7sw::fr_btn_sw(63, 0x7F, true) >> 24, 0);
 }
+
+/// R242: the host's `52 82` handoff reset does not go back to `reset_goto`.
+#[test]
+fn rst_skip_after_host_switch() {
+    let g = Some(1u16);
+    // inside the window (the fall right after, and just before its end)
+    assert!(rst_skip(g, Some(1_000), 1_000));
+    assert!(rst_skip(g, Some(1_000), 1_900));
+    assert!(rst_skip(g, Some(1_000), 1_000 + GD_GRACE_MS - 1));
+    // outside
+    assert!(!rst_skip(g, Some(1_000), 1_000 + GD_GRACE_MS));
+    assert!(!rst_skip(g, Some(1_000), 600_000));
+    // the ms counter wraps between the switch and the fall
+    assert!(rst_skip(g, Some(u32::MAX - 999), 3_000));
+    assert!(!rst_skip(g, Some(u32::MAX - 999), GD_GRACE_MS));
+    // the second reset: the first fall cleared the mark
+    assert!(!rst_skip(g, None, 1_500));
+    // no host switch this boot
+    assert!(!rst_skip(g, None, 0));
+    // reset_goto not armed: nothing to skip
+    assert!(!rst_skip(None, Some(1_000), 1_500));
+    assert!(!rst_skip(None, None, 1_500));
+}

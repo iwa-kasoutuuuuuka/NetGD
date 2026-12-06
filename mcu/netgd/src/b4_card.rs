@@ -1363,8 +1363,56 @@ const SD_MODE: u8 = match option_env!("NETGD_B7_SD") {
         _ => panic!("NETGD_B7_SD: auto, 17 or 18"),
     },
 };
-/// Gathers are off for good (the guard tripped, or `NETGD_B7_SD=17`).
+/// Gathers are off (the guard tripped, a gather failed and CMD18 is not
+/// back yet, or `NETGD_B7_SD=17`). The fast path's one test; [`G18`] says
+/// when it turns on again (R239).
 static SD18_OFF: AtomicBool = AtomicBool::new(SD_MODE == 17);
+/// R239: `NETGD_B7_SD18_REC` at build time. Unset / `1`: a failed gather
+/// turns CMD18 off for a while (`psload::b7rob::Sd18`: back after 128 /
+/// 512 / 2,048 clean CMD17 sectors, off for good at the 4th strike). `0`:
+/// off until power-off at the first failure (b7v1 .. R238; for an A/B).
+const SD18_REC: bool = match option_env!("NETGD_B7_SD18_REC") {
+    None => true,
+    Some(v) => match v.as_bytes() {
+        b"" | b"1" => true,
+        b"0" => false,
+        _ => panic!("NETGD_B7_SD18_REC: 0 or 1"),
+    },
+};
+/// R239: the gate behind [`SD18_OFF`] (main context only, as `REC`).
+static mut G18: rob::Sd18 = rob::Sd18::new(SD_MODE == 17);
+pub fn sd18_stats() -> rob::Sd18 {
+    unsafe { *core::ptr::addr_of!(G18) }
+}
+/// R239: a gather failed (`slow`: or the guard tripped): CMD18 off, for a
+/// while or for good ([`SD18_REC`], the strikes). Auto mode only.
+#[inline(never)]
+fn sd18_trip(slow: bool) {
+    let g = unsafe { &mut *core::ptr::addr_of_mut!(G18) };
+    g.trip(SD_G_N.load(Relaxed), slow || !SD18_REC);
+    SD18_OFF.store(true, Relaxed);
+    SD_TRIP.fetch_add(1, Relaxed);
+    error!("PF b4 sdm off strikes={=u8} wait={=u32} back={=u32}", g.strikes, g.left, g.n_back);
+}
+/// R239 (injection builds): an injected load failure.
+#[inline(never)]
+fn sd18_inj() {
+    if SD18_OFF.load(Relaxed) {
+        sd18_cmd17(false);
+    } else {
+        sd18_trip(false);
+    }
+}
+/// R239: a CMD17 sector of the window while CMD18 is off: counts towards
+/// CMD18 coming back (a failure starts the count again). Auto mode only.
+#[inline(never)]
+fn sd18_cmd17(ok: bool) {
+    let g = unsafe { &mut *core::ptr::addr_of_mut!(G18) };
+    if g.cmd17(ok, SD_G_N.load(Relaxed)) {
+        SD18_OFF.store(false, Relaxed);
+        info!("PF b4 sdm back n={=u32} strikes={=u8}", g.n_back, g.strikes);
+    }
+}
 /// B7: gathers that failed and were read again by CMD17 ([`read_sectors`]),
 /// card reads the gathers took, sectors they loaded (`PF b4 sum`).
 pub static SD_FALLBACK: AtomicU32 = AtomicU32::new(0);
@@ -1460,8 +1508,7 @@ fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> Option<u32> {
                 SD_G_MAX_K.store(got, Relaxed);
             }
             if SD_MODE == 0 && b7::gather_slow(us, got) {
-                SD18_OFF.store(true, Relaxed);
-                SD_TRIP.fetch_add(1, Relaxed);
+                sd18_trip(true);
                 let ph = |i: usize| us_of(hsmci::RB_PHASE[i].load(Relaxed));
                 error!(
                     "PF b4 sdm slow fad={=u32} k={=u32} nrd={=u32} us={=u32} ph=[{=u32},{=u32},{=u32},{=u32}]: CMD17 from now on",
@@ -1482,8 +1529,7 @@ fn read_sectors(fad: u32, k: u32, dst: &mut [u16]) -> Option<u32> {
                 error!("PF b4 sdm gather fad={=u32} k={=u32} err={=u8} us={=u32}: CMD17 again", fad, k, e as u8, us);
             }
             if SD_MODE == 0 {
-                SD18_OFF.store(true, Relaxed);
-                SD_TRIP.fetch_add(1, Relaxed);
+                sd18_trip(false);
             }
             read_sector_t(fad, &mut dst[..h::SECTOR_WORDS as usize]).then_some(1)
         }
@@ -1609,7 +1655,15 @@ pub fn win_load(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) ->
                 let k = (t.end_fad() - fad).min(ns - have);
                 if k == 0 { None } else { read_sectors(fad, k, &mut w[a..]) }
             }
-            _ => read_sector_t(fad, &mut w[a..a + h::SECTOR_WORDS as usize]).then_some(1),
+            _ => {
+                let ok = read_sector_t(fad, &mut w[a..a + h::SECTOR_WORDS as usize]);
+                // R239: CMD18 back after enough clean CMD17 sectors (a
+                // sector in no track is not the card's failure).
+                if SD_MODE == 0 && (ok || h::locate(disc(), fad).is_some()) {
+                    sd18_cmd17(ok);
+                }
+                ok.then_some(1)
+            }
         };
         let Some(k) = got else {
             ok = false;
@@ -1722,6 +1776,13 @@ pub const SDERR_N: u32 = match option_env!("NETGD_B7_SDERR_N") {
     None => 0,
     Some(v) => super::parse_u32(v.as_bytes()),
 };
+/// R239 `NETGD_B7_SDERR_MAX` (with `NETGD_B7_SDERR_N`; unset / 0 = no cap):
+/// only the first this many injections are made (`psload::b7rob::
+/// inj_due_cap`), so a test build shows CMD18 coming back after them.
+pub const SDERR_MAX: u32 = match option_env!("NETGD_B7_SDERR_MAX") {
+    None => 0,
+    Some(v) => super::parse_u32(v.as_bytes()),
+};
 static NLOAD: AtomicU32 = AtomicU32::new(0);
 static NINJ: AtomicU32 = AtomicU32::new(0);
 /// The recovery's state and counts (main context only: the DMA / PIO
@@ -1745,7 +1806,11 @@ pub fn win_load_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>
     let ok = win_load(fad0, ns, tick)?;
     let inj = if SDERR_N != 0 {
         let n = NLOAD.fetch_add(1, Relaxed).wrapping_add(1);
-        if rob::inj_due(n, SDERR_N) { rob::inj_fails(NINJ.fetch_add(1, Relaxed).wrapping_add(1)) } else { 0 }
+        if rob::inj_due_cap(n, SDERR_N, NINJ.load(Relaxed), SDERR_MAX) {
+            rob::inj_fails(NINJ.fetch_add(1, Relaxed).wrapping_add(1))
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -1764,7 +1829,7 @@ pub fn win_load_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>
 /// to fail is left to `win_load_rec` (the window untouched).
 pub fn win_prefetch(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>) -> Result<bool, u8> {
     if SDERR_N != 0 {
-        if rob::inj_due(NLOAD.load(Relaxed).wrapping_add(1), SDERR_N) {
+        if rob::inj_due_cap(NLOAD.load(Relaxed).wrapping_add(1), SDERR_N, NINJ.load(Relaxed), SDERR_MAX) {
             return Ok(false);
         }
         NLOAD.fetch_add(1, Relaxed);
@@ -1805,6 +1870,14 @@ fn win_rec(fad0: u32, ns: u32, tick: &mut dyn FnMut() -> Result<(), u8>, ok0: bo
             let ok = if left != 0 {
                 left -= 1;
                 win_reset();
+                // R239: each injected failure acts on the multi-block gate as
+                // a real one would (CMD18 on: a gather error; off: a CMD17
+                // error, the wait starts again -- the clean CMD17 sectors this
+                // load just read do not count). Not for a raw-sector read
+                // (`var_load` gathers outside the gate).
+                if SD_MODE == 0 && var().is_none() {
+                    sd18_inj();
+                }
                 false
             } else {
                 ok

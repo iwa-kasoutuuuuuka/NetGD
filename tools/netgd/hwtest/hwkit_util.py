@@ -12,6 +12,15 @@
                                     PC from before R231 (no contig=1, a 30 s timeout), and how long the answer took.
                                     The rest of the file is never sent; the half upload is dropped by netgd-mgr at the
                                     next upload / delete / session end.
+  positions [--host H] [--save OUT.json] [--titles]
+                                    read-only: the card root in directory order and the GDmenu position of every
+                                    numbered folder as NetGD b4 counts it (netgd/gdpos.py, the GUI's "GDmenu #"
+                                    column and netgd-menu's nm_fwpos.c use the same rule).  --save keeps the listing
+                                    (root entries and the children of every root folder) for `diffsnap`.
+  diffsnap BEFORE.json AFTER.json [--allow NAME,NAME]
+                                    compares two `positions --save` listings: exit 1 when anything outside the
+                                    allowed top-level names changed (a folder renamed, added, removed, a file
+                                    changed size).  The safety check around the GUI renumber test.
 
 Read-only towards the card except `firstrange` (one 16 KiB range into PATH, which must be under /NGHWTEST/).
 """
@@ -164,6 +173,104 @@ def cmd_firstrange(a):
         return 1
 
 
+def snapshot(c, cl):
+    """the root in directory order: [{name, type, size, children: [{name, type, size}] | None}]"""
+    out = []
+    for e in c.ls("/"):
+        row = {"name": e.get("name"), "type": e.get("type"), "size": e.get("size"), "children": None}
+        if e.get("type") == "dir":
+            try:
+                row["children"] = [{"name": x.get("name"), "type": x.get("type"), "size": x.get("size")}
+                                   for x in c.ls("/" + e["name"])]
+            except cl.NetgdError as ex:
+                row["error"] = str(ex)
+        out.append(row)
+    return out
+
+
+def snap_positions(snap):
+    """gdpos.positions over a snapshot -> [FolderPos] in folder-number order"""
+    from netgd import gdpos
+    root = [(r["name"], r["type"] == "dir", [(x["name"], x["type"] == "dir") for x in (r.get("children") or [])])
+            for r in snap]
+    pos = gdpos.positions(root)
+    return sorted(pos.values(), key=lambda p: (p.number, p.name))
+
+
+def position_rows(snap):
+    from netgd import gdpos
+    rows = []
+    for p in snap_positions(snap):
+        if p.status == gdpos.OK:
+            note = "" if p.position == p.number else "(shifted: folder %s is position %d)" % (p.name, p.position)
+            rows.append((p.name, p.number, str(p.position), note))
+        elif p.status == gdpos.NOIMAGE:
+            rows.append((p.name, p.number, "skip", "no GDI/CDI/CUE inside: not counted"))
+        else:
+            rows.append((p.name, p.number, "dup", "another folder with this number comes first: never booted"))
+    return rows
+
+
+def diff_snap(before, after, allow=()):
+    """-> list of human-readable differences outside the allowed top-level names (case-insensitive)"""
+    allow = {a.lower() for a in allow}
+    b = {r["name"].lower(): r for r in before if r["name"].lower() not in allow}
+    a = {r["name"].lower(): r for r in after if r["name"].lower() not in allow}
+    out = []
+    for k in sorted(set(b) - set(a)):
+        out.append("gone: /%s" % b[k]["name"])
+    for k in sorted(set(a) - set(b)):
+        out.append("new: /%s" % a[k]["name"])
+    for k in sorted(set(a) & set(b)):
+        x, y = b[k], a[k]
+        if x["name"] != y["name"] or x["type"] != y["type"]:
+            out.append("changed: /%s -> /%s (%s -> %s)" % (x["name"], y["name"], x["type"], y["type"]))
+        elif x["type"] != "dir" and x.get("size") != y.get("size"):
+            out.append("size: /%s %s -> %s" % (x["name"], x.get("size"), y.get("size")))
+        elif x["type"] == "dir":
+            cx = sorted((c["name"], c["type"], c.get("size")) for c in (x.get("children") or []))
+            cy = sorted((c["name"], c["type"], c.get("size")) for c in (y.get("children") or []))
+            if cx != cy:
+                out.append("content: /%s (%d -> %d entries)" % (x["name"], len(cx), len(cy)))
+    return out
+
+
+def cmd_positions(a):
+    cl, c = _client(a)
+    snap = snapshot(c, cl)
+    if a.save:
+        with open(a.save, "w", encoding="utf-8") as f:
+            json.dump(snap, f, indent=1)
+    titles = {}
+    if a.titles:
+        for r in snap:
+            if r["type"] == "dir":
+                try:
+                    titles[r["name"]] = (c.sd_title("/" + r["name"], timeout=20) or {}).get("title") or ""
+                except cl.NetgdError:
+                    titles[r["name"]] = ""
+    print("%-6s %-6s %-8s %s" % ("folder", "number", "GDmenu#", "note / title"))
+    n = 0
+    for name, num, pos, note in position_rows(snap):
+        print("%-6s %-6d %-8s %s" % (name, num, pos, (note + "  " + titles.get(name, "")).strip()))
+        n += pos.isdigit()
+    print("booted positions: %d (the firmware's 52 82 n counts only folders with an image, in number order)" % n)
+    return 0
+
+
+def cmd_diffsnap(a):
+    with open(a.before, encoding="utf-8") as f:
+        before = json.load(f)
+    with open(a.after, encoding="utf-8") as f:
+        after = json.load(f)
+    allow = [x for x in (a.allow or "").split(",") if x]
+    d = diff_snap(before, after, allow)
+    for line in d:
+        print("DIFF " + line)
+    print("diffsnap: %d difference(s) outside %s" % (len(d), ",".join(allow) or "(nothing allowed)"))
+    return 1 if d else 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -173,16 +280,24 @@ def main(argv=None):
     g.add_argument("--seed", type=int, default=20261205)
     s = sub.add_parser("sums")
     s.add_argument("files", nargs="+")
-    for name in ("scan", "firstrange"):
+    d = sub.add_parser("diffsnap")
+    d.add_argument("before")
+    d.add_argument("after")
+    d.add_argument("--allow", default="")
+    for name in ("scan", "firstrange", "positions"):
         p = sub.add_parser(name)
         if name == "firstrange":
             p.add_argument("path")
             p.add_argument("size_mib", type=int)
+        if name == "positions":
+            p.add_argument("--save", default="")
+            p.add_argument("--titles", action="store_true")
         p.add_argument("--host", default=os.environ.get("NETGD_HOST", "192.168.10.2"))
         p.add_argument("--port", type=int, default=80)
         p.add_argument("--timeout", type=float, default=30.0)
     a = ap.parse_args(argv)
-    return {"gen": cmd_gen, "sums": cmd_sums, "scan": cmd_scan, "firstrange": cmd_firstrange}[a.cmd](a)
+    return {"gen": cmd_gen, "sums": cmd_sums, "scan": cmd_scan, "firstrange": cmd_firstrange,
+            "positions": cmd_positions, "diffsnap": cmd_diffsnap}[a.cmd](a)
 
 
 if __name__ == "__main__":

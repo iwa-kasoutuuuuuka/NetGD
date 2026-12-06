@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 extern int ngdev_use_dma;                   /* set from the firmware's FW_CAP_DMA before the first write */
-int ngdev_init(void);                       /* 0 ok */
+int ngdev_init(void);                       /* 0 ok.  KOS: bounded -- device 1 must answer IDENTIFY within 3 s first (dev_kos.c) */
 /* NetGD b4 (R215): device 1 answers only while the SD write session is armed, and KOS g1ata has no timeouts
    (g1_ata_init's IDENTIFY would wait for ever).  Before ngdev_init: select the slave and wait up to `ms` for
    BSY to clear; 0 = it answers, -1 = not (do not call ngdev_init then). */
