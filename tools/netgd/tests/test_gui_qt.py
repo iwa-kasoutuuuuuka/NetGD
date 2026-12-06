@@ -12,6 +12,7 @@ try:
     from PySide6.QtWidgets import QApplication
 except ImportError:
     QApplication = None
+COL_POS, COL_TITLE = 1, 2         # window.COL_POS / COL_TITLE (window.py imports PySide6)
 
 
 @unittest.skipIf(QApplication is None, "PySide6 is not installed (py -3 -m pip install PySide6)")
@@ -45,7 +46,7 @@ class WindowSmoke(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertGreaterEqual(win.sd.topLevelItemCount(), 5)
         self.assertEqual(win.sd.topLevelItem(0).text(0), "01")
-        self.assertEqual(win.sd.topLevelItem(1).text(1), "CRAZY TAXI")
+        self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "CRAZY TAXI")
         self.assertTrue(win.slots.item(0).text().startswith("A1"))
         self.assertEqual(win.vmu_files.topLevelItemCount(), 3)
         self.assertTrue(win.btn_send.isEnabled())
@@ -99,7 +100,8 @@ class WindowSmoke(unittest.TestCase):
             self.assertEqual(win.settings["language"], "en")
             self.assertEqual(win.btn_connect.text(), "Connect")
             self.assertEqual(win.btn_backup.text(), "Back up to PC")
-            self.assertEqual(win.sd.headerItem().text(1), "Game")
+            self.assertEqual(win.sd.headerItem().text(COL_TITLE), "Game")
+            self.assertEqual(win.sd.headerItem().text(COL_POS), "GDmenu #")
             self.assertEqual(win.vmu_files.headerItem().text(2), "Copy protect")
             self.assertEqual(win.menuBar().actions()[0].text(), "File")
             self.assertEqual(win.menuBar().actions()[1].text(), "View")
@@ -109,7 +111,7 @@ class WindowSmoke(unittest.TestCase):
             self.assertIn("blocks free", win.slots.item(0).text())
             self.assertIn("Drag & drop", win.lbl_hint.text())
             self.assertEqual(win.lbl_xfer.text(), "Idle")
-            self.assertEqual(win.sd.topLevelItem(1).text(1), "CRAZY TAXI")   # tree kept, titles kept
+            self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "CRAZY TAXI")   # tree kept, titles kept
             self.assertTrue(win.lang_actions["en"].isChecked())
             win.set_language("ja")
             self.assertEqual(win.btn_connect.text(), "接続")
@@ -220,3 +222,44 @@ class WindowSmoke(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(QApplication is None, "PySide6 is not installed")
+class SdPositionColumn(unittest.TestCase):
+    setUpClass = WindowSmoke.__dict__["setUpClass"]
+    make = WindowSmoke.make
+
+    def test_gdmenu_column_marks_skip_and_shift(self):
+        from netgd.gui import i18n
+        from netgd.gui.window import COL_POS
+        win, ctl, be, errors = self.make()
+        be._mk("04", None, {})                                  # no image: skipped
+        be._mk("06", "SAMPLE DISC", {"disc.cdi": 4096})         # after a skip and a gap: booted as entry 4
+        ctl.connect("192.168.10.2")
+        rows = {win.sd.topLevelItem(i).text(0): win.sd.topLevelItem(i) for i in range(win.sd.topLevelItemCount())}
+        self.assertEqual(rows["01"].text(COL_POS), "1")
+        self.assertEqual(rows["03"].text(COL_POS), "3")
+        self.assertEqual(rows["04"].text(COL_POS), i18n.tr("sd.pos.skip"))
+        self.assertEqual(rows["06"].text(COL_POS), i18n.tr("sd.pos.shift", pos=4, num="06"))
+        self.assertTrue(rows["06"].font(COL_POS).bold())
+        self.assertIn("4", rows["06"].toolTip(COL_POS))
+        self.assertEqual(rows["GDEMU.ini"].text(COL_POS), "")
+        i18n.set_language("en")
+        try:
+            win.retranslate()
+            rows = {win.sd.topLevelItem(i).text(0): win.sd.topLevelItem(i) for i in range(win.sd.topLevelItemCount())}
+            self.assertEqual(rows["04"].text(COL_POS), "skipped")
+            self.assertIn("GDmenu", rows["06"].toolTip(COL_POS))
+        finally:
+            i18n.set_language("ja")
+        # live: deleting the image-less folder moves 06 back to "its" place in the count (entry 4 is still not 6)
+        ctl.delete([ctl.tree.find("04")])
+        rows = {win.sd.topLevelItem(i).text(0): win.sd.topLevelItem(i) for i in range(win.sd.topLevelItemCount())}
+        self.assertNotIn("04", rows)
+        self.assertEqual(rows["06"].text(COL_POS), i18n.tr("sd.pos.shift", pos=4, num="06"))
+        win.ask_text = lambda prompt, default="": "04"
+        ctl.rename(ctl.tree.find("06"))
+        rows = {win.sd.topLevelItem(i).text(0): win.sd.topLevelItem(i) for i in range(win.sd.topLevelItemCount())}
+        self.assertEqual(rows["04"].text(COL_POS), "4")
+        self.assertEqual(errors, [])
+        win.close()

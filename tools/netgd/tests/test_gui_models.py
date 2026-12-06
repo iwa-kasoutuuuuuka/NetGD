@@ -336,6 +336,42 @@ class SdTreeTest(Base):
         self.assertIn("空き", t.free_text)
         self.assertEqual([r.name for r in t.game_folders()], ["01", "02", "03"])
 
+    def test_gdmenu_positions(self):
+        lst = b.SdListing([
+            b.SdEntry("01", True, children=[b.SdEntry("01/disc.gdi", False, 10)]),
+            b.SdEntry("05", True, children=[b.SdEntry("05/disc.cdi", False, 10)]),
+            b.SdEntry("02", True, children=[b.SdEntry("02/name.txt", False, 10)]),
+            b.SdEntry("003", True, children=[b.SdEntry("003/a.cue", False, 10)]),
+            b.SdEntry("03", True, children=[b.SdEntry("03/a.gdi", False, 10)]),
+            b.SdEntry("GDEMU.ini", False, 5)])
+        t = m.SdTree(lst)
+        rows = {r.name: r for r in t.rows}
+        self.assertEqual((rows["01"].pos_text, rows["01"].pos_state), ("1", "ok"))
+        self.assertEqual((rows["02"].pos_text, rows["02"].pos_state), (i18n.tr("sd.pos.skip"), "noimage"))
+        self.assertEqual(rows["003"].pos_state, "shift")                  # first in directory order for 3
+        self.assertEqual(rows["003"].pos_text, i18n.tr("sd.pos.shift", pos=2, num="003"))
+        self.assertEqual(rows["03"].pos_state, "dup")
+        self.assertIn("003", rows["03"].pos_tip)
+        self.assertEqual(rows["05"].pos_text, i18n.tr("sd.pos.shift", pos=3, num="05"))
+        self.assertEqual(rows["GDEMU.ini"].pos_text, "")
+        i18n.set_language("en")
+        try:
+            t.retranslate()
+            self.assertEqual(rows["02"].pos_text, "skipped")
+            self.assertEqual(rows["03"].pos_text, "duplicate")
+        finally:
+            i18n.set_language("ja")
+
+    def test_positions_follow_sends(self):
+        self.connect()
+        self.assertEqual({r.name: r.pos_text for r in self.view.tree.rows if r.pos}, {"01": "1", "02": "2", "03": "3"})
+
+        self.be.mkdir("04")                                   # an empty folder: skipped
+        self.ctl.drop([self.make_image()], None)              # into the next free folder (05)
+        rows = {r.name: r for r in self.view.tree.rows}
+        self.assertEqual(rows["04"].pos_state, "noimage")
+        self.assertEqual(rows["05"].pos_text, i18n.tr("sd.pos.shift", pos=4, num="05"))
+
     def test_numeric_sort(self):
         lst = b.SdListing([b.SdEntry("100", True), b.SdEntry("10", True), b.SdEntry("9", True),
                            b.SdEntry("abc", True), b.SdEntry("z.txt", False, 3)])

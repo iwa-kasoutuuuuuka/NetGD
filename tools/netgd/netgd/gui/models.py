@@ -9,6 +9,8 @@ import re
 import sys
 import time
 
+from .. import gdpos
+
 from . import backend as b
 from . import theme
 from .i18n import TABLES, language, tr
@@ -154,10 +156,26 @@ def sd_tooltip(entry):
     return tr("sd.locked") if entry.protected else entry.path
 
 
-class SdRow(object):
-    __slots__ = ("entry", "name", "title", "size", "size_text", "locked", "is_dir", "children", "tooltip")
+def pos_texts(fp, dup_of=""):
+    """(cell text, tool tip, state) of the "GDmenu #" column for a FolderPos (None: not a numbered folder).
+    state: "" | "ok" | "shift" (booted by another number than its own) | "noimage" (skipped) | "dup" (never booted)"""
+    if fp is None:
+        return "", "", ""
+    num = fp.name
+    if fp.status == gdpos.DUP:
+        return tr("sd.pos.dup"), tr("sd.pos.tip.dup", num=num, other=dup_of), "dup"
+    if fp.status == gdpos.NOIMAGE:
+        return tr("sd.pos.skip"), tr("sd.pos.tip.skip", num=num), "noimage"
+    if fp.shifted:
+        return tr("sd.pos.shift", pos=fp.position, num=num), tr("sd.pos.tip.shift", pos=fp.position, num=num), "shift"
+    return str(fp.position), tr("sd.pos.tip.ok", pos=fp.position), "ok"
 
-    def __init__(self, entry):
+
+class SdRow(object):
+    __slots__ = ("entry", "name", "title", "size", "size_text", "locked", "is_dir", "children", "tooltip",
+                 "pos", "pos_text", "pos_tip", "pos_state", "dup_of")
+
+    def __init__(self, entry, pos=None):
         self.entry = entry
         self.name = entry.name
         self.is_dir = entry.is_dir
@@ -166,15 +184,31 @@ class SdRow(object):
         self.size_text = fmt_size(self.size) if (self.size or not entry.is_dir) else ""
         self.locked = bool(entry.protected)
         self.tooltip = sd_tooltip(entry)
+        self.pos = pos                  # gdpos.FolderPos of a numbered top-level folder, else None
+        self.dup_of = ""
+        self.pos_text = self.pos_tip = self.pos_state = ""
         kids = sorted(entry.children, key=lambda e: (not e.is_dir, _folder_key(e.name)))
         self.children = [SdRow(c) for c in kids]
+
+    def retranslate(self):
+        self.tooltip = sd_tooltip(self.entry)
+        self.pos_text, self.pos_tip, self.pos_state = pos_texts(self.pos, self.dup_of)
 
 
 class SdTree(object):
     def __init__(self, listing):
         self.listing = listing
+        # GDmenu positions from the root in directory order (the firmware's order for duplicate numbers)
+        self.positions = gdpos.from_entries(listing.root)
         top = sorted(listing.root, key=lambda e: (not e.is_dir, _folder_key(e.name)))
-        self.rows = [SdRow(e) for e in top]
+        self.rows = [SdRow(e, self.positions.get(e.name) if e.is_dir else None) for e in top]
+        owner = {}
+        for fp in self.positions.values():
+            if fp.status != gdpos.DUP:
+                owner[fp.number] = fp.name
+        for r in self.rows:
+            if r.pos is not None and r.pos.status == gdpos.DUP:
+                r.dup_of = owner.get(r.pos.number, "")
         self.free_text = ""
         self.retranslate()
         self._index = {}
@@ -190,7 +224,7 @@ class SdTree(object):
         stack = list(self.rows)
         while stack:
             r = stack.pop()
-            r.tooltip = sd_tooltip(r.entry)
+            r.retranslate()
             stack.extend(r.children)
 
     def find(self, path):

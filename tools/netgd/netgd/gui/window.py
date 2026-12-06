@@ -20,6 +20,10 @@ from .controller import View
 from .i18n import tr
 
 ROLE_ENTRY = Qt.UserRole + 1
+# SD tree columns
+COL_NAME, COL_POS, COL_TITLE, COL_SIZE = range(4)
+SD_COLS = 4
+POS_COLOR = {"shift": "warn", "noimage": "muted", "dup": "error"}      # theme.COLORS key per GDmenu # state
 
 
 def plain_tip(text):
@@ -284,14 +288,14 @@ class MainWindow(QMainWindow, View):
         top.addWidget(self.btn_sd_refresh)
         v.addLayout(top)
         self.sd = SdTreeWidget()
-        self.sd.setColumnCount(3)
-        self._bind(lambda _t: self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.title"), tr("sd.col.size")]),
-                   "sd.col.name")
+        self.sd.setColumnCount(SD_COLS)
+        self._bind(lambda _t: self.sd.setHeaderLabels([tr("sd.col.name"), tr("sd.col.pos"), tr("sd.col.title"),
+                                                       tr("sd.col.size")]), "sd.col.name")
         self.sd.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.sd.setContextMenuPolicy(Qt.CustomContextMenu)
         self.sd.customContextMenuRequested.connect(self._sd_menu)
         self.sd.filesDropped.connect(lambda paths, entry: self.ctl.drop(paths, entry))
-        self.sd.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.sd.header().setSectionResizeMode(COL_TITLE, QHeaderView.Stretch)
         self.sd.setIconSize(QSize(16, 16))
         v.addWidget(self.sd, 1)
         self.lbl_hint = hint = QLabel()
@@ -499,8 +503,9 @@ class MainWindow(QMainWindow, View):
         for it in self._all_sd_items():
             e = it.data(0, ROLE_ENTRY)
             if e is not None and e.protected:
-                for c in range(3):
+                for c in range(SD_COLS):
                     it.setForeground(c, locked)
+        self._color_positions()
 
     def retranslate(self):
         """the language changed (i18n.set_language): redo every text the window shows.  A running transfer or
@@ -597,13 +602,15 @@ class MainWindow(QMainWindow, View):
         self._update_vmu_buttons()
 
     def _item(self, row):
-        it = QTreeWidgetItem([row.name, row.title, row.size_text])
+        it = QTreeWidgetItem([row.name, row.pos_text, row.title, row.size_text])
         it.setData(0, ROLE_ENTRY, row.entry)
-        it.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+        it.setData(COL_POS, ROLE_ENTRY, row)
+        it.setTextAlignment(COL_SIZE, Qt.AlignRight | Qt.AlignVCenter)
         it.setToolTip(0, plain_tip(row.tooltip))
+        self._set_pos(it, row)
         if row.locked:
             it.setIcon(0, self._lock)
-            for c in range(3):
+            for c in range(SD_COLS):
                 it.setForeground(c, QColor(self._colors["locked"]))
         else:
             it.setIcon(0, self._dir_icon if row.is_dir else self._file_icon)
@@ -617,8 +624,29 @@ class MainWindow(QMainWindow, View):
         for r in tree.rows:
             self.sd.addTopLevelItem(self._item(r))
         self.lbl_free.setText(tree.free_text)
-        for c in (0, 2):
+        for c in (COL_NAME, COL_POS, COL_SIZE):
             self.sd.resizeColumnToContents(c)
+
+    def _set_pos(self, it, row):
+        """the "GDmenu #" cell: position, or why the folder is skipped / booted by another number (gdpos)"""
+        it.setText(COL_POS, row.pos_text)
+        it.setToolTip(COL_POS, plain_tip(row.pos_tip))
+        it.setTextAlignment(COL_POS, Qt.AlignCenter)
+        key = POS_COLOR.get(row.pos_state)
+        if key and not row.locked:
+            it.setForeground(COL_POS, QColor(self._colors[key]))
+        elif not row.locked:
+            it.setData(COL_POS, Qt.ForegroundRole, None)
+        f = it.font(COL_POS)
+        f.setBold(row.pos_state in ("shift", "dup"))
+        it.setFont(COL_POS, f)
+
+    def _color_positions(self):
+        for i in range(self.sd.topLevelItemCount()):
+            it = self.sd.topLevelItem(i)
+            row = it.data(COL_POS, ROLE_ENTRY)
+            if row is not None:
+                self._set_pos(it, row)
 
     def retranslate_sd(self, tree):
         """language change: the free space and the tool tips; the tree itself (expanded folders, selection,
@@ -629,6 +657,7 @@ class MainWindow(QMainWindow, View):
             e = it.data(0, ROLE_ENTRY)
             if e is not None:
                 it.setToolTip(0, plain_tip(m.sd_tooltip(e)))
+        self._color_positions()         # the rows' pos texts were redone by tree.retranslate()
 
     def show_title(self, path, title):
         """a folder's game title arrived (fetched in the background after the listing)"""
@@ -636,7 +665,7 @@ class MainWindow(QMainWindow, View):
             it = self.sd.topLevelItem(i)
             e = it.data(0, ROLE_ENTRY)
             if e is not None and e.path == path:
-                it.setText(1, title)
+                it.setText(COL_TITLE, title)
                 return
 
     def show_vmu(self, views):

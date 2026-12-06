@@ -150,6 +150,16 @@ JA = {
     "err.busy_dc": "Dreamcast が別の処理（イメージの書き込み・検証）の途中です。終わってからもう一度実行してください。",
     "rearm.ask": "SD の書き込みセッション（ARM）が切れています。いま再 ARM しますか？\n（送信は「再開」で続きから送れます）",
     "rearm.done": "再 ARM しました。もう一度実行してください。",
+
+    # gui-sd: GDmenu position column
+    "sd.col.pos": "GDmenu #",
+    "sd.pos.shift": "{pos}  (≠{num})",
+    "sd.pos.skip": "スキップ",
+    "sd.pos.dup": "重複",
+    "sd.pos.tip.ok": "GDmenu の {pos} 番目（52 82 {pos} でこのフォルダが起動します）",
+    "sd.pos.tip.shift": "フォルダ番号は {num} ですが、GDmenu では {pos} 番目です。\nNetGD b4 は番号ではなく位置で起動します（前にイメージのないフォルダがあるか、番号が飛んでいます）。",
+    "sd.pos.tip.skip": "フォルダ {num} には GDI / CDI / CUE がないため、GDmenu では数えられません。\n後ろのフォルダの位置が 1 つずつ前にずれます。",
+    "sd.pos.tip.dup": "同じ番号のフォルダ「{other}」が先にあるため、フォルダ {num} は起動されません。",
 }
 
 EN = {
@@ -293,6 +303,16 @@ EN = {
     "err.busy_dc": "The Dreamcast is busy with another job (image write, verify). Try again when it ends.",
     "rearm.ask": "The SD write session (ARM) was lost. ARM again now?\n(Resume continues a stopped send.)",
     "rearm.done": "Armed again. Run the operation once more.",
+
+    # gui-sd: GDmenu position column
+    "sd.col.pos": "GDmenu #",
+    "sd.pos.shift": "{pos}  (≠{num})",
+    "sd.pos.skip": "skipped",
+    "sd.pos.dup": "duplicate",
+    "sd.pos.tip.ok": "Entry {pos} in GDmenu (52 82 {pos} boots this folder)",
+    "sd.pos.tip.shift": "Folder number {num}, but entry {pos} in GDmenu.\nNetGD b4 boots by position, not by number (a folder before it has no image, or numbers are missing).",
+    "sd.pos.tip.skip": "Folder {num} has no GDI / CDI / CUE, so GDmenu does not count it.\nEvery folder after it moves up by one.",
+    "sd.pos.tip.dup": "Folder \"{other}\" has the same number and comes first: folder {num} is never booted.",
 }
 
 TABLES = {"ja": JA, "en": EN}
