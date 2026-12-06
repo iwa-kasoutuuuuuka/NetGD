@@ -109,12 +109,15 @@ GDEMU 6.0 の NetGD（b4、BBA 更新つき）のファームウェアを、BBA 
 1. **更新ファイル（.ogf）を選ぶ**：PC 側で netgd-ogfput と同じ検査をする（`netgd/ogf.py`、`ogfput.c` `ogp_check_image` の移植：
    形式 3・16 KB 配置・SAM3U2E のアプリ 1 個・長さが上限 0x1BE00 以下・ヘッダ / データ / 記述子 NGAP / 末尾の CRC・
    イメージがファイルいっぱい）。通ればバージョン・CRC・大きさを表示、だめなら理由を赤字で表示して「開始」できない。
-   SD の一覧に `NETGD.OGF` が出ていれば、その大きさとも比べる（違えば使えない）。
+   SD の一覧に `NETGD.OGF` が出ていれば、その大きさとも比べる（違えば注意を出すが止めない。一覧が古いこともあり、
+   Dreamcast 側の netgd-ogfput が書き込む前にドライブの INFO ともう一度比べて、違えば何も書かずに断る）。
 2. **netgd-ogfput.elf**：設定に覚える。既定は環境変数 `NETGD_OGFPUT_ELF`、exe の隣、`tools/netgd-ogfput/netgd-ogfput.elf` の順。
    dc-tool-ip は「起動」と同じ探し方（設定 → `DC_TOOL_IP` → exe の隣 → DreamSDK → `PATH`）。
 3. netgd-mgr とつながっているときは、先に確認してセッションを終了し、netgd-mgr を dcload-ip に戻す（同時には動かせない）。
    SD に書き込みがあったセッションなら、Dreamcast をリセットして GDmenu から DCLOAD-IP を起動するよう表示する。
-4. **開始**：確認のあと、動いている dc-tool-ip があれば（PID を表示して）止めてよいか聞く。
+4. **開始**：まず dc-tool-ip・ELF・IP アドレスを確かめ（だめならここで止まり、何も止めない）、確認のあと、
+   動いている dc-tool-ip があれば（PID を表示して）止めてよいか聞く。一時フォルダへのコピーはもう一度検査し、
+   確認したときとバージョン・CRC が違えば（途中でファイルが置き換わった）起動しない。
    選んだファイルを一時フォルダに `NETGD.OGF` としてコピーし、そのフォルダに `subst` で空いているドライブ文字（Z: から下）を付けて、
    そこで `dc-tool-ip -t <IP> -x netgd-ogfput.elf` を起動する。dc-tool-ip は Windows では `/pc/…` を「今のドライブのルート」として
    出すため（`-c` は無い。dc-bba-tools の `dc_run.ps1` も起動フォルダのドライブが `/pc/`）。終わればドライブ文字と一時フォルダは消す。
@@ -125,7 +128,10 @@ GDEMU 6.0 の NetGD（b4、BBA 更新つき）のファームウェアを、BBA 
    `already runs this firmware`＝既に同じ、`not applied`＝B で今は入れない（次の電源投入で入る）、
    `The running firmware is unchanged`＝書き込み失敗（もう一度）、`did not answer in time`＝確認できず（電源を入れ直して確認）。
    最後に Dreamcast で START を押すとプログラムが終わり、dc-tool-ip も終わる。
-6. 書き込み中・A 待ち・インストール中は窓を閉じられない（dc-tool-ip を止めると Dreamcast 側のコンソール出力が止まるため）。
+6. 書き込み中・インストール中は窓を閉じられない（dc-tool-ip を止めると Dreamcast 側のコンソール出力が止まるため）。
+   閉じる前に届いている行を必ず読んでから判断する。A 待ちのときは、SD のファイルは書き込み・検査済みなので、
+   警告（閉じると A を押してもインストールが進まない・確かめられないことがある。先に B が安全。次の電源投入で入る）を
+   確認すれば閉じられる。
 
 ERASE や常駐部（ブートローダー）の書き込みはこの窓からはできない（netgd-ogfput が書くのは SD の `NETGD.OGF` の中身だけ。
 最初の 1 回は詰めた `NETGD.OGF` を PC で SD のルートにコピーしておく：`tools/netgd-ogfput/README_ja.md`）。

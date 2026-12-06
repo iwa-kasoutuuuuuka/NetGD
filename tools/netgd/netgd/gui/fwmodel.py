@@ -38,7 +38,11 @@ def check_text(path, card_size=None):
         return None, tr("fw.bad", why=str(e))
     except ogf.OgfError as e:
         return None, tr("fw.bad", why=tr("fw.err." + e.code) + ("  (%s)" % e.detail if e.detail else ""))
-    return img, describe_image(img)
+    text = describe_image(img)
+    if img.card_size_mismatch:
+        text += "\n" + tr("fw.card.mismatch", card="{:,}".format(img.card_size_mismatch),
+                           size="{:,}".format(img.size))
+    return img, text
 
 
 class FwGuide(object):
@@ -63,8 +67,14 @@ class FwGuide(object):
         return self.phase not in ("ready", "done")
 
     def can_close(self):
-        """closing ends dc-tool-ip: not while the card is written or the drive installs"""
-        return self.phase not in ("writing", "confirm", "applying")
+        """closing ends dc-tool-ip: not while the card is written or the drive installs.  While the program
+        waits for A / B (confirm) the file on the card is complete and verified: closing is allowed after the
+        warning of close_warning()"""
+        return self.phase not in ("writing", "applying")
+
+    def close_warning(self):
+        """i18n key of the warning to confirm before closing now, or None"""
+        return "fw.close.confirm_phase" if self.phase == "confirm" else None
 
     def start(self):
         self.__init__(self.note_key)
@@ -106,7 +116,7 @@ class FwGuide(object):
         elif kind == "exit_prompt":
             # the program waits for START: without a result line before, it stopped on an error it showed in red
             self._result("failed", "failed", self.last_red)
-        elif kind == "info":
+        elif kind in ("info", "error"):
             self.last_red = text
         return ev
 

@@ -82,7 +82,8 @@ class Guide(unittest.TestCase):
             g.feed("[netgd-ogfput] " + ln)
         self.assertEqual(g.phase, "confirm")
         self.assertIn("A", g.message())
-        self.assertFalse(g.can_close())
+        self.assertTrue(g.can_close())                       # the card file is complete: after a warning
+        self.assertEqual(g.close_warning(), "fw.close.confirm_phase")
         self.assertEqual((g.percent(), g.progress_text()), (100, ""))      # the write is complete
 
     def test_refused_drive_says_why(self):
@@ -125,8 +126,8 @@ class Guide(unittest.TestCase):
             self.assertEqual(img.version, 3)
             self.assertIn("バージョン 3", text)
             img, text = check_text(p, card_size=1024)
-            self.assertIsNone(img)
-            self.assertIn("大きさが違います", text)
+            self.assertEqual(img.card_size_mismatch, 1024)          # a warning: the listing may be old
+            self.assertIn("注意", text)
             with open(p, "wb") as f:
                 f.write(b"not a firmware image" * 40)
             self.assertIsNone(check_text(p)[0])
@@ -261,9 +262,9 @@ class Dialog(unittest.TestCase):
         dlg.close()
         dlg2.close()
 
-    def test_close_refused_while_writing(self):
+    def _to_confirm(self, answers):
         la = FakeOgfLauncher(pad=None)          # waits for the pad
-        dlg, asked = self.make(la)
+        dlg, asked = self.make(la, answers)
         dlg.start()
         import time
         end = time.monotonic() + 5
@@ -271,14 +272,67 @@ class Dialog(unittest.TestCase):
             time.sleep(0.01)
             dlg._tick()
         self.assertEqual(dlg.guide.phase, "confirm")
-        self.assertFalse(dlg.btn_close.isEnabled())
-        self.assertFalse(dlg.btn_stop.isEnabled())
+        return la, dlg, asked
+
+    def test_close_in_confirm_needs_the_warning(self):
+        la, dlg, asked = self._to_confirm([True, False])     # start: yes; close warning: no
+        self.assertTrue(dlg.btn_close.isEnabled())
         dlg.reject()
-        self.assertTrue(dlg.run.running)                 # not stopped
-        self.assertIn(i18n.tr("fw.close.busy"), asked)
+        self.assertTrue(dlg.run.running)                     # the user said no: not stopped
+        self.assertEqual(asked[-1], i18n.tr("fw.close.confirm_phase"))
         la.press("A")
         dlg.drain()
         self.assertEqual(dlg.guide.result, "ok")
+        dlg.close()
+
+    def test_stop_in_confirm_after_yes(self):
+        la, dlg, asked = self._to_confirm([True, True])
+        dlg.stop()
+        self.assertEqual(asked[-1], i18n.tr("fw.close.confirm_phase"))
+        dlg.drain()
+        self.assertFalse(dlg.run.running)
+        dlg.close()
+
+    def test_close_refused_while_writing_even_before_the_tick(self):
+        la = FakeOgfLauncher(pad=None, delay=0.05)          # ~15 writing lines follow: well inside the write
+        dlg, asked = self.make(la)
+        dlg.timer.stop()                                     # no ticks: lines wait in the queue
+        dlg.start()
+        import time
+        end = time.monotonic() + 5
+        while not any("Do not power off" in x for x in list(dlg._lines)) and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(dlg.guide.phase, "uploading")       # the guide has not seen it yet
+        self.assertFalse(dlg._may_close())                   # drained first: now it knows it is writing
+        self.assertIn(i18n.tr("fw.close.busy"), asked)
+        self.assertTrue(dlg.run.running)
+        la.delay = 0
+        la.press("A")
+        dlg.drain()
+        dlg.close()
+
+    def test_nothing_is_stopped_when_the_elf_is_missing(self):
+        la = FakeOgfLauncher(scenario="no_elf")
+        la.stale_pids = [77]
+        dlg, asked = self.make(la)
+        self.assertFalse(dlg.start())
+        self.assertEqual(la.stopped, [])                     # the stale dc-tool-ip is left alone
+        self.assertEqual(asked, [])                          # not even asked
+        self.assertIn("netgd-ogfput.elf", dlg.say.text())
+        dlg.close()
+
+    def test_file_replaced_after_the_check(self):
+        la = FakeOgfLauncher(pad_delay=0)
+        dlg, asked = self.make(la)
+
+        def ask(title, text):                                # replaced while the confirm box is open
+            with open(self.ogf, "wb") as f:
+                f.write(ogf.build_image(version=9))
+            return True
+        dlg.ask = ask
+        self.assertFalse(dlg.start())
+        self.assertEqual(la.runs, [])
+        self.assertIn(i18n.tr("fw.err.changed", detail="")[:10], dlg.say.text())
         dlg.close()
 
     def test_retranslate(self):

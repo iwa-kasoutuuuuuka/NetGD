@@ -83,7 +83,10 @@ class OgfCheck(unittest.TestCase):
         self.assertEqual(self.code(ogf.build_image(4096) + bytes(100)), "not_filled")
         small = ogf.build_image(4096)
         self.assertEqual(self.code(small + small), "images")
-        self.assertEqual(self.code(self.img, card_size=4096 + 512), "size")
+        self.assertEqual(self.code(self.img, card_size=4096 + 512, strict_size=True), "size")
+        i = ogf.check_image(self.img, card_size=4096 + 512)        # default: only a warning (listing may be old)
+        self.assertEqual(i.card_size_mismatch, 4096 + 512)
+        self.assertIsNone(ogf.check_image(self.img, card_size=114688).card_size_mismatch)
 
     def test_garbage_never_crashes(self):
         import random
@@ -128,6 +131,9 @@ class OgfRun(unittest.TestCase):
         self.assertEqual(c(P + "APPLY accepted, but the new firmware did not answer in time"), "unconfirmed")
         self.assertEqual(c(P + "Press START to exit."), "exit_prompt")
         self.assertEqual(c(P + "the drive found no usable NETGD.OGF at boot: copy a filled one"), "not_mapped")
+        self.assertEqual(c(P + "writing a sector failed: the card's NETGD.OGF is invalid now; run again"), "error")
+        self.assertEqual(c(P + "WRITE of sector 5 of 224 failed"), "error")
+        self.assertEqual(c(P + "INFO after the failure: why 9 state 5"), "error")
 
     def test_stage(self):
         with tempfile.TemporaryDirectory() as base:
@@ -182,6 +188,68 @@ class OgfRun(unittest.TestCase):
         run, lines, _l = self._run({"NETGD_FAKE_OGF": "bad"})
         self.assertEqual(run.returncode, 1)
         self.assertIn("nothing_written", [(ogfrun.classify(x) or ("-",))[0] for x in lines])
+
+    def test_stage_cleans_up_a_failed_copy(self):
+        with tempfile.TemporaryDirectory() as base:
+            with self.assertRaises(OSError):
+                ogfrun.stage(os.path.join(base, "missing.ogf"), base=base)
+            self.assertEqual(os.listdir(base), [])
+
+    def test_staged_copy_must_match_the_confirmed_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "a.ogf")
+            with open(src, "wb") as f:
+                f.write(ogf.build_image(4096, version=5))
+            elf = os.path.join(d, "x.elf")
+            with open(elf, "wb") as f:
+                f.write(b"\x7fELF")
+            spawned = []
+            la = ogfrun.Launcher(dc_tool=os.path.join(HERE, "fake_ogf_tool.py"), mapper=ogfrun.PlainMapper(),
+                                 spawn=lambda argv, cwd: spawned.append(cwd))
+            img = ogf.check_file(src)
+            with open(src, "wb") as f:                          # replaced after the check
+                f.write(ogf.build_image(4096, version=6))
+            before = set(os.listdir(tempfile.gettempdir()))
+            with self.assertRaises(ogfrun.OgfRunError) as cm:
+                la.run("192.168.10.2", src, elf, print, expect=(img.version, img.crc))
+            self.assertEqual(cm.exception.code, "changed")
+            self.assertEqual(spawned, [])                       # never launched
+            self.assertEqual({n for n in set(os.listdir(tempfile.gettempdir())) - before
+                              if n.startswith("netgd-ogf-")}, set())
+
+    def test_subst_failures_undo_the_letter(self):
+        import subprocess as sp
+        calls = []
+        old = ogfrun._subst
+        exists = os.path.exists
+
+        class R(object):
+            returncode = 0
+        try:
+            ogfrun.os.path.exists = lambda p: False if p.endswith(":\\") and len(p) == 3 else exists(p)
+
+            def ok_but_missing(args):
+                calls.append(args)
+                return R()
+            ogfrun._subst = ok_but_missing
+            with self.assertRaises(ogfrun.OgfRunError):
+                ogfrun.SubstMapper().map("C:\\x")
+            self.assertEqual(calls, [["Z:", "C:\\x"], ["Z:", "/D"]])
+            calls[:] = []
+
+            def timeout(args):
+                calls.append(args)
+                if args[-1] != "/D":
+                    raise sp.TimeoutExpired("subst", 15)
+                return R()
+            ogfrun._subst = timeout
+            with self.assertRaises(ogfrun.OgfRunError) as cm:
+                ogfrun.SubstMapper().map("C:\\x")
+            self.assertEqual(cm.exception.code, "no_drive")
+            self.assertEqual(calls, [["Z:", "C:\\x"], ["Z:", "/D"]])
+        finally:
+            ogfrun._subst = old
+            ogfrun.os.path.exists = exists
 
     def test_run_errors(self):
         la = ogfrun.Launcher(dc_tool=os.path.join(HERE, "nope.exe"), mapper=ogfrun.PlainMapper())

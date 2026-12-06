@@ -552,6 +552,14 @@ class FakeOgfLauncher(object):
     def stale(self):
         return [(p, "dc-tool-ip.exe") for p in self.stale_pids]
 
+    def check(self, host, ogf_path, elf):
+        from netgd import launch
+        self.checks = getattr(self, "checks", 0) + 1
+        if self.scenario == "no_elf":
+            from netgd.ogfrun import OgfRunError
+            raise OgfRunError("no_elf", "netgd-ogfput.elf not found: %s" % elf)
+        return launch.check_host(host), "dc-tool-ip.exe (demo)", elf
+
     def stop(self, pid):
         self.stopped.append(pid)
         self.stale_pids = [p for p in self.stale_pids if p != pid]
@@ -593,7 +601,16 @@ class FakeOgfLauncher(object):
                 P + "Press START to exit."]
         return out
 
-    def run(self, host, ogf_path, elf, on_line, pc_path="/pc/NETGD.OGF"):
+    def run(self, host, ogf_path, elf, on_line, pc_path="/pc/NETGD.OGF", expect=None):
+        self.check(host, ogf_path, elf)
+        if expect is not None and os.path.isfile(ogf_path):
+            from netgd import ogfrun
+            folder = ogfrun.stage(ogf_path, pc_path)
+            try:
+                ogfrun.verify_staged(folder, pc_path, expect)
+            finally:
+                import shutil
+                shutil.rmtree(folder, ignore_errors=True)
         self.runs.append((host, ogf_path, elf))
         size = os.path.getsize(ogf_path) if os.path.isfile(ogf_path) else 114688
         self.current = FakeOgfRun(self, self.script(size, size // 512), on_line)

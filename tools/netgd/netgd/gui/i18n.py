@@ -229,6 +229,14 @@ JA = {
     "fw.confirm": "{name}（バージョン {version}、CRC {crc}）で NetGD のファームウェアを更新します。\n\n"
                   "書き込み中・インストール中は電源を切らないでください。始めますか？",
     "fw.close.busy": "書き込み・インストールの途中は閉じられません。終わるまで待ってください。",
+    "fw.close.confirm_phase": "SD の NETGD.OGF は書き込み・検査が終わっていて、今のファームウェアはまだそのままです。\n\n"
+                              "いま閉じると dc-tool-ip が止まり、Dreamcast のプログラムはコンソールに出力できなくなるため、"
+                              "この後 A を押してもインストールが進まない・結果を確かめられないことがあります。"
+                              "先に Dreamcast で B を押すのが安全です。\n"
+                              "新しいファイルは SD に残り、次に電源を入れたときにドライブが入れます。\n\n閉じますか？",
+    "fw.card.mismatch": "注意: SD の一覧での NETGD.OGF は {card} バイト、このファイルは {size} バイトです。"
+                        "一覧が古いのでなければ Dreamcast 側で断られます（何も書き込まれません）。",
+    "fw.err.changed": "ファイルが確認の後に変わりました。もう一度選び直してください: {detail}",
     "fw.err.no_elf": "netgd-ogfput.elf が見つかりません。場所を指定してください。",
     "fw.err.no_dc_tool": "dc-tool-ip が見つかりません（設定 → dc-tool-ip）。",
     "fw.err.no_drive": "/pc/ 用のドライブ文字（subst）を用意できませんでした: {detail}",
@@ -474,6 +482,14 @@ EN = {
     "fw.confirm": "Update the NetGD firmware with {name} (version {version}, CRC {crc})?\n\n"
                   "Do not power off while writing or installing.",
     "fw.close.busy": "This cannot be closed while writing or installing. Please wait until it ends.",
+    "fw.close.confirm_phase": "NETGD.OGF on the SD card is written and verified; the running firmware is still the old one.\n\n"
+                              "Closing now stops dc-tool-ip. The Dreamcast program can then no longer print to its "
+                              "console, so pressing A afterwards may not install, or not show the result. "
+                              "Pressing B on the Dreamcast first is the safe way.\n"
+                              "The new file stays on the SD card; the drive installs it at the next power-on.\n\nClose?",
+    "fw.card.mismatch": "Note: the SD listing shows NETGD.OGF with {card} bytes, this file has {size} bytes. "
+                        "Unless the listing is old, the Dreamcast will refuse it (nothing is written).",
+    "fw.err.changed": "The file changed after it was checked. Choose it again: {detail}",
     "fw.err.no_elf": "netgd-ogfput.elf was not found. Choose it.",
     "fw.err.no_dc_tool": "dc-tool-ip was not found (Settings -> dc-tool-ip).",
     "fw.err.no_drive": "Could not give the /pc/ folder a drive letter (subst): {detail}",

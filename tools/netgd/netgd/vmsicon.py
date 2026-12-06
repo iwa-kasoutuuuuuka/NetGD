@@ -34,13 +34,26 @@ def decode_text(b):
     return "".join(ch for ch in s if ch >= " " and ch != "\x7f").rstrip()
 
 
-def _crc(buf):
-    n = 0
-    for b in buf:
-        n ^= b << 8
+def _crc_table():
+    t = []
+    for i in range(256):
+        n = i << 8
         for _ in range(8):
             n = ((n << 1) ^ 0x1021) if n & 0x8000 else n << 1
             n &= 0xFFFF
+        t.append(n)
+    return tuple(t)
+
+
+_CRC_TABLE = _crc_table()
+
+
+def _crc(buf):
+    """CRC-16/XMODEM (poly 0x1021, init 0), the VMS header CRC; table-driven"""
+    n = 0
+    t = _CRC_TABLE
+    for b in buf:
+        n = ((n << 8) & 0xFFFF) ^ t[(n >> 8) ^ b]
     return n
 
 

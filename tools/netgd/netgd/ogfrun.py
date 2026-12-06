@@ -96,11 +96,17 @@ def classify(line):
             return ("tool_error", s.strip())
         return ("tool", s.strip())
     text = s.split(PREFIX, 1)[1].strip()
+    low = text.lower()
     for ev, needle in _RULES:
         if needle in text:
             if ev == "progress" and not text.startswith(needle.strip()):
                 continue
+            if ev == "progress" and ("failed" in low or "failure" in low):
+                # "writing a sector failed: ..." (ogp_rc_text) is an error, not the write's progress
+                return ("error", text)
             return (ev, text)
+    if "failed" in low or "failure" in low:
+        return ("error", text)
     return ("info", text)
 
 
@@ -120,10 +126,25 @@ class SubstMapper(object):
             drive = letter + ":"
             if os.path.exists(drive + "\\"):
                 continue
-            r = _subst([drive, folder])
-            if r.returncode == 0 and os.path.isdir(drive + "\\"):
-                return drive + "\\"
+            try:
+                r = _subst([drive, folder])
+            except (OSError, subprocess.SubprocessError) as e:
+                # the letter was free before: if subst made it after all, take it away again
+                self._undo(drive)
+                raise OgfRunError("no_drive", "subst %s failed: %s" % (drive, e))
+            if r.returncode == 0:
+                if os.path.isdir(drive + "\\"):
+                    return drive + "\\"
+                self._undo(drive)
+                raise OgfRunError("no_drive", "subst %s reported success but the drive is not there" % drive)
         raise OgfRunError("no_drive", "no free drive letter for the /pc/ folder (subst)")
+
+    @staticmethod
+    def _undo(drive):
+        try:
+            _subst([drive, "/D"])
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def unmap(self, root):
         if root and len(root) >= 2 and root[1] == ":":
@@ -152,10 +173,28 @@ def stage(ogf_path, pc_path=PC_PATH, base=None):
     if not rel or any(p in (".", "..") for p in rel):
         raise OgfRunError("bad_pc_path", "bad /pc/ path %r" % pc_path)
     d = tempfile.mkdtemp(prefix="netgd-ogf-", dir=base)
-    dest = os.path.join(d, *rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    shutil.copyfile(ogf_path, dest)
+    try:
+        dest = os.path.join(d, *rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(ogf_path, dest)
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
     return d
+
+
+def verify_staged(folder, pc_path, expect):
+    """the copy dc-tool-ip will serve must be the image the user confirmed: (version, crc)"""
+    from . import ogf
+    p = os.path.join(folder, *[x for x in pc_path[4:].split("/") if x])
+    try:
+        img = ogf.check_file(p)
+    except (OSError, ogf.OgfError) as e:
+        raise OgfRunError("changed", "the file changed after it was checked: %s" % e)
+    if (img.version, img.crc) != tuple(expect):
+        raise OgfRunError("changed", "the file changed after it was checked (version %d, CRC %08X)"
+                          % (img.version, img.crc))
+    return img
 
 
 # ------------------------------------------------------------------------------------------------ dc-tool-ip
@@ -220,9 +259,9 @@ class Launcher(object):
     def stop(self, pid):
         stop_pid(pid)
 
-    def run(self, host, ogf_path, elf, on_line, pc_path=PC_PATH):
-        """start dc-tool-ip -t host -x elf with /pc/ = a copy of ogf_path; on_line(str) for every console line
-        (from a reader thread).  -> OgfRun"""
+    def check(self, host, ogf_path, elf):
+        """everything run() needs, before anything is stopped or copied -> (host, dc-tool path, elf);
+        raises OgfRunError (or launch.LaunchError for a bad host)"""
         host = launch.check_host(host)
         tool = self.find_dc_tool()
         if not tool:
@@ -231,16 +270,26 @@ class Launcher(object):
             raise OgfRunError("no_elf", "netgd-ogfput.elf not found: %s" % (elf or "-"))
         if not os.path.isfile(ogf_path):
             raise OgfRunError("no_ogf", "not a file: %s" % ogf_path)
-        folder = stage(ogf_path, pc_path)
-        root = None
+        return host, tool, elf
+
+    def run(self, host, ogf_path, elf, on_line, pc_path=PC_PATH, expect=None):
+        """start dc-tool-ip -t host -x elf with /pc/ = a copy of ogf_path; on_line(str) for every console line
+        (from a reader thread).  expect: (version, crc) the user confirmed; the STAGED copy is checked again
+        and must match (the file may have changed since it was checked).  -> OgfRun"""
+        host, tool, elf = self.check(host, ogf_path, elf)
+        folder = root = None
         try:
+            folder = stage(ogf_path, pc_path)
+            if expect is not None:
+                verify_staged(folder, pc_path, expect)
             root = self.mapper.map(folder)
             argv = ([sys.executable, tool] if tool.lower().endswith(".py") else [tool]) + \
                 ["-t", host, "-x", os.path.abspath(elf)]
             proc = self.spawn(argv, root)
         except Exception:
             self.mapper.unmap(root)
-            shutil.rmtree(folder, ignore_errors=True)
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
             raise
         return OgfRun(proc, on_line, lambda: (self.mapper.unmap(root), shutil.rmtree(folder, ignore_errors=True)),
                       argv, root, self.log_dir)

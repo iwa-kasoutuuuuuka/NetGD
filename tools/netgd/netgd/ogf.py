@@ -46,11 +46,12 @@ class OgfError(Exception):
 
 class OgfImage(object):
     """a checked NETGD.OGF (ogp_image)"""
-    __slots__ = ("size", "len", "crc", "tail", "version", "target", "layout", "header_crc")
+    __slots__ = ("size", "len", "crc", "tail", "version", "target", "layout", "header_crc", "card_size_mismatch")
 
     def __init__(self, size, len_, crc, tail, version, target, layout, header_crc):
         self.size, self.len, self.crc, self.tail = size, len_, crc, tail
         self.version, self.target, self.layout, self.header_crc = version, target, layout, header_crc
+        self.card_size_mismatch = None      # NETGD.OGF's size from the SD listing when it differs (a warning)
 
     @property
     def sectors(self):
@@ -138,9 +139,11 @@ def _check_descriptor(d, image_len):
         raise OgfError("desc", "descriptor length %d, image %d" % (length, image_len))
 
 
-def check_image(data, card_size=None):
+def check_image(data, card_size=None, strict_size=False):
     """ogp_check_image: -> OgfImage, or raises OgfError.  card_size: the size of NETGD.OGF on the SD card, when
-    known (None / 0: not checked)."""
+    known (None / 0: not checked).  A different size is only a warning (img.card_size_mismatch): the SD listing
+    may be old, and netgd-ogfput checks it again against the drive's INFO before writing anything.
+    strict_size=True raises OgfError("size") instead (ogp_check_image's own behaviour)."""
     data = bytes(data)
     n = len(data)
     if n == 0:
@@ -171,16 +174,19 @@ def check_image(data, card_size=None):
         if n - BLOCK - h["len"] >= BLOCK:
             raise OgfError("images", "more than one image in the file")
         raise OgfError("not_filled", "image %d bytes in a file of %d" % (h["len"], n))
-    if card_size and card_size != n:
+    if card_size and card_size != n and strict_size:
         raise OgfError("size", "file %d bytes, NETGD.OGF on the card %d" % (n, card_size))
-    return OgfImage(n, h["len"], h["crc"], _le32(payload, len(payload) - 4), h["version"], h["target"],
-                    h["layout"], h["header_crc"])
+    img = OgfImage(n, h["len"], h["crc"], _le32(payload, len(payload) - 4), h["version"], h["target"],
+                   h["layout"], h["header_crc"])
+    if card_size and card_size != n:
+        img.card_size_mismatch = card_size
+    return img
 
 
-def check_file(path, card_size=None):
+def check_file(path, card_size=None, strict_size=False):
     with open(path, "rb") as f:
         data = f.read(FILE_MAX + 1)
-    return check_image(data, card_size)
+    return check_image(data, card_size, strict_size)
 
 
 def build_image(app_len=APP_MAX, version=1, fill=0xFF, seed=0):

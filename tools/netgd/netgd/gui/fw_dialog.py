@@ -190,7 +190,8 @@ class FirmwareDialog(QDialog):
         else:
             self.image, text = fwmodel.check_text(path, self.card_size)
             self.info.setText(text)
-            self.info.setStyleSheet("color: %s" % (col["ok"] if self.image else col["error"]))
+            self.info.setStyleSheet("color: %s" % (col["error"] if not self.image else
+                                                   col["warn"] if self.image.card_size_mismatch else col["ok"]))
         self.card.setText(tr("fw.card", size="{:,}".format(self.card_size)) if self.card_size
                           else tr("fw.card.unknown"))
         tool = self.launcher.find_dc_tool()
@@ -222,8 +223,17 @@ class FirmwareDialog(QDialog):
             self._say_error(tr("fw.err.no_elf"))
             return False
         path = self.ed_file.text().strip()
-        if not self.ask(tr("fw.title"), tr("fw.confirm", name=os.path.basename(path), version=self.image.version,
-                                           crc=fmt_crc(self.image.crc))):
+        # everything the run needs first: nothing is stopped when the ELF, dc-tool-ip or the address is wrong
+        try:
+            self.launcher.check(self.host, path, elf)
+        except Exception as e:      # noqa: BLE001 - OgfRunError, LaunchError (bad host)
+            code = getattr(e, "code", "")
+            key = "fw.err." + code if code in ("no_elf", "no_dc_tool") else "fw.err.run"
+            self._say_error(tr(key, detail=str(e)))
+            return False
+        img = self.image
+        if not self.ask(tr("fw.title"), tr("fw.confirm", name=os.path.basename(path), version=img.version,
+                                           crc=fmt_crc(img.crc))):
             return False
         stale = self.launcher.stale()
         if stale:
@@ -245,10 +255,11 @@ class FirmwareDialog(QDialog):
         self._lines.clear()
         self.guide.start()
         try:
-            self.run = self.launcher.run(self.host, path, elf, self._lines.append)
+            # the staged copy must still be what the user confirmed (version, CRC)
+            self.run = self.launcher.run(self.host, path, elf, self._lines.append, expect=(img.version, img.crc))
         except ogfrun.OgfRunError as e:
             self.guide.__init__(self.guide.note_key)
-            key = "fw.err." + e.code if e.code in ("no_elf", "no_dc_tool", "no_drive") else "fw.err.run"
+            key = "fw.err." + e.code if e.code in ("no_elf", "no_dc_tool", "no_drive", "changed") else "fw.err.run"
             self._say_error(tr(key, detail=str(e)))
             self._buttons()
             return False
@@ -261,8 +272,27 @@ class FirmwareDialog(QDialog):
         return True
 
     def stop(self):
-        if self.run is not None and self.run.running and self.guide.can_close():
+        """the Stop button: same rules as closing"""
+        if self.run is not None and self.run.running and self._may_stop():
             self.run.stop()
+
+    def _may_stop(self):
+        """drain the lines that arrived since the last tick first: a "Do not power off" may be among them"""
+        self._tick()
+        if self.run is None or not self.run.running:
+            return True
+        if not self.guide.can_close():
+            self.notify(tr("fw.close.busy"))
+            return False
+        warn = self.guide.close_warning()
+        if warn and not self.ask(tr("fw.title"), tr(warn)):
+            return False
+        # the answer took time: a line may have come in meanwhile (A pressed: the install started)
+        self._tick()
+        if self.run.running and not self.guide.can_close():
+            self.notify(tr("fw.close.busy"))
+            return False
+        return True
 
     def _tick(self):
         """drain the reader thread's lines, notice the end of dc-tool-ip"""
@@ -326,10 +356,10 @@ class FirmwareDialog(QDialog):
 
     def _may_close(self):
         if self.run is not None and self.run.running:
-            if not self.guide.can_close():
-                self.notify(tr("fw.close.busy"))
+            if not self._may_stop():
                 return False
-            self.run.stop()
+            if self.run.running:
+                self.run.stop()
         return True
 
     def _notify(self, text):
