@@ -2323,6 +2323,44 @@ class TestR104LowItems(NetBase):
         srv.finish(check=False)
         self.assertIn("SERVE-END state=12", srv.text)
         self.assertIn("Could not close the session", srv.text)
+        self.assertGreater(int(srv.sim["status"]), 0)                            # the F6 firmware is asked with STATUS (E0 08)
+
+    # NetGD b4 (caps 0x30) has no STATUS: E0 08 ends in ILLEGAL REQUEST, so asking it always gave the FATAL screen.  Its session
+    # is the SD write session; INFO (E0 13) says whether it is still armed.  --failend makes the DISARM fail.
+    def test_c_b4_disarm_fails_but_info_says_disarmed(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--failend", "closed", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=3", srv.text)                             # the list, not NM_S_FATAL (12)
+        self.assertIn("session is closed", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)                    # no E0 08 to b4
+        self.assertEqual(int(srv.sim["dev1_refused"]), 0, srv.text)
+        self.assertEqual(int(srv.sim["session"]), 1, srv.text)                   # armed again by the menu for reading the list
+
+    def test_c_b4_disarm_fails_and_info_says_still_armed(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--failend", "stuck", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=12", srv.text)
+        self.assertIn("Could not close the session", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)
+
+    def test_c_b4_normal_close_sends_no_status(self):
+        img = self.card({"/02/DISC.GDI": GDI3})
+        srv = NgtServe(self, img, "--idle-ms", "400", "--caps", "48", "--dump")
+        c = srv.client()
+        c.hello()
+        self.assertTrue(c.request(NGT_STATFS)[1])
+        srv.finish(check=False)
+        self.assertIn("SERVE-END state=3", srv.text)
+        self.assertNotIn("session is closed", srv.text)
+        self.assertEqual(int(srv.sim["status"]), 0, srv.text)
 
     def test_d_b_that_stopped_an_operation_does_not_also_leave_the_screen(self):
         img = self.card({"/02/DISC.GDI": GDI3})

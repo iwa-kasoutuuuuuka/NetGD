@@ -344,7 +344,7 @@ class SdTreeTest(Base):
         self.assertTrue(r01.locked)
         self.assertEqual(r01.tooltip, i18n.tr("sd.locked"))
         r02 = t.rows[1]
-        self.assertEqual(r02.title, "CRAZY TAXI")
+        self.assertEqual(r02.title, "SAMPLE RACER")
         self.assertFalse(r02.locked)
         self.assertTrue(r02.size_text.endswith("GiB"))
         self.assertIn("空き", t.free_text)
