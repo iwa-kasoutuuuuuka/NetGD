@@ -3766,6 +3766,30 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
   - START →「BIOS メニューへ」（`52 82` なし）→ 今までどおり GDmenu（直していない）。
   - 引き渡しで DC_RSTn が 2 回、別々の `health` に分かれて落ちると、2 回目で GDmenu に戻る。ログの `PF b4 rstn n=` の数で確かめる。
 
+### R243 HW session 2026-12-06：R238 のパイプラインの PUT・netgd-menu の起動（ハンドオフで GDmenu に戻る）（ユーザー、Opus が記録）
+
+- 番号について：初めは R242 で書いたが、`fix/rst-grace` の R242（reset の猶予）が先に `build/netgd-b4` に入ったので R243 に振り直した。
+- 記録：Opus（ブランチ `prep/hw-next`、worktree `H:\OpenGDEmu-hwprep`）。実機の作業はユーザー。この項の記録のときは実機・dcload・probe に触れていない。
+- **R238 パイプラインの netgd-mgr**（`H:\netgd-test\hwkit\mgr-pipe\`、cdi sha256 `8bd49280…`）：
+  - `install-mgr` で SD のフォルダ **180**（GDmenu の **#33**）に入れた（Dreamcast で A）。
+  - PUT 2 MiB：**3.5 s = 592 KiB/s**（旧 netgd-mgr 422 KiB/s）。
+  - PUT 512 MiB（`big-512MiB.bin`、crc32 50C4453B）：**643.2 s = 815 KiB/s**（旧 netgd-mgr 496、R231 の後 534 → **+53%**）。
+  - DC 側の `verify --crc32`：2 本とも OK（2 本で 236 s）。
+  - `/NGHWTEST`（`PIPEBIG.BIN`・`PIPE2M.BIN`）はカードに残したまま（次の座り作業で、ユーザーの了承のあとに消す）。
+  - R241 の心配（深さ 2 で窓いっぱい → 422 のやり直し）が速さを落とした様子はない。`--put-inflight 1` との比べ（R238 の手順 5）はしていない。
+- **netgd-menu（R240 のビルド、dcload-ip から）**：
+  - 一覧は OK。CRAZY TAXI（フォルダ 16、位置 15）を選ぶ → **GDmenu が開いた**（ゲームが起動しない）。
+  - START →「Go to the BIOS menu」（起動の要求なし）→ GDmenu が自動で起動した。
+  - Info → ハンドオフを「restart the console」（`arch_reboot`）にして CRAZY TAXI → やはり GDmenu。
+  - 結論：**KOS のどのハンドオフでも DC_RSTn が落ち**、b4 の RESET_GOTO（`GDEMU.ini` の `reset_goto=1`）がフォルダ 01 をマウントし直す。`52 82 n` の位置の数え方（R237・R240）のせいではない（位置を送っていない START の道でも同じ）。
+  - 仮説（調べのメモ `handoff-notes.md`）：GDmenu のブートローダーがシステムコールのベクタ（In-Game Reset）をつなぎ替え、GDmenu から起動した dcload-ip がそれを引き継ぐ。KOS の `arch_menu` → `syscall_system_bios_menu()` → GDmenu のフック → ハードのリセット → DC_RSTn。R208（GDmenu から起動したゲームの ABXY+Start で DC_RSTn）と合う。
+  - 直し：R242（`fix/rst-grace`、7b478cbb で `build/netgd-b4` に入った）。ホストの `52 82` のあと 8 s の中の**最初の** DC_RSTn では reset_goto をしない。START の道（`52 82` なし）は直していない（今までどおり GDmenu）。試験用の OGF：`H:\netgd-test\hwkit\fw\NETGD-rstgrace.OGF`（sha256 `553a6017…`）。
+- しなかったこと：R239 の CMD18 の A/B（`fw-cmd18` の 3 本）、GUI の新しい機能（GDmenu # 列・VMU のアイコン・番号の整理・ファームの更新）の実機の確認。
+- 次の座り作業：手順書 `docs/research/hw-session-next.md`、PC 側のスクリプト `tools/netgd/hwtest/hw-session-next.ps1`（rstgrace の書き込み → netgd-menu の起動とリセット → GUI → CMD18 の A/B → 最後のファームの選択）。
+- 準備で足したもの（`prep/hw-next`）：`hwkit_util.py` の `positions`（ファームと同じ数え方で GDmenu の位置の表、`--save` でカードの一覧）と `diffsnap`（2 つの一覧を比べ、許したフォルダの外の変化で exit 1：GUI の番号の整理の試験の守り）、試験 `tests/test_hwkit_util.py`（4 件）。GUI のファームの更新に要る汎用の `netgd-ogfput.elf`（`/pc/NETGD.OGF` を読む）をビルドしてキットの `ogfput\` に置いた（sha256 `d649f345…`）。GUI の番号の整理は 900 以上の試験用フォルダ（イメージなし）だけで行い、「詰める」はプレビューだけと決めた。
+- Sonnet のレビュー（7db098c3）を受けて直したこと：スクリプトの変数 `$fw`（局所）が表 `$Fw` を隠していた（PowerShell の名前は大小を区別しない）→ F で書けない・カードのファームが unknown になるところだった。表を `$FwKit` に、局所を `$cardfw` に。状態のファイルを P0 ごとのフォルダに分け、G0 はカードの一覧を自分で読み直して守りを決める、G4 は中身が `NGRNTEST.TXT` だけのときだけ消す、書く前に OGF の sha256 を期待の値と比べる、C の途中で止めたときは注入ビルドが残る（R で戻す）と表示。
+- 関連：R237・R238・R239・R240・R241・R242、`docs/research/hw-session-2026-12.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

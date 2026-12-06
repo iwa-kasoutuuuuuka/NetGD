@@ -5,6 +5,18 @@
 - PC 側のスクリプト：`tools/netgd/hwtest/hw-session.ps1`（手順・確認・記録）。成果物は `tools/netgd/hwtest/build-hwkit.ps1` が `H:\netgd-test\hwkit\` に作る（リポジトリの外、コミットしない）。
 - 記録：`H:\netgd-test\hw-session-<日時>.txt`（全部）と `H:\netgd-test\hwkit\session\results.txt`（結果の行だけ、追記）。
 
+## 状況（2026-12-06 更新）
+
+| 項目 | 状況 |
+|---|---|
+| A0〜A6・A9・D・H1〜H5・C | **済み**（2026-12-05 夜、LOG R235）。H1〜H5 合格 → 既定を v7n に（R236） |
+| C netgd-menu | R235 では「52 00 に答えない」→ R236/R237/R240 で直し → 2026-12-06 に一覧は OK、ただしゲームを選ぶと GDmenu に戻る（LOG R243、直しは R242） |
+| R238 パイプラインの PUT | **済み**（2026-12-06、LOG R243）：512 MiB 815 KiB/s、フォルダ 180（GDmenu #33）に入れた |
+| E VMU の書き込み・H7・H8 | 省略のまま（捨ててよい VMU・probe が無い） |
+| R239 CMD18 の A/B、GUI の新しい機能、rstgrace | **未実施** → 次の手順書 `docs/research/hw-session-next.md`（スクリプト `tools/netgd/hwtest/hw-session-next.ps1`） |
+
+この手順書（hw-session-2026-12）は役目を終えた。残りは hw-session-next.md で行う。`/NGHWTEST`（`PIPEBIG.BIN`・`PIPE2M.BIN`）がカードに残っている（次の手順書の G4 で、了承のあと消す）。
+
 ## 0. 先に知っておくこと
 
 - **ファームの入れ替えは要らない見込み**。判断メモ §7 は「R225 の `NETGD-b8i-v7n.OGF`（タグ `b8i7n`、製品の設定）をそのまま使える」としていて、R226 でその b8i-v7n を SD の自動更新で入れたまま。R225 から今の `build/netgd-b4` までファームのコード（`mcu/` の b4・`common/`）は変わっていない（差は `pinfind.rs` の 1 行だけ、b4 には入らない）。A0 でカードの `NETGD.OGF` のハッシュを取り、b8i-v7n と同じならそのまま H1〜H5 をやる（B は何もしない）。違うときだけ B で netgd-ogfput を使う。
