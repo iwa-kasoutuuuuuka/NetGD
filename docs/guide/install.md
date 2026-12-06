@@ -95,7 +95,7 @@ python tools/fwimage/fwimage.py --layout 16k seal-resident mcu/resident/target/t
 #    NETGD_B4_DIR = 電源投入で起動する SD のフォルダ番号（1〜99、省略すると 01）
 #    NETGD_B4_DIR = the SD folder booted at power-on (1-99, default 01)
 cd mcu/netgd
-NETGD_B4_DIR=01 DEFMT_RTT_BUFFER_SIZE=4096 \
+NETGD_B4_DIR=01 NETGD_B4_NOP=auto DEFMT_RTT_BUFFER_SIZE=4096 \
   cargo build --release --no-default-features --features b4,resident
 cd ../..
 python tools/fwimage/fwimage.py --layout 16k seal mcu/netgd/target/thumbv7m-none-eabi/release/netgd -o app.elf
@@ -104,6 +104,10 @@ python tools/fwimage/fwimage.py --layout 16k seal mcu/netgd/target/thumbv7m-none
 python tools/fwimage/fwimage.py --layout 16k build --elf app.elf --target 2e --format 3 -o NETGD.OGF
 ```
 
+- **このビルドが、実機で確認した「製品の設定」です**（ログ R226・R235・R236）：機能 `b4,resident`、`NETGD_B4_DIR=01`、`NETGD_B4_NOP=auto`、`DEFMT_RTT_BUFFER_SIZE=4096`、DIAG なし、SD 書き込み（SDW）あり。これ以外の環境変数を付けなくても、現在のソースの既定で、Redump の cue/bin の配信（`NETGD_B4_CUE`、既定で有効）、先読みつきの速い読み（`NETGD_B8_RD`、既定 `v7n`）、`CD_READ` の変種と埋め（`NETGD_CDRD_PAD`、既定で有効）がすべて入ります。つまり `b4,resident` だけで、README の状態表の「統合版 b8i-v7n」になります。 / **This build is the "product configuration" verified on hardware** (log R226, R235, R236): features `b4,resident`, `NETGD_B4_DIR=01`, `NETGD_B4_NOP=auto`, `DEFMT_RTT_BUFFER_SIZE=4096`, no DIAG, SD writes (SDW) on. With no other variables, the current source's defaults already include Redump cue/bin serving (`NETGD_B4_CUE`, on by default), the fast read-ahead path (`NETGD_B8_RD`, default `v7n`) and the `CD_READ` variants with padding (`NETGD_CDRD_PAD`, on by default). So `b4,resident` alone gives the README's "integration build b8i-v7n".
+- 古いソースの版（R236 より前）では読みの既定が `v6` です。その場合は `NETGD_B8_RD=v7n` を付けてください。逆に、前の読み方に戻すには `NETGD_B8_RD=v6` を付けます。 / Source from before R236 defaults the read path to `v6`; add `NETGD_B8_RD=v7n` there. To go back to the previous path, set `NETGD_B8_RD=v6`.
+- フラッシュの空きが小さいので、`NETGD_B4_DIAG=1`（詳しいログ）を付けると入りません。 / Flash is tight: `NETGD_B4_DIAG=1` (verbose logging) does not fit.
+- 実機確認の記録：統合版 b8i（cue/bin、`CD_READ` の変種 57/57、Crazy Taxi の起動）は R226、v7n を既定にした確認は R235・R236。 / Hardware records: the integration build b8i (cue/bin, `CD_READ` variants 57/57, a title booting) is R226; the checks behind making v7n the default are R235/R236.
 - `cargo build` の `--target-dir` は変えないでください（リンカの出力先が相対パスのため失敗します）。 / Do not pass `--target-dir` to `cargo build` (the linker's map path is relative and the link fails).
 - 常駐部なしの簡単な形もあります（機能 `b4` だけ。ファイルは `target/thumbv7m-none-eabi/release/netgd` の 1 つ）。この形だと、ファームウェアの更新はそのたびに SWD が要ります。 / A simpler layout without the resident also exists (feature `b4` only, one ELF at `target/thumbv7m-none-eabi/release/netgd`). Every firmware update then needs SWD again.
 - ほかのビルド時の設定は [`mcu/netgd/Cargo.toml`](../../mcu/netgd/Cargo.toml) の `b4` の説明にあります。普通は変えなくて構いません。 / Other build-time settings are described at the `b4` feature in [`mcu/netgd/Cargo.toml`](../../mcu/netgd/Cargo.toml); you normally do not need them.
@@ -129,7 +133,7 @@ The end nearest the SD slot is pin 1, the far end pin 7. **Connect only three wi
 | 4 | SWDIO | GP3（物理 5 番 / physical pin 5） |
 | 5 | SWCLK | GP2（物理 4 番 / physical pin 4） |
 | 7 | GND | どの GND でも / any GND |
-| 1, 2, 3, 6 | 3V3, TDI, TDO, NRST | **つながない / leave unconnected** |
+| 1, 2, 3, 6 | 3V3, TDI, TDO, NRST | **つながない**（1 番は §6 の ERASE の間だけ使います）/ **leave unconnected** (pin 1 is used only during the ERASE of §6) |
 
 配線の前に、7 番の穴と SD スロットの金属の外枠が導通していること（GND）を確かめると安心です。ピン番号の根拠は [`INSTALL.md`](../../INSTALL.md) の「GDEMU 6.0 — SWD」にあります。
 Before wiring, it is worth checking that the pin-7 hole is connected to the SD slot's metal shell (GND). The evidence for these pin numbers is in the "GDEMU 6.0 — SWD" section of [`INSTALL.md`](../../INSTALL.md).
@@ -161,19 +165,33 @@ This step is only for a board that still runs the stock firmware (SWD does not a
 **SWD が応答しないこと自体は正常です。** `probe-rs` が「ターゲットが応答しない / ロックされている」と言う場合、配線ミスとロックは見分けられません。先に §5 の配線と電源をもう一度確かめてください。
 **A silent SWD is expected.** If `probe-rs` says the target does not respond or is locked, a wiring fault cannot be told apart from the lock; re-check §5 first.
 
+**ERASE の前に、次のすべてが揃っていることを確かめてください。どれか欠けたら ERASE しないでください。**
+**Before ERASE make sure all of the following are true. If any is missing, do not ERASE.**
+
+- [ ] Pico の自己テストで、プローブが正しく SWD を出せると確かめてある（[`gdemu60-install-routes.md`](../research/gdemu60-install-routes.md) §4-1）。未確認のまま ERASE して SWD が無応答だと、原因を切り分けられません。 / The Pico probe has been self-tested and is known to drive SWD correctly (§4-1 of [`gdemu60-install-routes.md`](../research/gdemu60-install-routes.md)). If you ERASE untested and SWD stays silent, you cannot tell why.
+- [ ] ヘッダ 1 番が 3.3 V であること（N1）と、6 番が NRST であること（N2）を、無電源の導通で確かめてある（[`bringup`](../research/gdemu60-bringup.md) §2-1）。 / Header pin 1 = 3.3 V (N1) and pin 6 = NRST (N2) were checked by continuity with the power off (§2-1 of [`bringup`](../research/gdemu60-bringup.md)).
+- [ ] 1 kΩ 程度の抵抗、電流制限のある電源が手元にある。 / You have a roughly 1 kOhm resistor and a current-limited supply.
+- [ ] 純正ファームウェア・純正のビットストリーム・純正の更新経路が**永久に失われ、NetGD が動くまでその基板は使えない**ことを受け入れている。 / You accept that the stock firmware, bitstream and update path are **lost for good, and the board is unusable until NetGD runs**.
+
+**3.3 V の取り方（ERASE のときだけ）：** ヘッダの 1 番は 3.3 V だと**推定**されています（確定ではありません）。ERASE の前に、1 番と SD スロットの VDD の接点（4 番）が導通することを無電源で確かめてください。この 1 番は **ERASE の間だけ**使います。**SWD の配線（§5）は、これまでどおり 3 本のまま**で、1 番はつながないままです。
+**Where the 3.3 V comes from (ERASE only):** header pin 1 is only **inferred** to be 3.3 V. Before ERASE, check with the power off that pin 1 is connected to the SD slot's VDD contact (contact 4). Pin 1 is used **only during ERASE**; **SWD itself stays at the three wires of §5** and pin 1 stays unconnected for flashing.
+
 プロジェクトの記録で成功した ERASE（ログ R194）は、次の方法でした。
 The one successful ERASE in the project log (R194) was done like this:
 
 1. 基板の電源を完全に切る（Dreamcast を切る）。 / Power the board down completely.
-2. マイコンのそばにある ERASE のテストパッド（マイコンの 137 番ピンの高さのあたり、GND まで約 15 kΩ）に線を当て、ヘッダの 1 番（3.3 V）につなぐ。 / Touch a wire to the ERASE test pad next to the microcontroller (near pin 137; about 15 kOhm to GND) and connect it to header pin 1 (3.3 V).
-3. Dreamcast の電源を入れ、パッドを 3.3 V に保ったまま、少なくとも 0.5 秒（数秒で十分）待つ。 / Power on with the pad held at 3.3 V for at least half a second (a few seconds is fine).
+2. マイコンのそばにある ERASE のテストパッド（マイコンの 137 番ピンの高さのあたり、GND まで約 15 kΩ）と、ヘッダの 1 番（3.3 V）を、**約 1 kΩ の抵抗を直列に入れた線**でつなぐ（隣のピンに滑ったときの保険です）。 / Connect the ERASE test pad next to the microcontroller (near pin 137; about 15 kOhm to GND) to header pin 1 (3.3 V) with a wire that has **a roughly 1 kOhm resistor in series** (insurance against slipping onto a neighbouring pin).
+3. 電源を入れ、パッドを 3.3 V に保ったまま、少なくとも 0.5 秒（数秒で十分）待つ。 / Power on with the pad held at 3.3 V for at least half a second (a few seconds is fine).
 4. **線をパッドから外してから**、電源を入れ直す。 / **Remove the wire from the pad**, then power-cycle.
+
+**作業のしかた：** [`bringup`](../research/gdemu60-bringup.md) §1-2 は、Dreamcast の上ぶたを開けて電源部の近くで作業するのではなく、**基板を本体から外し、電流制限のある実験用電源から給電して行う**ことを勧めています。できるだけそうしてください。本体の中で行う場合は、電源部に近づかないでください。
+**How to work:** §1-2 of [`bringup`](../research/gdemu60-bringup.md) recommends doing this **with the board out of the console and powered from a current-limited bench supply**, rather than working near the power section with the cover open. Please do so if you can. If you work inside the console, keep away from the power section.
 
 重要な注意 / Important:
 
 - パッドに線をつないだままにすると、電源を入れるたびに消えてしまい、書き込んだファームウェアが毎回消えます。必ず外してください。 / A wire left on the pad erases the chip at every power-up and your fresh firmware disappears. Always remove it.
 - **ERASE パッドの正確な位置は、このリポジトリの写真と文書では「確認済み」とまでは言えません**（候補の位置を [`docs/research/gdemu60-bringup.md`](../research/gdemu60-bringup.md) に書いてあります）。隣のピン（136 の SHDN、138 の TST など）に触れないでください。確信が持てないなら、そこで止めてください。 / **The exact position of the ERASE pad is not "confirmed" in this repository's photos and notes** (candidate positions are in [`docs/research/gdemu60-bringup.md`](../research/gdemu60-bringup.md)). Do not touch neighbouring pins (136 SHDN, 138 TST, ...). If you are not sure, stop here.
-- 詳しい理論と、より慎重なやり方（電流制限のある外部電源での作業など）は [`bringup`](../research/gdemu60-bringup.md) の §1 と [`INSTALL.md`](../../INSTALL.md) の §6 を読んでください。 / For the background and a more careful variant (working from a current-limited bench supply), read §1 of [`bringup`](../research/gdemu60-bringup.md) and §6 of [`INSTALL.md`](../../INSTALL.md).
+- 詳しい理論と全体の判断基準は [`bringup`](../research/gdemu60-bringup.md) の §1・§3-0 と [`INSTALL.md`](../../INSTALL.md) の §6 にあります。 / The background and the full go/no-go list are in §1 and §3-0 of [`bringup`](../research/gdemu60-bringup.md) and §6 of [`INSTALL.md`](../../INSTALL.md).
 
 ### ERASE が効いたか確かめる / Checking that ERASE worked
 

@@ -4,8 +4,8 @@ NetGD を入れた GDEMU 6.0 を、Dreamcast で日常的に使うときの説�
 How to use a GDEMU 6.0 running NetGD in everyday play. Installing is in the [installation guide](install.md); managing the card from a PC is in the [PC software guide](pc-software.md).
 
 > [!NOTE]
-> NetGD は実験的なソフトウェアで、**ホームブリュー（自作ソフト）向け**です。ここに書いてある動作は、特に断らない限り GDEMU 6.0 + Dreamcast の実機で確かめたものです。確かめていないことは「実機未確認」と書いています。
-> NetGD is experimental software **for homebrew**. Unless noted, what is described here was checked on a real GDEMU 6.0 and Dreamcast. Anything not checked is marked "not yet verified on hardware".
+> NetGD は実験的なソフトウェアで、**ホームブリュー（自作ソフト）向け**です。ここに書いてある動作の多くは GDEMU 6.0 + Dreamcast の実機で確かめたものですが、すべてではありません。コードや仕様から書いたことは「コード・仕様による」、確かめていないことは「実機未確認」と書いています。
+> NetGD is experimental software **for homebrew**. Much of what is described here was checked on a real GDEMU 6.0 and Dreamcast, but not all of it. Statements taken from the code or the specification are marked "per the code/spec", and anything not checked is marked "not yet verified on hardware".
 
 ## 1. SD カードの中身 / What goes on the SD card
 
@@ -105,9 +105,9 @@ detect_time=250
 
 | キー / Key | 意味 / Meaning | 範囲（既定）/ Range (default) |
 |---|---|---|
-| `reset_goto` | 電源投入時と、Dreamcast のリセット時に出すフォルダの番号。読み込めないときは、ビルド時に決めたフォルダ（普通は `01`）にします。 / The folder presented at power-on and after a Dreamcast reset. If it cannot be loaded, the build-time folder (normally `01`) is used. | 1〜99 を推奨（0 は無効）/ 1-99 recommended (0 = off) |
-| `open_time` | ボタンでの切り替えの窓の前半の長さ（ms）/ First part of the disc-change window (ms) | 150〜5000（500） |
-| `detect_time` | 窓の後半の長さ（ms）/ Second part of the window (ms) | 150〜5000（250） |
+| `reset_goto` | 電源投入時と、Dreamcast のリセット時に出すフォルダの番号。読み込めないときは、ビルド時に決めたフォルダ（普通は `01`）にします。 / The folder presented at power-on and after a Dreamcast reset. If it cannot be loaded, the build-time folder (normally `01`) is used. | 1〜99（0 は無効。100 以上は無視され、ビルド時のフォルダを使います）/ 1-99 (0 = off; 100 or more is ignored and the build-time folder is used) |
+| `open_time` | ボタンでの切り替えの窓の前半の長さ（ms）/ First part of the disc-change window (ms) | 150〜5000、既定 500（範囲の丸めはコード・仕様による）/ 150-5000, default 500 (the clamping is per the code/spec) |
+| `detect_time` | 窓の後半の長さ（ms）/ Second part of the window (ms) | 150〜5000、既定 250（同上）/ 150-5000, default 250 (same) |
 
 - `key=value` の形で、`#` か `;` で始まる行はコメントです。 / `key=value` lines; lines starting with `#` or `;` are comments.
 - **ほかのキーは使いません**（読み込んでも無視されます）。ファイルの先頭の約 4 KB だけ読むので、短く保ってください。 / **Other keys are not used** (ignored). Only roughly the first 4 KB are read, so keep it short.

@@ -122,9 +122,9 @@ The firmware checks the image's length, checksum and CRC-32 and drives nothing i
   02/ 03/ ...    ゲーム。フォルダごとに .GDI（無ければ .CDI）を 1 つ / games: one .GDI (else .CDI) per folder
 ```
 
-フォルダ番号は `01`〜`9999`（2〜4 桁、先頭の 0 は任意）です。GDmenu の一覧からフォルダを選びます（基板のボタンの短い押しでも次のフォルダへ）。cue/bin は GDI に変換してから置いてください。GDmenu・IP.BIN・ゲームのデータは各自で用意します（このリポジトリには含まれません）。
+フォルダ番号は `01`〜`9999`（2〜4 桁、先頭の 0 は任意）です。GDmenu の一覧からフォルダを選びます（基板のボタンの短い押しでも次のフォルダへ）。Redump の GD-ROM の cue/bin は、GDI に変換せずに、`.cue` と `.bin` をそのまま 1 つのフォルダに置けます（MDS/CCD は未対応）。GDmenu・IP.BIN・ゲームのデータは各自で用意します（このリポジトリには含まれません）。
 
-Folder names are numbers `01`–`9999` (2–4 digits, leading zeros optional); GDmenu lists them and boots the one you pick (a short press of the board button also steps to the next folder). Convert cue/bin images to GDI first. You supply GDmenu, IP.BIN and the game data yourself; none of it is in this repository.
+Folder names are numbers `01`–`9999` (2–4 digits, leading zeros optional); GDmenu lists them and boots the one you pick (a short press of the board button also steps to the next folder). Redump GD-ROM cue/bin sets can be copied as they are (the `.cue` and its `.bin` files in one folder, no GDI conversion); MDS/CCD is not supported. You supply GDmenu, IP.BIN and the game data yourself; none of it is in this repository.
 
 ### 5. 書き込み（SWD）/ Flashing over SWD
 

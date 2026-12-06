@@ -221,7 +221,7 @@ Options: `--host IP`, `--lang ja|en`, `--theme system|light|dark`.
 ### 6.2 SD カード（左）/ The SD card (left)
 
 - 番号フォルダが番号順に並び、ゲーム名、大きさ、SD の空きが出ます。保護された項目は灰色に錠前のアイコンで、名前の変更も削除もできません。 / Numbered folders are listed in order with the game title, size and free space. Protected items are grey with a lock icon and cannot be renamed or deleted.
-- **ドラッグ＆ドロップ：** エクスプローラーから `.gdi` / `.cdi` を一覧に落とすと送ります。フォルダの上に落とせばそのフォルダへ、空いている所に落とせば次の空き番号へ。GDI はトラックファイルも一緒に送ります。送る前に大きさと予想時間が出ます。 / **Drag and drop:** drop a `.gdi` / `.cdi` from Explorer onto the list to send it — onto a folder to use that folder, onto empty space for the next free number. A GDI's track files go with it. Size and estimated time are shown first.
+- **ドラッグ＆ドロップ：** エクスプローラーから `.gdi` / `.cdi` / `.cue` を一覧に落とすと送ります。フォルダの上に落とせばそのフォルダへ、空いている所に落とせば次の空き番号へ。GDI はトラックファイルも一緒に送ります。送る前に大きさと予想時間が出ます。 / **Drag and drop:** drop a `.gdi` / `.cdi` / `.cue` from Explorer onto the list to send it — onto a folder to use that folder, onto empty space for the next free number. A GDI's track files go with it. Size and estimated time are shown first.
 - **右クリック：** 名前の変更、削除、新しいフォルダ、PC にダウンロード、検証（CRC）。削除の前に、消すものの一覧と、保護されていて消さないものが出ます。 / **Right-click:** rename, delete, new folder, download to PC, verify (CRC). Before a delete, the list of what will go (and what is protected and stays) is shown.
 - **転送バー（下）：** 進み具合、速さ、残り時間が出ます。「キャンセル」で止め、「再開」で続きから送ります。転送が終わったときにウィンドウが前面にないと、Windows の通知でも知らせます（設定で切れます）。 / **Transfer bar (bottom):** progress, speed and time left. Cancel stops it and Resume continues. If the window is in the background when a transfer ends, a Windows notification appears (can be turned off in Settings).
 
@@ -242,15 +242,15 @@ Not yet verified on hardware (it ports the firmware's counting rules and is test
 
 ### 6.4 番号の整理 / Renumbering folders
 
-SD の上の **「番号の整理...」**（右クリックにもあります。「ARM」中だけ）で、番号の空きを詰めたり、順番を入れ替えたりできます。
-**"Renumber folders..."** above the SD list (also in the right-click menu; only while armed) lets you close gaps or reorder.
+SD の上の **「番号の整理...」**（英語表示では “Renumber...”、ダイアログは “Renumber folders”。右クリックにもあります。「ARM」中だけ）で、番号の空きを詰めたり、順番を入れ替えたりできます。
+**"Renumber..."** above the SD list (the dialog is titled "Renumber folders"; also in the right-click menu; only while armed) lets you close gaps or reorder.
 
-- **詰める** — 空き番号をなくします（`02, 03, 05, 09` → `02, 03, 04, 05`）。 / **Compact** — closes gaps (`02, 03, 05, 09` → `02, 03, 04, 05`).
+- **詰める** — 空き番号をなくします（`02, 03, 05, 09` → `02, 03, 04, 05`）。 / **Close gaps** — closes gaps (`02, 03, 05, 09` → `02, 03, 04, 05`).
 - **上へ / 下へ** — 隣のフォルダと入れ替えます。 / **Up / Down** — swap with the neighbour.
-- **番号を指定...** — 空いている番号へ。使われていれば、そこから順にずらします。 / **Set number...** — move to a free number; if taken, the folders in between shift along.
-- 表には「現在 → 変更後」と「GDmenu # の前 → 後」が出ます。変わらないうちは「実行」を押せません。 / The table shows "now → after" and "GDmenu # before → after"; Execute stays disabled until something changes.
+- **番号を指定...** — 空いている番号へ。使われていれば、そこから順にずらします。 / **Move to number...** — move to a free number; if taken, the folders in between shift along.
+- 表には「現在 → 変更後」と「GDmenu # の前 → 後」が出ます。変わらないうちは「実行...」を押せません（「やり直す」で計画を最初に戻せます）。 / The table shows "now → after" and "GDmenu # before → after"; "Run..." stays disabled until something changes ("Start over" resets the plan).
 - `01` と保護されたフォルダは動かしません。 / `01` and protected folders are not moved.
-- 実行の途中で止まったときは、次に「番号の整理...」を開くと「続きを実行 / 元に戻す / 記録を破棄」を聞かれます（記録は `%APPDATA%\netgd\renumber-*.json`）。 / If it stops midway, opening "Renumber folders..." again offers "continue / undo / discard" (the journal is `%APPDATA%\netgd\renumber-*.json`).
+- 実行の途中で止まったときは、次に「番号の整理...」を開くと「続きを実行 / 元に戻す / 記録を破棄」を聞かれます（記録は `%APPDATA%\netgd\renumber-*.json`）。 / If it stops midway, opening "Renumber..." again offers "Finish it / Undo / Forget it" (the journal is `%APPDATA%\netgd\renumber-*.json`).
 - 終わったら、セッション終了 → Dreamcast のリセットで新しい番号が読まれます。 / Afterwards end the session and reset the Dreamcast so the new numbers are read.
 
 実機では未確認です。**捨ててよいカードで先に試してください。** Not yet verified on hardware — **try it on a spare card first.**
@@ -279,7 +279,7 @@ SD の上の **「番号の整理...」**（右クリックにもあります。
 ## 7. 表示の言語とダークモード / Language and dark mode
 
 - **言語：** メニュー「言語」で 日本語 / English を選ぶと、再起動なしで切り替わります（設定に保存）。コマンドは `--lang en`（または `NETGD_LANG=en`）。 / **Language:** the Language menu switches Japanese / English immediately (and is saved). On the command line use `--lang en` or `NETGD_LANG=en`.
-- **配色：** メニュー「表示」で「システムに合わせる」（既定。Windows のライト / ダークに従う）、「ライト」、「ダーク」から選べます。その起動だけなら `--theme dark`。 / **Theme:** the View menu offers "Match system" (default; follows Windows light/dark), "Light" and "Dark". For one run only use `--theme dark`.
+- **配色：** メニュー「表示」で「テーマ: システムに合わせる」（既定。Windows のライト / ダークに従う）、「テーマ: ライト」、「テーマ: ダーク」から選べます（設定の窓では「システムに合わせる / ライト / ダーク」）。その起動だけなら `--theme dark`。 / **Theme:** the View menu offers "Theme: follow the system" (default; follows Windows light/dark), "Theme: light" and "Theme: dark" (in Settings: "Follow the system / Light / Dark"). For one run only use `--theme dark`.
 - 設定は `%APPDATA%\netgd\gui.json` に保存されます（メニュー「ファイル → 設定...」でも変更できます）。 / Settings are stored in `%APPDATA%\netgd\gui.json` (also editable under File → Settings...).
 
 ## 8. exe にする（Python のない PC 用）/ Building an exe (for PCs without Python)
@@ -315,7 +315,7 @@ MCP-capable AI assistants such as Claude Code or Antigravity can do the same ope
 | 空き容量が足りない、断片化している / Not enough space, fragmented | `df` で確認する。断片化で断られたときは `--allow-fragmented`（連続した空きが取れなくても書く指定。細切れのトラックは読めますが、この指定そのものは実機で細かく確かめていません）/ Check with `df`; if fragmentation is the reason, `--allow-fragmented` writes even without contiguous space (fragmented tracks are readable, but the option itself has not been examined closely on hardware) |
 | Dreamcast の A を押すのが間に合わなかった / Too slow pressing A | 60 秒で時間切れ。もう一度実行して、画面を見ながら A を押す / It times out after 60 seconds; run it again and press A while watching the screen |
 | 終わったのに GDmenu に新しいゲームが出ない / New games missing in GDmenu | `end` のあと Dreamcast をリセットしたか。番号が飛んでいたり、一覧を内蔵した GDmenu なら一覧の作り直しが要ることがあります（[使い方 §3](usage.md#3-gdmenu-でゲームを選ぶ--choosing-a-game-in-gdmenu)）/ Did you reset the Dreamcast after `end`? With gaps in numbering, or a GDmenu with a built-in list, you may need to rebuild the list ([Usage §3](usage.md#3-gdmenu-でゲームを選ぶ--choosing-a-game-in-gdmenu)) |
-| カードがおかしくなった気がする / The card seems damaged | PC でカードを `chkdsk` する。電源断の試験では FAT が壊れないことを確認していますが、ときどき確かめてください / Run `chkdsk` on the card from a PC. Power-cut tests kept the FAT consistent, but check now and then |
+| カードがおかしくなった気がする / The card seems damaged | PC でカードを `chkdsk` する。電源断の試験（650 か所あまり）はホスト上の模擬で FAT が壊れないことを確かめたもので（ログ R233）、実機でのカードの `chkdsk` はまだ行っていません。ときどき確かめてください / Run `chkdsk` on the card from a PC. The power-cut sweeps (650+ cut points) were host simulations that kept the FAT consistent (log R233); a `chkdsk` of a card after real-hardware use has not been done yet, so check now and then |
 | GUI が起動しない / The GUI will not start | PySide6 が入っていない（導入コマンドが表示されます）/ PySide6 is missing (the install command is printed) |
 
 ## 11. もっと詳しく / More detail
