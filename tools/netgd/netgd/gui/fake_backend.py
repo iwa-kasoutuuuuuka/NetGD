@@ -43,9 +43,9 @@ class FakeBackend(b.Backend):
     def _populate(self):
         self._mk("01", "GDMENU", {"disc.gdi": 120, "track01.bin": 1425312, "track02.raw": 1589952,
                                    "track03.bin": 52428800}, protected_folder=True)
-        self._mk("02", "CRAZY TAXI", {"disc.gdi": 100, "track01.bin": 1199520, "track02.raw": 1764000,
-                                       "track03.bin": 1185760000, "name.txt": 11})
-        self._mk("03", "SOUL CALIBUR", {"disc.cdi": 734003200, "name.txt": 13})
+        self._mk("02", "SAMPLE RACER", {"disc.gdi": 100, "track01.bin": 1199520, "track02.raw": 1764000,
+                                         "track03.bin": 1185760000, "name.txt": 13})
+        self._mk("03", "DEMO FIGHTER", {"disc.cdi": 734003200, "name.txt": 13})
         self._files["GDEMU.ini"] = 412
         self._files["netgd.bit"] = 368011
         # made-up saves (no real game's names or data): icons drawn by demo_vms() below

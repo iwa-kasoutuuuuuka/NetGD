@@ -46,7 +46,7 @@ class WindowSmoke(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertGreaterEqual(win.sd.topLevelItemCount(), 5)
         self.assertEqual(win.sd.topLevelItem(0).text(0), "01")
-        self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "CRAZY TAXI")
+        self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "SAMPLE RACER")
         self.assertTrue(win.slots.item(0).text().startswith("A1"))
         self.assertEqual(win.vmu_files.topLevelItemCount(), 3)
         self.assertTrue(win.btn_send.isEnabled())
@@ -111,7 +111,7 @@ class WindowSmoke(unittest.TestCase):
             self.assertIn("blocks free", win.slots.item(0).text())
             self.assertIn("Drag & drop", win.lbl_hint.text())
             self.assertEqual(win.lbl_xfer.text(), "Idle")
-            self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "CRAZY TAXI")   # tree kept, titles kept
+            self.assertEqual(win.sd.topLevelItem(1).text(COL_TITLE), "SAMPLE RACER")   # tree kept, titles kept
             self.assertTrue(win.lang_actions["en"].isChecked())
             win.set_language("ja")
             self.assertEqual(win.btn_connect.text(), "接続")
