@@ -3723,6 +3723,49 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
   - 深さ 2 では、PC の一度の送りが窓いっぱい（20 KiB、約 14 セグメント）まで届く。カードの書き（74 ms）の間にも届く。BBA のリングが溢れて順番違いが積まれると（R178）、範囲の CRC で 422 → 切断 → やり直しになる。データは壊れないが遅くなる。
   - R238 の手順 5（`--put-inflight 1` で比べる）で、遅くなったり止まりが繰り返したりしないかを見る。
 
+### R242 netgd-menu の引き渡しのリセットで GDmenu に戻る：`52 82` のあとの最初の DC_RSTn は `reset_goto` にしない（Opus）
+
+- 担当：Opus。ブランチ `fix/rst-grace`（worktree `H:\OpenGDEmu-rst`、`build/netgd-b4` の 219a6fda から）。push・マージしていない。実機・probe・dcload には触れていない。
+- 実機で見たこと（2026-12-06）：
+  - netgd-menu（`tools/netgd-menu`、GDmenu から dcload-ip で起動した KOS）が `52 82 15` を送って OK を受ける。そのあと KOS の `arch_menu()` でも `arch_reboot()`（0xA0000000 へ飛ぶ）でも、選んだゲームでなく **GDmenu（フォルダ 01）** が起動した。
+  - START →「BIOS メニューへ」（`52 82` なし）でも GDmenu が自動で起動した。
+  - カードの GDEMU.ini は `reset_goto = 1`。
+- 原因：
+  - 引き渡しで DC_RSTn が落ちる（ラッパーの W_RST 0x16 の数）。`health()` が `rst_pend` を立て、`rst_goto` が `reset_goto` のフォルダ 01 をマウントし直していた。
+  - GDmenu のフックの下で起動した KOS の `arch_menu` は、システムのベクタを通ってハードのリセットになると考えている（R208：GDmenu から起動したゲームの ABXY+Start は DC_RSTn、直接起動したゲームでは DC_RSTn なし）。
+  - GDmenu 自身の起動は DC_RSTn を出さない（R208）ので、今まで問題にならなかった。
+- 直し方（案 a）：
+  - `52 82` が GOOD で答えたとき（マウントした、または同じフォルダで GOOD）、その時刻を覚える（`T_GD`、`serve` の `gdemu_switch` の後）。
+  - 次の DC_RSTn の落ちが 8 s 以内なら `reset_goto` に戻さない。ログは `PF b4 rst goto skip after gd`。
+  - 覚えた時刻は DC_RSTn の落ちのたびに消す。だから 2 回目のリセット（ゲーム中のリセット → GDmenu）は今までどおり。
+  - 判定は純粋な関数 `psload::b7ini::rst_skip(goto, t_gd, t_fall)`、窓は `GD_GRACE_MS = 8_000`。
+  - `52 81`（GDmenu の一覧の送り）と、失敗した `52 82`（CHECK）では覚えない。
+- 8 s にした理由：
+  - KOS の終わりとリセットは `52 82` の答えから 1 s もかからないはず（実測はしていない）。
+  - 新しいゲームの最初の 8 s に人がリセットを押すと、そのゲームがもう一度起動する（1 回だけ）。
+  - 49.7 日（ms の数の一周）リセットが無いまま残った印は、窓に入ると 1 回だけ飛ばしうる。実害はないので消す道は足していない。
+- リセットの道のほかの処理は変えていない：
+  - `srst`：CD-DA の停止、SECNR の書き直し、RESET_SEEN の消去。
+  - `health`：SD 書き込みセッションの終わり（`sdw::on_dc_reset`）、ボタンの窓の取り消し（`sw.cancel`、`52 82` が `sw.clear` 済みなので普通は何もしない）。
+  - 飛ばしたときは `rst_goto` を通らないので、窓・UNIT ATTENTION・ディスク交換の知らせは出ない。
+  - ドライブは `52 82` の `drv_new`（standby、sense なし、電源投入と同じ形）のまま。BIOS は電源投入のときと同じように新しいディスクを読む。
+- 大きさ（製品の設定：`b4,resident`、`NETGD_B4_DIR=01`、`NETGD_B4_NOP=auto`、`NETGD_B8_RD=v7n`、`DEFMT_RTT_BUFFER_SIZE=4096`）：
+  - 前（219a6fda）：.text 106,120 B、.data 904 B、イメージ 113,664 B。
+  - 後：.text 106,180 B（+60）、.data 904 B、イメージ 113,664 B（上限 114,176 B、残り 512 B のまま）。
+  - 最初の形（印を `Srv` の `Option<u32>` に置き、`gdemu_switch` の中の 2 か所で立てる）は `run_inner` が +200 B 太って、イメージが 114,176 B（残り 0）になった。印を静的変数にして、`serve` の 1 か所で立てる形にした。
+- 試験：
+  - `common/psload/tests/b7ini.rs` `rst_skip_after_host_switch`：窓の中・外・ms の一周・2 回目のリセット・切り替えなし・`reset_goto` なし。
+  - psload の全試験 413 件 OK。
+  - ci-local `--only builds,tests`：19 件 OK、FAIL 0（build-netgd* 6 構成、test-common-psload を含む）。
+- 実機用（書き込みはしていない）：
+  - `H:\netgd-test\hwkit\fw\NETGD-rstgrace.OGF`（114,688 B、詰め物あり）。sha256 は `553a60179f05a6a9e08b0b68062617d9886d035b51d756d2bac007c1d3069c53`。
+  - `H:\netgd-test\hwkit\ogfput\netgd-ogfput-rstgrace.elf`（`/pc/netgd-test/hwkit/fw/NETGD-rstgrace.OGF` を読む）。sha256 は `7140e8b594d8b3fe75c765ee7d1e4cb6db60904c44c8d46ef9f4de169ec99af6`。
+- 実機で見ること：
+  - netgd-menu で別のフォルダを選ぶ → `arch_menu`／`arch_reboot` → 選んだゲームが起動する。ログに `PF b4 rst goto skip after gd`。
+  - そのゲームの中でリセット（8 s より後）→ GDmenu に戻る。
+  - START →「BIOS メニューへ」（`52 82` なし）→ 今までどおり GDmenu（直していない）。
+  - 引き渡しで DC_RSTn が 2 回、別々の `health` に分かれて落ちると、2 回目で GDmenu に戻る。ログの `PF b4 rstn n=` の数で確かめる。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3825,3 +3868,4 @@ etgd-test\hwkit\MANIFEST.txt`、commit cb9584eb）。`hw-session.ps1` を疑似 
 | 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
 | 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |
 | 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
+| 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（実機未確認） |
