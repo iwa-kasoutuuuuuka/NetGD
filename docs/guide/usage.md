@@ -116,8 +116,8 @@ detect_time=250
 
 ## 7. CD 音声 / CD audio
 
-CD 音声のトラックは動きます。Dreamcast の BIOS の CD プレーヤー（再生・曲送り・一時停止・停止）と KallistiOS のプログラムで確認しました。ゲーム中の音楽や、繰り返し再生は、耳での確認がまだ残っています（**実機で一部未確認**）。
-CD audio tracks work. They were checked with the Dreamcast BIOS CD player (play, skip, pause, stop) and with KallistiOS programs. In-game music and looping still need an ear check (**partly unverified on hardware**).
+CD 音声のトラックは動きます。Dreamcast の BIOS の CD プレーヤー（再生・曲送り・一時停止・停止）と KallistiOS のプログラムで確認しました。ゲーム中の音楽（曲の切り替え、繰り返し、読み込み中の再生）も、CD 音声を使うゲーム 1 本で耳で確かめました（Redump の cue/bin をそのまま置いたもの）。
+CD audio tracks work. They were checked with the Dreamcast BIOS CD player (play, skip, pause, stop) and with KallistiOS programs. In-game music (track changes, looping, playing during loads) was also ear-checked with one game that uses CD audio (a Redump cue/bin copied as-is).
 
 ## 8. ファームウェアの更新（SD から）/ Firmware update from the SD card
 
@@ -165,7 +165,6 @@ Usage and button assignments are in [`tools/netgd-menu/README_ja.md`](../../tool
 - **読み込みの速さ**は純正の約 7〜9 割です（大きな読みの平均で、現在の既定の読み方は約 2,200 KiB/s。純正は約 2,279 KiB/s で、測り方が同じではありません）。 / **Read speed** is about 70-90 % of stock (large reads average about 2,200 KiB/s with the current default read path; stock is about 2,279 KiB/s, measured under different conditions).
 - MDS / CCD は非対応です。 / MDS / CCD images are not supported.
 - 複数枚組のゲームでのディスクの入れ替えは未確認です。 / Disc swapping in a multi-disc game is untried.
-- ゲーム中の CD 音声と繰り返しは、耳での確認が残っています。 / In-game CD audio and looping still need an ear check.
 - 遊んでいる最中にカードを差し替えること（活線挿抜）は対象外です。 / Swapping the card while running is not supported.
 - 電源投入のたびに起動する場所は 1 つ（`01` または `reset_goto`）で、選べるのは GDmenu などのメニュー経由です。 / One folder is booted at power-on (`01` or `reset_goto`); you choose games through a menu such as GDmenu.
 - 純正の GDEMU の機能のうち、まだ入っていないものがあります。差の一覧は [`docs/research/gdemu6-and-parity.md`](../research/gdemu6-and-parity.md)（日本語）にあります。 / Some stock GDEMU features are not in yet; the gap list is in [`docs/research/gdemu6-and-parity.md`](../research/gdemu6-and-parity.md) (Japanese).
