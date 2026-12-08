@@ -1,7 +1,7 @@
 # 次の実機試験：rstgrace・netgd-menu の起動とリセット・GUI・CMD18 の A/B・最後のファーム
 
 - 書いた人：Opus（2026-12-06、LOG R243 の続き）。実機は使っていない。手順と PC 側のスクリプトだけ。
-- 前回：2026-12-06（LOG R243「HW session 2026-12-06」）。R238 のパイプラインの netgd-mgr をフォルダ 180（GDmenu **#33**）に入れた。netgd-menu でゲームを選ぶと GDmenu に戻る（KOS のハンドオフの DC_RSTn で reset_goto が働く）→ LOG R242（`fix/rst-grace`、7b478cbb で `build/netgd-b4` に入った）で直した：`52 82` のあと 8 s の中の最初の DC_RSTn では reset_goto をしない。
+- 前回：2026-12-06（LOG R243「HW session 2026-12-06」）。R238 のパイプラインの netgd-mgr をフォルダ 180（GDmenu **#33**、12-08 にフォルダ 18 を足したので今は **#34**）に入れた。netgd-menu でゲームを選ぶと GDmenu に戻る（KOS のハンドオフの DC_RSTn で reset_goto が働く）→ LOG R242（`fix/rst-grace`、7b478cbb で `build/netgd-b4` に入った）で直した：`52 82` のあと 8 s の中の最初の DC_RSTn では reset_goto をしない。
 - PC 側のスクリプト：`tools/netgd/hwtest/hw-session-next.ps1`（PowerShell 5.1）。区切りごとに **ON THE DREAMCAST:**（Dreamcast ですること）と **THE TV MUST SHOW:**（テレビに出るはずのもの）を出し、Enter・y/n・番号・ストップウォッチ（Enter 2 回）を待つ。止まったら続けるコマンドを出す。
 - 記録：`H:\netgd-test\hw-next-<日時>.txt`（全部）。状態と結果は **P0 ごとのフォルダ** `H:\netgd-test\hwkit\session-next\<P0 の日時>\`（`results.txt`、CMD18 の時間 `cmd18.csv`、カードの一覧 `p0-root.json`・`g3-before.json` など）。`session-next\current.txt` が最後の P0 を指し、ほかの区切りはそのフォルダで続ける（別のものは `-SessionId <日時>`）。結果の行は `session-next\results-all.txt` にも足す。
 
@@ -70,20 +70,20 @@ cd H:\OpenGDEmu-hwprep\tools\netgd\hwtest      # （マージ後は本流の too
 .\hw-session-next.ps1 -Section R -AllowFlash    # 戻し
 ```
 
-カードの番号が違うときは `-CtFolder 16 -CtPos 15 -CueFolder 179 -MgrSlot 180 -MgrMenuPos 33` で変える（既定は 12-06 の値）。
+カードの番号が違うときは `-CtFolder 16 -CtPos 15 -CueFolder 179 -MgrSlot 180 -MgrMenuPos 34` で変える（既定は 12-08 の値。フォルダ 18 を足したので netgd-mgr は #33 → #34）。
 
 ## 3. 区切りごとの手順
 
 ### P0 準備（netgd-mgr、フォルダ 180）— 5 分
 
 1. 電源を入れる。テレビ：GDmenu の一覧。
-2. GDmenu で **#33（フォルダ 180、NetGD Manager）** を選んで A。テレビ：netgd-mgr の画面（IP 192.168.10.2）。数秒で出る。Enter。
+2. GDmenu で **#34（フォルダ 180、NetGD Manager）** を選んで A。テレビ：netgd-mgr の画面（IP 192.168.10.2）。数秒で出る。Enter。
 3. スクリプトがキットのハッシュを出し（`MISSING` が無いこと）、info・df・カードの一覧（読むだけ）と **GDmenu の位置の表**（`hwkit_util.py positions`：ファーム・GUI・netgd-menu と同じ数え方）を出す。
 4. `/NGHWTEST` の中身（PIPEBIG.BIN・PIPE2M.BIN）を表示（まだ消さない）。
 5. カードの `NETGD.OGF` を PC に読み、キットのどれと同じかを出す（`RESULT: P0 card NETGD.OGF = …`）。
 6. `end`（セッションを閉じる。何も書いていない）。
 
-合格：表で CRAZY TAXI（16）が **15**、フォルダ 180 が **33**。違えば止めて番号を確かめる（スクリプトの既定を変える）。
+合格：表で CRAZY TAXI（16）が **15**、フォルダ 180 が **34**。違えば止めて番号を確かめる（スクリプトの既定を変える）。
 
 ### F（a）rstgrace を入れる — 10 分
 
@@ -97,7 +97,7 @@ cd H:\OpenGDEmu-hwprep\tools\netgd\hwtest      # （マージ後は本流の too
 3. **A を長押し**（約 3 秒）→ テレビ：緑で「**Installed: the drive runs the new firmware (… bytes).**」
 4. スクリプトの問いに番号で答える（1 = Installed）。dc-tool-ip の窓はスクリプトが閉じる。
 5. **電源を切り、5 秒待って入れる**。テレビ：GDmenu。
-6. スクリプト：GDmenu → #33 で netgd-mgr を起動 → カードの `NETGD.OGF` が rstgrace のハッシュか確かめる → `end`。
+6. スクリプト：GDmenu → #34 で netgd-mgr を起動 → カードの `NETGD.OGF` が rstgrace のハッシュか確かめる → `end`。
 
 合格：「Installed」、電源を入れ直したあと GDmenu が出る、カードの `NETGD.OGF` = rstgrace。
 不合格：赤い字（「Nothing was written」など）→ そのまま写真を撮り、§4 の戻し（何も書かれていなければ戻す必要はない）。
@@ -123,8 +123,8 @@ netgd-menu は毎回 dcload-ip から（`menu\netgd-menu.elf`、フォルダ 01 
 
 GUI はスクリプトが `py -3 -m netgd.gui`（この worktree のソース）で起動する。GUI で「接続」（ホスト 192.168.10.2）。
 
-- **G0 試験用フォルダを作る**：RESET → GDmenu → #33 → netgd-mgr。スクリプトが `/900` と `/905` を作り、それぞれに `NGRNTEST.TXT`（印 A と B）を置く（Dreamcast が A を求めたら A）。位置の表で 900・905 は「skip」（イメージなし）、ほかの位置は P0 と同じ。
-- **G1 GDmenu # 列**：スクリプトが期待の表を出す。GUI の SD の木の「GDmenu #」列が同じか（CRAZY TAXI 15、フォルダ 180 は 33、900・905 は「スキップ」）、M で netgd-menu に出た番号とも同じか、テレビの GDmenu でフォルダ 180 が 33 番目か、を y/n で。
+- **G0 試験用フォルダを作る**：RESET → GDmenu → #34 → netgd-mgr。スクリプトが `/900` と `/905` を作り、それぞれに `NGRNTEST.TXT`（印 A と B）を置く（Dreamcast が A を求めたら A）。位置の表で 900・905 は「skip」（イメージなし）、ほかの位置は P0 と同じ。
+- **G1 GDmenu # 列**：スクリプトが期待の表を出す。GUI の SD の木の「GDmenu #」列が同じか（CRAZY TAXI 15、フォルダ 180 は 34、900・905 は「スキップ」）、M で netgd-menu に出た番号とも同じか、テレビの GDmenu でフォルダ 180 が 33 番目か、を y/n で。
 - **G2 VMU のアイコン（読むだけ）**：A1 に VMU（どれでもよい、書かない）。スクリプトが `vmu ls a1` を出す。GUI の VMU の欄で A1 を選ぶ → 各セーブにアイコン（複数枚なら選んでいる間アニメーション）・名前・ブロック数・説明。「?」のアイコン（VMS ヘッダなし）があれば名前をメモ。**復元・追加・削除は押さない**。
 - **G3 番号の整理（試験用フォルダだけ）**：
   - 決めたこと（安全のため）：本物のゲームのフォルダは**一切動かさない**。整理の対象は 900 以上の試験用フォルダだけ（P0 で 900 以上の番号フォルダが無いことを確かめ済み、試験用フォルダはイメージなしなので GDmenu の位置も変わらない）。「詰める」は本物のフォルダを動かす計画になるので、**プレビューを見るだけで実行しない**。

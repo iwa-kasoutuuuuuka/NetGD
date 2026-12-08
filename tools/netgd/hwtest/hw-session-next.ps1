@@ -30,7 +30,7 @@ param(
     [string]$DcHost = '192.168.10.2',
     [int]$Port = 80,
     [int]$MgrSlot = 180,
-    [int]$MgrMenuPos = 33,
+    [int]$MgrMenuPos = 34,   # 33 until 2026-12-08; folder 18 (CD-DA test game) moved it to 34
     [int]$CtFolder = 16,
     [int]$CtPos = 15,
     [int]$CueFolder = 179,
@@ -514,7 +514,7 @@ $Sections['G1'] = @{ need = 'netgd-mgr running, GUI'; run = {
     Get-Content (Join-Path $sess 'results.txt') | Where-Object { $_ -match 'netgd-menu .* \(shown as' } | ForEach-Object { Log "      from M: $_" }
     $ok = Ask "The GUI's GDmenu # column equals the table above (CRAZY TAXI $CtPos, folder $MgrSlot = $MgrMenuPos, the test folders show skip)?"
     $menu = Ask 'And netgd-menu showed the same numbers (from M; y if not looked at)?'
-    $gd = Ask "GDmenu on the TV lists folder $MgrSlot as entry #$MgrMenuPos (as on 12-06)?"
+    $gd = Ask "GDmenu on the TV lists folder $MgrSlot as entry #$MgrMenuPos (34 since folder 18 was added on 12-08)?"
     Result "G1 GUI GDmenu # = table: $ok; netgd-menu: $menu; GDmenu #${MgrMenuPos}: $gd"
 } }
 
