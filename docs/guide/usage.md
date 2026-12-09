@@ -162,7 +162,7 @@ Usage and button assignments are in [`tools/netgd-menu/README_ja.md`](../../tool
 
 ## 11. 既知の制限 / Known limits
 
-- **読み込みの速さ**は純正の約 7〜9 割です（大きな読みの平均で、現在の既定の読み方は約 2,200 KiB/s。純正は約 2,279 KiB/s で、測り方が同じではありません）。 / **Read speed** is about 70-90 % of stock (large reads average about 2,200 KiB/s with the current default read path; stock is about 2,279 KiB/s, measured under different conditions).
+- **読み込みの速さ**は純正とほぼ同じです（大きな読みの平均で、現在の既定の読み方は約 2,200 KiB/s、純正は約 2,279 KiB/s で約 97 %。測り方は同じではありません）。 / **Read speed** is about the same as stock (large reads average about 2,200 KiB/s with the current default read path; stock is about 2,279 KiB/s, so about 97 %, measured under different conditions).
 - MDS / CCD は非対応です。 / MDS / CCD images are not supported.
 - 複数枚組のゲームでのディスクの入れ替えは未確認です。 / Disc swapping in a multi-disc game is untried.
 - 遊んでいる最中にカードを差し替えること（活線挿抜）は対象外です。 / Swapping the card while running is not supported.
