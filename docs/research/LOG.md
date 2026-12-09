@@ -3795,6 +3795,28 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - これで README の CD 音声の行の「ゲーム中」「繰り返し」は確認済みにした。cue/bin を直接置いたゲームの起動の確認も 2 本目（R226 の Crazy Taxi に続いて）。
 - 関連：R201・R203（CD-DA の形式・v55r）、R222・R226・R230（cue/bin）、R238。
 
+### R245 HW session 2026-12-08・09：rstgrace（R242）の書き込み、netgd-menu の起動とリセット、GUI の実機の確認（ユーザー、Opus が記録）
+
+- 手順：`tools/netgd/hwtest/hw-session-next.ps1`（12-08 は P0・F・M、12-09 は P0・G0〜G5）。記録は `H:\netgd-test\hwkit\session-next\20261208-231402\` と `20261209-211523\`（ローカルだけ）。GDmenu の位置は CRAZY TAXI（フォルダ 16）= 15、cue のフォルダ 179 = 33、netgd-mgr（フォルダ 180）= **34**（12-08 にフォルダ 18 を足したため、R244）。
+- **F（12-08）**：dcload-ip から `netgd-ogfput-rstgrace.elf` で rstgrace（`NETGD-rstgrace.OGF`、sha256 `553a6017…`）を書いた →「Installed」。電源の入れ直しのあと、カードの `NETGD.OGF` = rstgrace、ファームの文字列 `netgd-b4 ogfw`。書く前のカードは b8i-v7n（sha256 `b2276f84…`）。
+- **M（12-08、netgd-menu は dcload-ip から）**：
+  - M1：netgd-menu → CRAZY TAXI（フォルダ 16）→ **ゲームが起動した**（SEGA のロゴ → タイトル、29.2 s）。R243 の「GDmenu に戻る」は **R242 で直った**。
+  - M2：netgd-menu → cue のフォルダ 179 → ゲームのタイトル画面（46.3 s）。
+  - M3：netgd-menu で起動したゲームの中で、12 s 後のリセット → GDmenu（期待どおり：猶予の 8 s の外）。
+  - M4：GDmenu → CRAZY TAXI（11.9 s）→ 12 s 後のリセット → GDmenu（今までの動きは変わらない）。
+  - M5（猶予の中のリセット 2 回）：途中でユーザーが電源を切ったので**判定なし**（記録は first=other・second=other）。次の機会にやり直す。
+  - M6・M7（START →「Go back to the BIOS menu」）はしなかった。
+  - 気づき：netgd-menu からの起動（29.2 s）は GDmenu からの起動（11.9 s）より遅い。ハンドオフ（BIOS の経由）の時間と思われるが、まだ調べていない。
+- **G（12-09、GUI、ファームは rstgrace）**：
+  - G0：試験用のフォルダ 900・905（`NGRNTEST.TXT` だけ）を作った。イメージがないので、どちらも GDmenu の位置は skip。
+  - G1：GUI の「GDmenu #」の列が `positions` の表と一致（CRAZY TAXI 15、フォルダ 180 = 34、900・905 = スキップ）。
+  - G2：VMU の欄（A1、14 件）：アイコン・名前・ブロック・説明がすべて出た。「?」のアイコンは VMS の見出しを持たない 1 件だけ（ゲームのセーブではないファイル。期待どおり）。読むだけ。
+  - G3：「番号の整理」：「詰める」はプレビューだけで「やり直す」。905 → 903（「番号を指定」）と 900 ↔ 903（「下へ」）を実行。確認の画面は期待の名前の変更だけ、目印のファイルは /900 = B・/903 = A（期待どおり）、`diffsnap` で試験用のフォルダの外の変化 0。
+  - G4：ユーザーが DELETE と入力した後に、GUI で `/NGHWTEST`（R243 の試験データ、512 MiB + 2 MiB）を削除、スクリプトが 900・903 を削除。カードは P0 と比べて、この 2 つ以外は同じ。
+  - G5：GUI の「ファームウェア更新」に同じ rstgrace の OGF と汎用の `netgd-ogfput.elf` → dcload-ip で「The drive already runs this firmware. Nothing to do.」（何も書かない）。GUI はその後も問題なく、普通に閉じた。
+- まだしていないこと：M5 のやり直し、C（R239 の CMD18 の A/B）、Z（最後のファームの選択）。カードは rstgrace のまま。
+- 関連：R239・R240・R242・R243・R244、`docs/research/hw-session-next.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3897,4 +3919,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-05 | PC の GUI とコマンドは PyInstaller の **1 フォルダ**（`netgd-gui.exe` と `netgd.exe` が `_internal\` を共有）。Qt は QtCore／QtGui／QtWidgets だけ、ssl・numpy は外す。exe の隣の netgd-mgr.cdi／.elf・dc-tool-ip.exe を環境変数の次に探す。exe は git に入れない（R232） | 1 ファイルは起動のたびに展開して遅い。2 つの exe で Python と Qt を 1 つに。61 MB に収まる | Opus（実機未確認） |
 | 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |
 | 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
-| 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（実機未確認） |
+| 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（2026-12-08 実機確認、R245） |
