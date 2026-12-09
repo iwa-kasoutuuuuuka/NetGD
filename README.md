@@ -146,7 +146,7 @@ probe-rs reset    --chip ATSAM3U2E --protocol swd --speed 100
 | # | 目標 | Goal | 状況 / Status |
 |---|------|------|---------------|
 | **G1** | **GDEMU 6.0 基板で動く**（上流は v5.5 / v5.15b クローンのみ） | **Run on GDEMU 6.0 boards** (upstream targets v5.5 / v5.15b clones only) | **達成（実機確認 2026-12-02）**：MCU は ATSAM3U2E、FPGA は **AGM AG16KDDF256**（ビットストリーム v55r は EP2C5 用で、SD から `NETGD.BIT` として読む）。電源投入から GDmenu、GDI / CDI、CD 音声、市販ゲームまで動く / **Achieved (verified on hardware, 2026-12-02):** ATSAM3U2E MCU; the bitstream v55r is loaded from the SD card as `NETGD.BIT`. Boots to GDmenu at power-on and serves GDI / CDI, CD audio and commercial games |
-| **G2** | **ブロードバンドアダプタ（BBA）経由で SD カードにゲームイメージを書き込む**（本家 GDEMU では不可） | **Write game images to the SD card over the Broadband Adapter** (the original GDEMU cannot) | ファーム側（F1〜F8）、PC 側の netgd-send、Dreamcast 側の netgd-recv・netgd-t2・netgd-menu を実装済み。純正 GDEMU 6.0 上の BBA 転送の計測はあるが、NetGD 本体での SD への書き込みは 6.0 では未検証（dcload-ip の BBA は動く） / Firmware fixes F1–F8, the PC tool netgd-send and the Dreamcast apps netgd-recv, netgd-t2 and netgd-menu are in. BBA transfers were measured on a stock 6.0, but the SD write path is not verified with NetGD on 6.0 (dcload-ip over the BBA does work) |
+| **G2** | **ブロードバンドアダプタ（BBA）経由で SD カードにゲームイメージを書き込む**（本家 GDEMU では不可） | **Write game images to the SD card over the Broadband Adapter** (the original GDEMU cannot) | ファーム側（F1〜F8）、PC 側の netgd-send、Dreamcast 側の netgd-recv・netgd-t2・netgd-menu を実装済み。**達成（実機確認 b7v14 以降、LOG.md R215〜R219・R231・R238・R244・R245）**：NetGD 6.0 で BBA 経由の SD 書き込みが動く。512 MiB の PUT が 815 KiB/s（R238）、Redump の cue/bin 1.1 GiB を `netgd send` で送って起動・再生まで確認（R244）、GUI の番号振り直し・削除・ファーム更新も実機で確認（R245） / **Achieved (verified on hardware from b7v14 on; LOG.md R215–R219, R231, R238, R244, R245):** SD writes over the BBA work on NetGD 6.0. A 512 MiB PUT ran at 815 KiB/s (R238), a 1.1 GiB Redump cue/bin sent with `netgd send` booted and played (R244), and GUI renumber, delete and firmware update were confirmed on hardware (R245) |
 | **G3** | **本家 GDEMU と同等の機能を持ち、より高性能** | **Match the original GDEMU's features, with better performance** | 一部（2026-12-03）：GDmenu 用の `0x52`、番号フォルダ、ボタンでの次のディスク（純正と同じ切替の窓）、`GDEMU.ini`（`open_time`・`detect_time`・`reset_goto`）、リセットで `reset_goto` に戻ることは実機で動く。読み込み速度は b7v5・b7v6 で約 3.7 倍、v7n（既定）で純正とほぼ同じ（大きな読みの平均で約 97 %）。残りはイメージの形式、`CD_READ` の変種、常駐部（ブートローダー）、堅牢性、速度。計画は B7 / Partly (2026-12-03): `0x52` for GDmenu, numbered folders, next-disc on the button (with a stock-like change window), `GDEMU.ini` (`open_time`, `detect_time`, `reset_goto`) and returning to `reset_goto` on reset work on hardware. Reads got ~3.7x faster in b7v5/b7v6 and, with v7n (the default), are about as fast as stock (~97 % on the average of large reads). Remaining: image formats, `CD_READ` variants, the resident updater / bootloader, robustness, and speed. Plan: B7 |
 
 詳細な計画（フェーズ、モデルの役割分担、未解決の課題）は [`docs/PLAN.md`](docs/PLAN.md) にあります。
@@ -181,9 +181,9 @@ History of the stock-GDEMU tests and the bring-up (as of 2026-11-23); the curren
 | netgd-menu | 起動し、NetGD がないことを正しく表示 / Boots and correctly reports that NetGD is absent |
 | gdprobe seq 25c | 長さちょうどの G1 DMA 20 件がすべて完了 / All 20 exact-length G1 DMA reads completed |
 
-純正ファームは消えていますが、NetGD は起動するようになりました。BBA は dcload-ip 経由で実機で動いています。NetGD 本体での SD への BBA 書き込みの試験はこれからです。
+純正ファームは消えていますが、NetGD は起動するようになりました。BBA は dcload-ip 経由で実機で動いています。NetGD 本体での SD への BBA 書き込みは、その後に実機で確認済みです（上の状況表の「BBA 経由の SD への書き込み（G2）」を参照）。
 
-The stock firmware is gone, but NetGD now boots, and the BBA works on hardware through dcload-ip. Testing the BBA-to-SD write path with NetGD is still to do.
+The stock firmware is gone, but NetGD now boots, and the BBA works on hardware through dcload-ip. The BBA-to-SD write path with NetGD has since been verified on hardware (see the "SD writes over the BBA (G2)" row of the status table above).
 
 ## 構成 / Layout
 
