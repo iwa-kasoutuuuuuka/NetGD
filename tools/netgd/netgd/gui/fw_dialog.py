@@ -10,10 +10,10 @@ import os
 import time
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-    QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from netgd import ogfrun
@@ -55,7 +55,19 @@ class FirmwareDialog(QDialog):
 
     def _build(self):
         col = theme.colors()
-        v = QVBoxLayout(self)
+        # everything above the buttons scrolls, so the window can be made smaller than its contents on a
+        # low-resolution screen (or a screen partly covered by the taskbar) and the buttons stay visible
+        outer = QVBoxLayout(self)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)   # only on screens under 720 px wide
+        body = QWidget()
+        v = QVBoxLayout(body)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.scroll.setWidget(body)
+        outer.addWidget(self.scroll, 1)
+        self.setSizeGripEnabled(True)
         self.warn = _plain(QLabel())
         self.warn.setWordWrap(True)
         f = self.warn.font()
@@ -138,7 +150,7 @@ class FirmwareDialog(QDialog):
         for b_, key in ((self.btn_start, "fw.start"), (self.btn_stop, "fw.stop"), (self.btn_close, "fw.close")):
             self._bind(b_.setText, key)
             bh.addWidget(b_)
-        v.addLayout(bh)
+        outer.addLayout(bh)
 
         self.btn_file.clicked.connect(self._pick_file)
         self.btn_elf.clicked.connect(self._pick_elf)
@@ -146,6 +158,43 @@ class FirmwareDialog(QDialog):
         self.btn_start.clicked.connect(self.start)
         self.btn_stop.clicked.connect(self.stop)
         self.btn_close.clicked.connect(self.reject)
+
+    def showEvent(self, event):
+        QDialog.showEvent(self, event)
+        if not getattr(self, "_fitted", False):
+            self._fitted = True
+            self.fit_to_screen()
+
+    def fit_to_screen(self):
+        """Size the window for all its contents, but never larger than the screen's free area (without the
+        taskbar), and move it fully onto that area; what does not fit scrolls"""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        body = self.scroll.widget()
+        # the title bar and borders (not known yet before the first paint on some platforms: assume Windows')
+        frame_w = self.frameGeometry().width() - self.geometry().width()
+        frame_h = self.frameGeometry().height() - self.geometry().height()
+        if frame_h <= 0:
+            frame_w, frame_h = 16, 40
+        # the whole body plus what is outside the scroll area (margins, buttons, a scroll bar)
+        extra_w = self.sizeHint().width() - self.scroll.sizeHint().width()
+        extra_h = self.sizeHint().height() - self.scroll.sizeHint().height()
+        want_w = max(self.minimumWidth(), body.sizeHint().width() + extra_w
+                     + self.scroll.verticalScrollBar().sizeHint().width())
+        w = min(want_w, avail.width() - frame_w)
+        # the wrapped labels' height at the width the body will really get
+        bw = max(1, w - extra_w - self.scroll.verticalScrollBar().sizeHint().width())
+        lay = body.layout()
+        want_h = ((lay.totalHeightForWidth(bw) if lay.hasHeightForWidth() else body.sizeHint().height())
+                  + extra_h)
+        h = min(want_h, avail.height() - frame_h)
+        self.setMinimumWidth(min(self.minimumWidth(), w))
+        self.resize(w, h)
+        x = min(max(self.x(), avail.left()), avail.right() + 1 - w - frame_w)
+        y = min(max(self.y(), avail.top()), avail.bottom() + 1 - h - frame_h)
+        self.move(max(x, avail.left()), max(y, avail.top()))
 
     def _row(self, edit, button):
         w = QWidget()

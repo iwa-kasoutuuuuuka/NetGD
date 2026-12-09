@@ -237,6 +237,32 @@ class Dialog(unittest.TestCase):
         self.assertTrue(dlg.btn_close.isEnabled())
         dlg.close()
 
+    def test_fits_a_small_screen(self):
+        # the window never grows past the screen's free area; the contents scroll and the buttons stay inside
+        la = FakeOgfLauncher(pad="A", pad_delay=0)
+        dlg, _asked = self.make(la)
+        dlg.show()
+        QApplication.processEvents()
+        avail = dlg.screen().availableGeometry()
+        fg = dlg.frameGeometry()
+        self.assertLessEqual(fg.height(), avail.height())
+        self.assertLessEqual(fg.width(), avail.width())
+        self.assertTrue(avail.contains(fg.topLeft()))
+        self.assertLessEqual(dlg.minimumSizeHint().height(), avail.height())
+        # made smaller than its contents: the body scrolls and the buttons stay inside the window
+        small = max(dlg.minimumSizeHint().height(), 250)
+        self.assertLess(small, dlg.scroll.widget().sizeHint().height())
+        dlg.resize(dlg.width(), small)
+        QApplication.processEvents()
+        self.assertEqual(dlg.height(), small)
+        self.assertGreater(dlg.scroll.verticalScrollBar().maximum(), 0)
+        for b in (dlg.btn_start, dlg.btn_stop, dlg.btn_close):
+            self.assertTrue(b.isVisible())
+            r = b.geometry()
+            r.moveTopLeft(b.mapTo(dlg, b.rect().topLeft()))
+            self.assertTrue(dlg.rect().contains(r))
+        dlg.close()
+
     def test_bad_file_cannot_start(self):
         with open(self.ogf, "wb") as f:
             f.write(b"garbage" * 100)
