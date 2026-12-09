@@ -12,6 +12,7 @@ import sys
 
 from . import DEFAULT_HOST, DEFAULT_PORT, __version__
 from . import client as cl
+from . import imgconv
 from . import launch as launchmod
 from . import msg
 from . import ops
@@ -107,6 +108,8 @@ def cmd_send(c):
                   pc_files=kw["pc_files"], resume=t("resume_note") if kw.get("resuming") else ""))
         elif key == "estimate":
             c.p(kw["line"])
+        elif key == "convert":
+            c.p(t("convert", **kw))
         elif key in ("rearm", "commit", "pull"):
             if not a.quiet:
                 print("", file=c.err)
@@ -123,6 +126,18 @@ def cmd_send(c):
         c.j(r)
     else:
         c.p(t("send_done", folder=r["folder"], size=human(r["bytes"]), sec=r["seconds"]))
+    return EXIT_OK
+
+
+def cmd_convert(c):
+    """offline (no Dreamcast): .ccd / .mds / .iso -> disc.cdi or a GD cue set in OUTDIR, for a card reader"""
+    a = c.a
+    r = imgconv.convert(a.image, a.outdir, force=a.force, log=lambda k, kw: c.p(t(k, **kw)))
+    if a.json:
+        c.j(r)
+    else:
+        c.p(t("convert_done", outdir=os.path.abspath(a.outdir), kind=r["kind"], files=" ".join(r["files"]),
+              title=r["title"]))
     return EXIT_OK
 
 
@@ -399,7 +414,7 @@ def build_parser():
     p.set_defaults(func=cmd_info)
 
     p = sub.add_parser("send", help="write a .gdi/.cdi, or a Redump GD-ROM .cue with its .bin files, to the SD card "
-                                    "(resumable)")
+                                    "(resumable); a .ccd / .mds / self-boot .iso is converted on the PC first")
     p.add_argument("image")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--slot", type=_slot_arg, help="numbered folder N, or auto (default when no --name)")
@@ -412,6 +427,13 @@ def build_parser():
     p.add_argument("--allow-fragmented", action="store_true")
     p.add_argument("--no-verify", action="store_true", help="skip the read-back before the commit")
     p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser("convert", help="offline, no Dreamcast: convert a .ccd (+.img) / .mds (+.mdf) / self-boot .iso "
+                                       "into disc.cdi, or a GD-ROM cue set, in OUTDIR (copy it to the card yourself)")
+    p.add_argument("image")
+    p.add_argument("outdir")
+    p.add_argument("--force", action="store_true", help="replace files of an earlier conversion in OUTDIR")
+    p.set_defaults(func=cmd_convert)
 
     p = sub.add_parser("install-mgr", help="put netgd-mgr.cdi on the SD card and mark its folder as netgd-mgr's own "
                                            "(NETGD-MGR.TAG; the Dreamcast asks for A)")
@@ -534,7 +556,8 @@ def main(argv=None, out=None, err=None, inp=None):
     c = Ctx(a, out or sys.stdout, err or sys.stderr, inp or sys.stdin)
     try:
         return a.func(c)
-    except (cl.NetgdError, launchmod.LaunchError, ops.ImageError, ops.ManifestError, OSError, ValueError) as e:
+    except (cl.NetgdError, launchmod.LaunchError, ops.ImageError, ops.ManifestError, imgconv.ConvError, OSError,
+            ValueError) as e:
         report_error(c, e)
         return EXIT_ERR
     except KeyboardInterrupt:

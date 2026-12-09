@@ -180,7 +180,7 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
                      ctx: Context = None) -> Dict[str, Any]:
         return await call(t.sd_put, local_path, path, overwrite, force, confirm, expect, wait_s, ctx=ctx)
 
-    async def sd_send_image(image_path: Annotated[str, Field(description="absolute PC path of a .gdi, .cdi or Redump GD-ROM .cue (with its .bin files next to it) inside NETGD_MCP_ROOTS")],
+    async def sd_send_image(image_path: Annotated[str, Field(description="absolute PC path of a .gdi, .cdi or Redump GD-ROM .cue (with its .bin files next to it), or a .ccd (+.img) / .mds (+.mdf) / self-boot .iso that is converted on the PC first, inside NETGD_MCP_ROOTS")],
                             slot: Annotated[Optional[int], Field(description="numbered folder (2 -> /02); default: the next free one")] = None,
                             name: Annotated[Optional[str], Field(description="title shown in the menu, written to name.txt (optional; default: the IP.BIN game title, else the image name; for disc.gdi its folder name)")] = None,
                             mode: Annotated[Literal["new", "resume", "overwrite"], Field(
@@ -253,7 +253,8 @@ def build_server(tools: Optional[NetgdTools] = None, name: str = "netgd"):
     reg(sd_put, "Copy a PC file to the SD card (CRC-checked, resumable). DESTRUCTIVE: dry-run unless confirm=true + "
                 "expect. (PC → SD)", **D)
     reg(sd_send_image, "Write a .gdi/.cdi game image, or a Redump GD-ROM .cue with its .bin files, into a numbered SD "
-                       "folder (CRC-verified, resumable). Returns a job_id; poll job_status. mode=overwrite needs "
+                       "folder (CRC-verified, resumable). .ccd/.mds/.iso are converted on the PC first (CDI or GD "
+                       "cue set). Returns a job_id; poll job_status. mode=overwrite needs "
                        "confirm + expect. (ゲームイメージ転送)", **D)
     reg(sd_install_mgr, "Put netgd-mgr.cdi into a numbered SD folder so GDmenu can start it, then the Dreamcast marks "
                         "the folder as netgd-mgr's own (NETGD-MGR.TAG) after the user presses A. DESTRUCTIVE: dry-run "

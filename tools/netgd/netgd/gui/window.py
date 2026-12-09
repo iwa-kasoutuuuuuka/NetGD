@@ -567,7 +567,8 @@ class MainWindow(QMainWindow, View):
 
     def _send_dialog(self):
         paths, _f = QFileDialog.getOpenFileNames(self, tr("sd.send"), "",
-                                                 "GD-ROM images (*.gdi *.cdi *.cue);;All files (*.*)")
+                                                 tr("sd.filter.images") + " (*.gdi *.cdi *.cue *.ccd *.mds *.iso);;"
+                                                 "All files (*.*)")
         if paths:
             sel = self._selected_entries()
             self.ctl.drop(paths, sel[0] if sel else None)

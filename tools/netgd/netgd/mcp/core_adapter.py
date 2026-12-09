@@ -155,14 +155,24 @@ class CoreBackend(object):
             slot = None
         elif slot is None and name is None:
             slot = "auto"
+        if pc_check is not None and ops.imgconv.convertible(image_path):
+            # a .ccd / .mds / .iso is read while it is converted (in plan_image): its files are checked first
+            try:
+                for p in ops.imgconv.source_files(image_path):
+                    pc_check(p)
+            except ops.imgconv.ConvError as e:
+                raise ops.ImageError(str(e))
         plan = ops.plan_image(image_path, slot=slot, name=name, title=title)
-        if pc_check is not None:
-            # the files this plan opens (and, under dcload, the files the Dreamcast pulls through /pc/)
-            for f in plan.files:
-                if f.path:
-                    pc_check(f.path)
-        return ops.send_image(self.c, image_path, slot=slot, name=name, title=title, mode=mode, progress=progress,
-                              plan=plan)
+        try:
+            if pc_check is not None:
+                # the files this plan opens (and, under dcload, the files the Dreamcast pulls through /pc/); for a
+                # converted image the source files, not the temporary CDI the conversion wrote
+                for p in plan.pc_files():
+                    pc_check(p)
+            return ops.send_image(self.c, image_path, slot=slot, name=name, title=title, mode=mode,
+                                  progress=progress, plan=plan)
+        finally:
+            plan.cleanup()
 
     @_guarded
     def sd_install_mgr(self, cdi_path, slot="auto", progress: Progress = None, on_approval: OnApproval = None,

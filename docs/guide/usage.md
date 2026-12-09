@@ -34,8 +34,11 @@ How to use a GDEMU 6.0 running NetGD in everyday play. Installing is in the [ins
 | GDI（`.gdi` + トラックファイル）/ GDI | 対応 / Yes | 2048 バイトと 2352 バイトのトラック / 2048- and 2352-byte tracks |
 | CDI（`.cdi`）/ CDI | 対応 / Yes | MIL-CD（Mode 2）。GDmenu 自身も MIL-CD の CDI です / MIL-CD (Mode 2); GDmenu itself is a MIL-CD CDI |
 | Redump の cue/bin（GD-ROM）/ Redump cue/bin (GD-ROM) | 対応 / Yes | 変換せずにそのまま置けます。`.cue` と、`.cue` が指す `.bin` を全部同じフォルダへ / Copy as they are: the `.cue` and every `.bin` it names, into one folder |
-| MDS / CCD | **非対応 / No** | 先に GDI などへ変換してください / Convert to GDI or similar first |
+| CCD（`.ccd` + `.img`）/ MDS（`.mds` + `.mdf`）/ ISO（`.iso`） | **カードに直接は置けない / Not on the card as-is** | PC の `netgd send` / GUI / MCP が送る前に変換します（CCD・MDS → CDI、自己起動用の ISO → CDI か GD の cue の組）。カードリーダーで入れるときは `netgd convert` で変換してからコピーします（実機未確認、LOG R248）/ `netgd send`, the GUI and MCP convert them on the PC before sending (CCD/MDS → CDI, a self-boot ISO → CDI or a GD cue set). For a card reader, run `netgd convert` first and copy the result (not yet verified on hardware, LOG R248) |
 | 通常の CD の cue / A plain CD cue | 非対応 / No | GD-ROM の cue（`REM HIGH-DENSITY AREA` あり）だけです / Only GD-ROM cues (with `REM HIGH-DENSITY AREA`) |
+
+ISO は、ファイルの中の ISO 9660 の情報（セクタ 16 のボリュームの大きさ）から置き場所を決めます：LBA 45000 から始まるもの（GD の形の自作ソフト）は GD の cue の組に、11,700〜44,999 から始まるもの（MIL-CD の 2 つ目のセッション）は CDI にします。LBA 0 から始まる普通の ISO と、先頭のセクタに IP.BIN の無いものは断ります（推測はしません）。
+An ISO is placed by its own ISO 9660 data (the volume size in sector 16): one that starts at LBA 45000 (GD-layout homebrew) becomes a GD cue set, one that starts at 11,700-44,999 (the second session of a MIL-CD) becomes a CDI. A plain ISO that starts at LBA 0, and one without an IP.BIN in its first sector, are refused (no guessing).
 
 cue/bin の細かい条件（`MODE2/*` や `WAVE`、`POSTGAP` は断る、`.cue` は 11,760 バイトまで、など）は [`tools/netgd/README_ja.md`](../../tools/netgd/README_ja.md) の「cue/bin を送る」にあります。cue/bin の起動は実機で確認済みです（1 本）。
 The fine print for cue/bin (modes such as `MODE2/*`, `WAVE` tracks and `POSTGAP` are refused; the `.cue` may be at most 11,760 bytes; ...) is in the "cue/bin" section of [`tools/netgd/README_ja.md`](../../tools/netgd/README_ja.md) (Japanese). Booting a cue/bin was verified on hardware (one title).

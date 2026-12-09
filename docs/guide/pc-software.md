@@ -108,6 +108,11 @@ py -3 -m netgd verify /02                                # 送ったフォルダ
   ```
   py -3 -m netgd send "D:\redump\My Game\My Game.cue" --slot auto
   ```
+- **CCD・MDS・ISO を送る：** `.ccd`（`.img` が隣に必要、`.sub` は使いません）、`.mds`（`.mdf` が隣に必要）、自己起動用の `.iso` を渡すと、**PC の上で変換してから**送ります。CCD・MDS は CDI に（トラックの LBA はそのまま。2,448 バイトのセクタのサブチャンネルは捨てます）、ISO は中の ISO 9660 の情報で決めて、LBA 45000 から始まるもの（GD の形）は GD の cue の組に、MIL-CD の 2 つ目のセッションのものは CDI にします。変換したファイルはシステムの一時フォルダに作り、送り終わると消します。変換は毎回同じバイトになるので、途中で止まっても同じコマンドで続きから送れます（その都度変換し直します。大きいイメージでは数十秒〜数分）。カードに `.ccd` / `.mds` / `.iso` をそのまま置いてもファームは読みません。実機では未確認です（LOG R248）。 / **Sending CCD, MDS and ISO:** pass a `.ccd` (with its `.img` next to it; the `.sub` is not used), an `.mds` (with its `.mdf`) or a self-boot `.iso` and it is **converted on the PC** before it is sent. CCD and MDS become a CDI (every track keeps its LBA; the subchannel of 2,448-byte sectors is dropped); an ISO is placed by its own ISO 9660 data: one that starts at LBA 45000 (GD layout) becomes a GD cue set, one for the second session of a MIL-CD becomes a CDI. The converted files go into the system temp folder and are removed when the send ends. The conversion gives the same bytes every time, so an interrupted send continues with the same command (it converts again; tens of seconds to minutes for a large image). The firmware does not read `.ccd` / `.mds` / `.iso` files copied onto the card as they are. Not yet verified on hardware (LOG R248).
+  ```
+  py -3 -m netgd send "D:\images\My Game\My Game.ccd" --slot auto
+  py -3 -m netgd convert "D:\images\My Game\My Game.mds" E:\05     # Dreamcast なしで変換だけ（カードリーダー用）/ convert only, no Dreamcast (for a card reader)
+  ```
 
 ### 4.3 名前の変更・削除 / Renaming and deleting
 
@@ -159,7 +164,8 @@ To continue after `end`, or if you see `rearm_needed` / `session_ended`, start a
 |---|---|
 | `start [--elf F] [--dc-tool F] [--pc-dir D] [--wait 秒] [--no-ping]` | netgd-mgr を探す、いなければ dcload-ip の下で起動 / find netgd-mgr, or start it under dcload-ip |
 | `info` | 版・セッション・イメージ・空き・VMU / version, session, image, free space, VMUs |
-| `send IMAGE [--slot N\|auto \| --name 名前] [--title T] [--art 絵] [--mode new\|resume\|overwrite] [--via auto\|http\|pc] [--allow-fragmented] [--no-verify]` | `.gdi` / `.cdi` / Redump の `.cue` を SD に書く（続きから再開可）/ write a `.gdi`, `.cdi` or Redump `.cue` (resumable) |
+| `send IMAGE [--slot N\|auto \| --name 名前] [--title T] [--art 絵] [--mode new\|resume\|overwrite] [--via auto\|http\|pc] [--allow-fragmented] [--no-verify]` | `.gdi` / `.cdi` / Redump の `.cue` を SD に書く（続きから再開可）。`.ccd` / `.mds` / `.iso` は PC で変換してから / write a `.gdi`, `.cdi` or Redump `.cue` (resumable); a `.ccd` / `.mds` / `.iso` is converted on the PC first |
+| `convert IMAGE OUTDIR [--force]` | Dreamcast なしで `.ccd` / `.mds` / `.iso` を OUTDIR に `disc.cdi`、または GD の cue の組（`disc.cue`・`track01.bin`・`track02.raw`・`track03.iso`）と `name.txt` に変換する（カードリーダーで入れる人向け）/ offline, no Dreamcast: convert a `.ccd` / `.mds` / `.iso` into `disc.cdi`, or a GD cue set, plus `name.txt` in OUTDIR (for card-reader users) |
 | `install-mgr [CDI] [--slot N\|auto \| --name 名前 \| --untag /NN]` | netgd-mgr を SD に入れて自分のフォルダに目印を付ける / put netgd-mgr on the card and mark its folder |
 | `ls [PATH] [-l] [--titles]` | 一覧 / list a folder |
 | `get REMOTE [LOCAL]` | SD から取り出す / download |
@@ -221,7 +227,7 @@ Options: `--host IP`, `--lang ja|en`, `--theme system|light|dark`.
 ### 6.2 SD カード（左）/ The SD card (left)
 
 - 番号フォルダが番号順に並び、ゲーム名、大きさ、SD の空きが出ます。保護された項目は灰色に錠前のアイコンで、名前の変更も削除もできません。 / Numbered folders are listed in order with the game title, size and free space. Protected items are grey with a lock icon and cannot be renamed or deleted.
-- **ドラッグ＆ドロップ：** エクスプローラーから `.gdi` / `.cdi` / `.cue` を一覧に落とすと送ります。フォルダの上に落とせばそのフォルダへ、空いている所に落とせば次の空き番号へ。GDI はトラックファイルも一緒に送ります。送る前に大きさと予想時間が出ます。 / **Drag and drop:** drop a `.gdi` / `.cdi` / `.cue` from Explorer onto the list to send it — onto a folder to use that folder, onto empty space for the next free number. A GDI's track files go with it. Size and estimated time are shown first.
+- **ドラッグ＆ドロップ：** エクスプローラーから `.gdi` / `.cdi` / `.cue`（`.ccd` / `.mds` / `.iso` は PC で変換してから）を一覧に落とすと送ります。フォルダの上に落とせばそのフォルダへ、空いている所に落とせば次の空き番号へ。GDI はトラックファイルも一緒に送ります。送る前に大きさと予想時間が出ます。 / **Drag and drop:** drop a `.gdi` / `.cdi` / `.cue` (or a `.ccd` / `.mds` / `.iso`, converted on the PC first) from Explorer onto the list to send it — onto a folder to use that folder, onto empty space for the next free number. A GDI's track files go with it. Size and estimated time are shown first.
 - **右クリック：** 名前の変更、削除、新しいフォルダ、PC にダウンロード、検証（CRC）。削除の前に、消すものの一覧と、保護されていて消さないものが出ます。 / **Right-click:** rename, delete, new folder, download to PC, verify (CRC). Before a delete, the list of what will go (and what is protected and stays) is shown.
 - **転送バー（下）：** 進み具合、速さ、残り時間が出ます。「キャンセル」で止め、「再開」で続きから送ります。転送が終わったときにウィンドウが前面にないと、Windows の通知でも知らせます（設定で切れます）。 / **Transfer bar (bottom):** progress, speed and time left. Cancel stops it and Resume continues. If the window is in the background when a transfer ends, a Windows notification appears (can be turned off in Settings).
 

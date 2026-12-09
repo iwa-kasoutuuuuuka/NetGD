@@ -229,7 +229,8 @@ class Backend(object):
         raise NotImplementedError
 
     def send_image(self, image_path, folder, progress=None, resume=False):
-        """write a .gdi/.cdi image, or a Redump .cue with its .bin files, into SD folder `folder` (e.g. '05');
+        """write a .gdi/.cdi image, or a Redump .cue with its .bin files (a .ccd / .mds / .iso is converted on the PC
+        first), into SD folder `folder` (e.g. '05');
         resume continues a stopped send"""
         raise NotImplementedError
 

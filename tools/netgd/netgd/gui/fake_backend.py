@@ -269,7 +269,7 @@ class FakeBackend(b.Backend):
 
     def send_image(self, image_path, folder, progress=None, resume=False):
         self.calls.append(("send_image", image_path, folder, resume))
-        if not image_path.lower().endswith((".gdi", ".cdi", ".cue")):
+        if not image_path.lower().endswith((".gdi", ".cdi", ".cue", ".ccd", ".mds", ".iso")):
             raise b.BackendError("not a GDI/CDI/CUE image: %s" % image_path)
         files = self._local_files(image_path)
         title = os.path.splitext(os.path.basename(image_path))[0].upper()

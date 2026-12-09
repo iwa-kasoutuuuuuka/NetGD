@@ -21,10 +21,10 @@ with open(os.path.join(NETGD, "netgd", "__init__.py"), encoding="utf-8") as f:
     VERSION = re.search(r'^__version__ = "([^"]+)"', f.read(), re.M).group(1)
 
 NETGD_SEND = ["netgd_send", "netgd_send.estimate", "netgd_send.image", "netgd_send.job", "netgd_send.manifest",
-              "netgd_send.push", "netgd_send.art", "netgd_send.ngtp"]
+              "netgd_send.push", "netgd_send.art", "netgd_send.ngtp", "netgd_send.cdiwrite"]
 CORE = ["netgd.client", "netgd.ops", "netgd.vmu", "netgd.launch", "netgd.paths", "netgd.vmufs", "netgd.cue",
         "netgd.msg", "netgd.ogf", "netgd.ogfrun", "netgd.vmsicon",
-        "netgd.gdpos", "netgd.xferrate", "netgd.renumber"]
+        "netgd.gdpos", "netgd.xferrate", "netgd.renumber", "netgd.imgconv"]
 
 # The GUI uses QtCore, QtGui and QtWidgets only: leave every other PySide6 module (and its Qt DLLs) out.
 import PySide6                                        # noqa: E402

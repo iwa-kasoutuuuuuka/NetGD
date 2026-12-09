@@ -403,7 +403,7 @@ class TestSd(Base):
         self.assertEqual(r["status"], "done")
         self.assertEqual(r["result"]["folder"], "/04")
         self.assertEqual(ticks[-1], 4 * 1024 * 1024)
-        self.assertCode("bad_param", self.t.sd_send_image, self.pc("x.iso", b"x"))
+        self.assertCode("bad_param", self.t.sd_send_image, self.pc("x.nrg", b"x"))   # .iso is converted (R248)
         # a .cue is an image too; its FILE names must stay inside the roots
         self.pc("t.bin", b"t" * 2352 * 2)
         cue = self.pc("game.cue", b'REM HIGH-DENSITY AREA\nFILE "t.bin" BINARY\n TRACK 03 MODE1/2352\n'

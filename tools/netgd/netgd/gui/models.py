@@ -15,8 +15,9 @@ from . import backend as b
 from . import theme
 from .i18n import TABLES, language, tr
 
-IMAGE_EXTS = (".gdi", ".cdi", ".cue")
-MULTI_FILE_EXTS = (".gdi", ".cue")     # an image that may come with its track files selected too
+IMAGE_EXTS = (".gdi", ".cdi", ".cue", ".ccd", ".mds", ".iso")
+MULTI_FILE_EXTS = (".gdi", ".cue", ".ccd", ".mds")     # an image that may come with its track files selected too
+CONVERT_EXTS = (".ccd", ".mds", ".iso")                # converted on the PC before the send (LOG R248)
 _NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
 
@@ -289,6 +290,12 @@ def _netgd_send():
 def image_files(image_path):
     """the local files a send of this image reads (the .gdi and its tracks, the .cue and its .bin files, or the
     .cdi)"""
+    if image_path.lower().endswith(CONVERT_EXTS):
+        try:
+            from netgd import imgconv
+            return imgconv.source_files(image_path)
+        except Exception:
+            return [image_path]
     if image_path.lower().endswith(".cue"):
         try:
             from netgd import cue as cuemod
@@ -343,8 +350,11 @@ class DropPlan(object):
     def confirm_text(self):
         what = tr("sd.drop.image", name=os.path.basename(self.image)) if self.kind == "image" \
             else tr("sd.drop.files", n=len(self.paths))
-        return tr("sd.drop.confirm", what=what, folder=self.folder, size=fmt_size(self.total),
+        text = tr("sd.drop.confirm", what=what, folder=self.folder, size=fmt_size(self.total),
                   eta=fmt_duration(self.eta))
+        if self.kind == "image" and self.image.lower().endswith(CONVERT_EXTS):
+            text += "\n" + tr("sd.drop.convert")
+        return text
 
 
 def plan_drop(local_paths, target, next_free):

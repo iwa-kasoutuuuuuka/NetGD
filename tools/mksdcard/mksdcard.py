@@ -51,139 +51,23 @@ import shutil
 import struct
 import sys
 import zlib
-from operator import itemgetter
 
 VERSION = 1
 MANIFEST_NAME = 'NETGD-PROBE-MANIFEST.json'
 
 # ----------------------------------------------------------------------------
-# EDC / ECC (ECMA-130 section 14 / annex A)
+# EDC / ECC, sector forms and the CDI writer: tools/netgd-send/netgd_send/cdiwrite.py (shared with netgd's
+# CCD / MDS / ISO conversion, LOG R248); the names stay importable from here.
 # ----------------------------------------------------------------------------
-_EDC_TABLE = []
-for _i in range(256):
-    _c = _i
-    for _ in range(8):
-        _c = (_c >> 1) ^ (0xD8018001 if _c & 1 else 0)
-    _EDC_TABLE.append(_c)
+_SEND_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'netgd-send')
+if _SEND_DIR not in sys.path:
+    sys.path.insert(0, _SEND_DIR)
 
-_F_LUT = bytes(((i << 1) ^ (0x11D if i & 0x80 else 0)) & 0xFF for i in range(256))
-_B_LUT_L = [0] * 256
-for _i in range(256):
-    _B_LUT_L[_i ^ _F_LUT[_i]] = _i
-_B_LUT = bytes(_B_LUT_L)
+from netgd_send import cdiwrite  # noqa: E402
+from netgd_send.cdiwrite import (  # noqa: E402,F401
+    FORM1_SUBHEADER, FORM2_GAP, FORM2_SUBHEADER, SYNC, add_ecc, bcd, ecc_p, ecc_q, edc, msf_bytes, raw_mode1,
+    raw_xa_form1, stored_form1, stored_form2)
 
-
-def edc(data):
-    """EDC: CRC with reflected polynomial 0xD8018001 (x^32+x^31+x^16+x^15+x^4+x^3+x+1), init 0, no final xor."""
-    crc = 0
-    t = _EDC_TABLE
-    for b in data:
-        crc = (crc >> 8) ^ t[(crc ^ b) & 0xFF]
-    return crc
-
-
-_IDX0 = [(m >> 1) * 86 + (m & 1) for m in range(52)]
-_QG = [itemgetter(*[(i + 88 * k) % 2236 for i in _IDX0]) for k in range(43)]
-
-
-def _xtime(x, n):
-    return int.from_bytes(x.to_bytes(n, 'little').translate(_F_LUT), 'little')
-
-
-def _finish(a, b, n):
-    fa = int.from_bytes(a.to_bytes(n, 'little').translate(_F_LUT), 'little')
-    res = int.from_bytes((fa ^ b).to_bytes(n, 'little').translate(_B_LUT), 'little')
-    return res.to_bytes(n, 'little'), (res ^ b).to_bytes(n, 'little')
-
-
-def ecc_p(src):
-    """172 P-parity bytes; src = sector[12:] (the first 2064 bytes are read)."""
-    a = b = 0
-    for k in range(24):
-        v = int.from_bytes(src[86 * k:86 * k + 86], 'little')
-        a ^= v
-        b = _xtime(b ^ v, 86)
-    p0, p1 = _finish(a, b, 86)
-    return p0 + p1
-
-
-def ecc_q(src):
-    """104 Q-parity bytes; src = sector[12:] (the first 2236 bytes are read, P parity included)."""
-    a = b = 0
-    for g in _QG:
-        v = int.from_bytes(bytes(g(src)), 'little')
-        a ^= v
-        b = _xtime(b ^ v, 52)
-    q0, q1 = _finish(a, b, 52)
-    return q0 + q1
-
-
-def add_ecc(sector):
-    """Fill P (0x81C) and Q (0x8C8) of a 2352-byte sector bytearray. The header (12..15) must be
-    zero when this is called for Mode 2 (the caller restores it)."""
-    sector[0x81C:0x81C + 172] = ecc_p(bytes(sector[12:12 + 2064]))
-    sector[0x8C8:0x8C8 + 104] = ecc_q(bytes(sector[12:12 + 2236]))
-
-
-SYNC = b'\x00' + b'\xff' * 10 + b'\x00'
-
-
-def bcd(n):
-    return ((n // 10) << 4) | (n % 10)
-
-
-def msf_bytes(lba):
-    """MSF of the absolute address lba + 150, BCD."""
-    f = lba + 150
-    return bytes((bcd(f // 4500), bcd((f % 4500) // 75), bcd(f % 75)))
-
-
-def raw_mode1(lba, user):
-    """2352-byte Mode 1 sector: sync, header, 2048 user bytes, EDC, 8 zero bytes, P, Q."""
-    assert len(user) == 2048
-    s = bytearray(2352)
-    s[0:12] = SYNC
-    s[12:15] = msf_bytes(lba)
-    s[15] = 1
-    s[16:2064] = user
-    s[2064:2068] = struct.pack('<I', edc(bytes(s[0:2064])))
-    add_ecc(s)
-    return bytes(s)
-
-
-FORM1_SUBHEADER = bytes((0, 0, 0x09, 0, 0, 0, 0x09, 0))   # mkdcdisc raw_sector.c
-
-
-def stored_form1(user):
-    """2336-byte Mode 2 Form 1 sector without sync/header, as a CDI data track stores it."""
-    assert len(user) == 2048
-    s = bytearray(2352)
-    s[16:24] = FORM1_SUBHEADER
-    s[24:2072] = user
-    s[2072:2076] = struct.pack('<I', edc(bytes(s[16:2072])))
-    add_ecc(s)           # header bytes are zero here, as ECMA-130 requires for Mode 2
-    return bytes(s[16:])
-
-
-def raw_xa_form1(lba, user):
-    """The 2352-byte raw form of a CDI data sector (sync + header with mode 2 + stored 2336 bytes)."""
-    return SYNC + msf_bytes(lba) + b'\x02' + stored_form1(user)
-
-
-FORM2_SUBHEADER = bytes((1, 1, 0x28, 0, 1, 1, 0x28, 0))   # file 1, channel 1, submode Form 2 | data
-
-
-def stored_form2(payload):
-    """2336-byte Mode 2 Form 2 sector without sync/header: subheader, 2324 payload bytes, EDC (LOG R224)."""
-    assert len(payload) == 2324
-    body = FORM2_SUBHEADER + payload
-    return body + struct.pack('<I', edc(body))
-
-
-_gap = bytearray(2336)           # mkdcdisc write_mode2_pregap
-_gap[0:8] = bytes((0, 0, 0x20, 0, 0, 0, 0x20, 0))
-_gap[2332:2336] = bytes((0x3F, 0x13, 0xB0, 0xBE))
-FORM2_GAP = bytes(_gap)
 
 # ----------------------------------------------------------------------------
 # Deterministic payloads
@@ -378,25 +262,22 @@ def gdi_spec_09(small):
 # ----------------------------------------------------------------------------
 # CDI (DiscJuggler), after mkdcdisc src/disc_image/formats/cdi.c
 # ----------------------------------------------------------------------------
-LEAD_IN, LEAD_OUT_FIRST, LEAD_OUT_NEXT = 4500, 6750, 2250
-PREGAP, DATA_POSTGAP, CDDA_MIN = 150, 2, 302
+LEAD_IN, LEAD_OUT_FIRST, LEAD_OUT_NEXT = cdiwrite.LEAD_IN, cdiwrite.LEAD_OUT_FIRST, cdiwrite.LEAD_OUT_NEXT
+PREGAP, DATA_POSTGAP, CDDA_MIN = cdiwrite.PREGAP, cdiwrite.DATA_POSTGAP, cdiwrite.CDDA_MIN
 
 
 def build_cdi(folder, img, sessions, volname='disc.cdi'):
     """sessions: list of sessions, each a list of (type, count, ip_product|None).
     type 'data' = Mode 2 Form 1 (2336 bytes stored, mkdcdisc), 'data1' = Mode 1 (2352 raw bytes stored,
     DiscJuggler read mode 2), ('datax', first, n) = Mode 2 stored 2336 whose sectors first .. first + n - 1
-    (relative to the track) are Form 2, the others Form 1 (LOG R224). Audio counts are raised to 302 (mkdcdisc's floor). Returns the manifest entry."""
+    (relative to the track) are Form 2, the others Form 1 (LOG R224). Audio counts are raised to 302 (mkdcdisc's floor).
+    The file is written by netgd_send.cdiwrite (LOG R248). Returns the manifest entry."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'disc.cdi')
-    tracks, sess_lens, layout = [], [], []
+    tracks, layout, rows = [], [], []
     number = 0
-    base = 0            # file offset of the next track's stored data (its pregap first)
-    session_start = 0
     for si, sess in enumerate(sessions):
-        pos = session_start
-        sl = LEAD_IN + (LEAD_OUT_FIRST if si == 0 else LEAD_OUT_NEXT)
-        row = []
+        row, crow = [], []
         for (typ, count, ip) in sess:
             number += 1
             form2 = None
@@ -410,88 +291,38 @@ def build_cdi(folder, img, sessions, volname='disc.cdi'):
                     'datax': 'cdi_xa_mixed_2336'}[typ]
             ssz = 2336 if form in ('cdi_xa_form1_2336', 'cdi_xa_mixed_2336') else 2352
             t = {'number': number, 'type': 'audio' if typ == 'audio' else 'data', 'session': si + 1,
-                 'form': form,
-                 'start_lba': pos, 'sector_count': count, 'pregap': PREGAP, 'postgap': post,
+                 'form': form, 'sector_count': count, 'pregap': PREGAP, 'postgap': post,
                  'sector_size': ssz, 'file': 'disc.cdi',
                  'img': img, 'ip_product': ip, 'ctrl': 0 if typ == 'audio' else 4,
                  'parsed_sector_count': count + post}
             if form2:
                 t['form2'] = form2
-            t['file_offset'] = base + PREGAP * t['sector_size']
-            base += (PREGAP + count + post) * t['sector_size']
-            pos += PREGAP + count + post
-            sl += PREGAP + count + post
+            mode = {'audio_2352': cdiwrite.MODE_AUDIO, 'cdi_mode1_2352': cdiwrite.MODE_1}.get(form, cdiwrite.MODE_2)
+
+            def gen(t=t):
+                crc = 0
+                for n in range(t['sector_count']):
+                    s = stored_sector(t, t['start_lba'] + n)
+                    crc = zlib.crc32(s, crc)
+                    yield s
+                t['crc32'] = '%08x' % (crc & 0xFFFFFFFF)
+            ct = cdiwrite.CdiTrack(mode, ssz, count, gen, pregap=PREGAP, postgap=post, ctrl=t['ctrl'])
             row.append(t)
+            crow.append(ct)
             tracks.append(t)
         layout.append(row)
-        sess_lens.append(sl)
-        session_start += sl
-    with open(path, 'wb') as f:
-        for t in tracks:
-            gap = FORM2_GAP if t['sector_size'] == 2336 else bytes(2352)   # audio / Mode 1 gaps: zero sectors
-            f.write(gap * PREGAP)
-            crc = 0
-            for n in range(t['sector_count']):
-                s = stored_sector(t, t['start_lba'] + n)
-                crc = zlib.crc32(s, crc)
-                f.write(s)
-            t['crc32'] = '%08x' % (crc & 0xFFFFFFFF)
+        rows.append(crow)
+    cdiwrite.layout(rows)
+    for row, crow in zip(layout, rows):
+        for t, ct in zip(row, crow):
+            t['start_lba'] = ct.lba          # = the descriptor's start_lba (pregap 150)
+            t['file_offset'] = ct.file_offset
             t['bytes'] = t['sector_count'] * t['sector_size']
-            if t['postgap']:
-                f.write(gap * t['postgap'])
-        data_end = f.tell()
-        name = volname.encode('ascii')[:32].ljust(32, b' ')
-        marker = bytes((0, 0, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF))
-
-        def track_header():
-            return (marker + marker + bytes((0xAB, 0, 0x10, len(tracks), 32)) + name + bytes(11) +
-                    struct.pack('<IIIII', 2, 0, 0x80000000, 360000, 0x980000))
-        d = bytearray(struct.pack('<B', len(sessions)))
-        for si, row in enumerate(layout):
-            d += struct.pack('<BHI', 0, len(row), 0)
-            for ti, t in enumerate(row):
-                d += track_header()
-                last = ti == len(row) - 1
-                # DiscJuggler: track mode 0 audio / 1 Mode 1 / 2 Mode 2; read mode 0 = 2048, 1 = 2336, 2 = 2352 bytes stored
-                track_mode = {'audio_2352': 0, 'cdi_mode1_2352': 1}.get(t['form'], 2)
-                read_mode = 1 if t['sector_size'] == 2336 else 2
-                tl = t['sector_count'] + t['postgap']
-                td = bytearray()
-                td += struct.pack('<H', 2)
-                td += struct.pack('<II', t['pregap'], tl)
-                td += bytes(6)
-                td += struct.pack('<IIIII', track_mode, 0, si, ti, t['start_lba'])
-                td += struct.pack('<I', tl + t['pregap'])
-                td += bytes(16)
-                td += struct.pack('<II', read_mode, t['ctrl'])
-                td += bytes(1)
-                td += struct.pack('<II', tl + t['pregap'], 0)
-                td += bytes(12)
-                td += struct.pack('<I', 0)
-                td += bytes(1)
-                td += b'\xff' * 8
-                td += struct.pack('<IIII', 1, 0x80, 2, 0x10)
-                td += struct.pack('<I', 44100)
-                td += bytes(42)
-                td += struct.pack('<I', 0xFFFFFFFF)
-                td += bytes(12)
-                td += struct.pack('<B', track_mode if last else 0)
-                td += bytes(5)
-                td += struct.pack('<BB', 0 if last else 1, 0)
-                td += struct.pack('<I', t['start_lba'])
-                assert len(td) == 188, len(td)
-                d += td if last else td[:-8]
-        d += struct.pack('<BHI', 0, 0, 0)
-        d += track_header()
-        d += struct.pack('<I', sum(sess_lens))
-        d += bytes((32,)) + name
-        d += bytes(1) + struct.pack('<II', 1, 1) + bytes(13) + struct.pack('<I', 0)
-        d += bytes(1) + struct.pack('<II', 0, 0) + bytes(3) + struct.pack('<I', 0x80000006)
-        d += struct.pack('<I', len(d) + 4)
-        f.write(d)
+    with open(path, 'wb') as f:
+        info = cdiwrite.write_cdi(f, rows, volname)
     return {'folder': '%02d' % img, 'format': 'cdi', 'file': 'disc.cdi', 'files': ['disc.cdi'],
-            'sessions': len(sessions), 'session_lengths': sess_lens, 'data_bytes': data_end,
-            'descriptor_bytes': len(d), 'tracks': tracks}
+            'sessions': len(sessions), 'session_lengths': info['session_lengths'], 'data_bytes': info['data_bytes'],
+            'descriptor_bytes': info['descriptor_bytes'], 'tracks': tracks}
 
 
 def cdi_spec_04(small):

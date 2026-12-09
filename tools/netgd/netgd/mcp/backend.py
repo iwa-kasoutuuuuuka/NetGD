@@ -76,6 +76,7 @@ class Backend(Protocol):
                       pc_check: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
         """ops.send_image: plan, begin, transfer (pull from /pc/ under dcload, else HTTP), commit with verify.
         A Redump GD-ROM .cue goes up as plain files (its .bin files under their cue names, the .cue last).
+        A .ccd / .mds / .iso is converted on the PC first (a temporary CDI, or a GD cue set; LOG R248).
         name: ASCII folder name (instead of a slot); title: the text of name.txt (what the menu shows).
         pc_check(path) is called for every PC file the plan reads (the tracks a .gdi names, name.txt) before
         anything is sent; it raises BackendError for a file outside the allowed folders."""

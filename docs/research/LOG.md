@@ -3830,6 +3830,22 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 確かめ方：ホストの試験（`common/psload/tests/b7.rs`・`b7_frag.rs`）で 2352 / 2336 B・各オフセット・断片化のカードで今の道とバイト単位で同じ、32 セクタで CMD18 8 本。実機は DIAG の b8rd7n で Crazy Taxi と MvC2：`sdt` の blk/c18 が約 10 → 約 19、`rt` の cnt=32 の sd が約 15 → 約 12 ms、fallback 0。
 - 関連：R223・R225・R226・R236。
 
+### R248 CCD・MDS・ISO を PC で変換して送る（`netgd send`・`netgd convert`・GUI・MCP、ファームの変更なし）（Opus）
+
+- 問い：Dreamcast の CD-R / MIL-CD の自作ソフトに多い CCD（CloneCD）・MDS（Alcohol 120%）と ISO を、ファームを変えずに扱えるか。
+- 結論：PC の側で、ファームが今読める形に変換してから送る。**カードに `.ccd` / `.mds` / `.iso` をそのまま置いても読まない**（今までどおり）。ブランチ `feat/img-convert`（main e0180a5d から）、実機は未確認。
+- 形（`tools/netgd/netgd/imgconv.py`）：
+  - CCD（`.ccd` + `.img`、`.sub` は使わない）・MDS（版 1.x、`.mdf` は 2,352 B か、サブチャンネル付きの 2,448 B → 2,352 B に落とす）→ **CDI**。トラックは元の LBA のまま（2 つ目のセッションのデータは 1 つ目の終わり + 11,400 = リードアウト 6,750 + リードイン 4,500 + プリギャップ 150、`tools/mksdcard/mksdcard.py` の定数と同じ）。音声・Mode 1 は 2,352 B、**Mode 2 は 2,336 B**（同期と見出しを外す）。理由：ファームは 2,352 B のデータのセクタの中身を常に 16 バイト目から出す（`mcu/netgd/src/gdi.rs` の `user_data_offset`、`ide.rs` の `2352 => &sector_buf[16..]`）ので、生の Mode 2 を 2,352 B のまま入れると 8 バイトずれる。各セッションの最初のトラックの前にプリギャップ 150（詰め物）、ほかはプリギャップ 0（`cdi.rs` は LBA = start_lba + pregap − 150 なので位置は変わらない）。
+  - `.img` の中の置き方：セッションは間を空けずに続く。次のセッションの最初のプリギャップが入っているかは書かれていないので、`.img` の大きさに合う置き方（なし・`INDEX 0`・150）を試し、**データトラックの最初のセクタの同期と MSF** で決める。合わなければ断る。MDS は DuckStation・libmirage の読み方（2 番目以降のトラックのプリギャップは `start_offset` の前にある）を先に試し、同じく見出しで確かめる（DuckStation の `cd_image_mds.cpp`・`cd_image_ccd.cpp` は形式を知るために読んだだけで、コードは写していない）。
+  - ISO：PVD（セクタ 16）のボリュームの大きさ − ファイルのセクタ数 = ファイルの最初のセクタの LBA（mkisofs `-C a,b` の書き方）。根のディレクトリがその範囲にあるかも確かめる。**45,000** → GD の cue の組（`track01.bin` = LBA 0 の 0 だけの Mode 1 の 300 セクタ（EDC・ECC 付き）、`track02.raw` = 150 + 302 セクタの無音（LBA 450、いつもの自作の GDI と同じ）、`REM HIGH-DENSITY AREA`、`track03.iso` = ISO そのまま `MODE1/2048`）を cue のイメージ・ジョブ（R230）で。**11,700〜44,999** → CDI（1 つ目のセッションに無音の音声 1 本 = LBA − 11,400 セクタ、2 つ目に ISO を Mode 2 Form 1、mkdcdisc の 2 セクタのポストギャップ）。それ以外（0 = 普通の ISO）は断る。推測はしない。
+  - 前提：BIOS が読む IP.BIN は起動のトラック（GD は LBA 45000 のトラック、MIL-CD は最後のセッションの最初のトラック）の最初のセクタ。track01 の中身は BIOS の起動には使わない前提で 0 にした（mksdcard・自作の GDI と同じ考え。実機で確かめる）。起動のトラックに `SEGA SEGAKATANA` が無いイメージは断る。
+- CDI の書き方：`tools/mksdcard/mksdcard.py` の `build_cdi` と EDC・ECC・セクタの形を `tools/netgd-send/netgd_send/cdiwrite.py` に移した（netgd の exe にも入る）。トラックごとに LBA を指定できるようにした。mksdcard の出力は**変わらない**（`--small` のカード・variants・cdvar の全 36 ファイルの md5 が移す前と同じ）。EDC は 2,056 / 2,064 / 2,332 B のときパリティのマスク（`int.bit_count`）で計算して約 8 倍速く（1 セクタ 395 → 48 µs、Form 1 の 1 セクタ 522 → 190 µs）。
+- 送り方（`ops.plan_image`）：変換したものを `.cdi`（システムの一時フォルダ `netgd-conv-*` の `disc.cdi`）または cue の組として今までの道で送る（`NETGD.MF`・再開・`verify` はそのまま）。変換は毎回同じバイトなので、止まっても同じコマンドで続きから（変換はやり直す）。送り終わると一時フォルダを消す（終了時にも）。`netgd convert IN OUTDIR` は Dreamcast なしで同じ変換を OUTDIR に書く（カードリーダーの人向け）。GUI はドロップと「送る」の選択に `.ccd/.mds/.iso`、確認の文に変換の注意（日英）。MCP の `sd_send_image` は `.img` / `.mdf` も `NETGD_MCP_ROOTS` の中かを先に確かめ、一時の CDI は確かめの対象にしない。
+- 試験（すべて合成のデータ）：`tools/netgd/tests/test_imgconv.py` 18 件。mksdcard の CDI（音声 302 + Mode 2 Form 1 400）と同じ中身の CCD（プリギャップの有無）・MDS（2,352 / 2,448 B、プリギャップの有無）から作った CDI が **mksdcard の CDI とバイト単位で同じ**。`cdi.rs` の読みの写しと、`common/discimg` の `cargo run --example inspect`（ファームの解析そのもの）で表が一致。GD の ISO は `cue.py`（`cue.rs` の写し）で track 3 = LBA 45000・2,048 B、MIL の ISO は mksdcard の CDI と表・記述子が同じ。断る形（`.img` の不足・余り・端数、スクランブル、MDS 版 2、2,448 B で印なし・印ありで 2,352 B、`.mdf` の不足、普通の ISO、IP.BIN なし、合わない PVD）、偽の DC での送信・途中で止めて再開・一時フォルダが空になる・CLI・MCP（ルートの外の `.img`）。netgd の全試験 493 件 OK（`test_mcp_tools` の「不正な拡張子」の例を `.iso` から `.nrg` に）、mksdcard・fragcopy・cdvar・netgd-send・gdprobe・netgd-expect の試験 OK。
+- 制限：2,048 B の MDS、複数の `.mdf`、MDS 版 2（`.mdx`）、スクランブルの CloneCD、DVD は断る。1 つのセッションに音声が何本もある MDS では、2 本目からの音声トラックの位置はデータの見出しで確かめられない（DuckStation の読み方に従う）。CD-TEXT・サブチャンネル（`.sub`）は捨てる。ISO を CDI にするたびに EDC・ECC を計算する（600 MB で約 1 分）。
+- 実機で確かめること：(1) MIL-CD の CCD か MDS（自作ソフト、音声 + データの 2 セッション）を `netgd send` → GDmenu から起動。(2) GD の形の ISO（`-C 0,45000` の自作）を `netgd send` → 起動。(3) MIL の ISO → 起動。(4) `netgd convert` の結果をカードリーダーで置いて起動。(5) 送信を途中で止めて同じコマンドで再開。
+- 関連：R137・R224（mksdcard の CDI）、R222・R228・R230（cue）、`tools/netgd/README_ja.md` の「CCD・MDS・ISO」、`docs/guide/usage.md`・`pc-software.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3933,3 +3949,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-05 | 読みの既定を **v7n**（`NETGD_B8_RD` 未指定）に。v6 は `NETGD_B8_RD=v6` で戻せる | 実機 H1〜H5 合格（R235）、CRC-32 は診断用だけで SD の CRC16 はハードが見ている（判断メモ）、速さ 696 → 464 ms（R226）（R236） | ユーザー |
 | 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
 | 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（2026-12-08 実機確認、R245） |
+| 2026-12-09 | CCD・MDS・ISO は**ファームを変えずに PC で変換**して送る（CCD・MDS → CDI、ISO → LBA 45000 なら GD の cue の組・MIL のセッションなら CDI、ほかは断る）。Mode 2 は 2,336 B で入れる。CDI の書き方は mksdcard と共用（`netgd_send/cdiwrite.py`）。カードに直接置く形には対応しない（R248） | ファームは `.gdi`・`.cdi`・`.cue` を読めて、2,352 B のデータは Mode 1 として 16 バイト目から出す。変換は毎回同じバイトなので再開・`NETGD.MF` が今のまま使える。ISO の置き場所は PVD で分かる場合だけ（推測しない） | Opus（実機未確認） |

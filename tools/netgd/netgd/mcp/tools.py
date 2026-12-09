@@ -524,8 +524,9 @@ class NetgdTools(object):
                       mode: str = "resume", confirm: bool = False, expect: Optional[List[str]] = None,
                       wait_s: float = 30.0, tick: Tick = None) -> Dict[str, Any]:
         src = self._pc_in(image_path)
-        if not src.lower().endswith((".gdi", ".cdi", ".cue")):
-            raise ToolError("bad_param", "image must be a .gdi, .cdi or Redump GD-ROM .cue file: %s" % image_path)
+        if not src.lower().endswith((".gdi", ".cdi", ".cue", ".ccd", ".mds", ".iso")):
+            raise ToolError("bad_param", "image must be a .gdi, .cdi, Redump GD-ROM .cue, or a .ccd / .mds / .iso "
+                                         "(converted on the PC) file: %s" % image_path)
         if mode not in ("new", "resume", "overwrite"):
             raise ToolError("bad_param", "mode must be new, resume or overwrite")
         if name is not None:
@@ -573,6 +574,22 @@ class NetgdTools(object):
         text from anywhere; `1 0 4 2048 ..\\..\\secret.bin 0` would otherwise copy that file to the card.
         (The backend checks the files it really opens again, through pc_check.)"""
         low = src.lower()
+        if low.endswith((".ccd", ".mds")):
+            # the .img / .mdf the descriptor points to (an .mds names its .mdf): inside the roots too (LOG R248)
+            try:
+                from netgd import imgconv
+            except ImportError:    # a backend without the core (tests): its own pc_check call is the check
+                return
+            try:
+                files = imgconv.source_files(src)
+            except imgconv.ConvError as e:
+                raise ToolError("bad_image", clean_str(str(e)))
+            for p in files[1:]:
+                try:
+                    self._pc_source(p)
+                except BackendError as e:
+                    raise _wrap(e)
+            return
         if low.endswith(".cue"):
             try:
                 from netgd import cue as cuemod
@@ -616,6 +633,9 @@ class NetgdTools(object):
             if low.endswith(".cue"):
                 from netgd import cue as cuemod
                 out = [_file_stamp(f.path) for f in cuemod.read_cue(src).files]
+            elif low.endswith((".ccd", ".mds")):
+                from netgd import imgconv
+                out = [_file_stamp(p) for p in imgconv.source_files(src)[1:] if os.path.isfile(p)]
             elif low.endswith(".gdi"):
                 from netgd import ops
                 base = os.path.dirname(src)

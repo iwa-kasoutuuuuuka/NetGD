@@ -44,6 +44,7 @@ py -3 -m netgd info
 | `start` | netgd-mgr を探す／dcload の下で起動する |
 | `info` | 版、SD 書き込みセッションの状態、マウント中のイメージ、空き、保護されているもの、VMU |
 | `send IMAGE [--slot auto\|N \| --name 名前] [--title 題名] [--art 絵] [--mode resume\|new\|overwrite] [--via auto\|http\|pc] [--no-verify] [--allow-fragmented]` | `.gdi` / `.cdi`、または Redump の GD-ROM の `.cue`（と全部の `.bin`）を SD に書く。**途中で止まっても同じコマンドで続きから**（`NETGD.CKP`。cue は下の「cue/bin を送る」） |
+| `convert IMAGE OUTDIR [--force]` | **Dreamcast なし**で `.ccd` / `.mds` / `.iso` を OUTDIR に変換する（`disc.cdi`、または GD の cue の組 `disc.cue`・`track01.bin`・`track02.raw`・`track03.iso`、と `name.txt`）。カードリーダーで入れる人向け。下の「CCD・MDS・ISO」 |
 | `install-mgr [netgd-mgr.cdi] [--slot auto\|N \| --name 名前]` | **netgd-mgr 自身を SD に入れる**：CDI を送り（`send` と同じ。既にあれば送らない）、そのフォルダに自身の目印 `NETGD-MGR.TAG` を付ける（**Dreamcast で A**）。CDI の既定は `NETGD_MGR_CDI`、無ければ `tools/netgd-mgr/netgd-mgr.cdi`。下の「netgd-mgr を SD に入れる」 |
 | `install-mgr --untag /NN` | そのフォルダの目印を外す（Dreamcast で A）。外すと普通のフォルダとして消せる |
 | `ls [PATH] [-l]` | 一覧（`-l`：大きさ、日時、イメージの状態 complete/partial/other、保護） |
@@ -90,6 +91,18 @@ py -3 -m netgd end
 - netgd-mgr のイメージ・ジョブは gdi/cdi のマニフェストしか受けないので、cue は**普通のファイルとして**（`put` と同じ範囲ごとの CRC）送る。経路はいつも HTTP（`--via pc` は不可）、`NETGD.MF` は作らない（`verify /NN` のフォルダ検査は使えない。送った後に各ファイルを読み戻して CRC を比べる）、連続確保もしない（b4 は断片化を読める、R213）。
 - 再開：同じコマンドで、カードに同じ大きさ・同じ CRC であるファイルは送らない。途中のファイルは DC が持っている位置から続ける（netgd-mgr を起動し直したらそのファイルは頭から）。名前は同じで中身の違うファイル（`track01.bin` のような名前の別のディスク、古いダンプ）があれば**何も書かずに断る**（`exists`、`different_disc`。置き換えるなら `--mode overwrite`）。`--slot auto` は、入っているファイルがすべてこの cue のものと大きさ・CRC まで同じ番号フォルダ（途中・完了）だけを選び直す（`disc.cue` が同じ文でも `.bin` が違えば選ばない）。`--mode new` は空のフォルダだけ、`--mode overwrite` はフォルダを消してから。
 - 実機は未確認（2026-12-05）。
+
+### CCD・MDS・ISO（`send X.ccd|.mds|.iso`、`convert`、LOG R248）
+
+ファームは `.gdi`・`.cdi`・GD-ROM の `.cue` しか読まない（変えていない）。ほかの形は **PC で変換**する（`netgd/imgconv.py`、CDI を書くのは `tools/netgd-send/netgd_send/cdiwrite.py`：mksdcard と共用）。
+
+- `.ccd` + `.img`（2,352 B の生のセクタ、`.sub` は使わない）、`.mds`（版 1.x）+ `.mdf`（2,352 B、または 2,448 B でサブチャンネル付き。サブチャンネルは捨てる）→ **CDI**。トラックはどれも元の LBA のまま（MIL-CD は 2 つ目のセッションのファイルシステムが絶対の LBA を使う）。音声と Mode 1 は 2,352 B、Mode 2 は同期と見出しを外して 2,336 B で入れる（ファームは 2,352 B のデータのセクタを Mode 1 として読むので）。各セッションの最初のトラックの前にプリギャップ 150 を足し、ほかのトラックはプリギャップ 0（前のトラックが元のまま持つ）。
+- `.img` は前のセッションの終わりの直後に次のセッションが続く（リードアウト・リードインは入っていない）。次のセッションの最初のプリギャップが入っているかどうかはどこにも書かれていないので、`.img` の大きさにちょうど合う置き方を試し、データトラックの最初のセクタの見出し（同期・MSF）で決める。`.mds` のプリギャップは 2 番目以降のトラックの `start_offset` の前にある（DuckStation・libmirage の読み方）、これもデータの見出しで確かめる。
+- `.iso` は中の PVD（セクタ 16）の「ボリュームの大きさ − ファイルのセクタ数」を置き場所の LBA とする（mkisofs `-C a,b` は LBA 0 からの大きさを書く）。**45,000** → GD の cue の組（`track01.bin` は LBA 0 の 0 だけの Mode 1 の 300 セクタ、`track02.raw` は 150 + 302 セクタの無音で LBA 450 から、`REM HIGH-DENSITY AREA`、`track03.iso` は ISO そのまま `MODE1/2048`）。**11,700〜44,999** → CDI（1 つ目のセッションに無音の音声トラック 1 本、2 つ目に ISO を Mode 2 Form 1 で。EDC・ECC を計算、mkdcdisc と同じ 2 セクタのポストギャップ）。それ以外（0 = 普通の CD の ISO など）は断る。
+- どれも起動のトラック（ISO のセクタ 0、最後のセッションの最初のトラック）に IP.BIN（`SEGA SEGAKATANA`）が無ければ断る（起動しないので）。ほかに断るもの：スクランブルした CloneCD、記述子と合わない `.img` / `.mdf`（大きさ、データの見出し）、MDS の版 2 以降、DVD、サブチャンネルの印と 2,448 B が合わないもの、2,048 B の MDS、`.mdf` が 2 つ以上。
+- `send`：システムの一時フォルダ（`netgd-conv-*`）に `disc.cdi` を作って `.cdi` と同じイメージ・ジョブで送り（`NETGD.MF`・再開・`verify`）、送り終わると消す（GD の cue の組は小さい 2 本と `.cue` をメモリに持ち、ISO は `track03.iso` として元のファイルから送る）。変換は毎回同じバイトなので、止まったら同じコマンドで続きから（毎回変換し直す。600 MB の ISO で約 1 分）。`name.txt` は `--title`、隣の `name.txt`、IP.BIN の題名、ファイル名の順。
+- `convert`：同じ変換を OUTDIR に書く（`name.txt` も）。OUTDIR に前の結果があれば `--force` が要る。ほかのイメージの記述子（`.gdi`・`.cdi`・`.cue`）があれば断る。
+- 実機は未確認（2026-12-09）。
 
 ### netgd-mgr を SD に入れる（`install-mgr`）
 
@@ -209,6 +222,7 @@ py -3 -m unittest discover -s tests
 | `tests/test_vmu.py` | VMU のファイルシステム、バックアップ先行、ETag、拒否、コピー禁止 |
 | `tests/test_install_mgr.py` | `install-mgr`／`selftag`（A のあとだけ目印、B・ゲームのフォルダ・余分なファイルは拒否、A の後の再検査、`--untag`）、`vmu copy`、書かなかった `end` |
 | `tests/test_cue.py` | cue の検査（Redump の並び、単一 bin・`PREGAP`、断る形・CD の cue・大きさ）、IP.BIN の題名、cue/bin の送信（名前どおり・`.cue` が最後・中断からの再開・ほかの中身のフォルダ・`.bin` が変わったとき・CLI）。合成のデータだけ |
+| `tests/test_imgconv.py` | CCD・MDS（2,352 / 2,448 B、プリギャップの有無）が mksdcard の CDI とバイト単位で同じ、ファームの CDI の読み（`cdi.rs` の写しと、cargo があれば `common/discimg` の `inspect`）、GD / MIL の ISO、断る形、送信・再開・一時フォルダの後始末・`convert`・MCP。合成のデータだけ |
 | `tests/test_cli_launch.py` | CLI（日本語／英語、終了コード、確認）、`launch.start`（偽の dc-tool-ip） |
 
 GUI・MCP のテスト（`test_gui_*`、`test_mcp_*`）も同じフォルダにある（PySide6・MCP SDK が無ければ一部は飛ばされる）。

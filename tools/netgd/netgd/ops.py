@@ -11,6 +11,7 @@ import time
 
 from . import client as cl
 from . import cue as cuemod
+from . import imgconv
 from . import paths
 
 _SEND_DIR = os.environ.get("NETGD_SEND_PATH") or os.path.join(
@@ -34,10 +35,27 @@ class ImagePlan(object):
     (path = a local file, or data = bytes held in memory: the rewritten .gdi, name.txt, NETGD.ART).
     A "cue" plan goes up as an image job of type cue when the DC lists "cue" in /api/info image_types (LOG R230:
     NETGD.MF, 8 MiB checkpoints, the .cue committed last as DISC.CUE); an older netgd-mgr gets its files as plain
-    files, the .cue last (_send_cue)."""
+    files, the .cue last (_send_cue).
+    A .ccd / .mds / .iso is converted on the PC first (netgd.imgconv, LOG R248): `converted` then holds the result
+    (a temporary CDI, or a GD cue set held in memory around the .iso); cleanup() removes the temporary files."""
 
-    def __init__(self, image, kind, descriptor, files, folder=None):
+    def __init__(self, image, kind, descriptor, files, folder=None, converted=None):
         self.image, self.kind, self.descriptor, self.files, self.folder = image, kind, descriptor, files, folder
+        self.converted = converted
+
+    def cleanup(self):
+        if self.converted is not None:
+            self.converted.cleanup()
+
+    def pc_files(self):
+        """the PC files this send reads from the user's folders (for a converted image: the source image files and
+        a name.txt next to them, not the temporary CDI)"""
+        if self.converted is None:
+            return [f.path for f in self.files if f.path]
+        tmp = self.converted.tmpdir
+        own = [f.path for f in self.files
+               if f.path and not (tmp and os.path.abspath(f.path).startswith(os.path.abspath(tmp) + os.sep))]
+        return list(self.converted.sources) + [p for p in own if p not in self.converted.sources]
 
     def manifest(self, folder=None):
         m = Manifest(folder or self.folder, self.kind, [FileEntry(f.size, f.crc, f.name) for f in self.files],
@@ -118,14 +136,17 @@ def default_title(image):
     return stem
 
 
-def plan_image(image, slot=None, name=None, title=None, art=None):
+def plan_image(image, slot=None, name=None, title=None, art=None, log=None):
     """Check the image and hash its files (nothing is sent).  slot: int, "auto" or None; name: ASCII folder.
     art: a picture path (PNG) or a finished NETGD.ART; None = no box art.  folder is None for slot="auto".
-    title: name.txt; None = a name.txt next to the image, else default_title()."""
+    title: name.txt; None = a name.txt next to the image, else default_title().
+    A .ccd / .mds / .iso is converted first (_plan_converted; log(key, fields) gets "convert")."""
     art_bytes = None
     if art:
         from netgd_send import art as artmod
         art_bytes = artmod.make_art(art)
+    if imgconv.convertible(image):
+        return _plan_converted(image, slot, name, title, art_bytes, log)
     if title is None and not pushmod.sibling_name_txt(image) and os.path.isfile(image):
         title = default_title(image)
     if str(image).lower().endswith(".cue"):
@@ -141,6 +162,63 @@ def plan_image(image, slot=None, name=None, title=None, art=None):
 
 
 CUE_DESCRIPTOR = "disc.cue"
+
+
+def _title_default(image, conv_title):
+    if conv_title:
+        return conv_title
+    path = os.path.abspath(image)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = os.path.basename(os.path.dirname(path))
+    return folder if folder and stem.lower() in GENERIC_STEMS else stem
+
+
+def _plan_converted(image, slot, name, title, art, log):
+    """A .ccd / .mds / .iso (LOG R248): converted on the PC (netgd.imgconv.prepare), then planned like a .cdi
+    (kind "cdi": the temporary disc.cdi) or a GD cue set (kind "cue": track01.bin / track02.raw / disc.cue from
+    memory, the .iso itself as track03.iso).  The conversion is deterministic, so a send that stopped resumes
+    against the same NETGD.MF.  name.txt: title, else a name.txt next to the image, else the IP.BIN title, else
+    the image's name."""
+    if not os.path.isfile(image):
+        raise ImageError("%s not found" % image)
+    try:
+        conv = imgconv.prepare(image, log=log)
+    except imgconv.ConvError as e:
+        raise ImageError(str(e))
+    try:
+        own = pushmod.sibling_name_txt(image)
+        if title is None and not own:
+            title = _title_default(image, conv.title)
+        name_file = (pushmod.PushFile(pushmod.NAME_TXT, None, (pushmod.ascii_title(title) + "\n").encode("ascii"))
+                     if title is not None else pushmod.PushFile(pushmod.NAME_TXT, own, None))
+        if conv.kind == "cdi":
+            kind, desc, files = pushmod.plan_push(conv.path, title="-", art=art)
+            files = [f for f in files if f.name != pushmod.NAME_TXT] + [name_file]
+        else:
+            files = [pushmod.PushFile(n, p, d) for n, p, d in conv.files]
+            sizes = dict((f.name, f.size) for f in files)
+            try:
+                _rows, hd, _names = cuemod.parse(conv.cue_text, sizes.get)
+            except cuemod.CueError as e:          # the generated sheet always parses; kept as a guard
+                raise ImageError(str(e))
+            assert hd
+            if any(f.size > cuemod.MAX_FILE_SIZE for f in files):
+                raise ImageError("%s is larger than %d bytes (FAT32 limit)" % (image, cuemod.MAX_FILE_SIZE))
+            if art is not None:
+                from netgd_send import art as artmod
+                files.append(pushmod.PushFile(artmod.FILE_NAME, None, art))
+            files.append(name_file)
+            files.append(pushmod.PushFile(CUE_DESCRIPTOR, None, conv.cue_text.encode("ascii")))
+            kind, desc = "cue", CUE_DESCRIPTOR
+        folder = None
+        if slot != "auto":
+            folder = imgmod.folder_name(slot, name, image)
+        elif name is not None:
+            raise ImageError("use either --slot or --name, not both")
+    except BaseException:
+        conv.cleanup()
+        raise
+    return ImagePlan(os.path.abspath(image), kind, desc, files, folder, converted=conv)
 
 
 def plan_cue(image, title=None, art=None):
@@ -289,7 +367,14 @@ def send_image(client, image, slot="auto", name=None, title=None, art=None, mode
         slot = None
     elif slot is None and name is None:
         slot = "auto"
-    plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art)
+    plan = plan or plan_image(image, slot=slot, name=name, title=title, art=art, log=log)
+    try:
+        return _send_plan(client, plan, mode, via, allow_fragmented, verify, pc_drive, progress, log, t0)
+    finally:
+        plan.cleanup()          # a converted image's temporary files (LOG R248); the next send converts again
+
+
+def _send_plan(client, plan, mode, via, allow_fragmented, verify, pc_drive, progress, log, t0):
     info = client.info()
     if plan.kind == "cue":
         job = cue_jobs(info)
