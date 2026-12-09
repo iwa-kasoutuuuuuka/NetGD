@@ -145,10 +145,28 @@ def pvd(vss, root):
     return bytes(s)
 
 
-def write_iso(path, lba, n=64, ip="NETGD CONV ISO", vss=None):
-    """an ISO whose sector k is mksdcard's user data of LBA lba + k (IP.BIN in sector 0), sector 16 a PVD"""
+def root_dir(extent):
+    """a directory sector whose first record is "." (extent = itself, directory flag)"""
+    s = bytearray(2048)
+    s[0] = 34
+    struct.pack_into("<I", s, 2, extent)
+    struct.pack_into(">I", s, 6, extent)
+    struct.pack_into("<I", s, 10, 2048)
+    struct.pack_into(">I", s, 14, 2048)
+    s[25], s[32], s[33] = 2, 1, 0
+    return bytes(s)
+
+
+def write_iso(path, lba, n=64, ip="NETGD CONV ISO", vss=None, pad=0, fake_root_at=None):
+    """an ISO whose sector k is mksdcard's user data of LBA lba + k (IP.BIN in sector 0), sector 16 a PVD,
+    sector 18 the root directory; pad: zero sectors after the volume (not in its size, as cdrtools pads);
+    fake_root_at: another file sector that also looks like the root directory"""
     secs = [m.user_data(IMG, 2, lba + k, ip if k == 0 and ip else None) for k in range(n)]
     secs[16] = pvd(lba + n if vss is None else vss, lba + 18)
+    secs[18] = root_dir(lba + 18)
+    secs += [bytes(2048)] * pad
+    if fake_root_at is not None:
+        secs[fake_root_at] = root_dir(lba + 18)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(b"".join(secs))
@@ -335,6 +353,21 @@ class IsoTest(Tmp):
             imgconv.convert(iso, self.p("out"))
         imgconv.convert(iso, self.p("out"), force=True)
 
+    def test_padded_isos(self):
+        """cdrtools pads 150 sectors after the volume, outside its size: the root directory decides the LBA"""
+        for lba, layout in ((45000, "gd"), (S2, "mil")):
+            with self.subTest(layout):
+                iso = write_iso(self.p(layout, "pad.iso"), lba, pad=150)
+                info = imgconv.inspect_iso(iso)
+                self.assertEqual((info.layout, info.lba, info.sectors), (layout, lba, 64 + 150))
+                r = imgconv.convert(iso, self.p("out_" + layout))
+                if layout == "gd":
+                    sheet = cuemod.read_cue(self.p("out_gd", "disc.cue"))
+                    self.assertEqual((sheet.tracks[2].lba, sheet.tracks[2].count), (45000, 64 + 150))
+                else:
+                    self.assertEqual(parse_cdi(self.p("out_mil", "disc.cdi"))[2][1][2], S2)
+                self.assertEqual(r["kind"], "cue" if layout == "gd" else "cdi")
+
     def test_mil_layout_gives_the_direct_cdi_layout(self):
         n = 64
         iso = write_iso(self.p("src", "selfboot.iso"), S2, n, ip="NETGD CONV")
@@ -352,7 +385,7 @@ class IsoTest(Tmp):
         d0 = (150 + 302) * RAW + 150 * 2336
         pvd_at = d0 + 16 * 2336
         self.assertEqual(got[d0:pvd_at], want[d0:pvd_at])
-        self.assertEqual(got[pvd_at + 2336:], want[pvd_at + 2336:])
+        self.assertEqual(got[pvd_at + 3 * 2336:], want[pvd_at + 3 * 2336:])     # 16 PVD, 18 root directory
         with open(iso, "rb") as f:
             f.seek(16 * 2048)
             self.assertEqual(got[pvd_at:pvd_at + 2336], cw.stored_form1(f.read(2048)))
@@ -365,7 +398,8 @@ class IsoTest(Tmp):
         cases = [("plain", dict(lba=0, vss=64), "plain ISO"),
                  ("no ip", dict(lba=45000, ip=None), "no IP.BIN"),
                  ("odd lba", dict(lba=5000), "neither"),
-                 ("bad vss", dict(lba=45000, vss=45000 + 1000), "does not agree")]
+                 ("bad vss", dict(lba=45000, vss=45000 + 1000), "root directory is not where"),
+                 ("ambiguous", dict(lba=45000, pad=150, fake_root_at=18 + 150), "ambiguous")]
         for what, kw, text in cases:
             with self.subTest(what):
                 lba = kw.pop("lba")
@@ -396,6 +430,62 @@ class GuiDropTest(Tmp):
         self.assertEqual(models.image_files(src), [src, self.p("g", "Game.img")])
         self.assertIn("converted on the PC", plan.confirm_text())
         i18n.set_language("ja")
+
+
+class InputTest(Tmp):
+    def test_mds_name_must_stay_in_its_folder(self):
+        _ref, tracks = direct_cdi(self.p("ref"))
+        for evil in (b"*\\..\\..\\evil.bin\0", b"*/../evil.bin\0", b"..\\evil.mdf\0", b"*.\0", b"x.mdf\0"):
+            with self.subTest(evil):
+                src = write_mds(self.p("m"), tracks)
+                with open(src, "rb") as f:
+                    b = f.read()
+                at = b.index(b"*.mdf\0")
+                with open(src, "wb") as f:
+                    f.write(b[:at] + evil)
+                if evil == b"x.mdf\0":        # a plain other name: looked up next to the .mds (missing here)
+                    with self.assertRaises(imgconv.ConvError) as cm:
+                        imgconv.read_mds(src)
+                    self.assertIn("missing", str(cm.exception))
+                    continue
+                with self.assertRaises(imgconv.ConvError) as cm:
+                    imgconv.read_mds(src)
+                self.assertIn("not a plain file name", str(cm.exception))
+                with self.assertRaises(imgconv.ConvError):
+                    imgconv.source_files(src)
+
+    def test_leading_zero_numbers_in_ccd(self):
+        _ref, tracks = direct_cdi(self.p("ref"))
+        src = write_ccd(self.p("c"), tracks)
+        with open(src) as f:
+            text = f.read()
+        with open(src, "w") as f:
+            f.write(text.replace("Session=1", "Session=01").replace("Session=2", "Session=02"))
+        self.assertEqual([t.session for t in imgconv.read_ccd(src).tracks()], [1, 2])
+
+    def test_bad_input_creates_no_folder(self):
+        iso = write_iso(self.p("p", "plain.iso"), 0, vss=64)
+        with self.assertRaises(imgconv.ConvError):
+            imgconv.convert(iso, self.p("never"))
+        self.assertFalse(os.path.exists(self.p("never")))
+
+    def test_gd_set_write_leaves_no_part_files(self):
+        iso = write_iso(self.p("g", "game.iso"), 45000)
+        real = shutil.copyfile
+
+        def boom(a, b):
+            real(a, b)
+            raise KeyboardInterrupt
+        imgconv.shutil.copyfile = boom
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                imgconv.convert(iso, self.p("o"))
+        finally:
+            imgconv.shutil.copyfile = real
+        self.assertEqual(sorted(os.listdir(self.p("o"))), [])
+        imgconv.convert(iso, self.p("o"))
+        self.assertEqual(sorted(os.listdir(self.p("o"))), sorted(["disc.cue", "name.txt", "track01.bin",
+                                                                    "track02.raw", "track03.iso"]))
 
 
 class WriterTest(unittest.TestCase):

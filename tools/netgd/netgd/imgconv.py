@@ -9,11 +9,14 @@ turn the other formats into one of those first.
   lead-out 6,750 + lead-in 4,500 + pregap 150) and its LBAs are absolute.  Audio and raw Mode 1 sectors are stored
   2,352 B; Mode 2 sectors lose sync + header and are stored 2,336 B (the firmware takes a 2,352 B data sector as
   Mode 1: user data at 16, so a raw Mode 2 track would be read 8 bytes off).
-- .iso (2,048 B user data): where it belongs on the disc comes from its PVD (sector 16): volume space size minus
-  the file's sectors = the LBA of the file's first sector (mkisofs -C a,b writes the volume size from LBA 0).
+- .iso (2,048 B user data): where it belongs on the disc comes from its PVD (sector 16).  mkisofs -C a,b writes
+  the volume size from LBA 0, so volume size minus the file's sectors is the LBA of the file's first sector,
+  unless the file is padded after the volume (cdrtools: 150 sectors).  So the candidates (that, that + 150, 0,
+  45,000, 11,702) are checked: one counts only when the root directory's "." record is found where the PVD puts
+  it, pointing at itself.  None or more than one -> refused.
   45,000 -> GD-ROM layout homebrew: a GD cue set (track01 300 zero Mode 1 sectors, track02 302 silent audio
   sectors after a 150-sector pregap, REM HIGH-DENSITY AREA, track03 = the .iso unchanged, MODE1/2048).
-  11,700 .. 44,999 -> a MIL-CD data session: a CDI with one silent audio track in session 1 (LBA - 11,400
+  11,702 .. 44,999 -> a MIL-CD data session: a CDI with one silent audio track in session 1 (LBA - 11,400
   sectors) and the .iso as session 2, Mode 2 Form 1 (EDC / ECC computed, mkdcdisc's 2-sector postgap).
   Anything else (0 = a plain CD image) is refused: NetGD does not guess.
 - Both layouts need an IP.BIN ("SEGA SEGAKATANA") in the first sector of the boot track (the .iso's sector 0, the
@@ -44,7 +47,8 @@ SUB = 96
 ISO_SECTOR = 2048
 HD_LBA = 45000
 SESSION_GAP = cw.LEAD_OUT_FIRST + cw.LEAD_IN + cw.PREGAP      # 11,400: end of session 1 to the next session's data
-MIL_MIN_LBA = SESSION_GAP + 300                                # a session-1 audio track of at least 4 s
+MIL_MIN_LBA = SESSION_GAP + cw.CDDA_MIN                        # 11,702: a session-1 audio track of 302 sectors
+ISO_PAD = 150                       # cdrtools mkisofs pads 150 sectors after the volume (not in its size)
 IP_MAGIC = b"SEGA SEGAKATANA "
 DESC_MAX = 1 << 20                                             # a .ccd / .mds is a few KB
 CHUNK = 256                                                    # sectors per read
@@ -168,8 +172,13 @@ def _ini(text):
 
 
 def _int(v, what):
+    s = str(v).strip()
     try:
-        return int(str(v).strip(), 0)
+        return int(s, 0)            # 0xa2, -150, 11702
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(s, 10)           # 01 (a leading zero, which base 0 refuses)
     except (TypeError, ValueError):
         raise ConvError("bad value for %s: %r" % (what, v))
 
@@ -343,8 +352,8 @@ def read_mds(path):
     size = os.path.getsize(mdf)
     for t in [t for r in rows for t in r]:
         start_offset, pregap = t.offset
-        # A track's pregap is in the .mdf in front of its start_offset, except for track 1 (as DuckStation and
-        # libmirage read it); for a data track the header of its first sector settles it either way.
+        # A track's pregap is in the .mdf in front of its start_offset, except for track 1 (as libmirage reads
+        # the format); for a data track the header of its first sector settles it either way.
         cands = [start_offset + pregap * t.stride, start_offset] if t.number > 1 and pregap else [start_offset]
         t.offset = cands[0]
         if not t.audio:
@@ -376,11 +385,22 @@ def _mdf_name(b, footer, mds_path):
                 end = b.find(b"\0", fn_off)
                 name = b[fn_off:end if end >= 0 else len(b)].decode("latin-1")
     if name.startswith("*"):
-        return _find_sibling(mds_path, name[1:]) or (stem + name[1:])
-    if os.path.basename(name) != name or not name:
+        # "*.mdf": the .mds's own name with this extension; the extension must not lead out of the folder
+        ext = name[1:]
+        if not ext.startswith(".") or not _plain_name(os.path.basename(stem) + ext):
+            raise ConvError("%s names the image file %r: not a plain file name" % (os.path.basename(mds_path), name))
+        return _find_sibling(mds_path, ext) or (stem + ext)
+    if not _plain_name(name):
         raise ConvError("%s names the image file %r: not a plain file name" % (os.path.basename(mds_path), name))
     p = os.path.join(os.path.dirname(os.path.abspath(mds_path)), name)
     return p
+
+
+def _plain_name(name):
+    """a file name in the same folder: no folder part, drive, '..' or characters Windows does not allow"""
+    if not name or ".." in name or name.endswith(".") or name != name.strip():
+        return False
+    return not any(c in '\\/:*?"<>|' or ord(c) < 0x20 for c in name)
 
 
 def read_disc(path):
@@ -533,14 +553,23 @@ def inspect_iso(path):
         raise ConvError("%s has no ISO 9660 primary volume descriptor at sector 16" % base)
     vss = struct.unpack_from("<I", pvd, 80)[0]
     root = struct.unpack_from("<I", pvd, 156 + 2)[0]
-    lba = vss - n
     where = "volume size %d, %d sectors in the file, root directory at %d" % (vss, n, root)
-    if lba <= 0:
+    # The LBA of the file's first sector: the volume size counts from LBA 0 (mkisofs -C a,b), but the file may
+    # carry padding after the volume (cdrtools: 150 sectors) and the size alone would then be off.  A candidate
+    # counts only when the root directory's first record (".") is found where it puts it and points at itself.
+    cands = sorted(set(c for c in (vss - n, vss - n + ISO_PAD, 0, HD_LBA, MIL_MIN_LBA) if c >= 0))
+    good = [c for c in cands if _root_ok(path, n, c, root, vss)]
+    if not good:
+        raise ConvError("%s: the root directory is not where the volume descriptor puts it for any start LBA "
+                        "tried (%s; tried %s)" % (base, where, ", ".join(str(c) for c in cands)))
+    if len(good) > 1:
+        raise ConvError("%s: the start LBA is ambiguous (%s fit; %s): refused rather than guessed"
+                        % (base, " and ".join(str(c) for c in good), where))
+    lba = good[0]
+    if lba == 0:
         raise ConvError("%s is a plain ISO (it starts at LBA 0; %s): not a Dreamcast self-boot layout. "
                         "NetGD does not guess where its data belongs; build the image for LBA 45000 (GD) or for a "
                         "second session (MIL-CD)" % (base, where))
-    if not lba + 16 < root < vss:
-        raise ConvError("%s: the volume descriptor does not agree with the file (%s)" % (base, where))
     if lba == HD_LBA:
         layout = "gd"
     elif MIL_MIN_LBA <= lba < HD_LBA:
@@ -551,6 +580,19 @@ def inspect_iso(path):
     user = _read_at(path, 0, ISO_SECTOR)
     _require_ip(user, base)
     return IsoInfo(path, layout, lba, n, ip_title(user))
+
+
+def _root_ok(path, n, lba, root, vss):
+    """does the file, read as starting at `lba`, hold the volume (vss - lba sectors, padding allowed) and at
+    root - lba a directory whose first record is "." with extent `root` and the directory flag"""
+    k = root - lba
+    if lba >= vss or vss - lba > n or not 16 < k < vss - lba:
+        return False
+    rec = _read_at(path, k * ISO_SECTOR, 34)
+    if len(rec) < 34 or rec[0] < 34:
+        return False
+    ext_le, ext_be = struct.unpack_from("<I", rec, 2)[0], struct.unpack_from(">I", rec, 6)[0]
+    return ext_le == root and ext_be == root and rec[25] & 0x02 and rec[32] == 1 and rec[33] == 0
 
 
 GD_CUE = ("REM SINGLE-DENSITY AREA\r\n"
@@ -676,16 +718,17 @@ def convert(path, outdir, force=False, log=None):
     disc.cue + track01.bin + track02.raw + track03.iso (a copy of the .iso), and name.txt (the IP.BIN title, else
     the image's name).  Refuses to replace files unless force.  Returns {"kind", "files", "title"}."""
     path = os.path.abspath(path)
-    os.makedirs(outdir, exist_ok=True)
     low = path.lower()
-    if low.endswith(".iso"):
+    disc = info = None
+    if low.endswith(".iso"):                    # the input is checked before anything is created
         info = inspect_iso(path)
         kind = "cue" if info.layout == "gd" else "cdi"
     elif low.endswith((".ccd", ".mds")):
-        info = None
+        disc = read_disc(path)
         kind = "cdi"
     else:
         raise ConvError("%s: expected a .ccd, .mds or .iso file" % path)
+    os.makedirs(outdir, exist_ok=True)
     names = ["disc.cue", "track01.bin", "track02.raw", GD_ISO_NAME] if kind == "cue" else ["disc.cdi"]
     names.append("name.txt")
     clash = [n for n in names if os.path.exists(os.path.join(outdir, n))]
@@ -698,22 +741,42 @@ def convert(path, outdir, force=False, log=None):
     if log:
         log("convert", {"image": path, "to": kind, "tmp": outdir})
     if kind == "cue":
-        t1, t2 = gd_small_tracks()
-        for n, data in (("track01.bin", t1), ("track02.raw", t2)):
-            with open(os.path.join(outdir, n), "wb") as f:
-                f.write(data)
-        shutil.copyfile(path, os.path.join(outdir, GD_ISO_NAME))
-        with open(os.path.join(outdir, "disc.cue"), "wb") as f:
-            f.write(GD_CUE.encode("ascii"))
+        _write_gd_set(path, outdir)
         title = info.title
     elif info is not None:
         _write(os.path.join(outdir, "disc.cdi"), mil_cdi_tracks(info))
         title = info.title
     else:
-        title = write_cdi_from_disc(read_disc(path), os.path.join(outdir, "disc.cdi"))
+        title = write_cdi_from_disc(disc, os.path.join(outdir, "disc.cdi"))
     if not title:
         title = os.path.splitext(os.path.basename(path))[0]
     text = "".join(c if 0x20 <= ord(c) < 0x7F else "?" for c in " ".join(title.split()))[:64]
     with open(os.path.join(outdir, "name.txt"), "wb") as f:
         f.write((text + "\n").encode("ascii"))
     return {"kind": kind, "files": names, "title": title}
+
+
+def _write_gd_set(iso, outdir):
+    """the GD cue set into outdir: every file as NAME.part first, then renamed, disc.cue last (an older disc.cue
+    goes first, so a stop half-way never leaves a sheet over a mixed set); the .part files go on any error"""
+    old_cue = os.path.join(outdir, "disc.cue")
+    if os.path.exists(old_cue):
+        os.remove(old_cue)
+    t1, t2 = gd_small_tracks()
+    parts = []
+    try:
+        for n, data in (("track01.bin", t1), ("track02.raw", t2), (GD_ISO_NAME, None),
+                        ("disc.cue", GD_CUE.encode("ascii"))):
+            tmp = os.path.join(outdir, n + ".part")
+            parts.append((tmp, os.path.join(outdir, n)))
+            if data is None:
+                shutil.copyfile(iso, tmp)
+            else:
+                with open(tmp, "wb") as f:
+                    f.write(data)
+        for tmp, final in parts:
+            os.replace(tmp, final)
+    finally:
+        for tmp, _final in parts:
+            if os.path.exists(tmp):
+                os.remove(tmp)
