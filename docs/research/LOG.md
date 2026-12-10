@@ -3863,6 +3863,15 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 成果物：`tools/netgd-menu/DC-Toolbox.cdi`、sha256 `42c39effd0cd535cb9bf66c6fe6bdc2e3b4dded9eeea1d67e7263c436996ad80`。
 - 信頼度：確認済み（コードとホスト試験）。**実機では未確認**。手順は `docs/research/hw-tools-disc.md`。
 
+### R251
+
+- 日付：2026-12-10。担当：ユーザー（実機）と Sonnet（PC 側）。問い：DC TOOLBOX（R250、`dbf74c0a`、SD フォルダ 07）は実機で動くか。
+- 結論：07 の DC TOOLBOX → SD / VMU Manager が起動（ユーザー）。PC から ping、arm、`/` の一覧が通り、`/07` は保護対象（`guard.self` は `/03`、`self_folders` は `/03` と `/07`）。書き込みなし。
+- 07 の DC TOOLBOX → dcload-ip が起動（ユーザー）。`dc_auto.ps1 -Preset hello_bba -NoBuild` で送信・実行でき、コンソール、dcload type 1、`/pc/` の読みが通った。
+- 注意：送信の前に、netgd MCP が残した `dc-tool-ip`（netgd-mgr.elf を送ったもの）をユーザーの了承で終了した。
+- 未確認：SD の `/NETGD/TOOLS/*.BIN` 版の起動（T5）、SD への書き込み、一覧からのゲーム起動。
+- 信頼度：確認済み（実機）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
