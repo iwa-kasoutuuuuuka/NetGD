@@ -101,13 +101,13 @@ RECV_EXE = os.path.join(RECV, "build", "test_host.exe" if os.name == "nt" else "
 
 MENU_SRCS = ["src/nm_text.c", "src/nm_slot.c", "src/nm_cfgparse.c", "src/nm_ipbin.c", "src/nm_list.c", "src/nm_input.c",
              "src/nm_screen.c", "src/nm_scan.c", "src/nm_launch.c", "src/nm_disc.c", "src/nm_art.c", "src/ngtp_frame.c", "src/ngtp_srv.c", "src/nm_ui.c",
-             "src/nm_netup.c", "src/nm_sd.c", "src/nm_fwpos.c"]
+             "src/nm_netup.c", "src/nm_sd.c", "src/nm_fwpos.c", "src/nm_tools.c"]
 # the netgd-recv core and its test doubles (a disk image file, a packet-level firmware model); never main.c, xport_pc.c,
 # dev_kos.c, fwxfer_kos.c, plat_kos.c
 RECV_SRCS = ["src/crc32.c", "src/manifest.c", "src/ngblk.c", "src/fwctl.c", "src/ngfs.c", "src/recv_core.c", "src/diskio.c",
              "third_party/fatfs/ff.c", "third_party/fatfs/ffunicode.c", "third_party/fatfs/ffsystem.c",
              "test/dev_file.c", "test/fwctl_sim.c"]
-TEST_SRCS = ["test/menu_host.c", "test/plat_host.c", "test/net_host.c"]
+TEST_SRCS = ["test/menu_host.c", "test/plat_host.c", "test/net_host.c", "test/tools_host.c"]
 SRCS = MENU_SRCS + TEST_SRCS
 
 
@@ -351,7 +351,7 @@ class TestListAndInfo(UiBase):
 
     def test_l12_reset_goto_and_info_screen(self):
         files = {"/02/DISC.GDI": GDI3, "/GDEMU.INI": b"reset_goto=1\r\nopen_time=700\r\n"}
-        run = self.ui(self.card(files), "scan dump X dump", "--slots", "2")
+        run = self.ui(self.card(files), "scan dump X A dump", "--slots", "2")      # X: the Tools menu, A: its first row
         self.assertEqual(run.screens[0][1][17], "1 game  Reset: back to this menu")
         info = "\n".join(run.screens[1][1])
         self.assertEqual(run.screens[1][0]["state"], "4")                        # NM_S_INFO
@@ -364,21 +364,22 @@ class TestListAndInfo(UiBase):
         self.assertEqual(run.rows[17], "1 game  Reset: goes to 7")
         run = self.ui(self.card({"/02/DISC.GDI": GDI3}, "c.img"), "scan dump", "--slots", "2")
         self.assertEqual(run.rows[17], "1 game  Reset: stays in the game (reset_goto off)")
-        # A on the info screen switches the hand-off, B goes back
-        run = self.ui(self.card({"/02/DISC.GDI": GDI3}, "d.img"), "scan X A dump B dump", "--slots", "2")
+        # A on the info screen switches the hand-off, B goes back to the Tools menu, B again to the list
+        run = self.ui(self.card({"/02/DISC.GDI": GDI3}, "d.img"), "scan X A A dump B dump B dump", "--slots", "2")
         self.assertIn("Hand-off      restart the console", "\n".join(run.screens[0][1]))
-        self.assertEqual(run.screens[1][0]["state"], "3")
+        self.assertEqual(run.screens[1][0]["state"], "13")                       # NM_S_TOOLS
+        self.assertEqual(run.screens[2][0]["state"], "3")
 
     def test_info_screen_stack_line(self):
         # A stack-hw firmware (VERSION caps bit3): X reads E0 09 once and the info screen shows the high-water mark.
         img = self.card({"/02/DISC.GDI": GDI3})
-        run = self.ui(img, "scan X dump B X dump", "--slots", "2", "--caps", "15")
+        run = self.ui(img, "scan X A dump B A dump", "--slots", "2", "--caps", "15")
         for head, rows in run.screens:
             self.assertEqual(head["state"], "4")
             self.assertEqual(rows[9].rstrip(), " Stack         4816 of 7128 bytes used", "\n".join(rows))
         self.assertEqual(sum(1 for p in run.packets if p.startswith("E0 09")), 2, run.text)   # once per visit
         # Any other firmware: no line, and E0 09 is never sent (it would be ILLEGAL REQUEST).
-        run = self.ui(self.card({"/02/DISC.GDI": GDI3}, "b.img"), "scan X dump", "--slots", "2")
+        run = self.ui(self.card({"/02/DISC.GDI": GDI3}, "b.img"), "scan X A dump", "--slots", "2")
         self.assertNotIn("Stack", "\n".join(run.rows))
         self.assertFalse([p for p in run.packets if p.startswith("E0 09")], run.text)
 
@@ -441,7 +442,7 @@ class TestNetStart(UiBase):
         self.assertIn("No link: check the cable and restart the console", first)
         self.assertNotIn("Y: try again", first)
         self.assertNotIn("Y:Network", first)
-        self.assertIn("A:Start  X:Info  START:BIOS menu", first)
+        self.assertIn("A:Start  X:Tools  START:BIOS menu", first)
         self.assertIn("No link: check the cable and restart the console", NL.join(r.rows))
         self.assertNotIn("127.0.0.1", NL.join(r.rows))
         self.assertNotIn("Starting network", NL.join(r.rows))
@@ -524,7 +525,7 @@ class TestLaunchDefault(UiBase):
         self.assertEqual([p for p in run.packets if p.startswith("00 ")], [])
 
     def test_by_name_and_reboot_variants(self):
-        run = self.ui(self.card({"/02/DISC.GDI": GDI3, "/SECOND_GAME_X/DISC.GDI": GDI3}), "scan X A B D A t:2000", "--slots", "2")
+        run = self.ui(self.card({"/02/DISC.GDI": GDI3, "/SECOND_GAME_X/DISC.GDI": GDI3}), "scan X A A B B D A t:2000", "--slots", "2")
         self.assertEqual(run.handoff, ["reboot"], run.text)
         self.assertEqual([p for p in run.packets if p.startswith("00 ")], [])
         self.assertEqual(run.n("named_mounts"), 1)
@@ -619,7 +620,7 @@ class TestLaunch(UiBase):
         self.assertEqual(len(tur), 3, run.text)
 
     def test_l13_reboot_hand_off(self):
-        run = self.ui(self.games(), "scan X A B A t:2000", "--slots", "2,3")
+        run = self.ui(self.games(), "scan X A A B B A t:2000", "--slots", "2,3")
         self.assertEqual(run.handoff, ["reboot"], run.text)
 
     def test_l14_start_confirms_and_never_mounts(self):
@@ -667,7 +668,7 @@ class TestSdwArm(UiBase):
         self.assertEqual(run.n("session"), 1)                                     # still armed while the list is up
 
     def test_info_screen_names_sdw(self):
-        run = self.ui(self.games(), "scan X dump", "--slots", "2,3", *self.B4)
+        run = self.ui(self.games(), "scan X A dump", "--slots", "2,3", *self.B4)
         self.assertIn("features 0x30 sdw", "\n".join(run.rows))
 
     def test_arm_refused_is_an_error_screen_not_a_hang(self):
@@ -2133,7 +2134,7 @@ class TestWindow(NetBase):
 class TestStuckB(NetBase):
     """A pad that reports B all the time (real hardware: 400 of 400 samples): B counts only after a stable release, and the
     screens that are left with B offer START instead, only while B is stuck."""
-    S_LIST, S_INFO, S_CONFIRM_BIOS, S_NET_IDLE = 3, 4, 7, 9
+    S_LIST, S_INFO, S_CONFIRM_BIOS, S_NET_IDLE, S_TOOLS = 3, 4, 7, 9, 13
 
     def lib(self):
         return self.card({"/02/DISC.GDI": GDI3})
@@ -2145,9 +2146,10 @@ class TestStuckB(NetBase):
         return int(r.screens[i][0]["state"])
 
     def test_info_screen_has_a_way_out(self):
-        r = self.run_ui("scan X dump B dump S dump", "--b-stuck")
-        self.assertEqual([self.state(r, i) for i in range(3)], [self.S_INFO, self.S_INFO, self.S_LIST], r.text)
+        r = self.run_ui("scan X A dump B dump S dump S dump", "--b-stuck")
+        self.assertEqual([self.state(r, i) for i in range(4)], [self.S_INFO, self.S_INFO, self.S_TOOLS, self.S_LIST], r.text)
         self.assertIn("START:Back (B is stuck)", NL.join(r.screens[0][1]))
+        self.assertIn("START:Back (B is stuck)", NL.join(r.screens[2][1]))      # the Tools menu too
 
     def test_bios_confirm_has_a_way_out(self):
         r = self.run_ui("scan S dump B dump S dump", "--b-stuck")
@@ -2161,22 +2163,23 @@ class TestStuckB(NetBase):
         self.assertIn("START:Leave this screen (B is stuck)", NL.join(r.screens[0][1]))
 
     def test_healthy_pad_start_does_not_leave(self):
-        for script, want in (("scan X S dump", self.S_INFO), ("scan S S dump", self.S_CONFIRM_BIOS), ("scan Y S dump", self.S_NET_IDLE)):
+        for script, want in (("scan X A S dump", self.S_INFO), ("scan X S dump", self.S_TOOLS), ("scan S S dump", self.S_CONFIRM_BIOS),
+                             ("scan Y S dump", self.S_NET_IDLE)):
             r = self.run_ui(script)
             self.assertEqual(self.state(r), want, script)
             self.assertNotIn("B is stuck", NL.join(r.rows))
 
     def test_released_then_pressed_works(self):
-        r = self.run_ui("scan X unstuck t:200 dump B dump", "--b-stuck")
-        self.assertEqual((self.state(r, 0), self.state(r, 1)), (self.S_INFO, self.S_LIST), r.text)
+        r = self.run_ui("scan X A unstuck t:200 dump B dump B dump", "--b-stuck")
+        self.assertEqual((self.state(r, 0), self.state(r, 1), self.state(r, 2)), (self.S_INFO, self.S_TOOLS, self.S_LIST), r.text)
         self.assertIn("B:Back", NL.join(r.screens[0][1]))
 
     def test_one_up_sample_is_not_a_press(self):
-        r = self.run_ui("scan X unstuck step stuck step step dump", "--b-stuck")
+        r = self.run_ui("scan X A unstuck step stuck step step dump", "--b-stuck")
         self.assertEqual(self.state(r), self.S_INFO, r.text)
 
     def test_replugged_stuck_pad_is_ignored(self):
-        r = self.run_ui("scan unstuck t:200 X nocontroller step stuck controller t:100 dump", "--b-stuck")
+        r = self.run_ui("scan unstuck t:200 X A nocontroller step stuck controller t:100 dump", "--b-stuck")
         self.assertEqual(self.state(r), self.S_INFO, r.text)
         self.assertIn("B is stuck", NL.join(r.rows))
 
@@ -2423,6 +2426,236 @@ class TestPushArt(NetBase):
         fc = self.clean_fs(img)
         self.assertEqual(self.read(fc, "/03", "netgd.art"), finished)
         self.assertNotIn("netgd.art", [k.lower() for k in fc.folder_files("/04")])
+
+
+def builtin_bytes(tool_id, size):
+    """tools_host.c's built-in copy of tool_id (0 = SD / VMU Manager, 1 = dcload-ip)"""
+    return bytes([0x5A + tool_id] + [(i * 7 + 13 * tool_id) & 0xFF for i in range(1, size)])
+
+
+def words(data):
+    """what arch_exec copies: the image padded to whole 32-bit words"""
+    return data + bytes(-len(data) % 4)
+
+
+class ToolRun(UiRun):
+    def __init__(self, text, rc):
+        UiRun.__init__(self, text, rc)
+        m = re.search(r"^EXEC (.*)$", text, re.M)
+        self.exec = dict(re.findall(r"(\w+)=(\S+)", m.group(1))) if m else None
+        m = re.search(r"^TOOL (.*)$", text, re.M)
+        self.tool = dict(re.findall(r"(\w+)=(\S+)", m.group(1))) if m else None
+        self.exec_screen = "\n".join(l[4:] for l in text.splitlines() if re.match(r"^E\d\d\|", l))
+
+
+class TestTools(UiBase):
+    """The Tools menu (X): Information, SD / VMU Manager, dcload-ip, Back.  A tool starts from /NETGD/TOOLS/<NAME>.BIN on the
+    card when that is sane, else from the copy built into the menu, else it is unavailable; Y starts the built-in copy.
+    Before the start (nm_plat_exec, KOS arch_exec) the menu gives everything back: the art file, the light mount, the SD
+    session (b4: DISARM), the network.  tools_host.c's exec prints what it got and what the menu still held."""
+    B4 = ("--caps", "48")
+    S_LIST, S_INFO, S_NOFW, S_NOSD, S_TOOLS = 3, 4, 1, 2, 13
+    SD_MGR = bytes([0x11, 0x22, 0x33, 0x44]) + bytes(range(256)) * 12 + b"tail!"          # 3081 bytes: not whole words
+    DISARM = "E0 11 4E 47 53 57 00 00 00 00 00 00"
+
+    def lib(self, extra=None):
+        files = {"/01/GDMENU.CDI": b"gdmenu", "/02/DC-TOOLBOX.CDI": b"tools", "/02/NAME.TXT": b"DC TOOLBOX\r\n",
+                 "/03/DISC.GDI": GDI3}
+        files.update(extra or {})
+        return self.card(files)
+
+    def tools(self, img, script, *opts):
+        r = run_child([self.exe, "ui", img, str(self.SECTORS), "--script", script, "--slots", "2,3"] + list(opts))
+        return ToolRun(r.stdout, r.returncode)
+
+    def state(self, r, i=-1):
+        return int(r.screens[i][0]["state"])
+
+    def screen(self, r, i=-1):
+        return NL.join(r.screens[i][1])
+
+    def assert_given_back(self, r):
+        self.assertIsNotNone(r.exec, r.text)
+        self.assertEqual(r.tool["trace"], "art,unmount,disarm,net", r.text)          # in this order
+        self.assertEqual((r.exec["mounted"], r.exec["armed"], r.exec["net"], r.exec["netshut"]), ("0", "0", "0", "1"), r.text)
+        self.assertEqual(r.exec["words"], "1", r.text)
+        self.assertEqual(r.n("cmd_writes"), 0, r.text)
+
+    # ---- transitions ----
+
+    def test_x_opens_the_tools_menu_and_its_rows(self):
+        r = self.tools(self.lib(), "scan X dump D dump D dump D dump D dump", "--builtin", "dcload:24000")
+        self.assertEqual([self.state(r, i) for i in range(5)], [self.S_TOOLS] * 5, r.text)
+        first = r.screens[0][1]
+        self.assertEqual(first[2].rstrip(), " Tools")
+        self.assertEqual(first[4].rstrip(), "> Information      firmware, card, hand-off")
+        self.assertEqual(first[5].rstrip(), "  SD / VMU Manager not available")
+        self.assertEqual(first[6].rstrip(), "  dcload-ip        built-in  24000 bytes")
+        self.assertEqual(first[7].rstrip(), "  Back             to the list")
+        self.assertEqual(first[18].rstrip(), "A:Choose  B:Back")
+        self.assertEqual([r.screens[i][1].index(next(l for l in r.screens[i][1] if l.startswith(">"))) for i in range(5)],
+                         [4, 5, 6, 7, 7], r.text)                                    # the cursor stops at the last row
+        self.assertIn("SD card   /NETGD/TOOLS/DCLOAD.BIN", self.screen(r, 2))
+        self.assertIn("Built-in  24000 bytes", self.screen(r, 2))
+        self.assertIn("A starts the built-in copy.", self.screen(r, 2))
+        self.assertIn("Built-in  none in this build", self.screen(r, 1))
+        self.assertIn("A:Start  X:Tools  Y:Network  START:BIOS menu", self.screen(self.tools(self.lib(), "scan dump")))
+
+    def test_back_row_b_and_information(self):
+        r = self.tools(self.lib(), "scan X U dump B dump X D D D A dump X A dump B dump B dump")
+        self.assertEqual([self.state(r, i) for i in range(6)],
+                         [self.S_TOOLS, self.S_LIST, self.S_LIST, self.S_INFO, self.S_TOOLS, self.S_LIST], r.text)
+        self.assertIn("Firmware      sim-0.0", self.screen(r, 3))
+        self.assertTrue(self.screen(r, 4).splitlines()[4].startswith("> Information"), r.text)   # back on the same row
+        self.assertIsNone(r.exec)
+        self.assertEqual(r.handoff, [])
+
+    def test_one_transition_per_frame_and_the_list_still_starts_games(self):
+        # The menu runs from folder 02 (GDmenu started it): the list shows 02 (itself) and 03, and 03 still starts.
+        r = self.tools(self.lib(), "scan dump D A t:2000")
+        self.assertIn("DC TOOLBOX", self.screen(r, 0))
+        self.assertEqual(r.n("mounted"), 3, r.text)
+        self.assertEqual(r.handoff, ["bios"], r.text)
+        # X and A in one frame: the Tools menu only (the first of A, Y, X, START wins: A starts the game)
+        r = self.tools(self.lib(), "scan X+A t:2000 dump")
+        self.assertEqual(r.handoff, ["bios"], r.text)
+        r = self.tools(self.lib(), "scan X+S dump")
+        self.assertEqual(self.state(r), self.S_TOOLS, r.text)
+
+    def test_netgd_folder_is_not_a_game(self):
+        r = self.tools(self.lib({"/NETGD/TOOLS/NGMGR.BIN": self.SD_MGR, "/NETGD/TOOLS/DCLOAD.BIN": self.SD_MGR}), "scan dump")
+        self.assertEqual(r.head["count"], "2", r.text)                               # 02, 03 and nothing else
+        self.assertNotIn("NETGD", self.screen(r).split("\n", 1)[1])
+
+    # ---- where a tool comes from ----
+
+    def test_sd_copy_wins_and_y_starts_the_built_in_one(self):
+        img = self.lib({"/NETGD/TOOLS/NGMGR.BIN": self.SD_MGR})
+        r = self.tools(img, "scan X D dump A t:1000", "--builtin", "ngmgr:40000")
+        self.assertEqual(r.screens[0][1][5].rstrip(), "> SD / VMU Manager SD card   3081 bytes")
+        self.assertIn("Y:Start the built-in copy", self.screen(r, 0))
+        self.assertIn("A starts the SD card's copy.", self.screen(r, 0))
+        self.assertEqual((r.tool["id"], r.tool["src"]), ("0", "1"), r.text)          # SD / VMU Manager from the SD card
+        self.assertEqual(r.exec["size"], "3084", r.text)
+        self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(words(self.SD_MGR)), r.text)
+        self.assertIn("Starting SD / VMU Manager ...", r.exec_screen)
+        self.assertIn("from the SD card: /NETGD/TOOLS/NGMGR.BIN", r.exec_screen)
+        self.assertIn("3081 bytes  CRC-32 %08X" % zlib.crc32(self.SD_MGR), r.exec_screen)
+        self.assert_given_back(r)
+        r = self.tools(img, "scan X D Y t:1000", "--builtin", "ngmgr:40000")
+        self.assertEqual((r.tool["id"], r.tool["src"]), ("0", "2"), r.text)
+        self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(builtin_bytes(0, 40000)), r.text)
+        self.assertIn("the copy built into this menu", r.exec_screen)
+        self.assert_given_back(r)
+
+    def test_built_in_copy_when_the_card_has_none(self):
+        r = self.tools(self.lib(), "scan X D D A t:1000", "--builtin", "dcload:22681")
+        self.assertEqual((r.tool["id"], r.tool["src"]), ("1", "2"), r.text)
+        self.assertEqual(r.exec["size"], "22684", r.text)
+        self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(words(builtin_bytes(1, 22681))), r.text)
+        self.assertIn("Starting dcload-ip ...", r.exec_screen)
+        self.assertIn("22681 bytes  CRC-32 %08X" % zlib.crc32(builtin_bytes(1, 22681)), r.exec_screen)
+        self.assert_given_back(r)
+
+    def test_unavailable_tool_does_nothing(self):
+        r = self.tools(self.lib(), "scan X D A dump Y dump")
+        self.assertIsNone(r.exec, r.text)
+        self.assertEqual([self.state(r, i) for i in range(2)], [self.S_TOOLS] * 2)
+        self.assertEqual(r.screens[0][1][17].rstrip(), "SD / VMU Manager: not on the SD card, none built in")
+        self.assertEqual(r.screens[1][1][17].rstrip(), "SD / VMU Manager: no built-in copy in this build")
+        self.assertIn("Put the .BIN on the card to use it.", self.screen(r, 0))
+        self.assertNotIn("Y:Start", self.screen(r, 0))
+        self.assertEqual(r.n("disarm"), 0)
+
+    def test_card_copies_that_are_refused(self):
+        cases = (("small", b"\x01" * (1024 - 1), "1023 bytes: too small, ignored"),
+                 ("big", b"\x02" * (4 * 1024 * 1024 + 1), "4194305 bytes: too large, ignored"),
+                 ("elf", b"\x7fELF" + b"\x00" * 5000, "an ELF file, ignored (needs the .BIN)"))
+        for name, data, text in cases:
+            img = self.lib({"/NETGD/TOOLS/DCLOAD.BIN": data})
+            r = self.tools(img, "scan X D D dump A t:1000", "--builtin", "dcload:30000")
+            self.assertIn(text, self.screen(r, 0), name)
+            self.assertIn("built-in  30000 bytes", r.screens[0][1][6], name)
+            self.assertEqual(r.tool["src"], "2", name + r.text)                    # the built-in copy instead
+            self.assert_given_back(r)
+            r = self.tools(img, "scan X D D A dump")                               # and none built in: unavailable
+            self.assertIsNone(r.exec, name)
+            self.assertIn("not available", r.screens[0][1][6], name)
+        # exactly the limits are accepted
+        for size in (1024, 4 * 1024 * 1024):
+            data = b"\x5a" + b"\x03" * (size - 1)
+            r = self.tools(self.lib({"/NETGD/TOOLS/DCLOAD.BIN": data}), "scan X D D A t:1000")
+            self.assertEqual((r.tool["src"], r.exec["size"]), ("1", str(size)), r.text[-2000:])
+            self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(data))
+
+    def test_no_memory_for_the_card_copy_keeps_everything(self):
+        img = self.lib({"/NETGD/TOOLS/NGMGR.BIN": self.SD_MGR})
+        r = self.tools(img, "scan X D A dump Y t:1000", "--builtin", "ngmgr:5000", "--nomem", *self.B4)
+        self.assertEqual(self.state(r, 0), self.S_TOOLS, r.text)
+        self.assertEqual(r.screens[0][1][17].rstrip(), "Not enough memory for the SD copy (Y: built-in)")
+        self.assertEqual(r.tool["src"], "2", r.text)                               # Y: the built-in copy still starts
+        self.assert_given_back(r)
+        self.assertEqual(r.n("arm"), r.n("disarm"), r.text)
+
+    def test_refused_start_brings_the_list_back(self):
+        r = self.tools(self.lib(), "scan X D D A t:1000 dump B dump", "--builtin", "dcload:5000", "--exec-refuse", *self.B4)
+        self.assertIn("EXEC-REFUSED size=5000 mounted=0 armed=0 net=0", r.text)
+        self.assertEqual(self.state(r, 0), self.S_TOOLS, r.text)
+        self.assertIn("The console refused to start it", r.screens[0][1][17])
+        self.assertEqual(self.state(r, 1), self.S_LIST, r.text)
+        self.assertEqual(r.head["count"], "2", r.text)                              # read again after a new ARM
+        self.assertEqual((r.n("session"), r.n("arm")), (1, 2), r.text)
+
+    # ---- the teardown before the start ----
+
+    def test_b4_session_is_disarmed_before_the_start(self):
+        img = self.lib({"/NETGD/TOOLS/NGMGR.BIN": self.SD_MGR})
+        r = self.tools(img, "scan X D A t:1000", *self.B4)
+        self.assert_given_back(r)
+        self.assertEqual((r.n("arm"), r.n("disarm"), r.n("session")), (1, 1, 0), r.text)
+        fw = [l for l in r.text.splitlines() if l.startswith("FW ") or l.startswith("EXEC ") or l.startswith("TOOL ")]
+        self.assertEqual(fw[-3], "FW " + self.DISARM, r.text)                       # the last firmware command, then TOOL, EXEC
+        self.assertTrue(fw[-2].startswith("TOOL ") and fw[-1].startswith("EXEC "), fw[-3:])
+        self.assertEqual(r.n("mount_in_session"), 0)
+
+    def test_network_is_shut_down_before_the_start(self):
+        # the transfer screen was used (Y, then B): the listener stays parked on KOS; the start closes everything
+        r = self.tools(self.lib(), "scan Y t:100 B t:100 X D D A t:1000", "--builtin", "dcload:3000")
+        self.assert_given_back(r)
+
+    def test_start_shows_the_screen_for_a_moment(self):
+        r = self.tools(self.lib(), "scan X D D A t:300 dump", "--builtin", "dcload:3000")
+        self.assertIsNone(r.exec, r.text)                                          # still on "Starting ..." after 300 ms
+        self.assertEqual(self.state(r), 15, r.text)                                # NM_S_TOOL_EXEC
+        self.assertIn("SD session ended, network stopped.", self.screen(r))
+
+    # ---- without NetGD or without the card ----
+
+    def test_stock_gdemu_offers_dcload_only_and_sends_no_e0(self):
+        r = self.tools(self.lib(), "step step dump X dump U dump A dump D A t:1000", "--stock", "--builtin", "ngmgr:5000",
+                       "--builtin", "dcload:5000")
+        self.assertEqual((self.state(r, 0), self.state(r, 1)), (self.S_NOFW, self.S_TOOLS), r.text)
+        self.assertEqual(r.screens[0][1][18].rstrip(), "X:Tools  START:BIOS menu")
+        self.assertTrue(r.screens[1][1][6].startswith("> dcload-ip"), r.text)       # the cursor starts on dcload-ip
+        self.assertIn("needs the NetGD firmware", r.screens[1][1][5])
+        self.assertIn("not read (no SD access here)", self.screen(r, 1))
+        self.assertEqual(r.screens[3][1][17].rstrip(), "SD / VMU Manager needs the NetGD firmware")
+        self.assertEqual(r.tool["id"], "1", r.text)
+        self.assertEqual(r.tool["src"], "2", r.text)
+        self.assertEqual([p[:5] for p in r.packets], ["52 00"], r.text)            # nothing but 52 00, as before
+        self.assertEqual(r.n("rcmds"), 0, r.text)
+        self.assertEqual(r.exec["mounted"], "0")
+
+    def test_no_card_still_starts_the_built_in_tools(self):
+        r = self.tools(self.lib(), "scan X dump B dump X A t:1000", "--sdw-refuse", "--builtin", "ngmgr:6000", *self.B4)
+        self.assertEqual([self.state(r, i) for i in range(2)], [self.S_TOOLS, self.S_NOSD], r.text)
+        self.assertTrue(r.screens[0][1][5].startswith("> SD / VMU Manager"), r.text)
+        self.assertIn("Information      needs the SD card list", r.screens[0][1][4])
+        self.assertEqual(r.screens[0][1][17].rstrip(), "", r.text)                # no "0 games" line without a list
+        self.assertEqual(r.screens[1][1][18].rstrip(), "X:Tools  START:BIOS menu")
+        self.assertEqual(r.tool["src"], "2", r.text)
+        self.assert_given_back(r)
+        self.assertEqual(r.n("session"), 0)
 
 
 if __name__ == "__main__":

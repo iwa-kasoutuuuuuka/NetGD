@@ -242,6 +242,7 @@ void mgr_guard_set(const char *mounted, const char *mounted_how, const char *sel
 void mgr_guard_add_self(const char *norm);
 void mgr_guard_remove_self(const char *norm);   /* its tag was removed (POST /api/sd/selftag?remove=1; g_st held) */
 #define MGR_SELF_TITLE "NETGD MANAGER"          /* the IP.BIN title of netgd-mgr's own CDI (Makefile: mkdcdisc -n) */
+#define MGR_SELF_TITLE_TOOLS "DC TOOLBOX"       /* the DC TOOLBOX disc (tools/netgd-menu make toolsdisc; NM_TOOLBOX_TITLE in its nm.h), which starts netgd-mgr */
 void mgr_guard_self_overflow(void);             /* more tagged folders than MGR_SELF_MAX: refuse every change */
 /* g_sd held, FatFs mounted: the top-level folders that hold MGR_SELF_TAG -> out ("/NAME", at most max); the count
    (more than max: not all of them are in out) */

@@ -64,6 +64,8 @@ int nm_scan_begin(nm_scan_t *sc, nm_list_t *list, int show_slot1)
                 if (n == 1 && !show_slot1) continue;            /* folder 01 is this menu */
             } else if (ng_path_ok(fi.fname, err, sizeof err)) {
                 continue;                                       /* not a name the firmware can be given */
+            } else if (ieq(fi.fname, "NETGD")) {
+                continue;                                       /* /NETGD/TOOLS: the Tools menu's programs, not a game */
             }
             nm_list_add(list, fi.fname, n);
         }

@@ -605,6 +605,10 @@ Dreamcast → PC：
 
 ---
 
+## 16. Tools メニューと DC TOOLBOX ディスク（2026-12-10 の追加、設計書の本文は書き換えていない）
+
+一覧の X は情報画面でなく Tools メニュー（Information・SD / VMU Manager（netgd-mgr）・dcload-ip・Back）を開く。tool は `/NETGD/TOOLS/<NAME>.BIN`、無ければ組み込み版を KOS の `arch_exec` で起動する。起動の前に箱絵のファイル・軽いマウント・SD セッション・ネットワークをこの順に手放す。仕組み・制限・ビルドは `tools/netgd-menu/README_ja.md` の「Tools メニューと DC TOOLBOX ディスク」、実機の手順は `docs/research/hw-tools-disc.md`。
+
 ## 15. 関連
 
 - G2 の設計：`docs/design/bba-sd-write.md`（5.1 マニフェスト、5.2 確定、5.5 安全の決まりはそのまま有効。5.4 はこの文書の §8 で置き換え）

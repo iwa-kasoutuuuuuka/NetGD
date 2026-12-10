@@ -9,6 +9,8 @@
                 sdwtimeout (b4 ends the armed SD session by itself), sdwrefuse (ARM refused from now on)
         --caps 48: NetGD b4 (OGFW + SDW: device 1 only while armed); --sdw-refuse: every ARM is refused
         --no-prearm: the guards of A, B and START start as on the console (a release is needed first)
+        --builtin ngmgr:N / dcload:N: a built-in copy of N bytes (the Tools menu); --nomem: no buffer for the card's copy;
+        --exec-refuse: the start is refused (nm_plat_exec returns)
    Nothing here runs on a Dreamcast. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -339,6 +341,12 @@ static void dump_screen(void)
     }
 }
 
+/* what nm_plat_exec prints of the UI (the Tools menu's start) */
+static void exec_hook(void)
+{
+    printf("TOOL id=%d src=%d trace=%s state=%d\n", ui.tool_id, ui.tool_src, ui.tool_trace, ui.state);
+}
+
 static int pad_stuck;           /* B reads down whatever the script presses (a pad that reports it all the time) */
 static uint32_t ui_stuck_bits;   /* stuckA, stuckS, stuckR */
 static uint32_t ui_buttons(void) { return nm_host_buttons | ui_stuck_bits | (pad_stuck ? NM_BTN_B : 0); }
@@ -452,11 +460,19 @@ static int ui_cmd(int argc, char **argv)
         else if (!strcmp(argv[i], "--stock")) sim_stock = 1;
         else if (!strcmp(argv[i], "--gdemu-version") && i + 1 < argc) sim_fw_version = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--names") && i + 1 < argc) snprintf(sim_names, sizeof sim_names, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--builtin") && i + 1 < argc) {      /* ngmgr:N or dcload:N */
+            const char *v = argv[++i];
+            if (!strncmp(v, "ngmgr:", 6)) nm_host_builtin_size[NM_TOOL_NGMGR] = (uint32_t)strtoul(v + 6, NULL, 0);
+            else if (!strncmp(v, "dcload:", 7)) nm_host_builtin_size[NM_TOOL_DCLOAD] = (uint32_t)strtoul(v + 7, NULL, 0);
+        }
+        else if (!strcmp(argv[i], "--nomem")) nm_host_alloc_fail = 1;
+        else if (!strcmp(argv[i], "--exec-refuse")) nm_host_exec_refuse = 1;
     }
     if (!noimg && sim_open(img, sectors)) { printf("cannot open image\n"); return 2; }
     sim_trace = 1;
     atexit(sim_summary);
     nm_ui_init(&ui);
+    nm_host_exec_hook = exec_hook;
     nm_host_buttons_hook = ui_buttons;
     if (!no_prearm) prearm_pad(pad_stuck ? NM_BTN_B : 0);
     copy = malloc(strlen(script) + 1);

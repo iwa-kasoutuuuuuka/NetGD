@@ -10,6 +10,7 @@
 #include "nm_launch.h"
 #include "nm_art.h"
 #include "nm_sd.h"
+#include "nm_tools.h"
 #include "ngtp_srv.h"
 #include "fwctl.h"
 #include "ng_btnguard.h"
@@ -39,8 +40,15 @@ typedef enum {
     NM_S_NET_IDLE,                      /* the transfer screen: waiting for the PC (design 7.2 RECV_IDLE) */
     NM_S_NET_BUSY,                      /* inside one operation (RECV_BUSY) */
     NM_S_NET_CONFIRM,                   /* the PC asked for force on a protected folder (CONFIRM) */
-    NM_S_FATAL                          /* a terminal message (the write session could not be closed) */
+    NM_S_FATAL,                         /* a terminal message (the write session could not be closed) */
+    NM_S_TOOLS,                         /* X: the Tools menu (information, SD / VMU Manager, dcload-ip, back) */
+    NM_S_TOOL_LOAD,                     /* "Loading ..." presented; the next frame reads the tool and gives everything back */
+    NM_S_TOOL_EXEC                      /* "Starting ..." shown; arch_exec after a short pause */
 } nm_state_id_t;
+
+/* the rows of the Tools menu */
+enum { NM_TI_INFO = 0, NM_TI_NGMGR, NM_TI_DCLOAD, NM_TI_BACK, NM_TI_COUNT };
+#define NM_TOOL_EXEC_PAUSE_MS 700       /* the "Starting ..." screen (size and CRC-32 of the image) stays this long */
 
 /* NM_DLG_NOPOS: NetGD b4 (positional 52 82) cannot be given this folder (fw_pos_err: the NM_FWPOS_* reason) */
 typedef enum { NM_DLG_NOIMAGE = 0, NM_DLG_INCOMPLETE, NM_DLG_FWERR, NM_DLG_NOTREADY, NM_DLG_NOPOS } nm_dialog_t;
@@ -107,6 +115,17 @@ typedef struct {
     char start_msg[NM_COLS + 1];        /* HANDOFF: the line shown */
     int handoff_target;                 /* HANDOFF: NM_HANDOFF_* */
     uint32_t handoff_since;
+
+    /* the Tools menu (nm_tools.h) */
+    int tools_cursor;                   /* NM_TI_* */
+    int tools_from;                     /* the state X came from (NM_S_LIST, NM_S_NOFW, NM_S_NOSD); B goes back there */
+    nm_tool_t tools[NM_TOOL_COUNT];     /* probed on entering the menu */
+    int tool_id, tool_src;              /* the start in progress: NM_TOOL_*, NM_TSRC_* */
+    void *tool_buf;                     /* the card's copy, read into RAM (nm_plat_tool_alloc) */
+    const uint8_t *tool_img;            /* what is started (tool_buf or the built-in copy) ... */
+    uint32_t tool_size, tool_crc;       /* ... its size (whole words) and CRC-32 (shown) */
+    uint32_t tool_since;                /* NM_S_TOOL_EXEC: when the screen came up */
+    char tool_trace[64];                /* the teardown steps before the start, in order (the host tests read it) */
 } nm_ui_t;
 
 void nm_ui_init(nm_ui_t *ui);

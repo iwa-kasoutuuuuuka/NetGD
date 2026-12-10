@@ -1,0 +1,2 @@
+# the shell scripts run in DreamSDK's sh: never CRLF
+*.sh text eol=lf

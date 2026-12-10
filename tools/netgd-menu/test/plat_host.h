@@ -26,5 +26,13 @@ extern int nm_host_no_udp;
 extern int nm_host_net_noaddr;
 extern int nm_host_net_up_calls;
 extern int nm_host_net_nolink;
+extern int nm_host_net_shutdowns;
+int nm_host_net_open(void);
+/* tools_host.c (the Tools menu) */
+extern uint32_t nm_host_builtin_size[];         /* per NM_TOOL_*: the size of the built-in copy (0 = none) */
+extern int nm_host_alloc_fail;
+extern int nm_host_exec_refuse;
+extern void (*nm_host_exec_hook)(void);
+uint8_t nm_host_builtin_byte(int id, uint32_t i);
 
 #endif

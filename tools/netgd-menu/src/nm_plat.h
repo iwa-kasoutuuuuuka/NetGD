@@ -24,4 +24,16 @@ uint32_t nm_plat_entropy(void);                 /* seed for the pass code */
 void nm_plat_set_art(const uint16_t *px);
 int nm_plat_controller(void);                   /* 1 when a controller is connected (an addition to design 4.4: "No controller") */
 
+/* ---- the Tools menu (nm_tools.h) ---- */
+/* the copy of tool `id` (NM_TOOL_*) built into this program: its bytes and size, NULL = none (KOS: make NM_TOOL_NGMGR=... /
+   NM_TOOL_DCLOAD=..., the generated tools_embed.S in the object folder) */
+const uint8_t *nm_plat_tool_builtin(int id, uint32_t *size);
+void *nm_plat_tool_alloc(uint32_t size);        /* a buffer for a tool read from the card (32-byte aligned); NULL = no memory */
+void nm_plat_tool_free(void *p);
+/* Start the program: the unscrambled binary `image` (size bytes, a multiple of 4) is copied to 0x8C010000 and run (KOS
+   arch_exec, which shuts KOS down first: IRQs, maple, video, sound, timers).  The caller has already given back everything the
+   menu holds of the firmware and the network (the SD session DISARMed, FatFs unmounted, the network shut down).  Does not
+   return on the Dreamcast, except when it refuses (an image that cannot be copied safely): then -1.  Host: prints EXEC, exits. */
+int nm_plat_exec(const void *image, uint32_t size);
+
 #endif

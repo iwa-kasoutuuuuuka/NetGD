@@ -197,11 +197,17 @@ void nm_net_stop(void)
     usock = BAD_SOCK;
 }
 
+int nm_host_net_shutdowns;               /* nm_net_shutdown calls (the Tools menu's teardown) */
+
 void nm_net_shutdown(void)
 {
+    nm_host_net_shutdowns++;
     nm_net_close_client();
     nm_net_stop();
 }
+
+/* 1 while any socket of this layer is open (the Tools menu's exec must find none) */
+int nm_host_net_open(void) { return lsock != BAD_SOCK || csock != BAD_SOCK || usock != BAD_SOCK; }
 
 /* ---- UDP discovery: a datagram socket on 127.0.0.1 (the same port number as the TCP one) ---- */
 

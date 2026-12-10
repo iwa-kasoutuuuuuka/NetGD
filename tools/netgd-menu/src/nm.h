@@ -7,6 +7,16 @@
 #include <stddef.h>
 
 #define NM_VERSION "0.1.0"
+/* The name of the tools disc (make toolsdisc): its IP.BIN software name, name.txt and on-screen title.  The ONE definition:
+   the Makefile reads it from here (TOOLBOX_TITLE).  netgd-mgr knows it too (MGR_SELF_TITLE_TOOLS in tools/netgd-mgr/src/mgr.h,
+   the folder mark): change both together. */
+#define NM_TOOLBOX_TITLE "DC TOOLBOX"
+/* the title row: the menu's own name, or the tools disc's (make TOOLS=1 passes -DNM_TOOLBOX=1) */
+#if defined(NM_TOOLBOX) && NM_TOOLBOX
+#define NM_APP_TITLE NM_TOOLBOX_TITLE
+#else
+#define NM_APP_TITLE "NetGD Menu"
+#endif
 
 #define NM_MAX_GAMES    1024
 #define NM_FOLDER_MAX   96      /* longest folder name kept (buffers hold one more) */

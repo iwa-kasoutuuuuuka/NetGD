@@ -799,7 +799,8 @@ out:
    from the API for good.  So this route only tags a folder that is netgd-mgr and nothing else, and only after the A
    on the Dreamcast ("allow all this boot" does not skip it):
      - a folder directly under the root, changeable by the guard (not /01, not the mounted image, no 8.3 alias);
-     - in it exactly one .cdi whose IP.BIN title is MGR_SELF_TITLE, and nothing but name.txt, NETGD.MF and the tag
+     - in it exactly one .cdi whose IP.BIN title is MGR_SELF_TITLE (or MGR_SELF_TITLE_TOOLS: the DC TOOLBOX disc, which
+       starts netgd-mgr from its Tools menu), and nothing but name.txt, NETGD.MF and the tag
        itself: no subfolder, no other file, no unfinished image (.NGP / NETGD.CKP);
      - fewer than MGR_SELF_MAX tagged folders on the card (one more would switch every change off).
    remove=1 deletes the tag again (the A too): the folder is an ordinary one afterwards.
@@ -900,7 +901,7 @@ void api_sd_selftag(mgr_req_t *rq, mgr_resp_t *rs)
     }
     if (ncdi != 1) { not_mgr(rs, norm, "no_cdi", "the folder must hold exactly one .cdi (netgd-mgr.cdi)"); goto out; }
     if (mgr_title_get(norm, &ti) != 0) { sd_io_error(rs, "cannot read the folder", 0); goto out; }
-    if (!ti.has_ipbin || strcmp(ti.ip_title, MGR_SELF_TITLE)) {
+    if (!ti.has_ipbin || (strcmp(ti.ip_title, MGR_SELF_TITLE) && strcmp(ti.ip_title, MGR_SELF_TITLE_TOOLS))) {
         jw_str(not_mgr(rs, norm, "title", "the .cdi is not netgd-mgr (IP.BIN title)"), "title", ti.has_ipbin ? ti.ip_title : NULL);
         goto out;
     }

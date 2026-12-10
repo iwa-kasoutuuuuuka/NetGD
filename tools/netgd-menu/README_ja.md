@@ -1,15 +1,18 @@
 # netgd-menu（NetGD 専用メニュー）
 
-SD カードのフォルダ `01` に置く Dreamcast 用メニュー。NetGD のファームにだけ対応する。設計は `docs/design/menu-app.md`。
+Dreamcast 用のメニュー。NetGD のファームにだけ対応する。設計は `docs/design/menu-app.md`。
+もとはフォルダ `01` に置くゲームの一覧として作った。今は **DC TOOLBOX ディスク**（下の「Tools メニュー」）として、GDmenu（フォルダ `01`、変更しない）から別のフォルダで起動する使い方も持つ（フェーズ 1、2026-12-10）。
 
-> **重要：実機では一度も動かしていない。**
-> ホスト（PC の gcc）での試験だけが済んでいる（下の「テスト」）。KOS 用の部分（`src/main_kos.c` `src/plat_kos.c` `src/net_kos.c`、それと `tools/netgd-recv` の `dev_kos.c` `fwxfer_kos.c`）は **この PC にツールチェーンが無く、コンパイルは CI（`.github/workflows/kos.yaml`、KOS 2.3.0）だけ。実機では一度も動かしていない**。最初の実機検証では、下の「初回確認リスト」を上から順に確かめること。
+> **実機で確かめたこと・まだのこと（LOG R243・R245）**
+> - 実機で動いた：**dcload-ip から起動した** netgd-menu（R240 のビルド）。一覧、CRAZY TAXI（フォルダ 16）と cue/bin のフォルダ 179 の起動（`52 82` → BIOS への引き渡し → ゲームのタイトル画面、R245 M1・M2）、情報画面での引き渡し方の切り替え（R243）、起動したゲームの中のリセットで GDmenu に戻ること（R245 M3、ファームは R242 の rstgrace）。
+> - まだ：**自分の CDI（`make cdi`／`make toolsdisc`）からの起動**、BBA からの取り込み（Y）、箱絵、**Tools メニューと tool の起動（arch_exec）**、PAL・VGA、そのほか下の「初回確認リスト」の多く。
+> - ビルド：この PC の DreamSDK（R4、KOS 2.3、gcc 13.2.0）でビルドできる（2026-12-10、警告なし）。CI（`.github/workflows/kos.yaml`）でもコンパイルする。ホストの試験は下の「テスト」。
 > 純正 GDEMU には対応しない。起動時にまず `52 00`（GDEMU_VERSION、純正の記録と同じ CDB）だけを送り、**NetGD の 5.20.0 と答えたときだけ** `E0 03`（VERSION）を送る（netgd-t2 と同じ `fw_probe_netgd`）。それ以外（純正の 5.20.5 など）には `E0` を 1 個も送らず、SD にも触らず、理由（例「GDEMU 5.20.5 is not NetGD: no NetGD command sent.」）を出して START で BIOS に戻るだけ。
 
 ## 何をするか
 
 1. SD カードのルートを **メニュー自身が読み**（セカンダリ IDE ディスク + FatFs、読み取り専用）、番号フォルダ（`02`、`03`、…）と名前フォルダ（`netgd-send --name` で書いたもの）を一覧にする。フォルダ `01`（このメニュー）は出さない。
-2. 十字キーで選び、**A** で起動。`0x52`（番号指定）または `E0 05`/`E0 02`（名前指定）でファームにマウントさせ、READY を待ってから BIOS に戻る。BIOS の画面で「プレイ」を選ぶ（既定）。情報画面（X）で「本体を再起動する」方式に切り替えられる。
+2. 十字キーで選び、**A** で起動。`0x52`（番号指定）または `E0 05`/`E0 02`（名前指定）でファームにマウントさせ、READY を待ってから BIOS に戻る。BIOS の画面で「プレイ」を選ぶ（既定）。情報画面（X → Information）で「本体を再起動する」方式に切り替えられる。
 3. タイトルは先に見つかったもの：`GAME.CFG` の `title`、`NAME.TXT` の 1 行目、GDI の高密度トラックの IP.BIN、フォルダ名。ASCII 以外は `?`。
 
 | ボタン | 一覧 | 取り込み（手順 6 以降） |
@@ -17,7 +20,7 @@ SD カードのフォルダ `01` に置く Dreamcast 用メニュー。NetGD の
 | 上下（アナログも） | 1 件移動（押し続けで連続） | — |
 | 左右、L/R | 1 ページ（15 件） | — |
 | A | 起動 | 確認画面で許可（1 秒押し続け） |
-| X | 情報画面 | — |
+| X | Tools メニュー（情報画面・SD / VMU Manager・dcload-ip・戻る） | — |
 | Y | 取り込み画面へ | — |
 | START | BIOS メニューへ（確認あり） | — |
 
@@ -42,11 +45,97 @@ PowerShell からは `.\build.ps1 [-Debug] [-TcpFix] [-Cdi] [-Make 'NM_IP=0x...'
 - `make NM_HANDOFF_DEFAULT=1`：既定の渡し方を再起動にする（0 = BIOS メニュー）。`make NM_SHOW_SLOT1=1`：フォルダ `01` も一覧に出す。
 - `make NM_HANDOFF_TUR=1`：BIOS に渡す前に TEST UNIT READY を 20 ms ごとに送って待つ（2 回続けて READY で渡す。実機試験 H2 の変種 B）。**既定（0）は送らず、`52 82` が成功した時点で BIOS に渡す**（変種 A）。ファームは UNIT ATTENTION を BIOS に残す設計なので、メニューの TUR がそれを消費すると、BIOS が古い目次のままになるおそれがある（R104 の指摘 3、推測）。
 
+- Tools メニューの組み込み版：`make NM_TOOL_NGMGR=<netgd-mgr.bin> NM_TOOL_DCLOAD=<dcload-ip の loader.bin>`（どちらも省ける。省いた tool は SD の `/NETGD/TOOLS/` にあるときだけ起動できる）。`make tools-bins`・`make toolsdisc` は下の「Tools メニュー」。
+
 開発中の実行：`dc-tool-ip -t <IP> -x netgd-menu.elf`（一覧と起動だけ。dcload-ip が BBA を使っているので、取り込みは無効：Y を押すと「Started from dcload: use netgd-recv」と出る）。
 
 ## SD カードへの置き方
 
-フォルダ `01` に `netgd-menu.cdi` を入れる（他の `.gdi`／`.cdi` は置かない）。ゲームは `02`、`03`、…（2〜4 桁の数字）に置く。`GDEMU.INI` の `reset_goto=1` は、再起動方式を使うかどうか（H3）が分かるまで、渡し方を BIOS（既定）にしたときだけにする。
+DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は、下の「Tools メニュー」の「SD への置き方」。
+
+メニューをフォルダ `01` に置くときは、`01` に `netgd-menu.cdi` を入れる（他の `.gdi`／`.cdi` は置かない）。ゲームは `02`、`03`、…（2〜4 桁の数字）に置く。`GDEMU.INI` の `reset_goto=1` は、再起動方式を使うかどうか（H3）が分かるまで、渡し方を BIOS（既定）にしたときだけにする。
+
+## Tools メニューと DC TOOLBOX ディスク（フェーズ 1、2026-12-10、実機未検証）
+
+目的：SD のフォルダ `02`（dcload-ip の CDI）と `03`（netgd-mgr の CDI）を、1 枚の「DC TOOLBOX」ディスクにまとめる（名前は NetGD のファームと紛れないように、ユーザーが決めた。IP.BIN の題名・`name.txt`・画面の 1 行目の `DC TOOLBOX` は `src/nm.h` の `NM_TOOLBOX_TITLE` の 1 か所で決め、Makefile もそこから読む。netgd-mgr の目印の判定 `MGR_SELF_TITLE_TOOLS` は同じ文字列を別に持つ）。フォルダの番号は決めていない（空いているどのフォルダでもよい）。GDmenu（`01`、クローズドソース）は変えない。DC TOOLBOX ディスクはこのメニューそのもの（ゲームの一覧としても使える）に、tool を 2 つ組み込んだもの。実機での確かめ方は `docs/research/hw-tools-disc.md`。
+
+### 画面と操作
+
+一覧（または「NetGD firmware not found」「SD card ...」の画面）で **X** → Tools メニュー：
+
+| 行 | A | 右側の表示 |
+|----|---|-----------|
+| Information | 今までの情報画面（X で出ていたもの。A で引き渡し方の切り替え、B で Tools メニューへ） | `firmware, card, hand-off` |
+| SD / VMU Manager | netgd-mgr を起動 | `SD card   524788 bytes`／`built-in  …`／`not available`／`needs the NetGD firmware` |
+| dcload-ip | dcload-ip を起動 | 同上 |
+| Back | 元の画面へ（B と同じ） | |
+
+- 上下で選ぶ。B（B が固まっているときは START）で元の画面へ。tool の行では下に、カードの `/NETGD/TOOLS/<名前>.BIN` の状態・組み込み版の大きさ・A で何が起動するかが出る。
+- **Y**（tool の行）：カードに使えるファイルがあっても**組み込み版**を起動する（カードのファイルが壊れていても tool を使えるように）。
+- 起動：A →「Loading … from the SD card …」→（カードから読むときは RAM に読み込む）→「Starting SD / VMU Manager …」と、出どころ・大きさ・CRC-32 を 0.7 秒出す → 起動。**メニューには戻らない**（戻るには本体をリセット → GDmenu）。
+- 読めなかった・メモリが足りないときは、何も手放さずに Tools メニューに戻り、ステータス行に理由（組み込み版があれば `(Y: built-in)`）。
+
+### tool の出どころ（この順）
+
+1. SD カードの **`/NETGD/TOOLS/NGMGR.BIN`**（netgd-mgr）・**`/NETGD/TOOLS/DCLOAD.BIN`**（dcload-ip）。8.3 の名前。メニューの軽いマウント（FatFs、読むだけ）で読む。**使えるのは 1,024〜4,194,304 バイトで、ELF でない（先頭が `7F 45 4C 46` でない）ファイル**。それ以外は理由を出して無視し、次へ（`too small`・`too large`・`an ELF file`・`read error`）。
+2. メニューに**組み込んだ版**（ビルドのとき `NM_TOOL_NGMGR=`・`NM_TOOL_DCLOAD=` で与えたファイル、`.incbin`）。
+3. どちらも無ければ `not available`（A を押しても何もしない）。
+
+ファイルは**スクランブルしていない**バイナリ（ELF を `sh-elf-objcopy -R .stack -O binary` したもの。dcload-ip は `target-src/1st_read/loader.bin`）。CD の `1ST_READ.BIN`（スクランブル済み）は見分けられず、起動すると落ちる（そのときはリセット → Y で組み込み版）。フォルダ `NETGD` はゲームの一覧に出さない。
+
+### 起動の前に手放すもの（`nm_ui.c` の `tools_teardown`、この順。ホスト試験で順番と結果を確かめる）
+
+1. 箱絵の読みかけのファイルを閉じる。2. FatFs の軽いマウントを外す。3. SD セッションを DISARM（b4。ファームはディスクを出す状態に戻る）。4. ネットワーク：`nm_net_shutdown`（クライアント・UDP・リッスン・dc-tool-ip のコンソールのソケットを閉じ、スタックが上がっていれば KOS の `net_shutdown`：BBA の受信スレッドを止め、受信を止め、割り込みを外す。`net_init` のスレッドがまだ待っているときは呼ばない）。
+5. そのあと `nm_plat_exec` → KOS の `arch_exec`（`src/tools_kos.c`）：割り込みを止め、`arch_shutdown`（maple・PVR・映像・音・ASIC・タイマー。`INIT_NET` を付けていないのでネットワークには触らない → 上の 4 で済ませる）、ブートローダーの SR・VBR を戻し、スタック上のトランポリンがキャッシュを切ってイメージを **0x8C010000** に前から順に写して飛ぶ。写し先がトランポリン（main のスタック、RAM の上端）に届く大きさや、写し元と重なって壊れる場所は `tools_kos.c` が断る（そのときは一覧を読み直して Tools メニューに戻る）。
+
+### NetGD でないとき・SD が読めないとき
+
+- 純正 GDEMU など（「NetGD firmware not found」）：X → Tools。**dcload-ip だけ**（組み込み版）。SD / VMU Manager は E0 コマンドを送るので出さない（`needs the NetGD firmware`）。カードにも触らず、`52 00` 以外は何も送らない（ホスト試験）。
+- 「SD card ...」の画面：組み込み版の tool は起動できる（カードは読まない）。
+
+### 子のプログラム（コードを読んで確かめたこと、LOG にはまだ書いていない）
+
+- **netgd-mgr**：新しい KOS として 0x8C010000 から起動する（.bss も消える）。BBA は `bba_init` → `gaps_detect`（GAPS をいったん切る）→ `gaps_init` → `rtl_reset` で一から設定し直すので、メニューが BBA を使ったあとでも、dcload-ip が BBA を使ったあとに `dc-tool-ip -x` で起動するいつもの形（実機で使っている）と同じ。KOS 2.3 の「2 回目の `net_init` で落ちる」（`nm_netup.h`）は 1 つのプログラムの中の話で、子の `net_init` は子にとって 1 回目。
+- **netgd-mgr の守り（G5）**：GDmenu → DC TOOLBOX → SD / VMU Manager と起動すると `dcload_type` は NONE → **standalone**。standalone の netgd-mgr は `NETGD-MGR.TAG` のあるフォルダを自分のフォルダとして守る。**目印が無いと** GDEMU.INI の `reset_goto`（ふつう 01）か GDEMU.CFG の `image=` のフォルダを守るだけで、DC TOOLBOX のフォルダは PC から消せてしまう。そこで：
+  - `make toolsdisc` の SD フォルダ（`build/sd/dc-toolbox/`）は `NETGD-MGR.TAG` を持つ（カードリーダーで入れる）。
+  - BBA で入れるときは `py -3 -m netgd install-mgr <…>\DC-Toolbox.cdi --slot N`（netgd-mgr を **IP.BIN の題名 `DC TOOLBOX`** のディスクにも目印を付けられるようにした：`tools/netgd-mgr/src/mgr_sd.c`、ホスト試験 `test_3_selftag_tools_disc`）。目印のあるフォルダは standalone の netgd-mgr からは変えられない（DC TOOLBOX ディスクの入れ替えは dcload の下の netgd-mgr か `install-mgr --untag`）。
+  - `/NETGD/TOOLS/` は守らない（PC から `put` で tool を入れ替えられるように）。壊れたファイルを入れたら Y。
+- **dcload-ip**：ローダーから普通に起動する（0x8C004000〜0x8C00FFFF を消し、dcload と例外ハンドラを写して main へ）。`adapter_detect` → `bb_init` が GAPS を設定し直し（初期化済みの印のビットがもう立っているので待たない）、RTL8139 をソフトリセット 2 回で設定し直す。受信バッファは GAPS 側の 0x01840000（主記憶ではない）なので、止め損ねた RTL8139 があっても主記憶は壊さない。メニューがネットワークを使ったときは KOS の `net_shutdown` が受信を止めている。映像も dcload が自分で設定する（`disp_info`）。
+- **実機でしか分からないこと**：arch_exec の後に netgd-mgr・dcload-ip の画面が正しく出るか（KOS の `vid_shutdown` の後）、dcload-ip が ping に答え `dc-tool-ip -x` を受け取るか（KOS の後の BBA）、netgd-mgr が BBA を上げ HTTP に答えるか、netgd-mgr が `(standalone)` と出るか（同じ電源投入の中で先に dcload-ip を動かしたとき、0x8C004004 の dcload の印が残っていて `(dcload)` と出ないか）、`NETGD-MGR.TAG` で DC TOOLBOX のフォルダが守られるか、GDmenu の In-Game Reset のフック（R243）がそのまま働くか、カードから 0.5 MB を読む時間。
+
+### dcload-ip の出どころ（組み込み版、2026-12-10 のビルド）
+
+- ソース：`H:\DC\dcload-ip`、commit **`f72d699af8910f0761a916c4a61b257497400046`**（2024-05-31、"Merge pull request #5 from andressbarajas/MoopOverhaul"）、README と `Makefile.cfg` の版は **1.0.5**。そのリポジトリの未コミットの変更は `host-src/tool/Makefile`（PC の dc-tool 用、使わない）だけ。**元のフォルダではビルドしない**：`tools_bins.sh` が `Makefile.cfg`・`Makefile.hostdetect`・`COPYING`・`README`・`target-src`・`target-inc` を `build/dcload-ip/` に写し、その写しの `DREAMCAST_IP` を書き換えてビルドする。
+- 設定：`DREAMCAST_IP = 192.168.010.002`（この版は各オクテット 3 桁が必須）、ほかは `Makefile.cfg` のまま（`USING_KOS_GCC = 1`、`-Os -ml -m4-single-only`）。コンパイラは DreamSDK の sh-elf-gcc 13.2.0。警告は dcload 自身のもの（packed の `-Waddress-of-packed-member`、例外ハンドラのリンクの entry の警告）だけ。
+- 結果：`build/tools/DCLOAD.BIN` = `target-src/1st_read/loader.bin`（スクランブル前、ローダー + dcload + 例外ハンドラ）22,680 バイト、cksum 2556712835。`build/tools/BUILDINFO.txt` に同じことを書く。
+- ライセンス：**GPL-2.0-or-later**。DC TOOLBOX の CDI を人に渡すときは、dcload-ip のソース（上の commit）と `COPYING`（`build/tools/DCLOAD-COPYING.txt`）を一緒に渡すこと。
+- 注意：今 GDmenu から使っている dcload-ip の CDI（dc-bba-tools の `make_dcload_disc.ps1 -Ip 192.168.10.2`、実機で使っている）は **DreamSDK に入っている dcload-ip 2.0.3**（`C:\DreamSDK\opt\toolchains\dc\dcload\dcload-ip`、commit `a78576c`）から作ったもので、`H:\DC\dcload-ip`（1.0.5）とは別の系統。組み込み版（1.0.5）の実機での動きは未確認。2.0.3 にしたいときは `make tools-bins DCLOAD_SRC=/c/DreamSDK/opt/toolchains/dc/dcload/dcload-ip DCLOAD_IP=…`（2.0.3 の IP の書き方は確かめていない。`tools_bins.sh` の 3 桁の検査は 1.0.5 の決まり）。
+
+### ビルド（DreamSDK のシェル）
+
+```
+cd tools/netgd-menu
+make tools-bins      # build/tools/NGMGR.BIN（tools/netgd-mgr を make して objcopy）と DCLOAD.BIN（上の dcload-ip）、BUILDINFO.txt
+make toolsdisc       # netgd-tools.elf（build/tools/*.BIN を組み込み）→ DC-Toolbox.cdi（mkdcdisc -N、題名 DC TOOLBOX）と
+                     # build/sd/dc-toolbox/（DC-Toolbox.cdi・name.txt「DC TOOLBOX」・NETGD-MGR.TAG）
+make toolsdisc NM_TOOL_NGMGR=<…> NM_TOOL_DCLOAD=<…>    # 別のファイルを組み込む（片方だけでもよい）
+make toolsdisc TOOLS_CDI_VIA=ipbin TOOLS_CDI=DC-Toolbox-ipbin.cdi   # CDI を make cdi の道（makeip・scramble・mkisofs・cdi4dc）で作る
+```
+
+- `TOOLS=1` のオブジェクトは `build/kos-tools/`（`make`・`make tcpfix` とは別）。組み込みのファイルは `tools_embed.sh` が検査して（大きさ 1,024〜4,194,304、ELF でない）`tools_embed.S` を作る（中身が変わったときだけ書き直す）。入力が無ければ大きさ 0 の印だけで、その tool は組み込み無し。**`.bin`・`.cdi`・`IP.BIN` はコミットしない**（`build/` と `*.cdi` は `.gitignore` 済み）。
+- 2026-12-10 のビルド：`netgd-tools.elf` 3,805,340 B（text 990,368）、`DC-Toolbox.cdi` 4,128,681 B、組み込み `NGMGR.BIN` 524,788 B・`DCLOAD.BIN` 22,680 B。`make cdi`（`netgd-menu.cdi`、2,351,048 B）も通る（`ip.txt` の `Version` を makeip が受け付ける `V0.100` に直した）。
+- **mkdcdisc を既定にした理由**：netgd-mgr の CDI（`tools/netgd-mgr` の `make cdi`）と同じ道具・同じ `-N` で、その CDI は GDmenu → NetGD のファームで実機で起動している（R219 など）。`make cdi` の道（音声 + データの 2 セッション、`-C 0,11702`）の CDI は NetGD で起動を確かめたものが無い。
+
+### SD への置き方
+
+1. `build/sd/dc-toolbox/` を**フォルダごと**カードの空いている番号のフォルダ（例 `07`）に写す（中身：`DC-Toolbox.cdi`・`name.txt`・`NETGD-MGR.TAG`）。BBA なら `py -3 -m netgd install-mgr <…>\tools\netgd-menu\DC-Toolbox.cdi --slot 4`（Dreamcast で A）。
+2. （任意）カードの `/NETGD/TOOLS/` に `NGMGR.BIN`・`DCLOAD.BIN`（`build/tools/`）。無くてもよい（組み込み版が使われる）。
+3. 実機で確かめるまでは、今の `02`（dcload-ip）と `03`（netgd-mgr）は**消さない**。入れ替えは実機の確認の後（そのとき GDmenu の番号が動くことに注意）。
+
+### 制限（フェーズ 1）
+
+- メニューは自分がどのフォルダから起動したかを知らない（b4 にそれを答えるコマンドが無い）。DC TOOLBOX のフォルダは一覧に「DC TOOLBOX」として出る（選ぶと `52 82` で自分をもう一度起動するだけ）。メニュー自身の取り込み（Y、NGTP）はこのフォルダを守らない（守るのは既定のイメージと `01` だけ）。
+- tool からメニューに戻る道は無い（リセット）。`TOOLS=1` と `TCPFIX=1` の組み合わせは作っていない。
 
 ## スタックの最高水位を読む（ファームの機能 `stack-hw`、実機未検証）
 
@@ -56,7 +145,7 @@ PowerShell からは `.\build.ps1 [-Debug] [-TcpFix] [-Cdi] [-Make 'NM_IP=0x...'
   `0xE0` のサブコマンド 9（STACK、読むだけ）が、下から見て最初に塗りが消えた語を探し、20 バイトの応答を返す：
   `"NGSK"`、形式 1、予約 3 バイト、`reserved`（スタック領域の大きさ）、`used`（リセット以降の最高水位）、`unpainted`（塗らなかった上端。`used` はこれより小さくならない）。すべて u32 リトルエンディアン、バイト数。
   VERSION の機能バイトの bit 3（`0x08`）が「STACK に答える」の印。形式の定義は `common/stackmark/src/lib.rs`。
-- メニュー：情報画面（**X**）に入るたびに 1 回だけ読み、`Stack         4816 of 7128 bytes used` の行（9 行目）を出す。`used` が `reserved` に届いていれば末尾に `OVERRUN`（スタックが静的変数の領域まで来た）。bit 3 の無いファームには送らず、行も出ない。
+- メニュー：情報画面（**X** → Information）に入るたびに 1 回だけ読み、`Stack         4816 of 7128 bytes used` の行（9 行目）を出す。`used` が `reserved` に届いていれば末尾に `OVERRUN`（スタックが静的変数の領域まで来た）。bit 3 の無いファームには送らず、行も出ない。
 
 実機での手順：
 
@@ -64,7 +153,7 @@ PowerShell からは `.\build.ps1 [-Debug] [-TcpFix] [-Cdi] [-Make 'NM_IP=0x...'
    `DEFMT_LOG=off cargo build --profile release-z --features sam3u2e,resident,sd-fast,stack-hw`（4E は `cargo build --release --features stack-hw`）。封印・書き込みはいつもどおり。
 2. 電源を入れ、測りたい操作をする（ゲームの起動、ディスクの切り替え、CDDA、GDI の多いフォルダなど）。値は **MCU のリセット（電源投入）からの最大**で、電源を切ると消える。
 3. 電源を切らずにメニュー（フォルダ `01`）へ戻る（`reset_goto=1` で本体のリセット、など）。**本体のリセットボタンで MCU までリセットされるかは未確認**：戻った直後に値が小さければ、リセットされている。
-4. 一覧で **X**。情報画面の `Stack` の行を読む。機能の欄が `features 0x0F` なら `stack-hw` のファーム。
+4. 一覧で **X** → Information（A）。情報画面の `Stack` の行を読む。機能の欄が `features 0x0F` なら `stack-hw` のファーム。
 5. BBA があれば `netgd-recv` でも読める：書き込みセッションの開始時、`NGD:HELLO` の次の行に `NGD:STACK fmt=1 reserved=… used=… free=… unpainted=…` が出る（`dc_auto` のログと `result.ngr`）。
 6. defmt のログを有効にしたビルド（4E、プローブ）では、STACK を読むたびに `stack high-water … of … bytes` がログに出る。
 
@@ -73,8 +162,8 @@ PowerShell からは `.\build.ps1 [-Debug] [-TcpFix] [-Cdi] [-Make 'NM_IP=0x...'
 ## テスト（この PC でできるもの）
 
 ```
-python tools/netgd-menu/test/run_tests.py            # ホストでのメニュー中核の試験（要 gcc、40 件。取り込みは 127.0.0.1 のソケット）
-python tools/netgd-recv/test/run_tests.py            # 受信コアの試験（既存 + 軽いマウントとメニュー用コマンド）
+py -3 tools/netgd-menu/test/run_tests.py             # ホストでのメニュー中核の試験（要 gcc、144 件（2026-12-10）。取り込みは 127.0.0.1 のソケット）
+py -3 tools/netgd-recv/test/run_tests.py             # 受信コアの試験（既存 + 軽いマウントとメニュー用コマンド）
 ```
 
 `menu_host`（`test/menu_host.c`）はメニューの中核を仮想時計で動かす。`menu_host ui <img> <sectors> --script "scan D A t:2000 dump"` のように、ボタンの列を与えて画面とファームへのパケットを見られる。カードのイメージは `tools/netgd-recv` の `test_host mkimage`／`addfile`／`mkdirs` で作る（`run_tests.py` が両方をビルドする）。

@@ -1151,6 +1151,7 @@ class HttpTest(unittest.TestCase):
 
 
 MGR_CDI = os.path.join(TOOL, "netgd-mgr.cdi")
+TOOLS_CDI = os.path.join(os.path.dirname(TOOL), "netgd-menu", "DC-Toolbox.cdi")     # make toolsdisc
 
 
 class StandaloneTest(unittest.TestCase):
@@ -1249,6 +1250,29 @@ class StandaloneTest(unittest.TestCase):
         st, i = self.s.req("GET", "/api/info")
         self.assertEqual(i["guard"]["self_folders"], ["/170"])
         self.assertEqual(scr["overflow"], 0, scr)
+
+    def test_3_selftag_tools_disc(self):
+        # the DC TOOLBOX disc (IP.BIN title "DC TOOLBOX") starts netgd-mgr too: its folder can be marked the same way
+        if not os.path.exists(TOOLS_CDI):
+            self.skipTest("no DC-Toolbox.cdi (tools/netgd-menu: make toolsdisc)")
+        with open(TOOLS_CDI, "rb") as f:
+            cdi = f.read()
+        self.assertEqual(self.s.req("POST", "/api/sd/mkdir?path=/171")[0], 201)
+        off = 0
+        while off < len(cdi):
+            chunk = cdi[off:off + (1 << 20)]
+            st, b = self.s.put_range("/api/sd/file?path=/171/DC-Toolbox.cdi&offset=%d&size=%d" % (off, len(cdi)), chunk)
+            self.assertIn(st, (200, 201), b)
+            off += len(chunk)
+        st, b = self.s.req("GET", "/api/sd/title?path=/171")
+        self.assertEqual((b["title"], b["source"], b["kind"]), ("DC TOOLBOX", "ip.bin", "cdi"), b)
+        st, b = self.s.req("POST", "/api/sd/selftag?path=/171")
+        self.assertEqual((st, b["pending"], b["op"]), (202, "approval", "sd.selftag"), b)
+        self.s.req("POST", "/api/test/button?b=A")
+        a = self.s.wait_approval(b["approval"])
+        self.assertEqual((a["state"], a["status"], a["result"]["tagged"]), ("done", 201, True), a)
+        st, b = self.s.req("DELETE", "/api/sd/file?path=/171&recursive=1")
+        self.assertEqual((st, b["reason"]), (403, "self"), b)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
 #include "nm_art.h"
 #include "nm_fwpos.h"
 #include "ng_plat.h"
+#include "nm_tools.h"
+#include "crc32.h"
 
 #define LIST_ROW0 2
 #define LIST_ROWS 15
@@ -81,7 +83,7 @@ static int stuck_back(const nm_ui_t *ui)
 static void draw_frame(nm_ui_t *ui, const char *hint1, const char *hint2)
 {
     char right[32];
-    nm_screen_row(&ui->scr, 0, "NetGD Menu " NM_VERSION, NM_ATTR_INVERT);
+    nm_screen_row(&ui->scr, 0, NM_APP_TITLE " " NM_VERSION, NM_ATTR_INVERT);
     if (ui->gdemu_fw)
         snprintf(right, sizeof right, "fw %x.%x.%x ", (unsigned)(ui->gdemu_fw >> 24) & 0xFF, (unsigned)(ui->gdemu_fw >> 16) & 0xFF,
                  (unsigned)(ui->gdemu_fw >> 8) & 0xFF);
@@ -117,6 +119,7 @@ static void status_text(const nm_ui_t *ui, char *out, size_t n)
     if (!ui->controller) { snprintf(out, n, "No controller"); return; }
     if (ui->msg[0] && (int32_t)(ui->now - ui->msg_until) < 0) { snprintf(out, n, "%s", ui->msg); return; }
     if (ui->state == NM_S_NET_IDLE || ui->state == NM_S_NET_BUSY) { out[0] = 0; return; }
+    if (ui->state == NM_S_TOOLS && ui->tools_from != NM_S_LIST) { out[0] = 0; return; }     /* no list behind it */
     if (sc->state == NM_SCAN_RUNNING) {
         snprintf(out, n, "Scanning %d/%d ...", sc->next, sc->total);
         return;
@@ -161,7 +164,7 @@ static void draw_list(nm_ui_t *ui)
     if (ui->list.count == 0 && ui->scan.state == NM_SCAN_DONE)
         nm_screen_put(&ui->scr, LIST_ROW0 + 1, 2, "No game folders on the card.", NM_ATTR_NORMAL);
     /* no Y when the network failed for good (KOS: no second net_init, nm_net.h) */
-    draw_frame(ui, nm_net_final() ? "A:Start  X:Info  START:BIOS menu" : "A:Start  X:Info  Y:Network  START:BIOS menu",
+    draw_frame(ui, nm_net_final() ? "A:Start  X:Tools  START:BIOS menu" : "A:Start  X:Tools  Y:Network  START:BIOS menu",
                "Up/Down:Select  Left/Right, L/R:Page");
     draw_status(ui, NM_ATTR_NORMAL);
 }
@@ -431,6 +434,9 @@ static void draw_net_confirm(nm_ui_t *ui)
     nm_screen_bar(&ui->scr, 9, 2, 20, (int)(held > 1000 ? 100 : held / 10), NM_ATTR_NORMAL);
 }
 
+static void draw_tools(nm_ui_t *ui);
+static void draw_tool_run(nm_ui_t *ui);
+
 static void draw_state(nm_ui_t *ui)
 {
     switch (ui->state) {
@@ -439,15 +445,18 @@ static void draw_state(nm_ui_t *ui)
     case NM_S_NOFW:
         draw_text_screen(ui, "NetGD firmware not found", ui->why, "This menu works with the NetGD firmware only",
                          "(a stock GDEMU is not supported).", "Nothing was read from the SD card.");
+        nm_screen_row(&ui->scr, HINT_ROW, "X:Tools  START:BIOS menu", NM_ATTR_DIM);
         break;
     case NM_S_NOSD: {
         char w[120];
         if (!strncmp(ui->why, "SD card", 7)) {                     /* b4: the ARM (nm_sd.c) */
             draw_text_screen(ui, ui->why, "NetGD did not open the SD card for reading.", "Reset the console to try again.", NULL, NULL);
+            nm_screen_row(&ui->scr, HINT_ROW, "X:Tools  START:BIOS menu", NM_ATTR_DIM);
             break;
         }
         snprintf(w, sizeof w, "SD card: %s", ui->why);
         draw_text_screen(ui, w, "The menu needs a FAT32 card (first partition)", "in the NetGD board's SD slot.", NULL, NULL);
+        nm_screen_row(&ui->scr, HINT_ROW, "X:Tools  START:BIOS menu", NM_ATTR_DIM);
         break;
     }
     case NM_S_LAUNCH: {
@@ -511,6 +520,9 @@ static void draw_state(nm_ui_t *ui)
     case NM_S_NET_IDLE:
     case NM_S_NET_BUSY: draw_net(ui); break;
     case NM_S_NET_CONFIRM: draw_net_confirm(ui); break;
+    case NM_S_TOOLS: draw_tools(ui); break;
+    case NM_S_TOOL_LOAD:
+    case NM_S_TOOL_EXEC: draw_tool_run(ui); break;
     case NM_S_FATAL:
         draw_text_screen(ui, ui->fatal, "The console is left as it is.", "Reset it: the firmware brings the card back.", NULL, NULL);
         break;
@@ -764,6 +776,229 @@ static void scan_frame(nm_ui_t *ui)
     }
 }
 
+/* ---- the Tools menu (X): information, SD / VMU Manager (netgd-mgr), dcload-ip, back (nm_tools.h) ---- */
+
+static int tool_of_item(int item) { return item == NM_TI_NGMGR ? NM_TOOL_NGMGR : item == NM_TI_DCLOAD ? NM_TOOL_DCLOAD : -1; }
+
+/* SD / VMU Manager (netgd-mgr) talks to the firmware: never offered when 52 00 did not say NetGD (the stock-safe gate of boot_work) */
+static int tool_blocked(const nm_ui_t *ui, int id) { return ui->tools[id].needs_netgd && ui->tools_from == NM_S_NOFW; }
+
+static void tool_summary(const nm_ui_t *ui, int id, char *out, size_t n)
+{
+    const nm_tool_t *t = &ui->tools[id];
+    int src = nm_tool_choose(t, 0);
+    if (tool_blocked(ui, id)) snprintf(out, n, "needs the NetGD firmware");
+    else if (src == NM_TSRC_SD) snprintf(out, n, "SD card   %u bytes", (unsigned)t->sd_size);
+    else if (src == NM_TSRC_BUILTIN) snprintf(out, n, "built-in  %u bytes", (unsigned)t->builtin_size);
+    else snprintf(out, n, "not available");
+}
+
+static void tool_card_text(const nm_tool_t *t, char *out, size_t n)
+{
+    switch (t->sd) {
+    case NM_TSD_NOCARD: snprintf(out, n, "not read (no SD access here)"); break;
+    case NM_TSD_ABSENT: snprintf(out, n, "none"); break;
+    case NM_TSD_OK: snprintf(out, n, "%u bytes", (unsigned)t->sd_size); break;
+    case NM_TSD_SMALL: snprintf(out, n, "%u bytes: too small, ignored", (unsigned)t->sd_size); break;
+    case NM_TSD_BIG: snprintf(out, n, "%u bytes: too large, ignored", (unsigned)t->sd_size); break;
+    case NM_TSD_ELF: snprintf(out, n, "an ELF file, ignored (needs the .BIN)"); break;
+    default: snprintf(out, n, "read error, ignored"); break;
+    }
+}
+
+static void draw_tools(nm_ui_t *ui)
+{
+    static const char *const fixed[NM_TI_COUNT] = { "Information", NULL, NULL, "Back" };
+    int id = tool_of_item(ui->tools_cursor), y_ok = 0;
+    char hint2[NM_COLS + 1];
+    nm_screen_clear(&ui->scr);
+    if (id >= 0 && !tool_blocked(ui, id))
+        y_ok = ui->tools[id].builtin && nm_tool_choose(&ui->tools[id], 0) == NM_TSRC_SD;
+    snprintf(hint2, sizeof hint2, "Up/Down:Select%s", y_ok ? "  Y:Start the built-in copy" : "");
+    draw_frame(ui, ng_btnguard_stuck(&ui->bguard) ? "A:Choose  START:Back (B is stuck)" : "A:Choose  B:Back", hint2);
+    nm_screen_put(&ui->scr, 2, 1, "Tools", NM_ATTR_WARN);
+    for (int i = 0; i < NM_TI_COUNT; i++) {
+        char line[NM_COLS + 8], right[40];
+        int t = tool_of_item(i), attr = i == ui->tools_cursor ? NM_ATTR_INVERT : NM_ATTR_NORMAL;
+        if (t >= 0) tool_summary(ui, t, right, sizeof right);
+        else if (i == NM_TI_INFO && ui->tools_from != NM_S_LIST) snprintf(right, sizeof right, "needs the SD card list");
+        else if (i == NM_TI_INFO) snprintf(right, sizeof right, "firmware, card, hand-off");
+        else snprintf(right, sizeof right, "%s", ui->tools_from == NM_S_LIST ? "to the list" : "");
+        if (i != ui->tools_cursor && ((t >= 0 && (tool_blocked(ui, t) || nm_tool_choose(&ui->tools[t], 0) == NM_TSRC_NONE)) ||
+                                      (i == NM_TI_INFO && ui->tools_from != NM_S_LIST)))
+            attr = NM_ATTR_DIM;
+        snprintf(line, sizeof line, "%c %-16s %s", i == ui->tools_cursor ? '>' : ' ', t >= 0 ? nm_tool_name(t) : fixed[i], right);
+        nm_screen_row(&ui->scr, 4 + i, line, attr);
+    }
+    if (id >= 0) {
+        const nm_tool_t *t = &ui->tools[id];
+        char card[48];
+        tool_card_text(t, card, sizeof card);
+        nm_screen_printf(&ui->scr, 10, 1, NM_ATTR_NORMAL, "SD card   /NETGD/TOOLS/%s", nm_tool_file(id));
+        nm_screen_printf(&ui->scr, 11, 1, NM_ATTR_NORMAL, "          %.42s", card);
+        if (t->builtin) nm_screen_printf(&ui->scr, 12, 1, NM_ATTR_NORMAL, "Built-in  %u bytes", (unsigned)t->builtin_size);
+        else nm_screen_put(&ui->scr, 12, 1, "Built-in  none in this build", NM_ATTR_NORMAL);
+        if (tool_blocked(ui, id)) nm_screen_put(&ui->scr, 14, 1, "Not offered: the drive is not NetGD.", NM_ATTR_DIM);
+        else if (nm_tool_choose(t, 0) == NM_TSRC_SD) nm_screen_put(&ui->scr, 14, 1, "A starts the SD card's copy.", NM_ATTR_DIM);
+        else if (t->builtin) nm_screen_put(&ui->scr, 14, 1, "A starts the built-in copy.", NM_ATTR_DIM);
+        else nm_screen_put(&ui->scr, 14, 1, "Put the .BIN on the card to use it.", NM_ATTR_DIM);
+        nm_screen_put(&ui->scr, 15, 1, "The menu stops; reset the console to come back.", NM_ATTR_DIM);
+    }
+    draw_status(ui, NM_ATTR_NORMAL);
+}
+
+static void draw_tool_run(nm_ui_t *ui)
+{
+    const nm_tool_t *t = &ui->tools[ui->tool_id];
+    char file[40];
+    snprintf(file, sizeof file, "/NETGD/TOOLS/%s", nm_tool_file(ui->tool_id));
+    nm_screen_clear(&ui->scr);
+    draw_frame(ui, "", "");
+    if (ui->state == NM_S_TOOL_LOAD) {
+        if (ui->tool_src == NM_TSRC_SD) {
+            nm_screen_printf(&ui->scr, 3, 2, NM_ATTR_NORMAL, "Loading %s from the SD card ...", nm_tool_name(ui->tool_id));
+            nm_screen_printf(&ui->scr, 5, 2, NM_ATTR_NORMAL, "%s  %u bytes", file, (unsigned)t->sd_size);
+        } else {
+            nm_screen_printf(&ui->scr, 3, 2, NM_ATTR_NORMAL, "Preparing %s (built-in copy) ...", nm_tool_name(ui->tool_id));
+        }
+        return;
+    }
+    nm_screen_printf(&ui->scr, 3, 2, NM_ATTR_NORMAL, "Starting %s ...", nm_tool_name(ui->tool_id));
+    if (ui->tool_src == NM_TSRC_SD) nm_screen_printf(&ui->scr, 5, 2, NM_ATTR_NORMAL, "from the SD card: %s", file);
+    else nm_screen_put(&ui->scr, 5, 2, "the copy built into this menu", NM_ATTR_NORMAL);
+    nm_screen_printf(&ui->scr, 6, 2, NM_ATTR_NORMAL, "%u bytes  CRC-32 %08X",
+                     (unsigned)(ui->tool_src == NM_TSRC_SD ? t->sd_size : t->builtin_size), (unsigned)ui->tool_crc);
+    nm_screen_put(&ui->scr, 8, 2, "SD session ended, network stopped.", NM_ATTR_DIM);
+}
+
+static void tools_open(nm_ui_t *ui, int from)
+{
+    ui->tools_from = from;
+    for (int id = 0; id < NM_TOOL_COUNT; id++) nm_tools_probe(id, ui->sd_mounted, &ui->tools[id]);
+    if (from == NM_S_LIST) ui->tools_cursor = NM_TI_INFO;
+    else ui->tools_cursor = tool_blocked(ui, NM_TOOL_NGMGR) ? NM_TI_DCLOAD : NM_TI_NGMGR;
+    ui->msg[0] = 0;
+    ui->state = NM_S_TOOLS;
+}
+
+static void tools_back(nm_ui_t *ui)
+{
+    ui->msg[0] = 0;
+    ui->state = ui->tools_from;
+}
+
+static void tool_choose(nm_ui_t *ui, int force_builtin)
+{
+    int id = tool_of_item(ui->tools_cursor), src;
+    char m[NM_COLS + 1];
+    if (id < 0) return;
+    if (tool_blocked(ui, id)) { set_msg(ui, "SD / VMU Manager needs the NetGD firmware", 4000); return; }
+    src = nm_tool_choose(&ui->tools[id], force_builtin);
+    if (src == NM_TSRC_NONE) {
+        if (force_builtin) snprintf(m, sizeof m, "%s: no built-in copy in this build", nm_tool_name(id));
+        else snprintf(m, sizeof m, "%s: not on the SD card, none built in", nm_tool_name(id));
+        set_msg(ui, m, 4000);
+        return;
+    }
+    ui->tool_id = id;
+    ui->tool_src = src;
+    ui->msg[0] = 0;
+    ui->state = NM_S_TOOL_LOAD;
+}
+
+/* Give back everything the menu holds before arch_exec, in this order: the box art's open file, the FatFs light mount, the
+   SD session (b4: DISARM; the firmware then serves the disc and accepts 52 82 again), the network (the listener, the client,
+   UDP, dc-tool-ip's console socket, KOS's net_shutdown when the stack is up).  KOS's arch_shutdown (inside arch_exec) then
+   stops IRQs, maple, the PVR, video, sound and the timers. */
+static void tools_teardown(nm_ui_t *ui)
+{
+    char *tr = ui->tool_trace;
+    size_t n = sizeof ui->tool_trace;
+    nm_art_cancel(&ui->art);
+    snprintf(tr, n, "art");
+    if (ui->sd_mounted) { ngfs_unmount(); ui->sd_mounted = 0; }
+    snprintf(tr + strlen(tr), n - strlen(tr), ",unmount");
+    nm_sd_end(&ui->sd);
+    snprintf(tr + strlen(tr), n - strlen(tr), ",disarm");
+    nm_net_shutdown();
+    snprintf(tr + strlen(tr), n - strlen(tr), ",net");
+}
+
+static void tool_fail(nm_ui_t *ui, const char *why)
+{
+    char m[NM_COLS + 1];
+    if (ui->tool_buf) { nm_plat_tool_free(ui->tool_buf); ui->tool_buf = NULL; }
+    if (ui->tool_src == NM_TSRC_SD && ui->tools[ui->tool_id].builtin) snprintf(m, sizeof m, "%.38s (Y: built-in)", why);
+    else snprintf(m, sizeof m, "%s", why);
+    set_msg(ui, m, 6000);
+    ui->state = NM_S_TOOLS;
+}
+
+/* NM_S_TOOL_LOAD, second frame: the image into RAM (nothing is given back before it is there), then the teardown */
+static void tool_load(nm_ui_t *ui)
+{
+    const nm_tool_t *t = &ui->tools[ui->tool_id];
+    char why[NM_COLS + 1];
+    if (ui->tool_src == NM_TSRC_SD) {
+        uint32_t cap = nm_tool_exec_size(t->sd_size);
+        if (!ui->sd_mounted) { tool_fail(ui, "The SD card is not mounted"); return; }
+        ui->tool_buf = nm_plat_tool_alloc(cap);
+        if (!ui->tool_buf) { tool_fail(ui, "Not enough memory for the SD copy"); return; }
+        if (nm_tool_read_sd(ui->tool_id, t->sd_size, (uint8_t *)ui->tool_buf, cap, why, sizeof why) != 0) { tool_fail(ui, why); return; }
+        ui->tool_img = (const uint8_t *)ui->tool_buf;
+        ui->tool_size = cap;
+        ui->tool_crc = ng_crc32(0, ui->tool_buf, t->sd_size);
+    } else {
+        ui->tool_img = t->builtin;
+        ui->tool_size = nm_tool_exec_size(t->builtin_size);
+        ui->tool_crc = ng_crc32(0, t->builtin, t->builtin_size);
+    }
+    tools_teardown(ui);
+    ui->tool_since = ui->now;
+    ui->state = NM_S_TOOL_EXEC;
+}
+
+/* NM_S_TOOL_EXEC: after the pause, start it.  nm_plat_exec returns only when it refuses the image: the card and the
+   network were already given back, so the list comes back through a new light mount (the network stays stopped). */
+static void tool_exec_frame(nm_ui_t *ui)
+{
+    if ((uint32_t)(ui->now - ui->tool_since) < NM_TOOL_EXEC_PAUSE_MS) return;
+    nm_plat_exec(ui->tool_img, ui->tool_size);
+    if (ui->tool_buf) { nm_plat_tool_free(ui->tool_buf); ui->tool_buf = NULL; }
+    ui->tool_img = NULL;
+    if (ui->tools_from == NM_S_LIST) {
+        if (sd_remount(ui) != 0) return;            /* NOSD, with its reason */
+        start_scan(ui);
+    }
+    ui->state = NM_S_TOOLS;
+    for (int id = 0; id < NM_TOOL_COUNT; id++) nm_tools_probe(id, ui->sd_mounted, &ui->tools[id]);
+    set_msg(ui, "The console refused to start it (image too large?)", 6000);
+}
+
+static void tools_frame(nm_ui_t *ui)
+{
+    uint32_t ev = ui->events;
+    int id = tool_of_item(ui->tools_cursor);
+    if ((ev & NM_BTN_B) || stuck_back(ui)) tools_back(ui);
+    else if (ev & NM_BTN_A) {
+        if (ui->tools_cursor == NM_TI_BACK) tools_back(ui);
+        else if (ui->tools_cursor == NM_TI_INFO) {
+            if (ui->tools_from != NM_S_LIST) set_msg(ui, "No information without the SD card list", 3000);
+            else {
+                ui->msg[0] = 0;
+                ui->state = NM_S_INFO;
+                /* read once per visit: one 20-byte data-in, only from a firmware that announces it */
+                ui->stack_ok = (ui->fw.caps & FW_CAP_STACK) && fw_stack(&ui->stack) == 0;
+            }
+        } else tool_choose(ui, 0);
+    } else if (ev & NM_BTN_Y) {
+        if (id >= 0) tool_choose(ui, 1);
+    } else {
+        if ((ev & NM_BTN_UP) && ui->tools_cursor > 0) ui->tools_cursor--;
+        if ((ev & NM_BTN_DOWN) && ui->tools_cursor < NM_TI_COUNT - 1) ui->tools_cursor++;
+    }
+}
+
 void nm_ui_step(nm_ui_t *ui)
 {
     ui->now = nm_plat_millis();
@@ -804,11 +1039,7 @@ void nm_ui_step(nm_ui_t *ui)
            moves only when no transition was asked for. */
         if (ui->events & NM_BTN_A) begin_launch(ui);
         else if (ui->events & NM_BTN_Y) net_start(ui);
-        else if (ui->events & NM_BTN_X) {
-            ui->state = NM_S_INFO;
-            /* read once per visit: one 20-byte data-in, only from a firmware that announces it */
-            ui->stack_ok = (ui->fw.caps & FW_CAP_STACK) && fw_stack(&ui->stack) == 0;
-        }
+        else if (ui->events & NM_BTN_X) tools_open(ui, NM_S_LIST);    /* the Tools menu; its first row is the info screen */
         else if (ui->events & NM_BTN_START) ui->state = NM_S_CONFIRM_BIOS;
         else {
             if (ui->events & NM_BTN_UP) move_cursor(ui, -1, 0);
@@ -816,12 +1047,12 @@ void nm_ui_step(nm_ui_t *ui)
             if (ui->events & (NM_BTN_LEFT | NM_BTN_LT)) move_cursor(ui, -LIST_ROWS, 1);
             if (ui->events & (NM_BTN_RIGHT | NM_BTN_RT)) move_cursor(ui, LIST_ROWS, 1);
         }
-        if (ui->state == NM_S_LIST || ui->state == NM_S_INFO || ui->state == NM_S_CONFIRM_BIOS) scan_frame(ui);
+        if (ui->state == NM_S_LIST || ui->state == NM_S_TOOLS || ui->state == NM_S_CONFIRM_BIOS) scan_frame(ui);
         if (ui->state == NM_S_LIST) art_frame(ui);
         break;
 
     case NM_S_INFO:
-        if ((ui->events & NM_BTN_B) || stuck_back(ui)) ui->state = NM_S_LIST;
+        if ((ui->events & NM_BTN_B) || stuck_back(ui)) ui->state = NM_S_TOOLS;     /* back to the Tools menu (X) */
         else if (ui->events & NM_BTN_A) ui->handoff_mode = ui->handoff_mode == NM_HANDOFF_REBOOT ? NM_HANDOFF_BIOS : NM_HANDOFF_REBOOT;
         scan_frame(ui);
         break;
@@ -860,6 +1091,21 @@ void nm_ui_step(nm_ui_t *ui)
     case NM_S_NOFW:
     case NM_S_NOSD:
         if (ui->events & NM_BTN_START) { sd_release(ui); nm_plat_handoff(NM_HANDOFF_BIOS); }
+        else if (ui->events & NM_BTN_X) tools_open(ui, ui->state);     /* the built-in tools still start (no SD access) */
+        break;
+
+    case NM_S_TOOLS:
+        tools_frame(ui);
+        /* from the list: the scan goes on behind the menu and the info screen, as it does behind the info screen */
+        if (ui->tools_from == NM_S_LIST && ui->sd_mounted && (ui->state == NM_S_TOOLS || ui->state == NM_S_INFO)) scan_frame(ui);
+        break;
+
+    case NM_S_TOOL_LOAD:
+        tool_load(ui);                                              /* the last frame presented "Loading ..." */
+        break;
+
+    case NM_S_TOOL_EXEC:
+        tool_exec_frame(ui);
         break;
 
     default:
