@@ -3879,6 +3879,13 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 試験：netgd-mgr ホスト（HTTP 33 件 OK）、KOS の警告 0。`DC-Toolbox.cdi` sha256 `22ad90611966b8ea24538a584d04dfdc7ad80715a77ea3e7553e5b4565070353`。
 - 信頼度：ビルドと試験は確認済み。実機の表示は未確認。
 
+### R253
+
+- 日付：2026-12-11。担当：Sonnet。問い：`feat/menu-tools` を main に入れてよいか（ユーザーがマージを指示。push は指示なし）。
+- 結論：ローカル CI（`0ac74057`）は OK=45、FAIL=1。失敗は `test-gdprobe-host` で、`tools/ci-local/run.sh` が作業用の写しに `tools/netgd-send` を入れないため（R248 で `mksdcard.py` が `netgd_send` を読むようになった。このブランチは該当ファイルを変えていない）。写しに足して同じ試験を回すと 29 件 OK（skip 2）。main に fast-forward でマージ、push はしていない。
+- 残り：`run.sh` の写しの対象に `tools/netgd-send` を足す。SD / VMU Manager から DC Toolbox のメニューへパッドで戻る機能（ユーザー依頼、次の更新）。
+- 信頼度：確認済み。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
