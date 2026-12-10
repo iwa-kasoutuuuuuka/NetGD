@@ -3847,6 +3847,22 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 実機で確かめること：(1) MIL-CD の CCD か MDS（自作ソフト、音声 + データの 2 セッション）を `netgd send` → GDmenu から起動。(2) GD の形の ISO（`-C 0,45000` の自作）を `netgd send` → 起動。(3) MIL の ISO → 起動。(4) `netgd convert` の結果をカードリーダーで置いて起動。(5) 送信を途中で止めて同じコマンドで再開。
 - 関連：R137・R224（mksdcard の CDI）、R222・R228・R230（cue）、`tools/netgd/README_ja.md` の「CCD・MDS・ISO」、`docs/guide/usage.md`・`pc-software.md`。
 
+### R249
+
+- 日付：2026-12-10。担当：Fable（調査、読むだけ。ユーザーの指定）。問い：SD の 01〜03（GDmenu、dcload-ip、netgd-mgr）を 1 つにできるか。GDmenu はオープンソースか。
+- 結論：GDmenu はソースもライセンス文も公開されていない（二次資料と手元の v0.6 の readme）。openMenu（修正 BSD、github.com/mrneo240/openmenu）はあるが、一覧は PC のツールが焼き込み、出所の書かれていないブロブがある。土台は `tools/netgd-menu` にする。
+- 段階：1) 01 は GDmenu のまま 02・03 を 1 枚にまとめる。2) 実機で固まったら netgd-menu を 01 にし GDmenu を退避（未決定）。
+- 信頼度：二次資料（外部の事実）／推測（段階 2 の見込み）。Opus の検証：実装で arch_exec の経路を確認（R250）。
+
+### R250
+
+- 日付：2026-12-10。担当：Opus（実装）、Sonnet（`e6cf06fe` の読むだけレビュー）。問い：段階 1 の実装。
+- 結論：`feat/menu-tools` の `e6cf06fe`・`dbf74c0a`。X の Tools メニュー（Information／SD / VMU Manager／dcload-ip／Back）から `arch_exec`。SD の `/NETGD/TOOLS/*.BIN` があれば優先、無ければ組み込み。ディスクの名前は「DC TOOLBOX」（ユーザー決定）。dcload-ip は 2.0.3（DreamSDK、`a78576c`）で、dc-bba-tools の `loader.bin` と同じバイト列。
+- レビュー：重大・中の指摘なし。軽微 2 件（起動拒否後に NOSD が上書きされる、`tools_bins.sh` の古い生成物）は `dbf74c0a` で修正。修正分の再レビューはしていない。
+- 試験（Opus の報告）：netgd-menu ホスト 145 件 OK、netgd-mgr ホスト OK、KOS ビルド警告 0。
+- 成果物：`tools/netgd-menu/DC-Toolbox.cdi`、sha256 `42c39effd0cd535cb9bf66c6fe6bdc2e3b4dded9eeea1d67e7263c436996ad80`。
+- 信頼度：確認済み（コードとホスト試験）。**実機では未確認**。手順は `docs/research/hw-tools-disc.md`。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
@@ -3951,3 +3967,4 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 | 2026-12-06 | PUT の速さは受信窓（20 KiB）と範囲（16 KiB）を変えず、PC が範囲を **2 つ重ねて送る**（`limits.put_inflight`、古い keep-alive の DC も 2）。DC は範囲ごとのログ行をやめ、CRC を 4 バイトずつ | 素の KOS の TCP は窓の更新なし・順番違いを積む（R178）ので窓 64 KiB・範囲 64 KiB は不可。窓 1 つに範囲 1 つが入れば 2 つ重ねても止まらない。単体起動のログ行は SCIF の空回りで約 7 ms/範囲（R238） | Opus（実機未確認） |
 | 2026-12-06 | ホストの `52 82` が GOOD で答えてから 8 s 以内の最初の DC_RSTn は `reset_goto` に戻さない（`b7ini::rst_skip`、`GD_GRACE_MS`）。印は落ちのたびに消す。`52 81`・失敗の `52 82` では印を付けない | netgd-menu の引き渡し（KOS の `arch_menu`／`arch_reboot`）がハードのリセットになり、GDmenu に戻っていた。2 回目からのリセットは今までどおり（R242） | Opus（2026-12-08 実機確認、R245） |
 | 2026-12-09 | CCD・MDS・ISO は**ファームを変えずに PC で変換**して送る（CCD・MDS → CDI、ISO → LBA 45000 なら GD の cue の組・MIL のセッションなら CDI、ほかは断る）。Mode 2 は 2,336 B で入れる。CDI の書き方は mksdcard と共用（`netgd_send/cdiwrite.py`）。カードに直接置く形には対応しない（R248） | ファームは `.gdi`・`.cdi`・`.cue` を読めて、2,352 B のデータは Mode 1 として 16 バイト目から出す。変換は毎回同じバイトなので再開・`NETGD.MF` が今のまま使える。ISO の置き場所は PVD で分かる場合だけ（推測しない） | Opus（実機未確認） |
+| 2026-12-10 | 02（dcload-ip）と 03（netgd-mgr）を **DC Toolbox** 1 枚にまとめる。土台は netgd-menu、01 の GDmenu は残す。名前はファームの NetGD と区別して「DC TOOLBOX」（R249・R250） | GDmenu は改造できない。01 に触らないので壊れても戻れる。フォルダ番号は決めない | ユーザー |
