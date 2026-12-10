@@ -11,7 +11,8 @@
 #                      the Tools menu's built-in copies (unscrambled binaries; either may be left out: that entry then
 #                      starts only from /NETGD/TOOLS/<NAME>.BIN on the card, or shows "not available")
 #     make tools-bins  build/tools/NGMGR.BIN (tools/netgd-mgr) and build/tools/DCLOAD.BIN (dcload-ip, built from a copy of
-#                      DCLOAD_SRC, default /h/DC/dcload-ip, with DCLOAD_IP, default 192.168.010.002): tools_bins.sh
+#                      DCLOAD_SRC, default DreamSDK's dcload-ip 2.0.3 - the one dc-bba-tools builds for the dcload-ip disc -
+#                      with DCLOAD_IP, default 192.168.10.2): tools_bins.sh
 #     make toolsdisc   the DC TOOLBOX disc: netgd-tools.elf with build/tools/*.BIN built in (or NM_TOOL_*=...),
 #                      DC-Toolbox.cdi (mkdcdisc, as netgd-mgr's) and build/sd/dc-toolbox/ (the SD folder: CDI, name.txt,
 #                      NETGD-MGR.TAG; copy it to any free folder)
@@ -187,8 +188,8 @@ MKDCDISC ?= /h/DC/tools/mkdcdisc_bin/mkdcdisc_win/mkdcdisc64.exe
 TOOLBOX_TITLE := $(shell sed -n 's/^\#define NM_TOOLBOX_TITLE "\(.*\)".*/\1/p' src/nm.h)
 TOOLS_CDI ?= DC-Toolbox.cdi
 TOOLS_SD  = build/sd/dc-toolbox
-DCLOAD_SRC ?= /h/DC/dcload-ip
-DCLOAD_IP  ?= 192.168.010.002
+DCLOAD_SRC ?= /c/DreamSDK/opt/toolchains/dc/dcload/dcload-ip
+DCLOAD_IP  ?= 192.168.10.2
 
 tools-bins:
 	sh tools_bins.sh "$(TOOLBIN)" "$(DCLOAD_SRC)" "$(DCLOAD_IP)"

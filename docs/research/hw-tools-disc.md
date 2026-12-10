@@ -7,7 +7,7 @@
 
 - ファーム：今のカードのもの（b4 rstgrace、R245）のまま。ファームは変えない。
 - PC：直結ケーブル、PC 側 192.168.10.1/24（いつもの設定）。Dreamcast 側は 192.168.10.2。
-- カード：`H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\sd\dc-toolbox\` を**フォルダごと**空いている番号のフォルダ（下では例として `/07`。実際の番号に読み替える）に入れる。中身は `DC-Toolbox.cdi`（4,128,681 B）・`name.txt`（`DC TOOLBOX`）・`NETGD-MGR.TAG`。
+- カード：`H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\sd\dc-toolbox\` を**フォルダごと**空いている番号のフォルダ（下では例として `/07`。実際の番号に読み替える）に入れる。中身は `DC-Toolbox.cdi`（4,131,017 B、sha256 `42c39eff…`）・`name.txt`（`DC TOOLBOX`）・`NETGD-MGR.TAG`。
   - カードリーダーで入れるか、BBA なら今の netgd-mgr（GDmenu の NETGD MANAGER、または `netgd start`）で
     `cd H:\OpenGDEmu-wt-tools\tools\netgd; py -3 -m netgd install-mgr H:\OpenGDEmu-wt-tools\tools\netgd-menu\DC-Toolbox.cdi --slot 7`
     → Dreamcast に `Protect /07 as netgd-mgr's own folder (NETGD-MGR.TAG)?` → **A**。
@@ -28,7 +28,7 @@
 ## T2 Tools メニュー
 
 1. 一覧で **X**。見ること：
-   - `Tools` の見出し、4 行：`> Information      firmware, card, hand-off`、`  SD / VMU Manager built-in  524788 bytes`、`  dcload-ip        built-in  22680 bytes`、`  Back             to the list`。
+   - `Tools` の見出し、4 行：`> Information      firmware, card, hand-off`、`  SD / VMU Manager built-in  524788 bytes`、`  dcload-ip        built-in  23904 bytes`、`  Back             to the list`。
    - 下の 2 行 `A:Choose  B:Back`／`Up/Down:Select`。
 2. 下を押して SD / VMU Manager・dcload-ip の行へ。下に `SD card   /NETGD/TOOLS/NGMGR.BIN`、`          none`、`Built-in  524788 bytes`、`A starts the built-in copy.` が出る。
 3. 上に戻って Information で **A** → 今までの情報画面（Firmware・Protocol・Reset・GDEMU.INI…）。**B** → Tools メニュー（カーソルは Information のまま）。もう一度 **B** → 一覧。
@@ -37,14 +37,15 @@
 ## T3 dcload-ip（Tools → dcload-ip）
 
 1. 一覧で X → 下 2 回（dcload-ip）→ **A**。
-2. 見ること：`Starting dcload-ip ...`、`the copy built into this menu`、`22680 bytes  CRC-32 xxxxxxxx`（この 8 桁を記録）、`SD session ended, network stopped.` が約 0.7 秒 → dcload-ip の画面に変わるか。
-   - dcload-ip の画面：版（`dcload-ip 1.0.5`）、MAC、IP（`192.168.010.002` のように出るはず）、状態 `idle...`。**組み込み版は 1.0.5 で、いつもの `02` の dcload-ip（2.0.3）とは版が違う。** 画面に出た文字をそのまま記録。
+2. 見ること：`Starting dcload-ip ...`、`the copy built into this menu`、`23904 bytes  CRC-32 xxxxxxxx`（この 8 桁を記録）、`SD session ended, network stopped.` が約 0.7 秒 → dcload-ip の画面に変わるか。
+   - dcload-ip の画面：**フォルダ `02` の dcload-ip と同じ画面になるはず**（組み込み版は `02` の CDI の中身とバイト単位で同じ dcload-ip 2.0.3、IP 192.168.10.2 固定）。版 `2.0.3`、MAC、IP `192.168.10.2`、状態 `idle...`。違いは起動のしかた（BIOS ではなくメニューの arch_exec）だけなので、`02` と違う表示・動きがあればそれを記録。
 3. PC（PowerShell）：
    - `ping 192.168.10.2` → 答えがあるか。
    - `& C:\DreamSDK\opt\toolchains\dc\bin\dc-tool-ip.exe -t 192.168.10.2 -x H:\OpenGDEmu-wt-tools\tools\netgd-menu\netgd-menu.elf`
-     → 送信が終わり、TV に netgd-menu の一覧が出るか（dcload の下で動く。PC のコンソールに KOS の出力）。PC 側の dc-tool-ip は 2.0.3 なので、1.0.5 の dcload と組み合わせて送れるかもここで分かる。失敗したらエラーの文をそのまま記録。
+     → 送信が終わり、TV に netgd-menu の一覧が出るか（dcload の下で動く。PC のコンソールに KOS の出力）。PC の dc-tool-ip も dcload も 2.0.3 で、いつもの組み合わせ。失敗したらエラーの文をそのまま記録。
    - 終わったら PC の dc-tool-ip を Ctrl+C、Dreamcast をリセット → GDmenu。
-4. 失敗したとき：`Starting dcload-ip ...` のまま止まる／黒い画面／dcload の画面は出るが ping に答えない、のどれかを記録。
+4. 比べるなら、別の機会に GDmenu から `02` の dcload-ip を起動したときの画面・送信の速さと並べる。
+5. 失敗したとき：`Starting dcload-ip ...` のまま止まる／黒い画面／dcload の画面は出るが ping に答えない、のどれかを記録。
 
 ## T4 SD / VMU Manager（Tools → SD / VMU Manager）
 
@@ -65,7 +66,7 @@
 
 1. SD / VMU Manager（T4 の形で起動）で：
    `py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN; py -3 -m netgd put H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\tools\DCLOAD.BIN /NETGD/TOOLS/DCLOAD.BIN; py -3 -m netgd end` → リセット。
-2. GDmenu → DC TOOLBOX → 一覧に `NETGD` が出ないこと → X：SD / VMU Manager・dcload-ip の行が `SD card   524788 bytes`／`SD card   22680 bytes` になり、下の行に `Y:Start the built-in copy`。
+2. GDmenu → DC TOOLBOX → 一覧に `NETGD` が出ないこと → X：SD / VMU Manager・dcload-ip の行が `SD card   524788 bytes`／`SD card   23904 bytes` になり、下の行に `Y:Start the built-in copy`。
 3. SD / VMU Manager で A：`Loading SD / VMU Manager from the SD card ...`（読む時間を記録）→ `from the SD card: /NETGD/TOOLS/NGMGR.BIN`、`524788 bytes  CRC-32 xxxxxxxx`。PC の値：
    `py -3 -c "import zlib;print('%08X' % zlib.crc32(open(r'H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\tools\NGMGR.BIN','rb').read()))"` と同じか。T4 と同じく netgd-mgr が起動するか → `py -3 -m netgd info` → `end` → リセット。
 4. DC TOOLBOX → X → SD / VMU Manager で **Y** → `the copy built into this menu` で起動するか。

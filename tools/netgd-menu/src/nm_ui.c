@@ -969,8 +969,9 @@ static void tool_exec_frame(nm_ui_t *ui)
     if (ui->tools_from == NM_S_LIST) {
         if (sd_remount(ui) != 0) return;            /* NOSD, with its reason */
         start_scan(ui);
+        if (ui->state != NM_S_LIST) return;         /* the card could not be read again (NOSD): keep that screen */
     }
-    ui->state = NM_S_TOOLS;
+    ui->state = NM_S_TOOLS;                         /* tools_cursor is untouched: the same row as before */
     for (int id = 0; id < NM_TOOL_COUNT; id++) nm_tools_probe(id, ui->sd_mounted, &ui->tools[id]);
     set_msg(ui, "The console refused to start it (image too large?)", 6000);
 }

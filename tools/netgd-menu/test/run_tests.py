@@ -2606,6 +2606,17 @@ class TestTools(UiBase):
         self.assertEqual(r.head["count"], "2", r.text)                              # read again after a new ARM
         self.assertEqual((r.n("session"), r.n("arm")), (1, 2), r.text)
 
+    def test_refused_start_keeps_the_no_card_screen(self):
+        # the card cannot be armed again after the refusal: the "SD card ..." screen stays (it is not covered by the Tools
+        # menu), and X there still opens the Tools menu with no SD access
+        r = self.tools(self.lib(), "scan X D D A sdwrefuse t:1000 dump X dump", "--builtin", "dcload:5000", "--exec-refuse",
+                       *self.B4)
+        self.assertIn("EXEC-REFUSED", r.text)
+        self.assertEqual(self.state(r, 0), self.S_NOSD, r.text)
+        self.assertIn("SD card not available", self.screen(r, 0))
+        self.assertEqual(self.state(r, 1), self.S_TOOLS, r.text)
+        self.assertIn("not read (no SD access here)", self.screen(r, 1))
+
     # ---- the teardown before the start ----
 
     def test_b4_session_is_disarmed_before_the_start(self):

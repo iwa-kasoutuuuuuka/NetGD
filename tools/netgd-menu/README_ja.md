@@ -101,21 +101,25 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
   - BBA で入れるときは `py -3 -m netgd install-mgr <…>\DC-Toolbox.cdi --slot N`（netgd-mgr を **IP.BIN の題名 `DC TOOLBOX`** のディスクにも目印を付けられるようにした：`tools/netgd-mgr/src/mgr_sd.c`、ホスト試験 `test_3_selftag_tools_disc`）。目印のあるフォルダは standalone の netgd-mgr からは変えられない（DC TOOLBOX ディスクの入れ替えは dcload の下の netgd-mgr か `install-mgr --untag`）。
   - `/NETGD/TOOLS/` は守らない（PC から `put` で tool を入れ替えられるように）。壊れたファイルを入れたら Y。
 - **dcload-ip**：ローダーから普通に起動する（0x8C004000〜0x8C00FFFF を消し、dcload と例外ハンドラを写して main へ）。`adapter_detect` → `bb_init` が GAPS を設定し直し（初期化済みの印のビットがもう立っているので待たない）、RTL8139 をソフトリセット 2 回で設定し直す。受信バッファは GAPS 側の 0x01840000（主記憶ではない）なので、止め損ねた RTL8139 があっても主記憶は壊さない。メニューがネットワークを使ったときは KOS の `net_shutdown` が受信を止めている。映像も dcload が自分で設定する（`disp_info`）。
-- **実機でしか分からないこと**：arch_exec の後に netgd-mgr・dcload-ip の画面が正しく出るか（KOS の `vid_shutdown` の後）、dcload-ip が ping に答え `dc-tool-ip -x` を受け取るか（KOS の後の BBA）、netgd-mgr が BBA を上げ HTTP に答えるか、netgd-mgr が `(standalone)` と出るか（同じ電源投入の中で先に dcload-ip を動かしたとき、0x8C004004 の dcload の印が残っていて `(dcload)` と出ないか）、`NETGD-MGR.TAG` で DC TOOLBOX のフォルダが守られるか、GDmenu の In-Game Reset のフック（R243）がそのまま働くか、カードから 0.5 MB を読む時間。
+- **実機でしか分からないこと**：arch_exec の後に netgd-mgr・dcload-ip の画面が正しく出るか（KOS の `vid_shutdown` の後）、dcload-ip が ping に答え `dc-tool-ip -x` を受け取るか（KOS の後の BBA。dcload 自体は `02` と同じバイト列なので、違いは「BIOS からでなく KOS の arch_exec から起動する」ことだけ）、netgd-mgr が BBA を上げ HTTP に答えるか、netgd-mgr が `(standalone)` と出るか（同じ電源投入の中で先に dcload-ip を動かしたとき、0x8C004004 の dcload の印が残っていて `(dcload)` と出ないか）、`NETGD-MGR.TAG` で DC TOOLBOX のフォルダが守られるか、GDmenu の In-Game Reset のフック（R243）がそのまま働くか、カードから 0.5 MB を読む時間。
 
 ### dcload-ip の出どころ（組み込み版、2026-12-10 のビルド）
 
-- ソース：`H:\DC\dcload-ip`、commit **`f72d699af8910f0761a916c4a61b257497400046`**（2024-05-31、"Merge pull request #5 from andressbarajas/MoopOverhaul"）、README と `Makefile.cfg` の版は **1.0.5**。そのリポジトリの未コミットの変更は `host-src/tool/Makefile`（PC の dc-tool 用、使わない）だけ。**元のフォルダではビルドしない**：`tools_bins.sh` が `Makefile.cfg`・`Makefile.hostdetect`・`COPYING`・`README`・`target-src`・`target-inc` を `build/dcload-ip/` に写し、その写しの `DREAMCAST_IP` を書き換えてビルドする。
-- 設定：`DREAMCAST_IP = 192.168.010.002`（この版は各オクテット 3 桁が必須）、ほかは `Makefile.cfg` のまま（`USING_KOS_GCC = 1`、`-Os -ml -m4-single-only`）。コンパイラは DreamSDK の sh-elf-gcc 13.2.0。警告は dcload 自身のもの（packed の `-Waddress-of-packed-member`、例外ハンドラのリンクの entry の警告）だけ。
-- 結果：`build/tools/DCLOAD.BIN` = `target-src/1st_read/loader.bin`（スクランブル前、ローダー + dcload + 例外ハンドラ）22,680 バイト、cksum 2556712835。`build/tools/BUILDINFO.txt` に同じことを書く。
-- ライセンス：**GPL-2.0-or-later**。DC TOOLBOX の CDI を人に渡すときは、dcload-ip のソース（上の commit）と `COPYING`（`build/tools/DCLOAD-COPYING.txt`）を一緒に渡すこと。
-- 注意：今 GDmenu から使っている dcload-ip の CDI（dc-bba-tools の `make_dcload_disc.ps1 -Ip 192.168.10.2`、実機で使っている）は **DreamSDK に入っている dcload-ip 2.0.3**（`C:\DreamSDK\opt\toolchains\dc\dcload\dcload-ip`、commit `a78576c`）から作ったもので、`H:\DC\dcload-ip`（1.0.5）とは別の系統。組み込み版（1.0.5）の実機での動きは未確認。2.0.3 にしたいときは `make tools-bins DCLOAD_SRC=/c/DreamSDK/opt/toolchains/dc/dcload/dcload-ip DCLOAD_IP=…`（2.0.3 の IP の書き方は確かめていない。`tools_bins.sh` の 3 桁の検査は 1.0.5 の決まり）。
+**今 SD のフォルダ `02` から使っている dcload-ip と同じもの**を組み込む（ユーザーの指示、2026-12-10）。
+
+- ソース：DreamSDK に入っている **dcload-ip 2.0.3**、`C:\DreamSDK\opt\toolchains\dc\dcload\dcload-ip`、commit **`a78576cde53220887f38bba68143265b2c66f5a5`**（2025-12-12、"Update version from 2.0.2 to 2.0.3 in README"）。その木の未コミットの変更は `Makefile.cfg` だけで、DreamSDK Manager が当てたもの（先頭と末尾の注記、`STANDALONE_BINARY = 1`：PC の dc-tool を静的リンクにする設定で、Dreamcast 側のビルドには関係しない）。
+- 作り方：dc-bba-tools の `scripts\make_dcload_disc.ps1 -Ip 192.168.10.2`（`02` の CDI を作ったもの）と同じ。木を丸ごとではなく `Makefile.cfg`・`Makefile.hostdetect`・`COPYING`・`README.md`・`target-src`・`target-inc` を `build/dcload-ip/` に写し、写しの `DREAMCAST_IP` の行だけを `192.168.10.2` に書き換え、`make -C target-src distclean` と残ったビルドの出力（`*.o`・`*.bin`・`*.elf` など。DreamSDK の木には別の IP でビルドした物が入っている）を消してから `make -C target-src`。**元の木（DreamSDK）と dc-bba-tools は変えない。** ほかの設定は `Makefile.cfg` のまま（`USING_KOS_GCC = 1`、`-Os -ml -m4-single-only`、BBA の受信 FIFO の待ち 10 / 1800 µs など）。コンパイラは DreamSDK の sh-elf-gcc 13.2.0。警告なし。
+- 結果：`build/tools/DCLOAD.BIN` = `target-src/1st_read/loader.bin`（スクランブル前）23,904 B、sha256 `3e6313f4c768fb0fe9195862a3eed457702f4ba31fc0f3a5fd4c0af3405c443c`。**dc-bba-tools の `build\dcload-ip\target-src\1st_read\loader.bin`（2026-11-03）とバイト単位で同じ**。その `1st_read.bin`（スクランブル後）は `out\dcload-ip.cdi` と `out\dcload-ip_gdemu.cdi`（= `gdemu_sd_cdpark\44\disc.cdi`、`DCLOAD-IP BBA 192.168.10.2`）の中にそのまま入っている（2,048 B ごとに照合）。`tools_bins.sh` はビルドの後、IP の文字列が `DCLOAD.BIN` の中にあることを確かめる。`build/tools/BUILDINFO.txt` に同じことを書く。
+- IP が効くこと（2.0.3 のソースで確かめた）：`target-src/dcload/Makefile` が `-DDREAMCAST_IP=\"192.168.10.2\"` を渡し、`dcload.c` の `set_ip_from_file()` が起動のたびにこの文字列を 10 進で読む（`192.168.10.2` も `192.168.010.002` も同じ。0.x.x.x なら DHCP）。読むのは `our_ip` の下位バイトが 0 のときだけ（例外から戻ったときに前の値を保つため）だが、ローダーが 0x8C004000〜0x8C00FFFF を 0 で埋めてから dcload を写すので、新しい起動では必ず読む。
+- arch_exec で起動してよいこと（2.0.3 のソースで確かめた）：ローダーは `-Ttext=0x8c010000` でリンクされ、BIOS から受け取るレジスタやメモリの状態を何も使わない（SR を `0x500000F0` にし、キャッシュを切り、上の領域を消し、例外ハンドラを 0xAC00F400・dcload を 0xAC004000 に写して飛ぶ）。dcload の `start`（`dcload-crt0.s`）も SR・キャッシュ・自分のスタック・.bss を自分で設定する。KOS の `arch_exec` が 0xAC010000 に写して飛ぶのは、BIOS が 1ST_READ.BIN を置いて飛ぶのと同じ番地。BIOS の領域（0x8C000000〜0x8C003FFF、GD-ROM のシステムコール）は KOS もメニューも書かないので、GDmenu から `02` を起動したときと同じものが残る。
+- ライセンス：**GPL-2.0-or-later**（`COPYING` は GPL 版 2、ソースの見出しは "either version 2 ... or any later version"）。DC TOOLBOX の CDI を人に渡すときは、dcload-ip のソース（上の commit と `Makefile.cfg`）と `COPYING`（`build/tools/DCLOAD-COPYING.txt`）を一緒に渡すこと。
+- 別の dcload-ip にしたいとき：`make tools-bins DCLOAD_SRC=<木> DCLOAD_IP=<IP>`。`H:\DC\dcload-ip`（1.0.5、`f72d699`）は前の版のこのブランチ（`e6cf06fe`）で組み込んでいたが、`02` と違うのでやめた。1.0.5 は IP を各オクテット 3 桁で書く必要がある（`192.168.010.002`）。
 
 ### ビルド（DreamSDK のシェル）
 
 ```
 cd tools/netgd-menu
-make tools-bins      # build/tools/NGMGR.BIN（tools/netgd-mgr を make して objcopy）と DCLOAD.BIN（上の dcload-ip）、BUILDINFO.txt
+make tools-bins      # build/tools/NGMGR.BIN（tools/netgd-mgr を make して objcopy）と DCLOAD.BIN（上の dcload-ip 2.0.3）、BUILDINFO.txt
 make toolsdisc       # netgd-tools.elf（build/tools/*.BIN を組み込み）→ DC-Toolbox.cdi（mkdcdisc -N、題名 DC TOOLBOX）と
                      # build/sd/dc-toolbox/（DC-Toolbox.cdi・name.txt「DC TOOLBOX」・NETGD-MGR.TAG）
 make toolsdisc NM_TOOL_NGMGR=<…> NM_TOOL_DCLOAD=<…>    # 別のファイルを組み込む（片方だけでもよい）
@@ -123,7 +127,7 @@ make toolsdisc TOOLS_CDI_VIA=ipbin TOOLS_CDI=DC-Toolbox-ipbin.cdi   # CDI を ma
 ```
 
 - `TOOLS=1` のオブジェクトは `build/kos-tools/`（`make`・`make tcpfix` とは別）。組み込みのファイルは `tools_embed.sh` が検査して（大きさ 1,024〜4,194,304、ELF でない）`tools_embed.S` を作る（中身が変わったときだけ書き直す）。入力が無ければ大きさ 0 の印だけで、その tool は組み込み無し。**`.bin`・`.cdi`・`IP.BIN` はコミットしない**（`build/` と `*.cdi` は `.gitignore` 済み）。
-- 2026-12-10 のビルド：`netgd-tools.elf` 3,805,340 B（text 990,368）、`DC-Toolbox.cdi` 4,128,681 B、組み込み `NGMGR.BIN` 524,788 B・`DCLOAD.BIN` 22,680 B。`make cdi`（`netgd-menu.cdi`、2,351,048 B）も通る（`ip.txt` の `Version` を makeip が受け付ける `V0.100` に直した）。
+- 2026-12-10 のビルド：`netgd-tools.elf` 3,806,448 B（text 991,560）、`DC-Toolbox.cdi` 4,131,017 B（sha256 `42c39effd0cd535cb9bf66c6fe6bdc2e3b4dded9eeea1d67e7263c436996ad80`）、組み込み `NGMGR.BIN` 524,788 B・`DCLOAD.BIN` 23,904 B（dcload-ip 2.0.3）。`make cdi`（`netgd-menu.cdi`、2,351,048 B）も通る（`ip.txt` の `Version` を makeip が受け付ける `V0.100` に直した）。
 - **mkdcdisc を既定にした理由**：netgd-mgr の CDI（`tools/netgd-mgr` の `make cdi`）と同じ道具・同じ `-N` で、その CDI は GDmenu → NetGD のファームで実機で起動している（R219 など）。`make cdi` の道（音声 + データの 2 セッション、`-C 0,11702`）の CDI は NetGD で起動を確かめたものが無い。
 
 ### SD への置き方
