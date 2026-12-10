@@ -783,12 +783,12 @@ void mgr_http_run(int port)
     int ls = -1;
     while (ls < 0) {
         ls = mgr_sock_listen(port);
-        if (ls < 0) { mgr_log("netgd-mgr: cannot listen on port %d, retrying", port); mgr_sleep_ms(2000); }
+        if (ls < 0) { mgr_log("manager: cannot listen on port %d, retrying", port); mgr_sleep_ms(2000); }
     }
     mx_init(&q_mx);
     cv_init(&q_cv);
     for (int i = 0; i < MGR_HTTP_THREADS; i++) mgr_thread(handler_main, (void *)(intptr_t)(HB_H0 + i), 128 * 1024);
-    mgr_log("netgd-mgr: listening on port %d", port);
+    mgr_log("manager: listening on port %d", port);
     while (!g_mgr.quit) {
         char peer[48];
         int fd;

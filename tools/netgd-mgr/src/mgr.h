@@ -16,7 +16,8 @@
 #include <stddef.h>
 #include "mgr_json.h"
 
-#define MGR_APP      "netgd-mgr"
+#define MGR_APP      "netgd-mgr"                 /* the id in the API; the PC tools check it */
+#define MGR_TITLE    "DC Toolbox - SD / VMU Manager"   /* the name shown on the TV */
 #define MGR_VERSION  "0.1.0"
 #define MGR_API      1
 

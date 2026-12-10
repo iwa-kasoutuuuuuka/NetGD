@@ -185,7 +185,7 @@ void mgr_ui_render(void)
     have_prompt = mgr_approval_prompt(prompt, sizeof prompt, &left_s);
     if (!have_prompt && end_banner(st, note, diag[1])) return;
     mgr_plat_banner(0, NULL, NULL, NULL, 0);
-    snprintf(l, sizeof l, "netgd-mgr %s  %s", MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
+    snprintf(l, sizeof l, "%s %s  %s", MGR_TITLE, MGR_VERSION, g_mgr.mode == MODE_DCLOAD ? "(dcload)" : "(standalone)");
     mgr_plat_draw(0, l);
     snprintf(l, sizeof l, "http://%s/   %s", g_mgr.ip, g_mgr.mac);
     mgr_plat_draw(1, l);
@@ -275,7 +275,7 @@ void mgr_ui_pad(void)
         if (!x_fired && t - x_since >= MGR_RELEASE_HOLD_MS) {
             x_fired = 1;
             mgr_access_reset();
-            mgr_ui_note("PC released: the next client owns netgd-mgr");
+            mgr_ui_note("PC released: the next client owns this manager");
         }
     } else {
         x_since = 0;

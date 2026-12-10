@@ -3872,6 +3872,13 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 未確認：SD の `/NETGD/TOOLS/*.BIN` 版の起動（T5）、SD への書き込み、一覧からのゲーム起動。
 - 信頼度：確認済み（実機）。
 
+### R252
+
+- 日付：2026-12-11。担当：Sonnet。問い：ユーザーの指摘（DC TOOLBOX から開いた画面が netgd-mgr の名前のまま）。
+- 結論：TV の表示名を `MGR_TITLE`（"DC Toolbox - SD / VMU Manager"）に変更。API の id（`MGR_APP` = "netgd-mgr"）は PC のツールが確かめるので変えない。単体の netgd-mgr.cdi も次に作ると同じ表示になる。
+- 試験：netgd-mgr ホスト（HTTP 33 件 OK）、KOS の警告 0。`DC-Toolbox.cdi` sha256 `22ad90611966b8ea24538a584d04dfdc7ad80715a77ea3e7553e5b4565070353`。
+- 信頼度：ビルドと試験は確認済み。実機の表示は未確認。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

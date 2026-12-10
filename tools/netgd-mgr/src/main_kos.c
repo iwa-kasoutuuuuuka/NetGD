@@ -114,7 +114,7 @@ int main(int argc, char **argv)
         mgr_ui_render();
         for (;;) thd_sleep(1000);
     }
-    mgr_log("netgd-mgr %s: http://%s/ (%s)", MGR_VERSION, g_mgr.ip, g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
+    mgr_log("SD / VMU Manager %s: http://%s/ (%s)", MGR_VERSION, g_mgr.ip, g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
     mgr_ui_note("ready: the first SD request arms the SD card");
     mgr_thread(mgr_worker_main, NULL, 128 * 1024);
     mgr_thread(http_main, NULL, 32 * 1024);
