@@ -71,6 +71,48 @@
    `py -3 -c "import zlib;print('%08X' % zlib.crc32(open(r'H:\OpenGDEmu-wt-tools\tools\netgd-menu\build\tools\NGMGR.BIN','rb').read()))"` と同じか。T4 と同じく netgd-mgr が起動するか → `py -3 -m netgd info` → `end` → リセット。
 4. DC TOOLBOX → X → SD / VMU Manager で **Y** → `the copy built into this menu` で起動するか。
 
+## T6 SD / VMU Manager から DC Toolbox のメニューに戻る（Y を 1 秒、`feat/mgr-back`、2026-12-11）
+
+仕組みは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。**実機では未確認。** ファームは rstgrace（R242・R245）のまま（変えない）。
+
+### 用意
+
+- 新しい DC TOOLBOX：`H:\OpenGDEmu-wt-back\tools\netgd-menu\build\sd\dc-toolbox\`（`DC-Toolbox.cdi` 4,159,049 B、sha256 `8f27110d7965c177c0ecf14ce673f115b4b50201c0a1681c60a1a6611ee255b9`、`name.txt`、`NETGD-MGR.TAG`）。中の SD / VMU Manager（組み込みの `NGMGR.BIN`、542,356 B、sha256 `faa83982…`、`085b2f84` から）が Y の「戻る」を持つ。
+- 入れ方（どちらか）：
+  - **A（カードリーダー）**：今の DC TOOLBOX のフォルダ（例 `/02`、以下 `NN`）の `DC-Toolbox.cdi` を新しいものに上書きする。`name.txt`・`NETGD-MGR.TAG` はそのまま。
+  - **B（BBA、CDI は変えない）**：今の Manager（GDmenu → DC TOOLBOX → X → SD / VMU Manager）で
+    `cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-back\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN --overwrite; py -3 -m netgd end` → リセット。メニューはカードの `NGMGR.BIN` を組み込み版より先に使う（Tools の行が `SD card   542356 bytes`）。
+- **注意 1**：カードに `/NETGD/TOOLS/NGMGR.BIN`（T5 の古いもの）があると、A の方法でも古い Manager が起動する（カードの方が先）。そのときは B で上書きするか、Tools で **Y**（組み込み版）で起動する。
+- **注意 2**：`NETGD-MGR.TAG` があり IP.BIN の題名が `DC TOOLBOX` のフォルダが**ちょうど 1 つ**であること（R251 の `/07` のような古い写しが残っていると、どれが動いているか分からないので断る：`Back failed: 2 DC TOOLBOX folders (...): RESET`）。確かめ方：Manager で `py -3 -m netgd --json info` の `guard.self_folders` と、そのフォルダの `py -3 -m netgd ls /NN`。
+- 記録：TV に出た文字（特に 6 行目＝上から 6 行目の note）、Y を押してからメニューが出るまでの秒数、GDmenu が出たかどうか。
+
+### T6a PC なしで戻る
+
+1. 電源 → GDmenu → DC TOOLBOX → X → SD / VMU Manager → A（注意 1 なら Y）。
+2. 見ること：15 行目に `hold Y 1 s: back to the DC Toolbox menu`。1 行目 `DC Toolbox - SD / VMU Manager 0.1.0  (standalone)`。
+3. **Y を短く**（1 秒未満）押す → 何も起きないこと。**Y と A を一緒に** 2 秒押す → 何も起きないこと（A は質問が無いので何もしない）。
+4. **Y だけを 1 秒以上**押し続ける → 6 行目 `Back to the DC Toolbox: looking for its folder ...` → `Back to the DC Toolbox (/NN) ...` → 画面が消えて再起動 → **DC TOOLBOX のメニューの一覧が出る**（期待）。GDmenu が出たら失敗（rstgrace が効かなかった：`52 82` から 8 秒を超えた、DC_RSTn が 2 回、など）。
+5. 出たメニューで X → SD / VMU Manager → A → もう一度 Y を 1 秒 → またメニュー（2 回目も同じか）。
+6. 失敗の文が出て Manager に残ったときは、その文をそのまま記録（`no tagged DC TOOLBOX folder`、`2 DC TOOLBOX folders`、`no firmware position`、`SD session not armed (...)`、`52 82 n (/NN) refused, sense k`）。
+
+### T6b PC がつないでいる（読むだけ）ときに戻る
+
+1. T6a の 1 のあと、PC：`cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd info; py -3 -m netgd ls /`（SD セッションが ARM になる。書かない）。
+2. Y を 1 秒 → メニューが出るか。PC で `py -3 -m netgd info` → つながらない（Dreamcast はもうメニュー）のが期待。
+
+### T6c SD に書いたあと（戻らないのが正しい）
+
+1. Manager で PC：`Set-Content -Encoding ascii $env:TEMP\ngback.txt 'netgd back test'; py -3 -m netgd put $env:TEMP\ngback.txt /NGBACK.TXT`。
+2. Y を 1 秒 → 6 行目 `Back refused: SD written, press RESET instead`。**何も起きない**（再起動しない）こと。PC の `py -3 -m netgd ls /` がまだ通ること。
+3. `py -3 -m netgd end` → 赤い「RESET THE DREAMCAST NOW」の画面。Y を 1 秒 → まだ断る（赤い画面のまま）。
+4. 本体の RESET → GDmenu（今までどおり）→ DC TOOLBOX を選び直す。`/NGBACK.TXT` は残してよい（消すなら次の機会に `py -3 -m netgd rm /NGBACK.TXT`）。
+
+### T6d dcload の下（今までの `end --exit` が壊れていないこと）
+
+1. GDmenu → DC TOOLBOX → X → dcload-ip → A。PC：`cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd start --elf H:\OpenGDEmu-wt-back\tools\netgd-mgr\netgd-mgr.elf`。
+2. 見ること：1 行目 `(dcload)`、15 行目 `dcload: 'netgd end --exit' on the PC ends it`。Y を 1 秒 → 6 行目 `dcload mode: no back here (PC: netgd end --exit)`、何も起きない。
+3. `py -3 -m netgd end --exit` → dcload-ip の画面に戻るか（今までの動き）。終わったら PC の dc-tool-ip を Ctrl+C、本体をリセット。
+
 ## 記録してほしいことのまとめ
 
 | 項目 | 見ること |
@@ -80,5 +122,6 @@
 | T3 | `Starting dcload-ip` の CRC、dcload の画面の文字、ping、`dc-tool-ip -x` の結果 |
 | T4 | `(standalone)`、BBA が上がる時間、`self_folders`、put・`end`・リセット |
 | T5 | SD から読む時間、CRC が PC と同じか、Y で組み込み版 |
+| T6 | Y を 1 秒でメニューが出るか（GDmenu でなく）、かかった秒数、短い押し・Y+A で何も起きないか、書いた後は断るか、dcload の下の `end --exit` |
 
 失敗したときは、その画面の写真、最後に見えた文字、リセットで戻れたか（コントローラー／本体のボタン）。
