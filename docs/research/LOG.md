@@ -3943,6 +3943,13 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - Sonnet：実機に入れてよい。低 3（最悪時間が約 3 秒から約 8 秒／無応答が続く場合などの試験が無い／再送のログが無い）は直していない。
 - 成果物：`DC-Toolbox.cdi` sha256 `3529c7045582d8b8a6879c87f8ee5cbb6b8658f05f35fbd494cad32a32bcb978`。**実機では未確認**。
 
+### R261
+
+- 日付：2026-12-12。担当：ユーザー（実機）、Sonnet（PC 側）。問い：段階 0 の `DC-Toolbox.cdi`（`3529c704…`）は実機で動くか、T6d。
+- 結論：新しいディスクで Toolbox → Manager → Y で一覧に戻った（単体起動）。T6d 合格：Toolbox → dcload-ip → `netgd start --elf`（段階 0 の ELF）で `mode=dcload`、最初の ARM で NetGD と判定（`firmware.netgd=true`、SD の一覧が通る）、Y では戻らず、`netgd end --exit` で `dc-tool-ip` が終了（SD への書き込みなし）。
+- 未確認：T5（`/NETGD/TOOLS` 版）、純正 GDEMU での動き。
+- 信頼度：確認済み（実機）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
