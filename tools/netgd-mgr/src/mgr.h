@@ -184,6 +184,13 @@ int mgr_approval_prompt(char *out, size_t n, unsigned *left_s);
 void mgr_approval_answer(int approve);
 /* 1 while an approval waits for its answer or is being run after the A (no side effect: not the prompt's clock) */
 int mgr_approval_pending(void);
+/* a VMU write (vmu_exec: after the A, or at once with "allow all") around the VMU commit.  begin: -1 = refused because
+   "back" is under way (nothing may be written while the Dreamcast is about to restart), 0 = counted (call end).
+   g_st inside, the same lock "back" sets `leaving` under (mgr_set_leaving) */
+int mgr_vmu_write_begin(void);
+void mgr_vmu_write_end(void);
+int mgr_vmu_writes_running(void);
+void mgr_set_leaving(int on);
 
 /* worker thread body (KOS / host start it) */
 void *mgr_worker_main(void *arg);
@@ -221,6 +228,7 @@ int mgr_session_fw_json(jw_t *j);               /* "firmware" object */
 void mgr_g1_boot_check(void);                   /* main thread, before any other thread: lift the G1 bus protection */
 void api_debug(mgr_req_t *rq, mgr_resp_t *rs);  /* GET /api/debug: the G1 bus and the last ATAPI transactions */
 int mgr_reset_required(void);
+void mgr_session_restore_idle(void);            /* "back" failed after arming from idle: ended -> idle (nothing written) */
 
 /* ------------------------------------------------------------------ guard (mgr_guard.c) */
 

@@ -6,6 +6,7 @@
 #include "vmuapi.h"
 #include "vmucore.h"
 #include "host.h"
+#include "mgr_plat.h"
 
 static struct { int present, bad; uint8_t img[VMU_IMAGE_SIZE]; uint32_t crc; } v[8];
 static int reported[8];
@@ -68,9 +69,13 @@ int vmuapi_slot(int s, vmuapi_slot_t *info, uint8_t *img)
     return v[s].present && v[s].bad ? -101 : 0;         /* savemgr's ST_ERR_READ */
 }
 
+/* the tests make a commit last this long (a real VMU write takes seconds): "back" must not cut one */
+volatile int host_vmu_commit_delay_ms;
+
 int vmuplat_commit(int s, const uint8_t *img, uint32_t base_crc, int *blocks, uint32_t *new_crc, const char **err)
 {
     int n = 0;
+    if (host_vmu_commit_delay_ms > 0) mgr_sleep_ms((uint32_t)host_vmu_commit_delay_ms);
     vmuapi_core_lock();
     *blocks = 0;
     *new_crc = v[s].crc;

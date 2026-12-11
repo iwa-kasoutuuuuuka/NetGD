@@ -159,11 +159,19 @@ static char *error_json(const char *code, const char *msg, const char *slot)
 static void vmu_exec(unsigned id, int *status, char **result, char **error)
 {
     vmuapi_op_t op = s_op;
-    const uint8_t *img = vmuapi_begin(id);
+    const uint8_t *img;
     const char *err = NULL;
     uint32_t crc = 0;
     int blocks = 0, st, freeb;
+    if (mgr_vmu_write_begin() != 0) {           /* "back" is under way: the Dreamcast restarts, never mid-write */
+        vmuapi_deny(id);
+        *status = 503;
+        *error = error_json("leaving", "the Dreamcast is going back to the DC Toolbox menu", vmuapi_slot_name(op.slot));
+        return;
+    }
+    img = vmuapi_begin(id);
     if (!img) {
+        mgr_vmu_write_end();
         *status = 403;
         *error = error_json("expired", "the VMU write was no longer waiting", NULL);
         return;
@@ -175,6 +183,7 @@ static void vmu_exec(unsigned id, int *status, char **result, char **error)
     if (st == 200) *result = result_json(&op, crc, blocks, freeb);
     else *error = error_json(st == 412 ? "etag_mismatch" : st == 404 ? "no_vmu" : st == 503 ? "vmu_unreadable" : "io_error",
                              err ? err : "VMU write failed", vmuapi_slot_name(op.slot));
+    mgr_vmu_write_end();
     vmu_event(op.slot);
 }
 

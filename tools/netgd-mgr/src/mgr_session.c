@@ -411,6 +411,17 @@ void mgr_session_keepalive(void)
     unlock_sd();
 }
 
+/* "back" (mgr_back.c) armed the session itself from idle and then failed: ended, nothing written -> idle again (the
+   first SD request of the PC arms, as before "back").  Not after a write: that keeps the ended state and its reset. */
+void mgr_session_restore_idle(void)
+{
+    int idle;
+    lock_st();
+    idle = s_state == SES_ENDED && !s_reset_required && !s_writes;
+    unlock_st();
+    if (idle) set_state(SES_IDLE, NULL);
+}
+
 int mgr_session_end(mgr_resp_t *rs)
 {
     (void)rs;

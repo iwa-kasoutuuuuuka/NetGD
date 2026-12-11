@@ -1215,6 +1215,17 @@ static void t_back_decide(void)
     CHECK(mgr_back_decide(MODE_STANDALONE, 1, 1, 1, 0) == MGR_BACK_PROMPT);
     CHECK(mgr_back_decide(MODE_STANDALONE, 0, 1, 1, 0) == MGR_BACK_BUSY);
     for (int c = 0; c < MGR_BACK_N; c++) CHECK(strcmp(mgr_back_code_name(c), "?") != 0);
+    /* the VMU write gate: counted while running; refused once "back" is under way (both under g_st) */
+    CHECK(mgr_vmu_writes_running() == 0);
+    CHECK(mgr_vmu_write_begin() == 0 && mgr_vmu_writes_running() == 1);
+    mgr_set_leaving(1);
+    CHECK(mgr_vmu_write_begin() == -1 && mgr_vmu_writes_running() == 1);
+    mgr_vmu_write_end();
+    CHECK(mgr_vmu_writes_running() == 0);
+    mgr_set_leaving(0);
+    CHECK(mgr_vmu_write_begin() == 0);
+    mgr_vmu_write_end();
+    CHECK(mgr_vmu_writes_running() == 0);
     CHECK(!strcmp(mgr_back_code_name(MGR_BACK_N), "?") && !strcmp(mgr_back_code_name(-1), "?"));
 }
 
@@ -1238,6 +1249,11 @@ static void t_back_pad(void)
     host_pad_odd = 0;
     host_pad_id = 2;                                        /* a pad plugged in with Y down (stuck) */
     CHECK(pad_run(MGR_BTN_Y, 150) == 0);                    /* down from the start (3 s): never seen released */
+    /* review: another button with the stuck Y is not a release of Y (the guard sees Y's own level) */
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_A, 10) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 150) == 0);
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_START, 10) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 150) == 0);
     CHECK(pad_run(0, 15) == 0);                             /* released */
     CHECK(pad_run(MGR_BTN_Y, 45) == 0);                     /* 0.9 s: short of the hold */
     CHECK(pad_run(0, 5) == 0);

@@ -35,23 +35,24 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 
 DC TOOLBOX（`tools/netgd-menu` の `make toolsdisc`）の X →「SD / VMU Manager」で起動したあと、リセットせずに DC Toolbox のメニューへ戻る（`src/mgr_back.c`）。
 
-- 操作：**Y だけを 1 秒押し続ける**（`MGR_BACK_HOLD_MS`）。画面の 15 行目（0 から数えて 14）に `hold Y 1 s: back to the DC Toolbox menu`。Y を一度離したのを見てから数える（`ng_holdconfirm`）、他のボタン（A・B・X・START）を一緒に押すと数え直し、ありえないパッドの状態では数えない（離したのを見るところからやり直し）。1 回押し続けて 1 回だけ。
+- 操作：**Y だけを 1 秒押し続ける**（`MGR_BACK_HOLD_MS`）。画面の 15 行目（0 から数えて 14）に `hold Y 1 s: back to the DC Toolbox menu`。Y そのものを一度離したのを見てから数える（`ng_btnguard` に Y だけの状態を渡す。押しっぱなしの Y に A などを足しても「Y を離した」にはならない、Sonnet レビュー 2026-12-11）、他のボタン（A・B・X・START）を一緒に押すと時間を数え直し、ありえないパッドの状態では数えない（離したのを見るところからやり直し）。1 回押し続けて 1 回だけ。
 - 断る場合（何も触らず、5 行目に理由）：
   - dcload の下：`dcload mode: no back here (PC: netgd end --exit)`。dc-tool-ip に戻るのは今までどおり PC の `netgd end --exit`（`POST /api/session/end` の `exit: true`）。
   - 許可の質問が出ている（または A のあとで実行中）：`Back refused: answer the question (A / B) first`。
-  - ジョブ・イメージのジョブが動いている：`Back refused: a job is running on the SD card`。
+  - ジョブ・イメージのジョブ・**VMU の書き込み**が動いている：`Back refused: an SD job or VMU write is running`。START の「全部許可」中の VMU の書き込みは許可（A）を通らずに HTTP のスレッドでそのまま書くので、書き込みの数を数えて（`mgr_vmu_write_begin`／`end`、g_st の中）断る。「戻る」が始まった後（`leaving`、同じ g_st の中で立てる）は VMU の書き込みを始めない（`503 leaving`）ので、確かめてから始まるまでの隙間も無い（Sonnet レビュー 2026-12-11）。
   - **SD に何か書いた後**（`reset_required`）：`Back refused: SD written, press RESET instead`。NetGD はリセットのあとでないカードを読み直さないので、この場合は今までどおり RESET（GDmenu に戻る）→ GDmenu から DC TOOLBOX を選び直す。
 - 戻り方（どれかが失敗したら Manager に残る。理由は 5 行目）：
   1. SD の鍵を取る（5 秒まで）。この間 API は `503 leaving`。上の条件をもう一度確かめる。
   2. SD セッションが ARM でなければ ARM（読むだけ。カードを読む道はデバイス 1 しかない）。
-  3. `NETGD-MGR.TAG` のフォルダのうち、イメージの IP.BIN の題名が `DC TOOLBOX` のものを探す。**ちょうど 1 つ**でなければ断る（0 個：`no tagged DC TOOLBOX folder`、2 個以上：どれが動いているか分からないので `RESET`）。b4 には今のフォルダを答えるコマンドが無く、GDmenu から起動された DC TOOLBOX のメニュー自身も自分のフォルダを知らないので、メニューからの RAM の引き渡しでは足りるものが増えない。だからカードで決める（G5 の印と同じ考え）。
+  3. `NETGD-MGR.TAG` のフォルダのうち、イメージの IP.BIN の題名が `DC TOOLBOX` のものを探す。**ちょうど 1 つ**でなければ断る（0 個：`no tagged DC TOOLBOX folder`、2 個以上：どれが動いているか分からないので `Back failed: N DC TOOLBOX folders: press RESET`、フォルダの名前はログに）。b4 には今のフォルダを答えるコマンドが無く、GDmenu から起動された DC TOOLBOX のメニュー自身も自分のフォルダを知らないので、メニューからの RAM の引き渡しでは足りるものが増えない。だからカードで決める（G5 の印と同じ考え）。
   4. そのフォルダの b4 の位置（`52 82 n` の n は「イメージのあるフォルダの何番目か」）を netgd-menu の `nm_fw_position`（`../netgd-menu/src/nm_fwpos.c`、ファームと同じ生のディレクトリの読み方）で求める。
   5. セッションを終える（アンマウント、DISARM。b4 は ARM の間 `52 82` を断る）。INFO でまだ ARM なら断る。
   6. G1 のバスの保護を確かめ直して `52 82 n`。断られたら（CHECK）ディスクは前のまま、Manager に残る。
   7. すぐに再起動（`arch_menu`、netgd-menu の起動と同じ。R245 M1 で動いた道）。ファームの rstgrace（R242：`52 82` が GOOD のあと 8 秒以内の最初の DC_RSTn は `reset_goto` にしない）で BIOS が DC TOOLBOX のディスクを起動し、メニューが最初から出る。
+- 失敗したときのセッション：「戻る」が自分で ARM した（PC がまだ何も頼んでいない idle だった）ときは、DISARM のあと **idle に戻す**（PC の次の SD の要求が今までどおり ARM する。何も書いていないときだけ）。PC が ARM していたセッションは、`52 82` の前に終えるので失敗のあとは `ended`（PC は `409 session_ended` を受けて `POST /api/session/arm` からやり直す）。
 - 単体の netgd-mgr（`NETGD MANAGER`）から Y を押しても、カードの DC TOOLBOX のフォルダへ行く（同じ探し方）。
 - 網が上がらなかった（BBA なし）ときも Y は効く（そのときの画面ループが Y だけを見る）。
-- ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる・ARM できない・dcload・`make toolsdisc` の本物の CDI。手順の順番 `lock arm find end bus mount reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
+- ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる・ARM できない・dcload・`make toolsdisc` の本物の CDI・「全部許可」中の VMU の書き込み（`sim?vmu_delay=` で書き込みを長くする）。失敗のあと idle に戻ることも見る。手順の順番 `lock arm find end bus mount reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
 - **実機では未確認**（2026-12-11）。
 
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）

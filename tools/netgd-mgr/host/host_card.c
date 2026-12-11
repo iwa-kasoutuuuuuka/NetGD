@@ -150,6 +150,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (rq_query(rq, "caps", v, sizeof v) > 0) sim_caps = (uint8_t)atoi(v);
         if (rq_query(rq, "fw_dead", v, sizeof v) > 0) sim_fw_dead = atoi(v);
         if (rq_query(rq, "bus", v, sizeof v) > 0) sim_bus_status = (uint32_t)atoi(v);
+        if (rq_query(rq, "vmu_delay", v, sizeof v) > 0) host_vmu_commit_delay_ms = atoi(v);
         if (rq_query(rq, "fw_list", v, sizeof v) > 0) {
             /* NetGD b4's folders with an image in its order ("1,2,3,5"): `52 82 n` mounts the n-th */
             char *p = v;
@@ -225,6 +226,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_int(j, "mount_in_session", sim_mount_in_session);
         jw_int(j, "session", sim_session);
         jw_str(j, "note", host_screen[5]);
+        jw_int(j, "vmu_writes", mgr_vmu_writes_running());
     } else if (!strcmp(rq->seg[2], "quit")) {
         g_mgr.quit = 1;
         jw_bool(rs_json(rs, 200), "quit", 1);

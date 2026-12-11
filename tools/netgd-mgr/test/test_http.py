@@ -1369,6 +1369,15 @@ class BackTest(unittest.TestCase):
         if not os.path.exists(EXE):
             raise unittest.SkipTest("build the host server first: make -f Makefile.host")
 
+    def assert_idle_again(self, s):
+        # review: a failed "back" that armed the session itself leaves it idle (not "ended": the PC's next SD request
+        # would get 409 session_ended), and nothing was written
+        st, i = s.req("GET", "/api/info")
+        self.assertEqual((st, i["session"]["state"], i["session"]["writes"], i["session"]["reset_required"]),
+                         (200, "idle", 0, False), i)
+        st, b = s.req("GET", "/api/sd/ls?path=/")
+        self.assertEqual(st, 200, b)
+
     def back(self, s):
         st, b = s.req("POST", "/api/test/back")
         self.assertEqual(st, 200, b)
@@ -1443,15 +1452,15 @@ class BackTest(unittest.TestCase):
         # which copy runs cannot be told: nothing is mounted, the session this run armed is ended again
         self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
                          ("many", "lock arm find!", 0, 0, 0, False), b)
-        self.assertIn("Back failed: 2 DC TOOLBOX folders (/07 /09): RESET", self.screen(s)["lines"])
-        st, i = s.req("GET", "/api/info")
-        self.assertEqual(st, 200, i)
+        self.assertIn("Back failed: 2 DC TOOLBOX folders: press RESET", self.screen(s)["lines"])
+        self.assert_idle_again(s)
 
     def test_6_untagged_toolbox(self):
         s = self.start(toolbox_tag=False)
         b = self.back(s)
         self.assertEqual((b["result"], b["gdemu_mounts"], b["session"], b["reboots"]), ("none", 0, 0, 0), b)
         self.assertIn("Back failed: no tagged DC TOOLBOX folder", self.screen(s)["lines"])
+        self.assert_idle_again(s)
 
     def test_7_firmware_refuses_52_82(self):
         s = self.start(fw_list="1,3,5")                 # the model knows no 4th image: CHECK, the disc stays
@@ -1459,20 +1468,57 @@ class BackTest(unittest.TestCase):
         self.assertEqual((b["result"], b["steps"], b["pos"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
                          ("mount", "lock arm find end bus mount!", 4, 0, 0, 0, False), b)
         self.assertTrue(any(l.startswith("Back failed: 52 82 4 (/07) refused") for l in self.screen(s)["lines"]), b)
-        # the Manager goes on: the PC can arm again
-        self.assertEqual(s.req("POST", "/api/session/arm")[0], 200)
+        # the Manager goes on: the session "back" armed from idle is idle again, the PC's next request arms it
+        self.assert_idle_again(s)
 
     def test_8_no_session(self):
         s = self.start()
         s.req("POST", "/api/test/sim?refuse_arm=1")
         b = self.back(s)
         self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["leaving"]), ("noarm", "lock", 0, 0, False), b)
+        st, i = s.req("GET", "/api/info")
+        self.assertEqual(i["session"]["state"], "idle", i)
 
     def test_9_dcload(self):
         s = self.start(mode="dcload")
         self.assertIn("dcload: 'netgd end --exit' on the PC ends it", self.screen(s)["lines"])
         b = self.back(s)
         self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"]), ("dcload", "", 0, 0), b)
+
+    def test_11_not_during_a_vmu_write_with_allow_all(self):
+        # review: with "allow all" (START) a VMU write runs at once on the HTTP thread, without an approval: "back" must
+        # wait for it (arch_menu in the middle of a VMU write would corrupt the VMU)
+        import threading
+        s = self.start()
+        s.req("POST", "/api/test/vmu?slot=a1")
+        st, b = s.req("POST", "/api/test/button?b=START")
+        self.assertTrue(b["allow_all"], b)
+        st, body, h = s.req("GET", "/api/vmu/a1", raw=True)
+        etag = h["etag"]
+        s.req("POST", "/api/test/sim?vmu_delay=1500")
+        out = {}
+
+        def put():
+            out["r"] = s.req("PUT", "/api/vmu/a1/file/TESTSAVE?fmt=raw", pattern(1024, 4), {"If-Match": etag})
+        t = threading.Thread(target=put)
+        t.start()
+        for _ in range(100):                        # the write has started (it holds the VMU for 1.5 s)
+            st, scr = s.req("POST", "/api/test/back?clear=1")
+            if scr["vmu_writes"]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(scr["vmu_writes"], 1, scr)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["leaving"]), ("busy", "", 0, 0, False), b)
+        self.assertIn("Back refused: an SD job or VMU write is running", self.screen(s)["lines"])
+        t.join(10)
+        self.assertEqual(out["r"][0], 200, out)     # the write finished whole
+        s.req("POST", "/api/test/sim?vmu_delay=0")
+        b = self.back(s)
+        self.assertEqual((b["result"], b["vmu_writes"], b["reboots"]), ("ok", 0, 1), b)
+        # once "back" is under way a VMU write is not started (the API answers 503 leaving before it gets there)
+        st, e = s.req("PUT", "/api/vmu/a1/file/TESTSAV2?fmt=raw", pattern(512, 5), {"If-Match": etag})
+        self.assertEqual((st, e["error"]), (503, "leaving"), e)
 
     def test_10_real_toolbox_cdi(self):
         # the DC-Toolbox.cdi of make toolsdisc (mkdcdisc's layout, not the test's): found by its IP.BIN title too

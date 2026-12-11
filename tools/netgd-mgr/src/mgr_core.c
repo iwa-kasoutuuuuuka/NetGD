@@ -483,6 +483,43 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     return 1;
 }
 
+/* "back" (mgr_back.c) and the VMU writes: both under g_st, so a write either counts before "back" looks, or sees
+   `leaving` and does not start (no gap between the check and the start) */
+static int g_vmu_writes;
+
+int mgr_vmu_write_begin(void)
+{
+    int ok;
+    lock_st();
+    ok = !g_mgr.leaving;
+    if (ok) g_vmu_writes++;
+    unlock_st();
+    return ok ? 0 : -1;
+}
+
+void mgr_vmu_write_end(void)
+{
+    lock_st();
+    if (g_vmu_writes > 0) g_vmu_writes--;
+    unlock_st();
+}
+
+int mgr_vmu_writes_running(void)
+{
+    int n;
+    lock_st();
+    n = g_vmu_writes;
+    unlock_st();
+    return n;
+}
+
+void mgr_set_leaving(int on)
+{
+    lock_st();
+    g_mgr.leaving = on;
+    unlock_st();
+}
+
 int mgr_approval_pending(void)
 {
     int r;

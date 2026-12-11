@@ -60,7 +60,11 @@ void mgr_back_last(mgr_back_info_t *out)
     unlock_st();
 }
 
-void mgr_back_clear(void) { g_mgr.leaving = 0; }
+void mgr_back_clear(void) { mgr_set_leaving(0); }
+
+/* this run armed the session from idle (the PC had not asked for anything yet): a failure puts it back to idle, so
+   that the PC's next SD request arms it as before instead of getting 409 session_ended */
+static int s_from_idle;
 
 static void step(const char *s)
 {
@@ -76,14 +80,16 @@ static const char *refuse_text(int code)
     switch (code) {
     case MGR_BACK_DCLOAD:  return "dcload mode: no back here (PC: netgd end --exit)";
     case MGR_BACK_PROMPT:  return "Back refused: answer the question (A / B) first";
-    case MGR_BACK_BUSY:    return "Back refused: a job is running on the SD card";
+    case MGR_BACK_BUSY:    return "Back refused: an SD job or VMU write is running";
     case MGR_BACK_WRITTEN: return "Back refused: SD written, press RESET instead";
     case MGR_BACK_LEAVING: return "Back: already on the way";
     default:               return "Back refused";
     }
 }
 
-static int job_busy(void) { return mgr_busy_job(NULL, 0) || mgr_guard_busy_folder_set(); }
+/* an SD job, an image job, or a VMU write (vmu_exec runs on an HTTP thread at once with "allow all", without an
+   approval: mgr_vmu_write_begin counts it) */
+static int job_busy(void) { return mgr_busy_job(NULL, 0) || mgr_guard_busy_folder_set() || mgr_vmu_writes_running() > 0; }
 
 /* g_sd held, the card mounted: the one tagged DC TOOLBOX folder -> its folder, number and firmware position; else
    the reason in why */
@@ -108,7 +114,9 @@ static int find_toolbox(char *folder, size_t fn, unsigned *number, unsigned *pos
         return MGR_BACK_NONE;
     }
     if (found > 1) {
-        snprintf(why, wn, "Back failed: %d DC TOOLBOX folders (%s): RESET", found, hits);
+        /* the row keeps "press RESET" (50 columns); which folders: the log */
+        snprintf(why, wn, "Back failed: %d DC TOOLBOX folders: press RESET", found);
+        mgr_log("back: DC TOOLBOX folders: %s", hits);
         return MGR_BACK_MANY;
     }
     *number = nm_slot_number(folder + 1);
@@ -130,10 +138,11 @@ static int find_toolbox(char *folder, size_t fn, unsigned *number, unsigned *pos
 static int fail(int code, int armed_here, const char *why)
 {
     if (armed_here && mgr_session_state() == SES_ARMED) mgr_session_end(NULL);
+    if (s_from_idle) mgr_session_restore_idle();        /* nothing was written: as the PC left it */
     lock_st();
     s_last.code = code;
     unlock_st();
-    g_mgr.leaving = 0;
+    mgr_set_leaving(0);
     unlock_sd();
     mgr_ui_note("%s", why);
     mgr_log("back: %s (%s)", mgr_back_code_name(code), s_last.steps);
@@ -144,7 +153,7 @@ int mgr_back_run(void)
 {
     char folder[MGR_SELF_PATH] = "", why[96];
     unsigned number = 0, pos = 0;
-    int code, armed_here = 0, got = 0;
+    int code, armed_here = 0, got = 0, was;
     uint8_t sense = 0;
     code = mgr_back_decide(g_mgr.mode, mgr_approval_pending(), job_busy(), mgr_reset_required(), g_mgr.leaving);
     if (code != MGR_BACK_OK) {
@@ -157,16 +166,24 @@ int mgr_back_run(void)
         }
         return code;
     }
-    g_mgr.leaving = 1;                          /* new API requests get 503 from here on */
+    /* `leaving` is set under g_st, test and set in one: a VMU write (mgr_vmu_write_begin) either counted before this,
+       and the check under the SD lock below sees it, or sees `leaving` and does not start.  New API requests get 503. */
     lock_st();
+    if (g_mgr.leaving) {
+        unlock_st();
+        mgr_ui_note("%s", refuse_text(MGR_BACK_LEAVING));
+        return MGR_BACK_LEAVING;
+    }
+    g_mgr.leaving = 1;
     memset(&s_last, 0, sizeof s_last);
     unlock_st();
+    s_from_idle = 0;
     mgr_ui_note("Back to the DC Toolbox: looking for its folder ...");
     mgr_ui_render();
     /* the SD lock, without waiting long behind a handler (the UI thread draws nothing meanwhile) */
     for (uint32_t t0 = mgr_ms(); !(got = trylock_sd()) && mgr_ms() - t0 < 5000u;) mgr_sleep_ms(20);
     if (!got) {
-        g_mgr.leaving = 0;
+        mgr_set_leaving(0);
         mgr_ui_note("Back refused: the SD card is busy, try again");
         lock_st();
         s_last.code = MGR_BACK_BUSY;
@@ -177,7 +194,7 @@ int mgr_back_run(void)
     /* again under the lock: a request that came in before `leaving` may have written or started something */
     code = mgr_back_decide(g_mgr.mode, mgr_approval_pending(), job_busy(), mgr_reset_required(), 0);
     if (code != MGR_BACK_OK) return fail(code, 0, refuse_text(code));
-    if (mgr_session_state() != SES_ARMED) {
+    if ((was = mgr_session_state()) != SES_ARMED) {
         mgr_resp_t rs;
         rs_init(&rs);
         if (mgr_session_arm(&rs) != 0) {
@@ -190,6 +207,7 @@ int mgr_back_run(void)
         }
         rs_free(&rs);
         armed_here = 1;
+        s_from_idle = was == SES_IDLE;
         step("arm");
     }
     code = find_toolbox(folder, sizeof folder, &number, &pos, why, sizeof why);

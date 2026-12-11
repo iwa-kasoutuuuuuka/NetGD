@@ -21,8 +21,9 @@ static ng_btnguard_t g_a, g_b, g_start, g_x;
 static int start_was, a_was, b_was;
 static uint32_t x_since;                /* when the current hold of X began (0 = not held) */
 static int x_fired;                     /* this hold has released the owner already */
-static ng_holdconfirm_t g_y;            /* "back": Y held alone (mgr_back.c) */
-static int y_fired;                     /* this hold has asked for it already */
+static ng_btnguard_t g_y;               /* "back": Y held alone (mgr_back.c); the guard sees Y's own level */
+static uint32_t y_since;                /* when the current hold of Y alone began (0 = none) */
+static int y_fired;                     /* this hold of Y has asked for it already */
 
 int mgr_ui_wrap(const char *in, char lines[][MGR_UI_COLS + 1], int max)
 {
@@ -286,14 +287,22 @@ void mgr_ui_pad(void)
         x_fired = 0;
     }
     /* Y held ALONE for MGR_BACK_HOLD_MS: "back" to the DC Toolbox menu (mgr_back.c decides whether it may).  As X: never
-       on an implausible status (pad 0: Y must then be seen released again), only after Y was seen released, and any
-       other button pressed with it starts the hold over.  One request per hold. */
-    if (ng_holdconfirm_update(&g_y, odd ? 0 : pad, buttons == MGR_BTN_Y, t, MGR_BACK_HOLD_MS)) {
-        if (!y_fired) {
-            y_fired = 1;
-            mgr_back_request();
+       on an implausible status (pad 0: Y must then be seen released again) and only after Y itself was seen released:
+       the guard gets Y's own level, so another button pressed with a stuck Y is never a release of Y.  Another button
+       down only starts the hold time over.  One request per hold (until Y is let go). */
+    {
+        int y = ng_btnguard_update(&g_y, odd ? 0 : pad, (buttons & MGR_BTN_Y) != 0, t);
+        if (!y) {
+            y_since = 0;
+            y_fired = 0;
+        } else if (buttons != MGR_BTN_Y) {
+            y_since = 0;
+        } else {
+            if (!y_since) y_since = t ? t : 1;
+            if (!y_fired && t - y_since >= MGR_BACK_HOLD_MS) {
+                y_fired = 1;
+                mgr_back_request();
+            }
         }
-    } else if (!(buttons & MGR_BTN_Y) || odd) {
-        y_fired = 0;
     }
 }
