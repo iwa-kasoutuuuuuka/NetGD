@@ -77,11 +77,11 @@
 
 ### 用意
 
-- 新しい DC TOOLBOX：`H:\OpenGDEmu-wt-back\tools\netgd-menu\build\sd\dc-toolbox\`（`DC-Toolbox.cdi` 4,159,049 B、sha256 `3b3f51f41af8e18e6cb49630dd9e0d20609b8288819dd70686f812fe21247c1d`、`name.txt`、`NETGD-MGR.TAG`）。中の SD / VMU Manager（組み込みの `NGMGR.BIN`、542,388 B、sha256 `15162395…`、`1f0fe7af` から）が Y の「戻る」を持つ。
+- 新しい DC TOOLBOX：`H:\OpenGDEmu-wt-back\tools\netgd-menu\build\sd\dc-toolbox\`（`DC-Toolbox.cdi` 4,159,049 B、sha256 `fe79c941544e23bda5beabee7eab06e6327b981d65ef2b6a4755083a63cec06e`、`name.txt`、`NETGD-MGR.TAG`）。中の SD / VMU Manager（組み込みの `NGMGR.BIN`、542,612 B、sha256 `dc5f9c0f…`、`a30dd5f4` から）が Y の「戻る」を持つ。
 - 入れ方（どちらか）：
   - **A（カードリーダー）**：今の DC TOOLBOX のフォルダ（例 `/02`、以下 `NN`）の `DC-Toolbox.cdi` を新しいものに上書きする。`name.txt`・`NETGD-MGR.TAG` はそのまま。
   - **B（BBA、CDI は変えない）**：今の Manager（GDmenu → DC TOOLBOX → X → SD / VMU Manager）で
-    `cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-back\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN --overwrite; py -3 -m netgd end` → リセット。メニューはカードの `NGMGR.BIN` を組み込み版より先に使う（Tools の行が `SD card   542388 bytes`）。
+    `cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-back\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN --overwrite; py -3 -m netgd end` → リセット。メニューはカードの `NGMGR.BIN` を組み込み版より先に使う（Tools の行が `SD card   542612 bytes`）。
 - **注意 1**：カードに `/NETGD/TOOLS/NGMGR.BIN`（T5 の古いもの）があると、A の方法でも古い Manager が起動する（カードの方が先）。そのときは B で上書きするか、Tools で **Y**（組み込み版）で起動する。
 - **注意 2**：`NETGD-MGR.TAG` があり IP.BIN の題名が `DC TOOLBOX` のフォルダが**ちょうど 1 つ**であること（R251 の `/07` のような古い写しが残っていると、どれが動いているか分からないので断る：`Back failed: 2 DC TOOLBOX folders: press RESET`）。確かめ方：Manager で `py -3 -m netgd --json info` の `guard.self_folders` と、そのフォルダの `py -3 -m netgd ls /NN`。
 - 記録：TV に出た文字（特に 6 行目＝上から 6 行目の note）、Y を押してからメニューが出るまでの秒数、GDmenu が出たかどうか。
@@ -91,7 +91,10 @@
 1. 電源 → GDmenu → DC TOOLBOX → X → SD / VMU Manager → A（注意 1 なら Y）。
 2. 見ること：15 行目に `hold Y 1 s: back to the DC Toolbox menu`。1 行目 `DC Toolbox - SD / VMU Manager 0.1.0  (standalone)`。
 3. **Y を短く**（1 秒未満）押す → 何も起きないこと。**Y と A を一緒に** 2 秒押す → 何も起きないこと（A は質問が無いので何もしない）。
-4. **Y だけを 1 秒以上**押し続ける → 6 行目 `Back to the DC Toolbox: looking for its folder ...` → `Back to the DC Toolbox (/NN) ...` → 画面が消えて再起動 → **DC TOOLBOX のメニューの一覧が出る**（期待）。GDmenu が出たら失敗（rstgrace が効かなかった：`52 82` から 8 秒を超えた、DC_RSTn が 2 回、など）。
+4. **Y だけを 1 秒以上**押し続ける → 6 行目 `Back to the DC Toolbox: looking for its folder ...` → `Back to the DC Toolbox (/NN) ...` → 画面が消えて再起動 → **DC TOOLBOX のメニューの一覧が出る**（期待）。GDmenu が出たら失敗（rstgrace が効かなかった：`52 82` から 8 秒を超えた、DC_RSTn が 2 回、など）。**黒い画面のまま**なら何秒待ったかと、本体の RESET で GDmenu に戻るかを記録。
+   - 2026-12-11 の変更（`a30dd5f4`）：再起動の前に PC の接続を終わらせ、**網（BBA）を落としてから** `52 82`、そのあと割り込みを止めて `arch_menu`。`Back to the DC Toolbox (/NN) ...` が出てから再起動までに網を落とす時間が入る（rstgrace の 8 秒の外）。秒数を記録してほしい。
+   - `Back failed (52 82 n refused): press RESET` と 15 行目 `Network off after a failed back: press RESET` が出たら：`52 82` が断られた（網はもう落ちている）。そのまま本体の RESET → GDmenu。この文と n を記録。
+   - `Back refused: the PC is still busy, try again`：PC の接続が 3 秒で終わらなかった（何も触っていない）。PC のコマンドを止めてからもう一度 Y。
 5. 出たメニューで X → SD / VMU Manager → A → もう一度 Y を 1 秒 → またメニュー（2 回目も同じか）。
 6. 失敗の文が出て Manager に残ったときは、その文をそのまま記録（`no tagged DC TOOLBOX folder`、`2 DC TOOLBOX folders`、`no firmware position`、`SD session not armed (...)`、`52 82 n (/NN) refused, sense k`）。
 
