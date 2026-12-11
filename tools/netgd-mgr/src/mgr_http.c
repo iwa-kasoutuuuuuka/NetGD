@@ -629,7 +629,7 @@ static int http_one(int fd, const char *peer, char *head, int *have, int hb, int
             mgr_hb(hb, 'k');
             r = mgr_sock_recv(fd, head, head_max, 100);
             if (r == MGR_SOCK_TIMEOUT) {
-                if (s_queued || g_mgr.quit || mgr_ms() - t0 >= MGR_KEEPALIVE_IDLE_MS) goto out;
+                if (s_queued || g_mgr.quit || g_mgr.http_hold || mgr_ms() - t0 >= MGR_KEEPALIVE_IDLE_MS) goto out;
                 continue;
             }
             if (r <= 0) goto out;
@@ -735,6 +735,7 @@ static int http_one(int fd, const char *peer, char *head, int *have, int hb, int
         mgr_plat_exit();
     }
     rs_free(&rs);
+    if (g_mgr.http_hold) keep = 0;              /* "back": every connection ends after its answer (mgr_http_quiesce) */
 out:
     if (!keep) *have = 0;
     free(rq->body);
@@ -759,6 +760,9 @@ static char q_peer[QLEN][20];
 static int q_n;
 static mgr_mutex_t q_mx;                /* initialized in mgr_http_run */
 static mgr_cond_t q_cv;
+static int q_active;                    /* handlers serving a connection (q_mx) */
+static volatile int s_accept_held;      /* the accept loop has seen http_hold and accepts nothing */
+static volatile int s_http_running;
 
 static void *handler_main(void *arg)
 {
@@ -775,9 +779,13 @@ static void *handler_main(void *arg)
         memmove(q_peer, q_peer + 1, sizeof q_peer[0] * (size_t)(q_n - 1));
         q_n--;
         s_queued = q_n;
+        q_active++;
         mx_unlock(&q_mx);
         mgr_http_conn(fd, peer, hb);
         mgr_sock_close(fd);
+        mx_lock(&q_mx);
+        q_active--;
+        mx_unlock(&q_mx);
     }
     return NULL;
 }
@@ -791,16 +799,25 @@ void mgr_http_run(int port)
     }
     mx_init(&q_mx);
     cv_init(&q_cv);
+    s_http_running = 1;
     for (int i = 0; i < MGR_HTTP_THREADS; i++) mgr_thread(handler_main, (void *)(intptr_t)(HB_H0 + i), 128 * 1024);
     mgr_log("manager: listening on port %d", port);
     while (!g_mgr.quit) {
         char peer[48];
         int fd;
         mgr_hb(HB_ACCEPT, 'a');
+        if (g_mgr.http_hold) {                  /* "back": nothing new (mgr_http_quiesce) */
+            s_accept_held = 1;
+            mgr_sleep_ms(10);
+            continue;
+        }
+        s_accept_held = 0;
         fd = mgr_sock_accept(ls, peer, sizeof peer);
         if (fd < 0) { mgr_sleep_ms(10); continue; }             /* KOS: non-blocking, nobody yet */
         mx_lock(&q_mx);
-        if (q_n < QLEN) {
+        if (g_mgr.http_hold) {
+            /* accepted just before the hold (host: accept blocks): not served, closed at once */
+        } else if (q_n < QLEN) {
             snprintf(q_peer[q_n], sizeof q_peer[0], "%s", peer);
             q_fd[q_n++] = fd;
             s_queued = q_n;
@@ -812,3 +829,32 @@ void mgr_http_run(int port)
     }
     mgr_sock_close(ls);
 }
+
+/* "back" (mgr_back.c): no new connection, every open one ends after its answer, and the handlers that serve one
+   finish it.  0 = quiet (only `own` handlers - the caller's own, for the host test route - still in a connection),
+   -1 = not within ms (the hold stays on; mgr_http_release turns it off).  Before mgr_http_run: quiet at once. */
+int mgr_http_quiesce(uint32_t ms, int own)
+{
+    uint32_t t0 = mgr_ms();
+    if (!s_http_running) { g_mgr.http_hold = 1; return 0; }
+    mx_lock(&q_mx);                             /* set under q_mx: no connection is queued after this */
+    g_mgr.http_hold = 1;
+    s_accept_held = 0;                          /* the accept loop says so again for THIS hold */
+    mx_unlock(&q_mx);
+    for (;;) {
+        int busy;
+        mx_lock(&q_mx);
+        busy = q_n > 0 || q_active > own;
+        mx_unlock(&q_mx);
+#ifdef MGR_HOST
+        if (!busy) return 0;                    /* the host's accept() blocks: it cannot say it is held */
+#else
+        /* KOS: accept is non-blocking; the loop must also be out of it (no socket call when the network goes down) */
+        if (!busy && s_accept_held) return 0;
+#endif
+        if (mgr_ms() - t0 >= ms) return -1;
+        mgr_sleep_ms(10);
+    }
+}
+
+void mgr_http_release(void) { g_mgr.http_hold = 0; }

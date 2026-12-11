@@ -209,7 +209,11 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         mgr_back_info_t bi;
         int code = -1;
         if (rq_flag(rq, "clear")) mgr_back_clear();
-        else code = mgr_back_run();
+        else {
+            mgr_back_set_own_handlers(1);           /* this handler serves the request that runs it */
+            code = mgr_back_run();
+            mgr_back_set_own_handlers(0);
+        }
         mgr_back_last(&bi);
         mgr_ui_render();
         j = rs_json(rs, 200);
@@ -220,6 +224,10 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_int(j, "number", (int)bi.number);
         jw_int(j, "pos", (int)bi.pos);
         jw_int(j, "reboots", host_back_reboots);
+        jw_int(j, "netdowns", host_back_netdowns);
+        jw_int(j, "irqoffs", host_back_irqoffs);
+        jw_bool(j, "net_down", g_mgr.net_down);
+        jw_bool(j, "http_hold", g_mgr.http_hold);
         jw_bool(j, "leaving", g_mgr.leaving);
         jw_int(j, "mounted_number", sim_mounted_number);
         jw_int(j, "gdemu_mounts", sim_gdemu_mounts);

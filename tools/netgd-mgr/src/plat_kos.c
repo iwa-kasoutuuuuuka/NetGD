@@ -302,6 +302,30 @@ void mgr_plat_back_reboot(void)
     arch_reboot();                              /* not reached */
 }
 
+/* Before `52 82`: the network as netgd-menu's tool teardown and mgr_plat_exit give it back (nm_net_shutdown: client,
+   listener, fs_dclsocket if up, then KOS net_shutdown - kernel/net/net_core.c: net_thd_kill, the TCP/UDP/socket layers,
+   then per netif if_stop + if_shutdown = broadband_adapter.c bba_if_stop (the RX thread joined) and bba_hw_shutdown
+   (RT_RXCONFIG = 0: the receiver off, the ASIC_EVT_EXP_PCI G2 interrupt disabled and its handler removed)).  The HTTP
+   handlers have ended their connections already (mgr_http_quiesce): none is inside a socket call meanwhile. */
+void mgr_plat_back_netdown(void)
+{
+    nm_net_shutdown();
+}
+
+/* Right after the GOOD `52 82`, right before arch_menu.  KOS 9ba0350f arch_menu (kernel/arch/dreamcast/kernel/init.c)
+   is only syscall_system_bios_menu (hardware/syscalls.c: a jump through the BIOS system vector at 0x8C0000E0) - no
+   irq_disable, no arch_shutdown - so KOS's timer, vblank (maple) and other interrupts could still be taken on KOS's VBR
+   while the BIOS (or GDmenu's hook, R242) takes the machine over.  arch_reboot does irq_disable first for the same
+   reason; arch_abort and arch_shutdown (arch_auto_shutdown) as well.  Only the interrupts go off here, nothing is shut
+   down (the BIOS path is the one netgd-menu uses, R245 M1).  A maple DMA already started (maple_dma_in_progress,
+   hardware/maple/maple_utils.c) is left to finish: no new one starts without the vblank interrupt, and stopping one in
+   the middle (maple_dma_stop) is what arch_abort does in a panic, not needed here.  The wait is bounded. */
+void mgr_plat_back_irqoff(void)
+{
+    irq_disable();
+    for (int i = 0; i < 2000000 && maple_dma_in_progress(); i++) {}
+}
+
 /* FatFs clock (FF_FS_NORTC = 0) */
 DWORD get_fattime(void)
 {

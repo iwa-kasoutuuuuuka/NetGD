@@ -116,6 +116,10 @@ int mgr_parse_head(char *head, mgr_req_t *rq);
 /* the accept loop (never returns) and one connection (tests) */
 void mgr_http_run(int port);
 void mgr_http_conn(int fd, const char *peer, int hb);   /* hb: the g_hb slot of the calling thread */
+/* "back": stop taking connections and wait (at most ms) until no handler serves one, but `own` (the caller's own
+   connection: the host test route).  0 = quiet, -1 = not in time (call mgr_http_release) */
+int mgr_http_quiesce(uint32_t ms, int own);
+void mgr_http_release(void);
 /* Spec 3.1 "who may ask" (before routing): Host must be an IPv4 literal or localhost (DNS rebinding), a browser's
    Origin must be a local one (CSRF), and the first client address owns the server until it exits.
    0 = go on; else a 403 forbidden is in rs. */
@@ -140,6 +144,8 @@ typedef struct {
     volatile int quit;
     uint32_t keepalive_ms;      /* MGR_KEEPALIVE_S * 1000; the host tests shorten it */
     volatile int leaving;       /* "back" (mgr_back.c) is under way: every API request gets 503 leaving */
+    volatile int http_hold;     /* "back": accept nothing new, end every connection after its answer (mgr_http_quiesce) */
+    volatile int net_down;      /* "back" stopped the network and then failed: only RESET is left */
 } mgr_global_t;
 extern mgr_global_t g_mgr;
 
@@ -373,7 +379,9 @@ enum {
     MGR_BACK_MANY,              /* more than one */
     MGR_BACK_POS,               /* its firmware position is not certain */
     MGR_BACK_DISARM,            /* the session did not end */
-    MGR_BACK_MOUNT,             /* `52 82 n` was refused */
+    MGR_BACK_MOUNT,             /* `52 82 n` was refused (the network is already off then: RESET) */
+    MGR_BACK_PCBUSY,            /* a PC connection did not end in time (before anything was touched) */
+    MGR_BACK_NETDOWN,           /* an earlier "back" stopped the network and failed: RESET */
     MGR_BACK_N
 };
 /* the pure decision before anything is touched */
@@ -393,6 +401,8 @@ typedef struct {
     int code;
 } mgr_back_info_t;
 void mgr_back_last(mgr_back_info_t *out);
-void mgr_back_clear(void);                      /* host tests: leaving = 0 again */
+void mgr_back_clear(void);                      /* host tests: leaving = 0, http_hold = 0, net_down = 0 again */
+void mgr_back_set_own_handlers(int n);          /* host test route: it runs "back" on an HTTP handler (mgr_http_quiesce) */
+#define MGR_BACK_QUIESCE_MS 3000u               /* the PC's connections have this long to end */
 
 #endif

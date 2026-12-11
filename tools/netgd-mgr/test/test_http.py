@@ -1392,8 +1392,11 @@ class BackTest(unittest.TestCase):
         s = self.start()
         self.assertIn("hold Y 1 s: back to the DC Toolbox menu", self.screen(s)["lines"])
         b = self.back(s)
-        # armed by "back" itself (nothing written), the session ended BEFORE `52 82`, the restart only after it
-        self.assertEqual((b["result"], b["steps"]), ("ok", "lock arm find end bus mount reboot"), b)
+        # the PC's connections ended first, armed by "back" itself (nothing written), the session ended BEFORE `52 82`,
+        # the network down before `52 82` too (nothing slow inside rstgrace's 8 s), interrupts off right after the GOOD,
+        # then the restart
+        self.assertEqual((b["result"], b["steps"]), ("ok", "quiesce lock arm find end bus netdown mount irqoff reboot"), b)
+        self.assertEqual((b["netdowns"], b["irqoffs"]), (1, 1), b)
         self.assertEqual((b["folder"], b["number"], b["pos"]), ("/07", 7, 4), b)
         self.assertEqual((b["mounted_number"], b["gdemu_mounts"], b["mount_in_session"], b["session"]), (7, 1, 0, 0), b)
         self.assertEqual((b["reboots"], b["leaving"]), (1, True), b)
@@ -1404,10 +1407,11 @@ class BackTest(unittest.TestCase):
         self.assertIn("Back to the DC Toolbox (/07) ...", scr)
         self.assertNotIn("hold Y 1 s: back to the DC Toolbox menu", scr)
         b = self.back(s)
-        self.assertEqual((b["result"], b["reboots"], b["gdemu_mounts"]), ("leaving", 1, 1), b)
+        # (on the Dreamcast nothing runs any more; the host: the network is "off", the API answers 503)
+        self.assertEqual((b["result"], b["reboots"], b["gdemu_mounts"], b["netdowns"]), ("netdown", 1, 1, 1), b)
         st, i = s.req("GET", "/api/sd/ls?path=/")
         self.assertEqual(st, 503)
-        self.assertIn("Back: already on the way", self.screen(s)["lines"])
+        self.assertIn("Network is off: press RESET", self.screen(s)["lines"])
         s.req("POST", "/api/test/back?clear=1")
         st, i = s.req("GET", "/api/info")
         self.assertEqual((st, i["session"]["state"], i["session"]["writes"]), (200, "ended", 0), i)
@@ -1416,7 +1420,7 @@ class BackTest(unittest.TestCase):
         s = self.start()
         self.assertEqual(s.req("GET", "/api/sd/ls?path=/")[0], 200)        # the PC's session (reads only)
         b = self.back(s)
-        self.assertEqual((b["result"], b["steps"], b["pos"], b["mounted_number"]), ("ok", "lock find end bus mount reboot", 4, 7), b)
+        self.assertEqual((b["result"], b["steps"], b["pos"], b["mounted_number"]), ("ok", "quiesce lock find end bus netdown mount irqoff reboot", 4, 7), b)
         self.assertEqual((b["mount_in_session"], b["session"], b["reboots"]), (0, 0, 1), b)
 
     def test_3_not_while_a_question_waits(self):
@@ -1451,31 +1455,40 @@ class BackTest(unittest.TestCase):
         b = self.back(s)
         # which copy runs cannot be told: nothing is mounted, the session this run armed is ended again
         self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
-                         ("many", "lock arm find!", 0, 0, 0, False), b)
+                         ("many", "quiesce lock arm find!", 0, 0, 0, False), b)
+        self.assertEqual((b["netdowns"], b["http_hold"], b["net_down"]), (0, False, False), b)   # the network kept
         self.assertIn("Back failed: 2 DC TOOLBOX folders: press RESET", self.screen(s)["lines"])
         self.assert_idle_again(s)
 
     def test_6_untagged_toolbox(self):
         s = self.start(toolbox_tag=False)
         b = self.back(s)
-        self.assertEqual((b["result"], b["gdemu_mounts"], b["session"], b["reboots"]), ("none", 0, 0, 0), b)
+        self.assertEqual((b["result"], b["gdemu_mounts"], b["session"], b["reboots"], b["netdowns"]), ("none", 0, 0, 0, 0), b)
         self.assertIn("Back failed: no tagged DC TOOLBOX folder", self.screen(s)["lines"])
         self.assert_idle_again(s)
 
     def test_7_firmware_refuses_52_82(self):
         s = self.start(fw_list="1,3,5")                 # the model knows no 4th image: CHECK, the disc stays
         b = self.back(s)
-        self.assertEqual((b["result"], b["steps"], b["pos"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
-                         ("mount", "lock arm find end bus mount!", 4, 0, 0, 0, False), b)
-        self.assertTrue(any(l.startswith("Back failed: 52 82 4 (/07) refused") for l in self.screen(s)["lines"]), b)
-        # the Manager goes on: the session "back" armed from idle is idle again, the PC's next request arms it
-        self.assert_idle_again(s)
+        # the only step that can fail after the network went down: no restart, no interrupts off; the screen says RESET
+        # (the network cannot come back: no second net_init in KOS 2.3) and "back" stays off
+        self.assertEqual((b["result"], b["steps"], b["pos"], b["gdemu_mounts"], b["session"], b["reboots"], b["irqoffs"]),
+                         ("mount", "quiesce lock arm find end bus netdown mount!", 4, 0, 0, 0, 0), b)
+        self.assertEqual((b["netdowns"], b["net_down"], b["leaving"]), (1, True, True), b)
+        scr = self.screen(s)["lines"]
+        self.assertIn("Back failed (52 82 4 refused): press RESET", scr)
+        self.assertIn("Network off after a failed back: press RESET", scr)
+        self.assertNotIn("hold Y 1 s: back to the DC Toolbox menu", scr)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["gdemu_mounts"], b["netdowns"], b["reboots"]), ("netdown", 0, 1, 0), b)
+        self.assertIn("Network is off: press RESET", self.screen(s)["lines"])
 
     def test_8_no_session(self):
         s = self.start()
         s.req("POST", "/api/test/sim?refuse_arm=1")
         b = self.back(s)
-        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["leaving"]), ("noarm", "lock", 0, 0, False), b)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["leaving"]), ("noarm", "quiesce lock", 0, 0, False), b)
+        self.assertEqual((b["netdowns"], b["http_hold"]), (0, False), b)
         st, i = s.req("GET", "/api/info")
         self.assertEqual(i["session"]["state"], "idle", i)
 
@@ -1519,6 +1532,30 @@ class BackTest(unittest.TestCase):
         # once "back" is under way a VMU write is not started (the API answers 503 leaving before it gets there)
         st, e = s.req("PUT", "/api/vmu/a1/file/TESTSAV2?fmt=raw", pattern(512, 5), {"If-Match": etag})
         self.assertEqual((st, e["error"]), (503, "leaving"), e)
+
+    def test_12_pc_connections_end_first(self):
+        # an idle keep-alive connection of the PC ends at once; a PC in the middle of a request (its head not all sent)
+        # keeps "back" from going on: refused after MGR_BACK_QUIESCE_MS, nothing touched, the PC served again
+        s = self.start()
+        ka = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+        ka.sendall(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        self.assertIn(b"200", ka.recv(4096).split(b"\r\n")[0])
+        half = socket.create_connection(("127.0.0.1", s.port), timeout=10)
+        half.sendall(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n")         # no end of the head
+        time.sleep(0.2)
+        t0 = time.time()
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["netdowns"], b["leaving"], b["http_hold"]),
+                         ("pcbusy", "", 0, 0, False, False), b)
+        self.assertGreaterEqual(time.time() - t0, 2.5)
+        self.assertIn("Back refused: the PC is still busy, try again", self.screen(s)["lines"])
+        half.close()
+        self.assertEqual(s.req("GET", "/api/sd/ls?path=/")[0], 200)
+        self.assertEqual(ka.recv(4096), b"")                   # the keep-alive one was closed by the hold
+        ka.close()
+        time.sleep(0.2)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["reboots"]), ("ok", 1), b)
 
     def test_10_real_toolbox_cdi(self):
         # the DC-Toolbox.cdi of make toolsdisc (mkdcdisc's layout, not the test's): found by its IP.BIN title too

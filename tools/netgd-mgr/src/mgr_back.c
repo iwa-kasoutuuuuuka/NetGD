@@ -29,7 +29,8 @@ static volatile int s_req;
 static mgr_back_info_t s_last;
 
 static const char *const s_names[MGR_BACK_N] = {
-    "ok", "dcload", "prompt", "busy", "written", "leaving", "noarm", "none", "many", "pos", "disarm", "mount"
+    "ok", "dcload", "prompt", "busy", "written", "leaving", "noarm", "none", "many", "pos", "disarm", "mount", "pcbusy",
+    "netdown"
 };
 
 const char *mgr_back_code_name(int code) { return code >= 0 && code < MGR_BACK_N ? s_names[code] : "?"; }
@@ -60,7 +61,15 @@ void mgr_back_last(mgr_back_info_t *out)
     unlock_st();
 }
 
-void mgr_back_clear(void) { mgr_set_leaving(0); }
+static int s_own;                       /* HTTP handlers the caller itself occupies (host test route: 1) */
+void mgr_back_set_own_handlers(int n) { s_own = n; }
+
+void mgr_back_clear(void)
+{
+    mgr_set_leaving(0);
+    mgr_http_release();
+    g_mgr.net_down = 0;
+}
 
 /* this run armed the session from idle (the PC had not asked for anything yet): a failure puts it back to idle, so
    that the PC's next SD request arms it as before instead of getting 409 session_ended */
@@ -83,6 +92,7 @@ static const char *refuse_text(int code)
     case MGR_BACK_BUSY:    return "Back refused: an SD job or VMU write is running";
     case MGR_BACK_WRITTEN: return "Back refused: SD written, press RESET instead";
     case MGR_BACK_LEAVING: return "Back: already on the way";
+    case MGR_BACK_NETDOWN: return "Network is off: press RESET";
     default:               return "Back refused";
     }
 }
@@ -143,6 +153,7 @@ static int fail(int code, int armed_here, const char *why)
     s_last.code = code;
     unlock_st();
     mgr_set_leaving(0);
+    mgr_http_release();                         /* the PC's connections again (the network was never touched) */
     unlock_sd();
     mgr_ui_note("%s", why);
     mgr_log("back: %s (%s)", mgr_back_code_name(code), s_last.steps);
@@ -155,6 +166,10 @@ int mgr_back_run(void)
     unsigned number = 0, pos = 0;
     int code, armed_here = 0, got = 0, was;
     uint8_t sense = 0;
+    if (g_mgr.net_down) {                       /* an earlier "back" stopped the network and then failed */
+        mgr_ui_note("%s", refuse_text(MGR_BACK_NETDOWN));
+        return MGR_BACK_NETDOWN;
+    }
     code = mgr_back_decide(g_mgr.mode, mgr_approval_pending(), job_busy(), mgr_reset_required(), g_mgr.leaving);
     if (code != MGR_BACK_OK) {
         mgr_ui_note("%s", refuse_text(code));
@@ -180,9 +195,23 @@ int mgr_back_run(void)
     s_from_idle = 0;
     mgr_ui_note("Back to the DC Toolbox: looking for its folder ...");
     mgr_ui_render();
+    /* the PC's connections end first (new requests already get 503 leaving): before the SD lock, so that a request
+       that holds or waits for it can finish, and long before the network goes down (no handler is then inside a socket
+       call when KOS's net_shutdown takes the stack away) */
+    if (mgr_http_quiesce(MGR_BACK_QUIESCE_MS, s_own) != 0) {
+        mgr_http_release();
+        mgr_set_leaving(0);
+        mgr_ui_note("Back refused: the PC is still busy, try again");
+        lock_st();
+        s_last.code = MGR_BACK_PCBUSY;
+        unlock_st();
+        return MGR_BACK_PCBUSY;
+    }
+    step("quiesce");
     /* the SD lock, without waiting long behind a handler (the UI thread draws nothing meanwhile) */
     for (uint32_t t0 = mgr_ms(); !(got = trylock_sd()) && mgr_ms() - t0 < 5000u;) mgr_sleep_ms(20);
     if (!got) {
+        mgr_http_release();
         mgr_set_leaving(0);
         mgr_ui_note("Back refused: the SD card is busy, try again");
         lock_st();
@@ -234,22 +263,35 @@ int mgr_back_run(void)
     step("end");
     if (fw_bus_status() != 3) fw_bus_enable();  /* the G1 bus protection (a MIL-CD boot), as before every command */
     step("bus");
+    /* Everything that can fail and be undone is behind us.  The network goes now, before `52 82`: KOS's net_shutdown
+       (thread joins, the BBA) must not run inside rstgrace's 8 s.  From here a failure cannot give the network back
+       (no second net_init in KOS 2.3): the screen says RESET and "back" stays off. */
+    mgr_ui_note("Back to the DC Toolbox (%s) ...", folder);
+    mgr_ui_render();
+    mgr_log("back: %s = 52 82 %u: the network goes down", folder, pos);
+    mgr_plat_back_netdown();
+    g_mgr.net_down = 1;
+    step("netdown");
     if (fw_gdemu_mount((uint16_t)pos, &sense) != 0) {
         lock_st();
         s_last.sense = sense;
+        s_last.code = MGR_BACK_MOUNT;
         unlock_st();
         step("mount!");
-        snprintf(why, sizeof why, "Back failed: 52 82 %u (%.20s) refused, sense %u", pos, folder, (unsigned)sense);
-        return fail(MGR_BACK_MOUNT, 0, why);
+        if (s_from_idle) mgr_session_restore_idle();
+        unlock_sd();                            /* leaving and the HTTP hold stay: there is no network any more */
+        mgr_ui_note("Back failed (52 82 %u refused): press RESET", pos);
+        mgr_log("back: 52 82 %u (%s) refused, sense %u, network off", pos, folder, (unsigned)sense);
+        return MGR_BACK_MOUNT;
     }
     step("mount");
     lock_st();
     s_last.code = MGR_BACK_OK;
     unlock_st();
-    mgr_ui_note("Back to the DC Toolbox (%s) ...", folder);
-    mgr_log("back: 52 82 %u = %s (folder %u) GOOD: restart", pos, folder, number);
-    mgr_ui_render();
+    /* the last steps are written down BEFORE interrupts go off: no lock, no log, no drawing after mgr_plat_back_irqoff */
+    step("irqoff");
     step("reboot");
+    mgr_plat_back_irqoff();
     mgr_plat_back_reboot();                     /* KOS: does not return */
     unlock_sd();                                /* host: the Manager stays "leaving" (mgr_back_clear) */
     return MGR_BACK_OK;

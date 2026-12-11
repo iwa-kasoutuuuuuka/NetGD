@@ -49,8 +49,16 @@ uint32_t mgr_plat_pad(uint32_t *buttons, int *odd);
 /* back to dcload (session end with exit:true); never returns */
 void mgr_plat_exit(void);
 
-/* "back" (mgr_back.c), right after a GOOD `52 82 n`: restart the Dreamcast so that the BIOS boots the disc now mounted
-   (KOS: arch_menu, as netgd-menu's launch; arch_reboot if that returns).  KOS: never returns.  Host: counts it, returns. */
+/* "back" (mgr_back.c), in this order:
+   netdown: before `52 82`, so that nothing slow sits inside rstgrace's 8 s: the KOS network and the BBA stopped
+            (nm_net_shutdown: sockets, KOS net_shutdown = net thread, BBA RX thread, receiver and its G2 IRQ off).
+            The network cannot come back in this program (KOS 2.3: no second net_init).
+   irqoff:  right after the GOOD `52 82 n`: interrupts off (no KOS handler may run once the BIOS has the machine) and
+            a maple DMA in flight left to finish (no new one: they start from the vblank IRQ).  No lock, no log after it.
+   reboot:  KOS arch_menu (as netgd-menu's launch; arch_reboot if that returns).  KOS: never returns.
+   Host: each counts its call and returns. */
+void mgr_plat_back_netdown(void);
+void mgr_plat_back_irqoff(void);
 void mgr_plat_back_reboot(void);
 
 #endif

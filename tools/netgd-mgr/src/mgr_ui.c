@@ -238,7 +238,8 @@ void mgr_ui_render(void)
     mgr_plat_draw(13, "hold X 2 s: release the PC (the next one owns)");
     /* after a write NetGD serves the old card contents until a reset: say so whenever no session is open
        (ended, or lost: a lost session's writes are on the card too) */
-    if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
+    if (g_mgr.net_down) mgr_plat_draw(14, "Network off after a failed back: press RESET");
+    else if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
     else if (mgr_reset_required() || g_mgr.leaving) mgr_plat_draw(14, "");
     else if (g_mgr.mode == MODE_STANDALONE) mgr_plat_draw(14, "hold Y 1 s: back to the DC Toolbox menu");
     else mgr_plat_draw(14, "dcload: 'netgd end --exit' on the PC ends it");

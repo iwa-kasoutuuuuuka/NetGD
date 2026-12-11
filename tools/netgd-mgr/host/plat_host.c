@@ -209,7 +209,11 @@ uint32_t mgr_plat_pad(uint32_t *buttons, int *odd)
 void mgr_plat_exit(void) { exit(0); }
 
 /* "back": the Dreamcast would restart here; the host counts it and goes on (the Manager stays "leaving") */
-volatile int host_back_reboots;
+volatile int host_back_reboots, host_back_netdowns, host_back_irqoffs;
+void mgr_http_release(void);            /* mgr.h (not included here) */
+/* host: the test routes must still answer afterwards, so the HTTP hold ends here (the API answers 503 leaving) */
+void mgr_plat_back_netdown(void) { host_back_netdowns++; mgr_http_release(); }
+void mgr_plat_back_irqoff(void) { host_back_irqoffs++; }
 void mgr_plat_back_reboot(void) { host_back_reboots++; }
 
 int host_listdir(const char *dir, void (*cb)(void *ctx, const char *name, int isdir), void *ctx)

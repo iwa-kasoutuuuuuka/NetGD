@@ -42,17 +42,20 @@ DC TOOLBOX（`tools/netgd-menu` の `make toolsdisc`）の X →「SD / VMU Mana
   - ジョブ・イメージのジョブ・**VMU の書き込み**が動いている：`Back refused: an SD job or VMU write is running`。START の「全部許可」中の VMU の書き込みは許可（A）を通らずに HTTP のスレッドでそのまま書くので、書き込みの数を数えて（`mgr_vmu_write_begin`／`end`、g_st の中）断る。「戻る」が始まった後（`leaving`、同じ g_st の中で立てる）は VMU の書き込みを始めない（`503 leaving`）ので、確かめてから始まるまでの隙間も無い（Sonnet レビュー 2026-12-11）。
   - **SD に何か書いた後**（`reset_required`）：`Back refused: SD written, press RESET instead`。NetGD はリセットのあとでないカードを読み直さないので、この場合は今までどおり RESET（GDmenu に戻る）→ GDmenu から DC TOOLBOX を選び直す。
 - 戻り方（どれかが失敗したら Manager に残る。理由は 5 行目）：
-  1. SD の鍵を取る（5 秒まで）。この間 API は `503 leaving`。上の条件をもう一度確かめる。
-  2. SD セッションが ARM でなければ ARM（読むだけ。カードを読む道はデバイス 1 しかない）。
-  3. `NETGD-MGR.TAG` のフォルダのうち、イメージの IP.BIN の題名が `DC TOOLBOX` のものを探す。**ちょうど 1 つ**でなければ断る（0 個：`no tagged DC TOOLBOX folder`、2 個以上：どれが動いているか分からないので `Back failed: N DC TOOLBOX folders: press RESET`、フォルダの名前はログに）。b4 には今のフォルダを答えるコマンドが無く、GDmenu から起動された DC TOOLBOX のメニュー自身も自分のフォルダを知らないので、メニューからの RAM の引き渡しでは足りるものが増えない。だからカードで決める（G5 の印と同じ考え）。
-  4. そのフォルダの b4 の位置（`52 82 n` の n は「イメージのあるフォルダの何番目か」）を netgd-menu の `nm_fw_position`（`../netgd-menu/src/nm_fwpos.c`、ファームと同じ生のディレクトリの読み方）で求める。
-  5. セッションを終える（アンマウント、DISARM。b4 は ARM の間 `52 82` を断る）。INFO でまだ ARM なら断る。
-  6. G1 のバスの保護を確かめ直して `52 82 n`。断られたら（CHECK）ディスクは前のまま、Manager に残る。
-  7. すぐに再起動（`arch_menu`、netgd-menu の起動と同じ。R245 M1 で動いた道）。ファームの rstgrace（R242：`52 82` が GOOD のあと 8 秒以内の最初の DC_RSTn は `reset_goto` にしない）で BIOS が DC TOOLBOX のディスクを起動し、メニューが最初から出る。
+  1. PC の接続を終わらせる（`mgr_http_quiesce`、3 秒まで）：新しい接続は受けない、開いている接続は答えのあと閉じる、処理中の要求は終わるまで待つ。API は `503 leaving`。3 秒で終わらなければ何も触らずに断る（`Back refused: the PC is still busy, try again`）。網を落とすときに、ソケットの呼び出しの途中のスレッドを残さないため（2026-12-11 の追加）。
+  2. SD の鍵を取る（5 秒まで）。上の条件をもう一度確かめる。
+  3. SD セッションが ARM でなければ ARM（読むだけ。カードを読む道はデバイス 1 しかない）。
+  4. `NETGD-MGR.TAG` のフォルダのうち、イメージの IP.BIN の題名が `DC TOOLBOX` のものを探す。**ちょうど 1 つ**でなければ断る（0 個：`no tagged DC TOOLBOX folder`、2 個以上：どれが動いているか分からないので `Back failed: N DC TOOLBOX folders: press RESET`、フォルダの名前はログに）。b4 には今のフォルダを答えるコマンドが無く、GDmenu から起動された DC TOOLBOX のメニュー自身も自分のフォルダを知らないので、メニューからの RAM の引き渡しでは足りるものが増えない。だからカードで決める（G5 の印と同じ考え）。そのフォルダの b4 の位置（`52 82 n` の n は「イメージのあるフォルダの何番目か」）を netgd-menu の `nm_fw_position`（`../netgd-menu/src/nm_fwpos.c`、ファームと同じ生のディレクトリの読み方）で求める。
+  5. セッションを終える（アンマウント、DISARM。b4 は ARM の間 `52 82` を断る）。INFO でまだ ARM なら断る。G1 のバスの保護を確かめ直す。**ここまでの失敗は網を残したまま Manager に戻る。**
+  6. **網を落とす**（`mgr_plat_back_netdown` = `nm_net_shutdown`、netgd-menu の tool の起動と `netgd end --exit` と同じ）：KOS の `net_shutdown`（`kernel/net/net_core.c`：網のスレッド、TCP/UDP/ソケット、各 netif の `if_stop`・`if_shutdown` = `broadband_adapter.c` の `bba_if_stop`（受信スレッドを join）と `bba_hw_shutdown`（`RT_RXCONFIG = 0` で受信を止め、G2 の `ASIC_EVT_EXP_PCI` 割り込みを切って外す））。`52 82` の前にするのは、rstgrace の 8 秒の中に遅い処理を入れないため。
+  7. `52 82 n`。**断られたら**（CHECK、ディスクは前のまま）網はもう戻せない（KOS 2.3 は 2 回目の `net_init` ができない）ので、5 行目に `Back failed (52 82 n refused): press RESET`、15 行目に `Network off after a failed back: press RESET`、Y はもう効かない（`Network is off: press RESET`）。
+  8. 割り込みを止める（`mgr_plat_back_irqoff`：`irq_disable`、始まっている maple の DMA は終わるまで待つ、上限つき）。KOS 9ba0350f の `arch_menu`（`kernel/arch/dreamcast/kernel/init.c`）は `syscall_system_bios_menu`（`hardware/syscalls.c`：BIOS の system ベクタ 0x8C0000E0 へ飛ぶだけ）で、`irq_disable` も `arch_shutdown` もしない。そのままだと BIOS（または GDmenu のフック、R242）が機械を取る間に KOS のタイマー・vblank（maple）の割り込みが KOS の VBR で入りうる。`arch_reboot`・`arch_abort`・`arch_auto_shutdown` も先に `irq_disable` する。この後はロック・ログ・描画をしない。
+  9. 再起動（`arch_menu`、netgd-menu の起動と同じ。R245 M1 で動いた道。戻ってきたら `arch_reboot`）。ファームの rstgrace（R242：`52 82` が GOOD のあと 8 秒以内の最初の DC_RSTn は `reset_goto` にしない）で BIOS が DC TOOLBOX のディスクを起動し、メニューが最初から出る。
+  - 実機で動いた道（netgd-menu の起動）との違い：網が上がっていたこと（6 で落とす）と、割り込みを止めること（8）だけ。止める処理（`arch_shutdown` など）を増やして道そのものは変えていない。
 - 失敗したときのセッション：「戻る」が自分で ARM した（PC がまだ何も頼んでいない idle だった）ときは、DISARM のあと **idle に戻す**（PC の次の SD の要求が今までどおり ARM する。何も書いていないときだけ）。PC が ARM していたセッションは、`52 82` の前に終えるので失敗のあとは `ended`（PC は `409 session_ended` を受けて `POST /api/session/arm` からやり直す）。
 - 単体の netgd-mgr（`NETGD MANAGER`）から Y を押しても、カードの DC TOOLBOX のフォルダへ行く（同じ探し方）。
 - 網が上がらなかった（BBA なし）ときも Y は効く（そのときの画面ループが Y だけを見る）。
-- ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる・ARM できない・dcload・`make toolsdisc` の本物の CDI・「全部許可」中の VMU の書き込み（`sim?vmu_delay=` で書き込みを長くする）。失敗のあと idle に戻ることも見る。手順の順番 `lock arm find end bus mount reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
+- ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる（網は落ちた後なので RESET の表示）・ARM できない・dcload・PC の接続が終わらない（`pcbusy`）・`make toolsdisc` の本物の CDI・「全部許可」中の VMU の書き込み（`sim?vmu_delay=` で書き込みを長くする）。失敗のあと idle に戻ることも見る。手順の順番 `quiesce lock arm find end bus netdown mount irqoff reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
 - **実機では未確認**（2026-12-11）。
 
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）

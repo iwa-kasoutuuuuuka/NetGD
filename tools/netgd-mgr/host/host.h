@@ -11,10 +11,11 @@ extern int host_banner;                 /* mgr_plat_banner is up */
 extern int host_overflow;               /* texts drawn that are wider than the Dreamcast screen (want 0) */
 extern char host_overflow_text[96];     /* the last of them */
 extern uint32_t host_buttons;
-extern int host_pad_odd;
-extern uint32_t host_pad_id;            /* mgr_plat_pad's pad id (1); a new value = a pad plugged in */                /* mgr_plat_pad reports an implausible status */
-extern volatile int host_back_reboots;
-extern volatile int host_vmu_commit_delay_ms;   /* vmuplat_commit sleeps this long first (a VMU write in progress) */  /* mgr_plat_back_reboot calls ("back" got to the restart) */
+extern int host_pad_odd;                /* mgr_plat_pad reports an implausible status */
+extern uint32_t host_pad_id;            /* mgr_plat_pad's pad id (1); a new value = a pad plugged in */
+extern volatile int host_back_reboots;  /* mgr_plat_back_reboot calls ("back" got to the restart) */
+extern volatile int host_back_netdowns, host_back_irqoffs;     /* mgr_plat_back_netdown / _irqoff calls */
+extern volatile int host_vmu_commit_delay_ms;   /* vmuplat_commit sleeps this long first (a VMU write in progress) */
 extern volatile uint32_t host_clock_skew;  /* added to mgr_ms(): the tests step the clock with it */
 
 /* a FAT32 image of `mib` MiB (MBR + one partition at 2048), cluster `cluster` bytes; 0 ok */
