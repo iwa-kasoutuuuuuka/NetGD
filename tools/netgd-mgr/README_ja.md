@@ -31,6 +31,29 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 
 **`NETGD-MGR.TAG` が自分のフォルダの印**：b4 には GDmenu が起動したフォルダを答えるコマンドが無い（`E0 13` INFO・`52 00` VERSION を調べたが無い）ので、単体起動の netgd-mgr は ARM のたびにルート直下のフォルダで `NETGD-MGR.TAG` を探し、見つけたフォルダ（最大 32 個。超えたら変更を全部断る：`self_unknown`）をガード G5（`reason: "self"`）で守る（`/api/info` の `guard.self_folders`）。中身は何でもよい。**目印は普通の書き込みでは作れない**（`reason: "tag"`）。置くのは、カードリーダーで `make cdi` のフォルダを写すか、**PC から `netgd install-mgr --slot N`**（CDI を送り、`POST /api/sd/selftag` で DC が「netgd-mgr の CDI（IP.BIN の題名 `NETGD MANAGER`、または netgd-mgr を Tools メニューから起動する DC TOOLBOX ディスクの `DC TOOLBOX`（2026-12-10、`tools/netgd-menu/README_ja.md`））1 つと `name.txt`・`NETGD.MF` だけのフォルダ」と確かめ、**DC の A** のあとで目印を作る。外すのは `netgd install-mgr --untag /N`、これも A。仕様 §9.3）。探すのはルートを 1 回読むだけ（各フォルダはエントリのクラスタから開く）で、ARM の時間はフォルダ数に比例。置き忘れると守られない（netgd-mgr は RAM で動くので消されても動き続けるが、カードからは無くなる）。dcload の下では守らない（カードから動いていないので、PC から更新できる）。netgd-mgr を入れ替えるときは dcload で起動するか、カードを PC で直接書き換える。
 
+### DC Toolbox のメニューに戻る（Y を 1 秒、2026-12-11）
+
+DC TOOLBOX（`tools/netgd-menu` の `make toolsdisc`）の X →「SD / VMU Manager」で起動したあと、リセットせずに DC Toolbox のメニューへ戻る（`src/mgr_back.c`）。
+
+- 操作：**Y だけを 1 秒押し続ける**（`MGR_BACK_HOLD_MS`）。画面の 15 行目（0 から数えて 14）に `hold Y 1 s: back to the DC Toolbox menu`。Y を一度離したのを見てから数える（`ng_holdconfirm`）、他のボタン（A・B・X・START）を一緒に押すと数え直し、ありえないパッドの状態では数えない（離したのを見るところからやり直し）。1 回押し続けて 1 回だけ。
+- 断る場合（何も触らず、5 行目に理由）：
+  - dcload の下：`dcload mode: no back here (PC: netgd exit)`。dc-tool-ip に戻るのは今までどおり PC の `netgd exit`（`POST /api/session/end` の `exit: true`）。
+  - 許可の質問が出ている（または A のあとで実行中）：`Back refused: answer the question (A / B) first`。
+  - ジョブ・イメージのジョブが動いている：`Back refused: a job is running on the SD card`。
+  - **SD に何か書いた後**（`reset_required`）：`Back refused: SD written, press RESET instead`。NetGD はリセットのあとでないカードを読み直さないので、この場合は今までどおり RESET（GDmenu に戻る）→ GDmenu から DC TOOLBOX を選び直す。
+- 戻り方（どれかが失敗したら Manager に残る。理由は 5 行目）：
+  1. SD の鍵を取る（5 秒まで）。この間 API は `503 leaving`。上の条件をもう一度確かめる。
+  2. SD セッションが ARM でなければ ARM（読むだけ。カードを読む道はデバイス 1 しかない）。
+  3. `NETGD-MGR.TAG` のフォルダのうち、イメージの IP.BIN の題名が `DC TOOLBOX` のものを探す。**ちょうど 1 つ**でなければ断る（0 個：`no tagged DC TOOLBOX folder`、2 個以上：どれが動いているか分からないので `RESET`）。b4 には今のフォルダを答えるコマンドが無く、GDmenu から起動された DC TOOLBOX のメニュー自身も自分のフォルダを知らないので、メニューからの RAM の引き渡しでは足りるものが増えない。だからカードで決める（G5 の印と同じ考え）。
+  4. そのフォルダの b4 の位置（`52 82 n` の n は「イメージのあるフォルダの何番目か」）を netgd-menu の `nm_fw_position`（`../netgd-menu/src/nm_fwpos.c`、ファームと同じ生のディレクトリの読み方）で求める。
+  5. セッションを終える（アンマウント、DISARM。b4 は ARM の間 `52 82` を断る）。INFO でまだ ARM なら断る。
+  6. G1 のバスの保護を確かめ直して `52 82 n`。断られたら（CHECK）ディスクは前のまま、Manager に残る。
+  7. すぐに再起動（`arch_menu`、netgd-menu の起動と同じ。R245 M1 で動いた道）。ファームの rstgrace（R242：`52 82` が GOOD のあと 8 秒以内の最初の DC_RSTn は `reset_goto` にしない）で BIOS が DC TOOLBOX のディスクを起動し、メニューが最初から出る。
+- 単体の netgd-mgr（`NETGD MANAGER`）から Y を押しても、カードの DC TOOLBOX のフォルダへ行く（同じ探し方）。
+- 網が上がらなかった（BBA なし）ときも Y は効く（そのときの画面ループが Y だけを見る）。
+- ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる・ARM できない・dcload。手順の順番 `lock arm find end bus mount reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
+- **実機では未確認**（2026-12-11）。
+
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）
 
 フォルダのイメージの IP.BIN（GDI は LBA 45000 のデータトラック、CDI は最後のセッションの最初のトラック（ファームが起動するトラック）の最初のセクタ）から題名・品番・版・日付・地域を読み、無ければ `name.txt` の 1 行目（`src/mgr_title.c`）。フォルダの中身の CRC で変化を見て RAM にキャッシュする（256 フォルダ、マウントのたびに捨てる）。壊れた `.gdi`・CDI は名前なしで、エラーにしない。仕様 §11.1。
@@ -61,7 +84,8 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 | `src/mgr_title.c` | ゲームの名前（IP.BIN・`name.txt`、キャッシュ。netgd-menu の `nm_text.c` をその場でコンパイル） |
 | `src/mgr_sd.c` | ls／stat／statfs／probe／範囲の GET・PUT（`~NGTMP.$$$` → 名前変更）／mkdir／rename／delete／verify |
 | `src/mgr_image.c` | イメージのジョブ（netgd-recv と同じ置き方：`NETGD.MF`・`NETGD.CKP`・連続確保・8 MiB ごとの確認点・`.NGP` → `.GDI`） |
-| `src/mgr_ui.c` | 画面と A／B／START（netgd-recv の `ng_btnguard` で「離したのを見てから」数える） |
+| `src/mgr_ui.c` | 画面と A／B／START／X／Y（netgd-recv の `ng_btnguard` で「離したのを見てから」数える） |
+| `src/mgr_back.c` | Y を 1 秒：DC Toolbox のメニューに戻る（判断・フォルダ探し・DISARM → `52 82 n` → 再起動。netgd-menu の `nm_fwpos.c`・`nm_slot.c` をその場でコンパイル） |
 | `src/mgr_vmu.c` | VMU：取り込んだセーブマネージャ（`third_party/savemgr`）の答えを仕様の形に直す（エラーの形、許可、イベント、引数） |
 | `src/vmu_kos.c` | KOS の VMU（セーブマネージャの `store.c`：変わったブロックだけをデータ → FAT → ディレクトリ → ルートの順に書き、読み直して確かめる） |
 | `third_party/savemgr/` | vmu-workbench の `dc/savemgr` から写したもの（`VENDORED.txt`、fd43d79、MIT） |
@@ -114,7 +138,8 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 - dcload の下で `nm_net` の立ち上げ（画面の `net:` 行が `PC ... answered ARP` まで進み、`http://<IP>/` が開くか）。`exit: true` で dc-tool-ip に戻るか（DC00）。
 - 600 秒の ARM と 30 秒の INFO で無通信タイムアウトが本当に延びるか（`left_s`）。
 - KOS のスレッド 5 本（受付・HTTP 3・作業）と g1ata の鍵の組み合わせ。デバイス 1 が答えないときは dev_kos.c の 60 秒の見張りが `arch_abort` する。
-- 画面の表示とパッド（A／B／START）。
+- 画面の表示とパッド（A／B／START／X／Y）。
+- Y を 1 秒の「戻る」：DISARM → `52 82 n` → `arch_menu` で DC TOOLBOX のメニューが出るか（rstgrace のファームで）。手順は `docs/research/hw-tools-disc.md`。
 - VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
 - `make cdi` の CDI は `mkdcdisc -N`（詰め物なし、約 6 MB）。NetGD b7v14 の GDmenu から起動できるかは未確認（`make cdi CDI_FLAGS=` で以前の約 740 MB の詰め物つき）。
 - 終わりの画面（赤い全画面・大きな文字・かなの行）の見え方。かなの字形は KOS の `bfont_find_char_jp` で起動時に写す（JIS 0x2472 など）。

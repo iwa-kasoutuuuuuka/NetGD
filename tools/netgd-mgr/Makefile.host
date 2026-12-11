@@ -23,12 +23,12 @@ else
 endif
 
 MGR   = src/mgr_http.c src/mgr_json.c src/mgr_core.c src/mgr_session.c src/mgr_guard.c src/mgr_sd.c src/mgr_title.c src/mgr_image.c \
-        src/mgr_ui.c src/mgr_vmu.c host/plat_host.c host/host_card.c host/vmu_host.c         third_party/savemgr/vmucore.c third_party/savemgr/vmuapi.c \
-        $(MENU)/src/nm_text.c
+        src/mgr_ui.c src/mgr_back.c src/mgr_vmu.c host/plat_host.c host/host_card.c host/vmu_host.c         third_party/savemgr/vmucore.c third_party/savemgr/vmuapi.c \
+        $(MENU)/src/nm_text.c $(MENU)/src/nm_fwpos.c $(MENU)/src/nm_slot.c
 RECVS = $(RECV)/src/crc32.c $(RECV)/src/manifest.c $(RECV)/src/ngblk.c $(RECV)/src/fwctl.c $(RECV)/src/ngfs.c \
         $(RECV)/src/diskio.c $(RECV)/test/dev_file.c $(RECV)/test/fwctl_sim.c $(RECV)/test/plat_host.c \
         $(FATFS)/ff.c $(FATFS)/ffunicode.c $(FATFS)/ffsystem.c
-HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h third_party/savemgr/*.h $(MENU)/src/nm_text.h)
+HDRS  = $(wildcard src/*.h host/*.h $(RECV)/src/*.h $(RECV)/test/*.h third_party/savemgr/*.h $(MENU)/src/nm_text.h $(MENU)/src/nm_fwpos.h $(MENU)/src/nm_slot.h)
 
 SERVER = build/netgd-mgr-host$(EXE)
 UNIT   = build/test_unit$(EXE)

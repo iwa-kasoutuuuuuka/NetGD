@@ -139,6 +139,7 @@ typedef struct {
     int allow_all;              /* START on the DC screen: skip the skippable approvals (spec 7.2) */
     volatile int quit;
     uint32_t keepalive_ms;      /* MGR_KEEPALIVE_S * 1000; the host tests shorten it */
+    volatile int leaving;       /* "back" (mgr_back.c) is under way: every API request gets 503 leaving */
 } mgr_global_t;
 extern mgr_global_t g_mgr;
 
@@ -181,6 +182,8 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
    (HW 2026-12-05: approvals expired with no question seen). */
 int mgr_approval_prompt(char *out, size_t n, unsigned *left_s);
 void mgr_approval_answer(int approve);
+/* 1 while an approval waits for its answer or is being run after the A (no side effect: not the prompt's clock) */
+int mgr_approval_pending(void);
 
 /* worker thread body (KOS / host start it) */
 void *mgr_worker_main(void *arg);
@@ -255,6 +258,7 @@ void mgr_guard_detect_mounted(char *out, size_t n, const char **how);
 /* the folder of an active image job (modifications inside: 409 busy); "" none */
 void mgr_guard_set_busy_folder(const char *norm);
 int mgr_guard_in_busy_folder(const char *norm);
+int mgr_guard_busy_folder_set(void);            /* 1 while an image job has a folder */
 
 /* ------------------------------------------------------------------ SD routes (mgr_sd.c, mgr_image.c) */
 
@@ -337,5 +341,50 @@ void mgr_ui_hb_line(char *out, size_t n);
 #define MGR_HB_ROW 15                           /* the screen row of the heartbeat line once the network is up */
 extern volatile int g_hb_on;
 void mgr_ui_pad(void);                          /* one pad look (UI thread) */
+
+/* ------------------------------------------------------------------ "back" to the DC Toolbox menu (mgr_back.c)
+
+   Y held alone for MGR_BACK_HOLD_MS (after Y was seen released, never on an implausible pad status) asks for it; the UI
+   thread then runs mgr_back_run: the SD session is armed if it is not (read only), the DC TOOLBOX folder is looked up
+   on the card (a NETGD-MGR.TAG folder whose image's IP.BIN title is MGR_SELF_TITLE_TOOLS, exactly one), its position
+   for NetGD b4's `52 82 n` (netgd-menu's nm_fw_position), the session ended (DISARM: b4 refuses a disc switch while
+   armed), `52 82 n`, and the reboot (KOS arch_menu, as netgd-menu's launch).  The firmware's rstgrace (R242) keeps
+   that one reset from going to reset_goto, so the BIOS boots the DC TOOLBOX disc again.
+   Refused: under dcload (`netgd exit` goes back to dcload-ip), while an approval waits or runs, while a job or an image
+   job runs, and once anything was written to the card (NetGD must read the card again: RESET). */
+#define MGR_BACK_HOLD_MS 1000u
+enum {
+    MGR_BACK_OK = 0,
+    MGR_BACK_DCLOAD,            /* dcload mode */
+    MGR_BACK_PROMPT,            /* an approval waits for A / B, or runs */
+    MGR_BACK_BUSY,              /* a job, an image job, or the SD lock did not come free */
+    MGR_BACK_WRITTEN,           /* the card was written: a reset is needed anyway */
+    MGR_BACK_LEAVING,           /* already under way (or done) */
+    MGR_BACK_NOARM,             /* the SD session could not be armed */
+    MGR_BACK_NONE,              /* no tagged DC TOOLBOX folder */
+    MGR_BACK_MANY,              /* more than one */
+    MGR_BACK_POS,               /* its firmware position is not certain */
+    MGR_BACK_DISARM,            /* the session did not end */
+    MGR_BACK_MOUNT,             /* `52 82 n` was refused */
+    MGR_BACK_N
+};
+/* the pure decision before anything is touched */
+int mgr_back_decide(int mode, int approval_pending, int job_busy, int reset_required, int leaving);
+const char *mgr_back_code_name(int code);       /* "ok", "dcload", ... (logs, the host test route) */
+/* the pad side (mgr_ui_pad): one deliberate hold is one request; the UI thread takes it */
+void mgr_back_request(void);
+int mgr_back_take_request(void);                /* 1 once per request */
+/* UI thread: refuse (a note says why) or go.  On the Dreamcast a success never returns. */
+int mgr_back_run(void);
+/* what the last run did, in order ("arm find end bus mount reboot"), its folder and position (diagnostics, tests) */
+typedef struct {
+    char steps[96];
+    char folder[MGR_SELF_PATH];
+    unsigned number, pos;
+    uint8_t sense;
+    int code;
+} mgr_back_info_t;
+void mgr_back_last(mgr_back_info_t *out);
+void mgr_back_clear(void);                      /* host tests: leaving = 0 again */
 
 #endif

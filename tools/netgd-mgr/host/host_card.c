@@ -150,6 +150,17 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (rq_query(rq, "caps", v, sizeof v) > 0) sim_caps = (uint8_t)atoi(v);
         if (rq_query(rq, "fw_dead", v, sizeof v) > 0) sim_fw_dead = atoi(v);
         if (rq_query(rq, "bus", v, sizeof v) > 0) sim_bus_status = (uint32_t)atoi(v);
+        if (rq_query(rq, "fw_list", v, sizeof v) > 0) {
+            /* NetGD b4's folders with an image in its order ("1,2,3,5"): `52 82 n` mounts the n-th */
+            char *p = v;
+            int k = 0;
+            memset(sim_fw_list, 0, sizeof sim_fw_list);
+            while (*p && k < 255) {
+                sim_fw_list[k++] = (int)strtol(p, &p, 10);
+                if (*p == ',') p++;
+                else break;
+            }
+        }
         /* power cut: after this many MORE sector writes every card I/O fails (the test then kills the server, as a
            power loss would: what FatFs held in RAM is lost); -1 = never */
         if (rq_query(rq, "cut_after", v, sizeof v) > 0) sim_cut_after = atoi(v) < 0 ? -1 : (int64_t)sim_sector_writes + atoi(v);
@@ -192,6 +203,28 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         else host_vmu_insert(s, strcmp(v, "blank") != 0);
         if (!rq_flag(rq, "quiet")) mgr_vmu_poll();     /* quiet=1: left to the worker's own look (hot-plug) */
         jw_str(rs_json(rs, 200), "slot", sl[s]);
+    } else if (!strcmp(rq->seg[2], "back")) {
+        /* "back" (mgr_back.c) as the UI thread runs it after Y was held; clear=1: forget an earlier run's "leaving" */
+        mgr_back_info_t bi;
+        int code = -1;
+        if (rq_flag(rq, "clear")) mgr_back_clear();
+        else code = mgr_back_run();
+        mgr_back_last(&bi);
+        mgr_ui_render();
+        j = rs_json(rs, 200);
+        jw_int(j, "code", code);
+        jw_str(j, "result", code >= 0 ? mgr_back_code_name(code) : NULL);
+        jw_str(j, "steps", bi.steps);
+        jw_str(j, "folder", bi.folder);
+        jw_int(j, "number", (int)bi.number);
+        jw_int(j, "pos", (int)bi.pos);
+        jw_int(j, "reboots", host_back_reboots);
+        jw_bool(j, "leaving", g_mgr.leaving);
+        jw_int(j, "mounted_number", sim_mounted_number);
+        jw_int(j, "gdemu_mounts", sim_gdemu_mounts);
+        jw_int(j, "mount_in_session", sim_mount_in_session);
+        jw_int(j, "session", sim_session);
+        jw_str(j, "note", host_screen[5]);
     } else if (!strcmp(rq->seg[2], "quit")) {
         g_mgr.quit = 1;
         jw_bool(rs_json(rs, 200), "quit", 1);

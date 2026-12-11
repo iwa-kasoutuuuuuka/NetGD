@@ -43,9 +43,14 @@ void mgr_plat_banner(int on, const char *big0, const char *big1, const char *con
 #define MGR_BTN_B     0x02
 #define MGR_BTN_START 0x04
 #define MGR_BTN_X     0x08
+#define MGR_BTN_Y     0x10
 uint32_t mgr_plat_pad(uint32_t *buttons, int *odd);
 
 /* back to dcload (session end with exit:true); never returns */
 void mgr_plat_exit(void);
+
+/* "back" (mgr_back.c), right after a GOOD `52 82 n`: restart the Dreamcast so that the BIOS boots the disc now mounted
+   (KOS: arch_menu, as netgd-menu's launch; arch_reboot if that returns).  KOS: never returns.  Host: counts it, returns. */
+void mgr_plat_back_reboot(void);
 
 #endif

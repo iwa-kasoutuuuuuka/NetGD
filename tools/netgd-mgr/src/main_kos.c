@@ -111,8 +111,13 @@ int main(int argc, char **argv)
     mgr_ui_note("bringing up the BBA ...");     /* the last line on the dcload console (dbgio goes off next) */
     mgr_ui_render();
     if (bring_up() != 0) {
+        /* no network: nothing more to do here than "back" (Y held) or a reset */
         mgr_ui_render();
-        for (;;) thd_sleep(1000);
+        for (;;) {
+            mgr_ui_pad();
+            if (mgr_back_take_request()) { mgr_back_run(); mgr_ui_render(); }
+            thd_sleep(20);
+        }
     }
     mgr_log("SD / VMU Manager %s: http://%s/ (%s)", MGR_VERSION, g_mgr.ip, g_mgr.mode == MODE_DCLOAD ? "dcload" : "standalone");
     mgr_ui_note("ready: the first SD request arms the SD card");
@@ -130,6 +135,8 @@ int main(int argc, char **argv)
     for (;;) {
         mgr_hb(HB_UI, 'p');
         mgr_ui_pad();
+        /* Y held: "back" to the DC Toolbox menu, here on the UI thread (mgr_back.c); a success does not return */
+        if (mgr_back_take_request()) mgr_back_run();
         if (mgr_ms() - last_draw >= 250) {
             last_draw = mgr_ms();
             mgr_hb(HB_UI, 'd');

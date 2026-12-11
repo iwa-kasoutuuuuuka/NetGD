@@ -483,6 +483,15 @@ int mgr_need_approval(mgr_req_t *rq, mgr_resp_t *rs, const char *op, const char 
     return 1;
 }
 
+int mgr_approval_pending(void)
+{
+    int r;
+    lock_st();
+    r = g_wait != NULL;                         /* waiting, or approved and being run (a VMU write) */
+    unlock_st();
+    return r;
+}
+
 int mgr_approval_prompt(char *out, size_t n, unsigned *left_s)
 {
     int r = 0;

@@ -1275,5 +1275,205 @@ class StandaloneTest(unittest.TestCase):
         self.assertEqual((st, b["reason"]), (403, "self"), b)
 
 
+def ipbin(product, title):
+    p = bytearray(b" " * 256)
+    p[0:32] = b"SEGA SEGAKATANA SEGA ENTERPRISES"
+    p[0x30:0x33] = b"JUE"
+    p[0x40:0x40 + len(product)] = product.encode()
+    p[0x4A:0x50] = b"V1.005"
+    p[0x50:0x58] = b"19990909"
+    p[0x80:0x80 + len(title)] = title.encode()
+    return bytes(p)
+
+
+def mk_cdi(ip):
+    """test_unit.c mk_cdi: a DiscJuggler v3.5 CDI as mkdcdisc lays out a selfboot disc (audio session, then a Mode 2 data
+    track whose first sector holds IP.BIN after the 8-byte subheader)."""
+    f = bytearray(2 * 2352 + 2 * 2336 + 1024)
+    pos = 2 * 2352
+    f[pos + 8:pos + 8 + 256] = ip
+    pos += 2 * 2336
+    desc = pos
+    f[pos] = 2
+    pos += 1
+    for s in range(2):
+        f[pos + 1] = 1
+        pos += 7
+        f[pos + 24] = 4
+        f[pos + 25:pos + 29] = b"x.ab"
+        pos += 25 + 4 + 31
+        for off, v in ((2, 0), (6, 2), (16, s), (32, 6000 if s else 0), (36, 2), (56, (2, 1)[s]), (60, (0, 4)[s])):
+            f[pos + off:pos + off + 4] = v.to_bytes(4, "little")
+        pos += 188
+    f[pos:pos + 4] = (0x80000006).to_bytes(4, "little")
+    f[pos + 4:pos + 8] = (pos + 8 - desc).to_bytes(4, "little")
+    return bytes(f[:pos + 8])
+
+
+TOOLBOX = mk_cdi(ipbin("T-0000", "DC TOOLBOX"))
+MANAGER = mk_cdi(ipbin("T-0000", "NETGD MANAGER"))
+GAME = mk_cdi(ipbin("T-1234", "SOME GAME"))
+
+
+class BackTest(unittest.TestCase):
+    """"back" to the DC Toolbox menu (mgr_back.c), run as the UI thread runs it after Y was held (/api/test/back), against
+    the NetGD b4 model: which folder, its position for `52 82 n`, the order (the session ends before `52 82`, the
+    restart only after a GOOD), and the refusals.  A fresh card and server for every test.  Folders: 01 GDmenu, 03 the
+    standalone netgd-mgr (tagged), 04 no image, 05 a game, 07 DC TOOLBOX (tagged): b4's list is 01 03 05 07, so the
+    Toolbox is n = 4."""
+
+    def start(self, extra=None, toolbox_tag=True, mode="standalone", fw_list="1,3,5,7"):
+        tmp = tempfile.mkdtemp(prefix="netgd_mgr_back_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        folders = {
+            "01": {"gdmenu.cdi": GAME},
+            "03": {"netgd-mgr.cdi": MANAGER, "NETGD-MGR.TAG": b"tag\r\n"},
+            "04": {"readme.txt": b"no image here\r\n"},
+            "05": {"game.cdi": GAME},
+            "07": {"DC-Toolbox.cdi": TOOLBOX, "name.txt": b"DC TOOLBOX\r\n"},
+        }
+        if toolbox_tag:
+            folders["07"]["NETGD-MGR.TAG"] = b"tag\r\n"
+        folders.update(extra or {})
+        card = os.path.join(tmp, "card")
+        for name, files in folders.items():
+            os.makedirs(os.path.join(card, name))
+            for fn, data in files.items():
+                with open(os.path.join(card, name, fn), "wb") as f:
+                    f.write(data)
+        img = os.path.join(tmp, "sd.img")
+        subprocess.check_call([EXE, "mkimage", img, "96", "1024"], stdout=subprocess.DEVNULL)
+        subprocess.check_call([EXE, "import", img, card], stdout=subprocess.DEVNULL)
+        port = free_port()
+        log = open(os.path.join(tmp, "server.log"), "w")
+        proc = subprocess.Popen([EXE, "serve", img, "--port", str(port), "--mode", mode, "--keepalive-ms", "200"],
+                                stdout=log, stderr=subprocess.STDOUT)
+
+        def stop():
+            proc.kill()
+            proc.wait()
+            log.close()
+        self.addCleanup(stop)
+        s = Srv(port)
+        for _ in range(100):
+            try:
+                s.req("GET", "/api/info")
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.assertEqual(s.req("POST", "/api/test/sim?fw_list=" + fw_list)[0], 200)
+        return s
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.exists(EXE):
+            raise unittest.SkipTest("build the host server first: make -f Makefile.host")
+
+    def back(self, s):
+        st, b = s.req("POST", "/api/test/back")
+        self.assertEqual(st, 200, b)
+        return b
+
+    def screen(self, s):
+        st, scr = s.req("GET", "/api/test/screen")
+        self.assertEqual(scr["overflow"], 0, scr)
+        return scr
+
+    def test_1_from_idle(self):
+        s = self.start()
+        self.assertIn("hold Y 1 s: back to the DC Toolbox menu", self.screen(s)["lines"])
+        b = self.back(s)
+        # armed by "back" itself (nothing written), the session ended BEFORE `52 82`, the restart only after it
+        self.assertEqual((b["result"], b["steps"]), ("ok", "lock arm find end bus mount reboot"), b)
+        self.assertEqual((b["folder"], b["number"], b["pos"]), ("/07", 7, 4), b)
+        self.assertEqual((b["mounted_number"], b["gdemu_mounts"], b["mount_in_session"], b["session"]), (7, 1, 0, 0), b)
+        self.assertEqual((b["reboots"], b["leaving"]), (1, True), b)
+        # the PC is told while the Dreamcast restarts; a second "back" does nothing
+        st, e = s.req("GET", "/api/info")
+        self.assertEqual((st, e["error"]), (503, "leaving"), e)
+        scr = self.screen(s)["lines"]
+        self.assertIn("Back to the DC Toolbox (/07) ...", scr)
+        self.assertNotIn("hold Y 1 s: back to the DC Toolbox menu", scr)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["reboots"], b["gdemu_mounts"]), ("leaving", 1, 1), b)
+        st, i = s.req("GET", "/api/sd/ls?path=/")
+        self.assertEqual(st, 503)
+        self.assertIn("Back: already on the way", self.screen(s)["lines"])
+        s.req("POST", "/api/test/back?clear=1")
+        st, i = s.req("GET", "/api/info")
+        self.assertEqual((st, i["session"]["state"], i["session"]["writes"]), (200, "ended", 0), i)
+
+    def test_2_armed_by_the_pc(self):
+        s = self.start()
+        self.assertEqual(s.req("GET", "/api/sd/ls?path=/")[0], 200)        # the PC's session (reads only)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["pos"], b["mounted_number"]), ("ok", "lock find end bus mount reboot", 4, 7), b)
+        self.assertEqual((b["mount_in_session"], b["session"], b["reboots"]), (0, 0, 1), b)
+
+    def test_3_not_while_a_question_waits(self):
+        s = self.start()
+        st, b = s.req("POST", "/api/sd/selftag?path=/03&remove=1")       # a question on the DC (A / B), nothing written
+        self.assertEqual((st, b["pending"]), (202, "approval"), b)
+        r = self.back(s)
+        self.assertEqual((r["result"], r["steps"], r["gdemu_mounts"], r["session"], r["leaving"]), ("prompt", "", 0, 1, False), r)
+        self.assertIn("Back refused: answer the question (A / B) first", self.screen(s)["lines"])
+        s.req("POST", "/api/test/button?b=B")
+        self.assertEqual(s.wait_approval(b["approval"])["state"], "denied")
+        r = self.back(s)
+        self.assertEqual((r["result"], r["mounted_number"], r["reboots"]), ("ok", 7, 1), r)
+
+    def test_4_not_after_a_write(self):
+        s = self.start()
+        self.assertEqual(s.put_range("/api/sd/file?path=/05/new.txt&offset=0&size=3", b"new")[0], 201)
+        b = self.back(s)
+        # nothing touched: still armed, no `52 82`, no restart; the PC goes on
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
+                         ("written", "", 0, 1, 0, False), b)
+        self.assertIn("Back refused: SD written, press RESET instead", self.screen(s)["lines"])
+        self.assertEqual(s.req("GET", "/api/sd/ls?path=/05")[0], 200)
+        # ended: the red RESET screen as before, and "back" still refuses
+        self.assertEqual(s.req("POST", "/api/session/end", {})[0], 200)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["gdemu_mounts"]), ("written", 0), b)
+        self.assertTrue(self.screen(s)["banner"])
+
+    def test_5_two_toolbox_folders(self):
+        s = self.start(extra={"09": {"DC-Toolbox.cdi": TOOLBOX, "NETGD-MGR.TAG": b"tag\r\n"}}, fw_list="1,3,5,7,9")
+        b = self.back(s)
+        # which copy runs cannot be told: nothing is mounted, the session this run armed is ended again
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
+                         ("many", "lock arm find!", 0, 0, 0, False), b)
+        self.assertIn("Back failed: 2 DC TOOLBOX folders (/07 /09): RESET", self.screen(s)["lines"])
+        st, i = s.req("GET", "/api/info")
+        self.assertEqual(st, 200, i)
+
+    def test_6_untagged_toolbox(self):
+        s = self.start(toolbox_tag=False)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["gdemu_mounts"], b["session"], b["reboots"]), ("none", 0, 0, 0), b)
+        self.assertIn("Back failed: no tagged DC TOOLBOX folder", self.screen(s)["lines"])
+
+    def test_7_firmware_refuses_52_82(self):
+        s = self.start(fw_list="1,3,5")                 # the model knows no 4th image: CHECK, the disc stays
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["pos"], b["gdemu_mounts"], b["session"], b["reboots"], b["leaving"]),
+                         ("mount", "lock arm find end bus mount!", 4, 0, 0, 0, False), b)
+        self.assertTrue(any(l.startswith("Back failed: 52 82 4 (/07) refused") for l in self.screen(s)["lines"]), b)
+        # the Manager goes on: the PC can arm again
+        self.assertEqual(s.req("POST", "/api/session/arm")[0], 200)
+
+    def test_8_no_session(self):
+        s = self.start()
+        s.req("POST", "/api/test/sim?refuse_arm=1")
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["leaving"]), ("noarm", "lock", 0, 0, False), b)
+
+    def test_9_dcload(self):
+        s = self.start(mode="dcload")
+        self.assertIn("dcload: 'netgd exit' on the PC ends it", self.screen(s)["lines"])
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"]), ("dcload", "", 0, 0), b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

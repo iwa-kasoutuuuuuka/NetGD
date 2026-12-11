@@ -279,6 +279,7 @@ uint32_t mgr_plat_pad(uint32_t *buttons, int *odd)
     if (st->buttons & CONT_B) *buttons |= MGR_BTN_B;
     if (st->buttons & CONT_START) *buttons |= MGR_BTN_START;
     if (st->buttons & CONT_X) *buttons |= MGR_BTN_X;
+    if (st->buttons & CONT_Y) *buttons |= MGR_BTN_Y;
     return (uint32_t)cont->port * MAPLE_UNIT_COUNT + (uint32_t)cont->unit + 1u;
 }
 
@@ -289,6 +290,16 @@ void mgr_plat_exit(void)
     thd_sleep(300);
     nm_net_shutdown();
     exit(0);
+}
+
+/* "back" (mgr_back.c), right after the GOOD `52 82 n`: the same hand-off as netgd-menu's launch (nm_plat_handoff with its
+   default NM_HANDOFF_BIOS, HW R245 M1: the game chosen in netgd-menu started).  Under GDmenu's boot the BIOS menu call
+   ends in a Dreamcast reset (R242); rstgrace keeps that first DC_RSTn from going to reset_goto, and the BIOS boots the
+   disc mounted now.  No delay before it: rstgrace's window is 8 s from the GOOD. */
+void mgr_plat_back_reboot(void)
+{
+    arch_menu();
+    arch_reboot();                              /* not reached */
 }
 
 /* FatFs clock (FF_FS_NORTC = 0) */

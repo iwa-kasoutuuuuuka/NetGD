@@ -197,14 +197,20 @@ void mgr_plat_banner(int on, const char *big0, const char *big1, const char *con
 }
 
 uint32_t host_buttons;
+int host_pad_odd;                       /* the next statuses are implausible (ng_pad_implausible) */
+uint32_t host_pad_id = 1;               /* another value: another pad was plugged in */
 uint32_t mgr_plat_pad(uint32_t *buttons, int *odd)
 {
     *buttons = host_buttons;
-    *odd = 0;
-    return 1;
+    *odd = host_pad_odd;
+    return host_pad_id;
 }
 
 void mgr_plat_exit(void) { exit(0); }
+
+/* "back": the Dreamcast would restart here; the host counts it and goes on (the Manager stays "leaving") */
+volatile int host_back_reboots;
+void mgr_plat_back_reboot(void) { host_back_reboots++; }
 
 int host_listdir(const char *dir, void (*cb)(void *ctx, const char *name, int isdir), void *ctx)
 {

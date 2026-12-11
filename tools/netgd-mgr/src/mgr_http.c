@@ -351,6 +351,10 @@ void mgr_route(mgr_req_t *rq, mgr_resp_t *rs)
         if (handled) return;
     }
 #endif
+    if (g_mgr.leaving) {                        /* "back" (mgr_back.c): the Dreamcast is about to restart */
+        rs_err(rs, 503, "leaving", "the Dreamcast is going back to the DC Toolbox menu");
+        return;
+    }
     if (rq->nseg >= 2 && !strcmp(rq->seg[0], "api") && !strcmp(rq->seg[1], "vmu")) {
         if (mgr_vmu_route(rq, rs)) return;
     }

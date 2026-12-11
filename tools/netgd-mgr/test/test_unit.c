@@ -1198,6 +1198,81 @@ static void t_crc_combine_random(void)
     }
 }
 
+/* ------------------------------------------------------------------ "back" (mgr_back.c): the decision and the pad */
+
+static void t_back_decide(void)
+{
+    /* mode, approval pending, job busy, reset required, leaving */
+    CHECK(mgr_back_decide(MODE_STANDALONE, 0, 0, 0, 0) == MGR_BACK_OK);
+    CHECK(mgr_back_decide(MODE_DCLOAD, 0, 0, 0, 0) == MGR_BACK_DCLOAD);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 1, 0, 0, 0) == MGR_BACK_PROMPT);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 0, 1, 0, 0) == MGR_BACK_BUSY);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 0, 0, 1, 0) == MGR_BACK_WRITTEN);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 0, 0, 0, 1) == MGR_BACK_LEAVING);
+    /* the order of the reasons: already leaving first, then dcload, then the question, the job, the write */
+    CHECK(mgr_back_decide(MODE_DCLOAD, 1, 1, 1, 1) == MGR_BACK_LEAVING);
+    CHECK(mgr_back_decide(MODE_DCLOAD, 1, 1, 1, 0) == MGR_BACK_DCLOAD);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 1, 1, 1, 0) == MGR_BACK_PROMPT);
+    CHECK(mgr_back_decide(MODE_STANDALONE, 0, 1, 1, 0) == MGR_BACK_BUSY);
+    for (int c = 0; c < MGR_BACK_N; c++) CHECK(strcmp(mgr_back_code_name(c), "?") != 0);
+    CHECK(!strcmp(mgr_back_code_name(MGR_BACK_N), "?") && !strcmp(mgr_back_code_name(-1), "?"));
+}
+
+/* n pad looks, one Maple frame (20 ms of the skewed clock) apart; the number of "back" requests they made */
+static int pad_run(uint32_t buttons, int n)
+{
+    int req = 0;
+    host_buttons = buttons;
+    for (int i = 0; i < n; i++) {
+        host_clock_skew += 20;
+        mgr_ui_pad();
+        req += mgr_back_take_request();
+    }
+    return req;
+}
+
+static void t_back_pad(void)
+{
+    uint32_t skew0 = host_clock_skew;
+    while (mgr_back_take_request()) {}
+    host_pad_odd = 0;
+    host_pad_id = 2;                                        /* a pad plugged in with Y down (stuck) */
+    CHECK(pad_run(MGR_BTN_Y, 150) == 0);                    /* down from the start (3 s): never seen released */
+    CHECK(pad_run(0, 15) == 0);                             /* released */
+    CHECK(pad_run(MGR_BTN_Y, 45) == 0);                     /* 0.9 s: short of the hold */
+    CHECK(pad_run(0, 5) == 0);
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_A, 100) == 0);        /* Y with another button: never */
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_X, 100) == 0);
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_START, 100) == 0);
+    CHECK(pad_run(0, 5) == 0);
+    /* 0.6 s of Y, then B pressed with it: the hold starts over when B is let go */
+    CHECK(pad_run(MGR_BTN_Y, 30) == 0);
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_B, 5) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 45) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 10) == 1);                     /* 1.1 s of Y alone: one request */
+    CHECK(pad_run(MGR_BTN_Y, 150) == 0);                    /* held on: still one */
+    CHECK(pad_run(MGR_BTN_Y | MGR_BTN_A, 5) == 0);          /* and not again when another button comes and goes */
+    CHECK(pad_run(MGR_BTN_Y, 100) == 0);
+    CHECK(pad_run(0, 5) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 55) == 1);                     /* released, held again: the next one */
+    CHECK(pad_run(0, 5) == 0);
+    /* an implausible status (KOS: an all-zero reply reads as every button): never, and Y must be seen released again */
+    host_pad_odd = 1;
+    CHECK(pad_run(MGR_BTN_Y, 100) == 0);
+    host_pad_odd = 0;
+    CHECK(pad_run(MGR_BTN_Y, 100) == 0);
+    CHECK(pad_run(0, 10) == 0);
+    CHECK(pad_run(MGR_BTN_Y, 55) == 1);
+    CHECK(pad_run(0, 5) == 0);
+    host_pad_id = 1;
+    CHECK(pad_run(0, 10) == 0);
+    host_clock_skew = skew0;
+    /* the hint row (standalone, nothing written) */
+    mgr_ui_render();
+    CHECK(!strcmp(host_screen[14], "hold Y 1 s: back to the DC Toolbox menu"));
+    CHECK(strlen("dcload: 'netgd exit' on the PC ends it") <= MGR_UI_COLS);
+}
+
 int main(int argc, char **argv)
 {
     t_crc_slices();
@@ -1211,6 +1286,8 @@ int main(int argc, char **argv)
     t_vmu_date();
     mgr_core_init();
     t_access();
+    t_back_decide();
+    t_back_pad();
     t_wrap();
     t_routes(img);
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "OK", checks, fails);

@@ -21,6 +21,8 @@ static ng_btnguard_t g_a, g_b, g_start, g_x;
 static int start_was, a_was, b_was;
 static uint32_t x_since;                /* when the current hold of X began (0 = not held) */
 static int x_fired;                     /* this hold has released the owner already */
+static ng_holdconfirm_t g_y;            /* "back": Y held alone (mgr_back.c) */
+static int y_fired;                     /* this hold has asked for it already */
 
 int mgr_ui_wrap(const char *in, char lines[][MGR_UI_COLS + 1], int max)
 {
@@ -236,7 +238,9 @@ void mgr_ui_render(void)
     /* after a write NetGD serves the old card contents until a reset: say so whenever no session is open
        (ended, or lost: a lost session's writes are on the card too) */
     if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
-    else mgr_plat_draw(14, "");
+    else if (mgr_reset_required() || g_mgr.leaving) mgr_plat_draw(14, "");
+    else if (g_mgr.mode == MODE_STANDALONE) mgr_plat_draw(14, "hold Y 1 s: back to the DC Toolbox menu");
+    else mgr_plat_draw(14, "dcload: 'netgd exit' on the PC ends it");
     if (g_hb_on) {
         char hb[64];
         mgr_ui_hb_line(hb, sizeof hb);
@@ -280,5 +284,16 @@ void mgr_ui_pad(void)
     } else {
         x_since = 0;
         x_fired = 0;
+    }
+    /* Y held ALONE for MGR_BACK_HOLD_MS: "back" to the DC Toolbox menu (mgr_back.c decides whether it may).  As X: never
+       on an implausible status (pad 0: Y must then be seen released again), only after Y was seen released, and any
+       other button pressed with it starts the hold over.  One request per hold. */
+    if (ng_holdconfirm_update(&g_y, odd ? 0 : pad, buttons == MGR_BTN_Y, t, MGR_BACK_HOLD_MS)) {
+        if (!y_fired) {
+            y_fired = 1;
+            mgr_back_request();
+        }
+    } else if (!(buttons & MGR_BTN_Y) || odd) {
+        y_fired = 0;
     }
 }
