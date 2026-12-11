@@ -3886,6 +3886,18 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 残り：`run.sh` の写しの対象に `tools/netgd-send` を足す。SD / VMU Manager から DC Toolbox のメニューへパッドで戻る機能（ユーザー依頼、次の更新）。
 - 信頼度：確認済み。
 
+### R254
+
+- 日付：2026-12-11。担当：Opus（実装）、Sonnet（レビュー）、Fable（再デバッグと公開前監査、ユーザーの指定）。問い：SD / VMU Manager から DC Toolbox のメニューへパッドで戻る（`feat/mgr-back`）。
+- 実装：Y だけを 1 秒（`src/mgr_back.c`）。SD の鍵 → ARM（読むだけ）→ `NETGD-MGR.TAG` で題名が DC TOOLBOX のフォルダがちょうど 1 つ → `nm_fw_position` → セッション終了 → `52 82 n` → `arch_menu`。SD に書いた後・ジョブ中・質問中・VMU 書き込み中・dcload の下では断る。あわせて `tools/ci-local/run.sh` の写しに `tools/netgd-send` を追加。
+- Sonnet の指摘（中 1：全部許可中の VMU 書き込みを再起動で切る。低 2：押しっぱなしの Y、失敗後の session ended。表示 1）は `1f0fe7af` で修正。
+- Fable の結論：push 可。高なし、Sonnet 指摘の 3 件は閉じている。公開監査で新たな問題なし（バイナリ・秘密・個人情報なし）。
+- 残り（直していない）：
+  - 中（機能のみ）：`arch_menu` は BBA・KOS のネット・他のスレッドが動いたまま呼ぶ。R245 の実機の道とは条件が違う。T6 で失敗したら `irq_disable()` を前に置く案。
+  - 低：タグ付きフォルダが `MGR_SELF_MAX` 超だと「ちょうど 1 つ」が保証されない／鍵待ちと ARM の間は UI が止まり、PC は 503／「Y だけ」は A・B・X・Y・START の中の判定／純正 GDEMU の単体起動でもパッドだけで E0 が出る／DISARM 後の INFO 失敗を見ずに `52 82`／`tools_kos.c:4` の「実機未実行」が古い／単体 netgd-mgr.cdi からも Toolbox へ戻る。
+- 試験（Opus の報告）：netgd-mgr unit 537・store 27・HTTP 44（skip 1）、netgd-menu 145、KOS 警告 0。
+- 信頼度：コードとホスト試験は確認済み。**「戻る」は実機で未確認**（手順 T6）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
