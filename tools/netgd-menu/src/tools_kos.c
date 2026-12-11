@@ -2,7 +2,7 @@
    make NM_TOOL_NGMGR=... NM_TOOL_DCLOAD=...), the buffer for the card's copy, and the start with arch_exec().
    Kept out of plat_kos.c: netgd-t2 links plat_kos.o and has no tools_embed.o.  Compile-checked with DreamSDK (KOS 2.3).
    On hardware (LOG R251, 2026-12-10): the built-in SD / VMU Manager and dcload-ip started from here; the card's copy
-   (/NETGD/TOOLS/*.BIN) has not been started on hardware yet.
+   (/NETGD/TOOLS/NGMGR.BIN, DCLOAD.BIN) has not been started on hardware yet.
 
    arch_exec(image, size) (kernel/arch/dreamcast/kernel/exec.c, KOS 2.3): IRQs off, the image's cache lines flushed, a
    trampoline copied into a buffer ON THE CALLING THREAD'S STACK, arch_shutdown() (dtors, maple, PVR, video, sound, ASIC,
