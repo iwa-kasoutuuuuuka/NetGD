@@ -145,8 +145,9 @@ if want tests; then
         step test-mcu-fwupdater mcu/fwupdater "cargo test --lib --target $HOST"
     fi
     if command -v gcc >/dev/null 2>&1 && [ -n "$PYPLAIN" ]; then
-        # the tests write binaries/dumps into tests/: run on a scratch copy (mksdcard is imported by the tests)
-        step test-gdprobe-host "$WT/tools/gdprobe"             "rm -rf '$LOGDIR/ws' && mkdir -p '$LOGDIR/ws/tools' && cp -r '$WT/tools/gdprobe' '$WT/tools/mksdcard' '$LOGDIR/ws/tools/' && cd '$LOGDIR/ws/tools/gdprobe' && sh tests/run_tests.sh"
+        # the tests write binaries/dumps into tests/: run on a scratch copy (mksdcard is imported by the tests, and it imports
+        # tools/netgd-send since R248)
+        step test-gdprobe-host "$WT/tools/gdprobe"             "rm -rf '$LOGDIR/ws' && mkdir -p '$LOGDIR/ws/tools' && cp -r '$WT/tools/gdprobe' '$WT/tools/mksdcard' '$WT/tools/netgd-send' '$LOGDIR/ws/tools/' && cd '$LOGDIR/ws/tools/gdprobe' && sh tests/run_tests.sh"
     else
         skip test-gdprobe-host "gcc or python missing"
     fi
