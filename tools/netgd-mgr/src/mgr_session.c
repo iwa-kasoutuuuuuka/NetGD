@@ -344,6 +344,29 @@ int mgr_session_arm(mgr_resp_t *rs)
     int armed, nself;
     jw_t *j;
     if (s_state == SES_ARMED) return 0;
+    /* the stock-safe gate (mgr_gdemu_probe): no E0 packet (VERSION, ARM) unless 52 00 said NetGD or an E0 03 answered
+       before; a stock GDEMU gets 52 00 and nothing else, from the PC as from the pad (dcload: asked here, first ARM) */
+    if (mgr_fw_netgd(NULL) < 0) {
+        if (fw_bus_status() != 3) fw_bus_enable();
+        mgr_gdemu_probe();
+    }
+    {
+        uint32_t w = 0;
+        int nd = mgr_fw_netgd(&w);
+        if (nd != 1) {
+            char v[24];
+            lock_st(); s_have_fw = 0; unlock_st();
+            snprintf(v, sizeof v, "%x.%02x.%x", (unsigned)(w >> 24) & 0xFF, (unsigned)(w >> 16) & 0xFF,
+                     (unsigned)(w >> 8) & 0xFF);
+            j = rs_err(rs, 503, "no_sdw", nd == 0 ? "not NetGD: 52 00 reports another GDEMU firmware (no E0 command sent)"
+                                                  : "no answer to 52 00 (GDEMU version): no E0 command sent");
+            jw_str(j, "fw", NULL);
+            jw_str(j, "gdemu", nd == 0 ? v : NULL);
+            jw_int(j, "bus", fw_bus_status());
+            mgr_ui_note("ARM refused: %s", nd == 0 ? "not NetGD (52 00)" : "no answer to 52 00");
+            return -1;
+        }
+    }
     if (fw_version_diag() != 0) {
         uint32_t bus = fw_bus_status();
         lock_st(); s_have_fw = 0; unlock_st();

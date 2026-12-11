@@ -63,8 +63,8 @@ extern int sim_sdw_refuse;          /* ARM is refused */
 extern int sim_arm_calls, sim_disarm_calls, sim_verify_calls;
 extern uint32_t sim_verify_bytes;
 void sim_sdw_timeout(void);         /* the firmware ends the armed session by itself (its idle timeout: INFO end = 2) */
-extern int sim_info_calls;
-extern int sim_info_fail_unarmed;   /* INFO fails while no session is armed */          /* INFO (E0 13) packets seen */
+extern int sim_info_calls;          /* INFO (E0 13) packets seen */
+extern int sim_info_fail_unarmed;   /* INFO fails while no session is armed */
 extern int sim_fw_list[256];        /* b4: positional 52 82 over these folder numbers (0-terminated; empty = by number) */
 
 /* platform (plat_host.c) */

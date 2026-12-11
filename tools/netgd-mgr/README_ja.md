@@ -65,7 +65,7 @@ DC TOOLBOX（`tools/netgd-menu` の `make toolsdisc`）の X →「SD / VMU Mana
 
 ## SD 書き込みセッション
 
-1. 最初の `/api/sd/*` 要求（か `POST /api/session/arm`）で、G1 バス保護を外す → `E0 03` VERSION（`FW_CAP_SDW` が無ければ `503 no_sdw`）→ `E0 10 "NGSW"` に 600 秒で ARM → INFO で armed を確かめてから初めてデバイス 1 に触る → FAT32 を速いマウント（netgd-recv R217）。
+1. 最初の `/api/sd/*` 要求（か `POST /api/session/arm`）で、G1 バス保護を外す →（NetGD と分かっていなければ）`52 00` だけを送り、5.20.0（NetGD）でなければ `E0` を 1 個も送らずに `503 no_sdw`（純正 GDEMU、単体でも dcload でも。段階 0）→ `E0 03` VERSION（`FW_CAP_SDW` が無ければ `503 no_sdw`）→ `E0 10 "NGSW"` に 600 秒で ARM → INFO で armed を確かめてから初めてデバイス 1 に触る → FAT32 を速いマウント（netgd-recv R217）。
 2. 作業スレッドが 30 秒ごとに INFO（`E0 13`）を出してファームの無通信タイムアウトを延ばす。armed でない・拒否数が増えた → `lost`。以後 SD 要求は全部 `409 rearm_needed`。FatFs は**入出力なしで**忘れる（閉じたデバイス 1 に触ると KOS g1ata が止まるため）。
 3. `POST /api/session/end`：未完了のアップロードの `~NGTMP.$$$` を消す → アンマウント → DISARM（`E0 11`）→ 画面に「Dreamcast をリセット」。b4 はリセットのあとでしかカードを読み直さない。
 

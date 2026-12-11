@@ -245,6 +245,7 @@ int mgr_back_run(void)
     /* 52 00 was not answered at start: once more (52 00 only, under the SD lock: no other packet meanwhile).  Nothing
        else goes to the drive unless it says NetGD */
     if (mgr_fw_netgd(NULL) < 0) {
+        if (fw_bus_status() != 3) fw_bus_enable();  /* the G1 bus protection, as before every command */
         mgr_gdemu_probe();
         step("52 00");
     }

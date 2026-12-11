@@ -1573,6 +1573,24 @@ class BackTest(unittest.TestCase):
         self.assertIn("Back refused: GDEMU 5.20.5 is not NetGD", self.screen(s)["lines"])
         self.assertEqual(s.req("GET", "/api/info")[0], 200)                                  # the PC still served
 
+    def test_13b_stock_gdemu_pc_requests(self):
+        # review (stage 0): the PC's ARM and SD requests send a stock GDEMU no E0 packet either, standalone (52 00 at
+        # start) and under dcload (52 00 at the first ARM); the answer is 503 no_sdw
+        for mode in ("standalone", "dcload"):
+            s = self.start(stock=True, mode=mode)
+            st, b = s.req("POST", "/api/session/arm")
+            self.assertEqual((st, b["error"]), (503, "no_sdw"), b)
+            self.assertIn("52 00", b["message"], b)
+            st, b = s.req("GET", "/api/sd/ls?path=/")
+            self.assertEqual((st, b["error"]), (503, "no_sdw"), b)
+            st, b = s.req("POST", "/api/session/arm")
+            self.assertEqual(st, 503, b)
+            s.req("POST", "/api/session/end", {})
+            st, info = s.req("GET", "/api/info")
+            self.assertEqual((st, info["firmware"]["netgd"]), (200, False), info)
+            st, r = s.req("POST", "/api/test/back?clear=1")
+            self.assertEqual((r["e0_packets"], r["packets"], r["session"]), (0, 1, 0), (mode, r))   # one 52 00 in all
+
     def test_14_no_info_after_the_session_end(self):
         # review (R254): INFO unanswered after DISARM is not "ended": refused before `52 82`, the network kept
         s = self.start()
