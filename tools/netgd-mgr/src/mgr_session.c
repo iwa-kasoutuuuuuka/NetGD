@@ -170,7 +170,17 @@ void mgr_g1_boot_check(void)
 void mgr_gdemu_probe(void)
 {
     uint32_t fw = 0;
-    int r = fw_probe_gdemu(NULL, &fw);
+    int r;
+    if (fw_bus_status() != 3) fw_bus_enable();
+    r = fw_probe_gdemu(NULL, &fw);
+    if (r == FW_PROBE_NOANSWER) {
+        /* a timed-out 52 00 may leave the drive in its data-in phase (DRQ set): every later packet would then fail
+           until a reset.  fw_xfer_recover sends no command (device 0 selected, STATUS read, data drained: safe on a
+           stock GDEMU), then 52 00 once more - nothing else */
+        fw_xfer_recover(2000, NULL);
+        if (fw_bus_status() != 3) fw_bus_enable();
+        r = fw_probe_gdemu(NULL, &fw);
+    }
     lock_st();
     s_gdemu_fw = r == FW_PROBE_NOANSWER ? 0 : fw;
     unlock_st();
@@ -346,10 +356,7 @@ int mgr_session_arm(mgr_resp_t *rs)
     if (s_state == SES_ARMED) return 0;
     /* the stock-safe gate (mgr_gdemu_probe): no E0 packet (VERSION, ARM) unless 52 00 said NetGD or an E0 03 answered
        before; a stock GDEMU gets 52 00 and nothing else, from the PC as from the pad (dcload: asked here, first ARM) */
-    if (mgr_fw_netgd(NULL) < 0) {
-        if (fw_bus_status() != 3) fw_bus_enable();
-        mgr_gdemu_probe();
-    }
+    if (mgr_fw_netgd(NULL) < 0) mgr_gdemu_probe();     /* the bus check, recover and one retry inside */
     {
         uint32_t w = 0;
         int nd = mgr_fw_netgd(&w);

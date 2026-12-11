@@ -56,6 +56,8 @@ fw_xfer_trace_t fw_xfer_ring[FW_XFER_RING];
 fw_xfer_trace_t fw_xfer_fail;
 volatile uint32_t fw_xfer_seq;
 int sim_recover_calls;
+int sim_stuck52;                    /* the next this many 52 00 time out and leave DRQ set (sim_drq_stuck) */
+int sim_drq_stuck;                  /* a timed-out data-in phase: every packet times out until fw_xfer_recover */
 uint32_t fw_bus_status(void) { return sim_bus_status; }
 uint32_t fw_bus_enable(void)
 {
@@ -72,6 +74,7 @@ int fw_xfer_recover(uint32_t ms, fw_xfer_trace_t *tr)
 {
     (void)ms;
     sim_recover_calls++;
+    if (!sim_fw_dead) sim_drq_stuck = 0;        /* the data-in phase drained */
     if (tr) { memset(tr, 0, sizeof *tr); tr->step = FWX_DONE; tr->status = 0x50; tr->altstatus = 0x50; tr->bus = sim_bus_status; }
     return sim_fw_dead ? -1 : 0;
 }
@@ -216,6 +219,8 @@ static int sim_xfer(const uint8_t pkt[12], void *data, uint32_t alloc, uint32_t 
         if (l > sim_probe_limit_max) sim_probe_limit_max = l;
     }
     if (pkt[0] == 0xE0) sim_e0_packets++;
+    if (sim_drq_stuck) return -1;               /* DRQ still set from the last one: no answer (timeout) */
+    if (pkt[0] == 0x52 && pkt[1] == 0x00 && sim_stuck52 > 0) { sim_stuck52--; sim_drq_stuck = 1; return -1; }
     if (sim_fw_dead) {                          /* not a NetGD board: nothing answers (timeout, no sense key) */
         if (sim_trace) printf("FW (no answer)\n");
         return -1;

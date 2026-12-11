@@ -65,6 +65,8 @@ extern uint32_t sim_verify_bytes;
 void sim_sdw_timeout(void);         /* the firmware ends the armed session by itself (its idle timeout: INFO end = 2) */
 extern int sim_info_calls;          /* INFO (E0 13) packets seen */
 extern int sim_info_fail_unarmed;   /* INFO fails while no session is armed */
+extern int sim_stuck52;             /* the next N 52 00 time out leaving DRQ set: every packet fails until recover */
+extern int sim_drq_stuck;
 extern int sim_fw_list[256];        /* b4: positional 52 82 over these folder numbers (0-terminated; empty = by number) */
 
 /* platform (plat_host.c) */

@@ -151,6 +151,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (rq_query(rq, "caps", v, sizeof v) > 0) sim_caps = (uint8_t)atoi(v);
         if (rq_query(rq, "fw_dead", v, sizeof v) > 0) sim_fw_dead = atoi(v);
         if (rq_query(rq, "info_fail_unarmed", v, sizeof v) > 0) sim_info_fail_unarmed = atoi(v);
+        if (rq_query(rq, "stuck52", v, sizeof v) > 0) sim_stuck52 = atoi(v);
         if (rq_query(rq, "bus", v, sizeof v) > 0) sim_bus_status = (uint32_t)atoi(v);
         if (rq_query(rq, "vmu_delay", v, sizeof v) > 0) host_vmu_commit_delay_ms = atoi(v);
         if (rq_query(rq, "fw_list", v, sizeof v) > 0) {
@@ -170,6 +171,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         j = rs_json(rs, 200);
         jw_int(j, "fw_dead", sim_fw_dead);
         jw_int(j, "recover_calls", sim_recover_calls);
+        jw_int(j, "drq_stuck", sim_drq_stuck);
         jw_int(j, "session", sim_session);
         jw_int(j, "caps", sim_caps);
         jw_int(j, "arm_calls", sim_arm_calls);

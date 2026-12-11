@@ -1591,6 +1591,27 @@ class BackTest(unittest.TestCase):
             st, r = s.req("POST", "/api/test/back?clear=1")
             self.assertEqual((r["e0_packets"], r["packets"], r["session"]), (0, 1, 0), (mode, r))   # one 52 00 in all
 
+    def test_13c_timed_out_52_00_is_recovered(self):
+        # review (Fable, stage 0): a 52 00 that times out leaving DRQ set made every later ARM fail until a reset.  The
+        # probe now drains it (fw_xfer_recover, no command) and sends 52 00 once more - and nothing else to a stock one
+        s = self.start(mode="dcload")                   # dcload: no 52 00 at start, the first ARM asks
+        st, r = s.req("POST", "/api/test/sim?stuck52=1")
+        rec0 = r["recover_calls"]
+        st, b = s.req("POST", "/api/session/arm")
+        self.assertEqual(st, 200, b)
+        st, r = s.req("POST", "/api/test/sim")
+        self.assertEqual((r["recover_calls"] - rec0, r["drq_stuck"], r["session"]), (1, 0, 1), r)
+        s.req("POST", "/api/session/end", {})
+        s = self.start(mode="dcload", stock=True)
+        s.req("POST", "/api/test/sim?stuck52=1")
+        st, b = s.req("POST", "/api/session/arm")
+        self.assertEqual((st, b["error"]), (503, "no_sdw"), b)
+        self.assertIn("not NetGD", b["message"], b)
+        st, r = s.req("POST", "/api/test/back?clear=1")
+        self.assertEqual((r["e0_packets"], r["packets"]), (0, 2), r)                       # 52 00 twice, nothing else
+        st, r = s.req("POST", "/api/test/sim")
+        self.assertEqual((r["recover_calls"], r["drq_stuck"]), (1, 0), r)
+
     def test_14_no_info_after_the_session_end(self):
         # review (R254): INFO unanswered after DISARM is not "ended": refused before `52 82`, the network kept
         s = self.start()
