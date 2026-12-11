@@ -77,13 +77,13 @@
 
 ### 用意
 
-- 新しい DC TOOLBOX：`H:\OpenGDEmu-wt-back\tools\netgd-menu\build\sd\dc-toolbox\`（`DC-Toolbox.cdi` 4,159,049 B、sha256 `8f27110d7965c177c0ecf14ce673f115b4b50201c0a1681c60a1a6611ee255b9`、`name.txt`、`NETGD-MGR.TAG`）。中の SD / VMU Manager（組み込みの `NGMGR.BIN`、542,356 B、sha256 `faa83982…`、`085b2f84` から）が Y の「戻る」を持つ。
+- 新しい DC TOOLBOX：`H:\OpenGDEmu-wt-back\tools\netgd-menu\build\sd\dc-toolbox\`（`DC-Toolbox.cdi` 4,159,049 B、sha256 `3b3f51f41af8e18e6cb49630dd9e0d20609b8288819dd70686f812fe21247c1d`、`name.txt`、`NETGD-MGR.TAG`）。中の SD / VMU Manager（組み込みの `NGMGR.BIN`、542,388 B、sha256 `15162395…`、`1f0fe7af` から）が Y の「戻る」を持つ。
 - 入れ方（どちらか）：
   - **A（カードリーダー）**：今の DC TOOLBOX のフォルダ（例 `/02`、以下 `NN`）の `DC-Toolbox.cdi` を新しいものに上書きする。`name.txt`・`NETGD-MGR.TAG` はそのまま。
   - **B（BBA、CDI は変えない）**：今の Manager（GDmenu → DC TOOLBOX → X → SD / VMU Manager）で
-    `cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-back\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN --overwrite; py -3 -m netgd end` → リセット。メニューはカードの `NGMGR.BIN` を組み込み版より先に使う（Tools の行が `SD card   542356 bytes`）。
+    `cd H:\OpenGDEmu-wt-back\tools\netgd; py -3 -m netgd mkdir /NETGD/TOOLS -p; py -3 -m netgd put H:\OpenGDEmu-wt-back\tools\netgd-menu\build\tools\NGMGR.BIN /NETGD/TOOLS/NGMGR.BIN --overwrite; py -3 -m netgd end` → リセット。メニューはカードの `NGMGR.BIN` を組み込み版より先に使う（Tools の行が `SD card   542388 bytes`）。
 - **注意 1**：カードに `/NETGD/TOOLS/NGMGR.BIN`（T5 の古いもの）があると、A の方法でも古い Manager が起動する（カードの方が先）。そのときは B で上書きするか、Tools で **Y**（組み込み版）で起動する。
-- **注意 2**：`NETGD-MGR.TAG` があり IP.BIN の題名が `DC TOOLBOX` のフォルダが**ちょうど 1 つ**であること（R251 の `/07` のような古い写しが残っていると、どれが動いているか分からないので断る：`Back failed: 2 DC TOOLBOX folders (...): RESET`）。確かめ方：Manager で `py -3 -m netgd --json info` の `guard.self_folders` と、そのフォルダの `py -3 -m netgd ls /NN`。
+- **注意 2**：`NETGD-MGR.TAG` があり IP.BIN の題名が `DC TOOLBOX` のフォルダが**ちょうど 1 つ**であること（R251 の `/07` のような古い写しが残っていると、どれが動いているか分からないので断る：`Back failed: 2 DC TOOLBOX folders: press RESET`）。確かめ方：Manager で `py -3 -m netgd --json info` の `guard.self_folders` と、そのフォルダの `py -3 -m netgd ls /NN`。
 - 記録：TV に出た文字（特に 6 行目＝上から 6 行目の note）、Y を押してからメニューが出るまでの秒数、GDmenu が出たかどうか。
 
 ### T6a PC なしで戻る
