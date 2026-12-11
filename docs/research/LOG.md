@@ -3921,6 +3921,21 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 29.2 s と 11.9 s の差は BIOS の起動手順が主因という見立て（推測、未測定）。
 - 信頼度：コードと LOG の事実と推測を分けた計画。実機は未実施。Opus。ユーザーの判断は未了。
 
+### R258
+
+- 日付：2026-12-11。担当：ユーザー（実機）、Sonnet（PC 側）。問い：「戻る」の T6b・T6c（`DC-Toolbox.cdi` `fe79c941…`）。
+- 結論：T6c 合格（SD に `/NGTOOLS.TXT` 17 B を書いた後は Y で戻らず表示が出た）。T6b 合格（再起動後、PC が `/` を読んだ後に Y で一覧に戻った）。T6d は未実施。
+- 信頼度：確認済み（実機、ユーザーの報告）。
+
+### R259
+
+- 日付：2026-12-12。担当：Opus（実装）、Sonnet（レビュー）、Fable（デバッグ、ユーザーの指定）。問い：段階 0（R254・R255 の低の修正、`fix/toolbox-stage0`）。
+- 実装（`d327632f7`・`f11b387fd`・`371fa8ac6`）：純正 GDEMU には `52 00` だけ（戻ると ARM の関門）／DISARM 後の INFO 失敗は断る／印のフォルダ 32 超は断る／長い待ちが `http_hold` を見る／古い注釈。網が上がらない場合の `net_shutdown` は危険なしと確認して文書化。
+- Sonnet：高 1（PC の ARM が純正に E0 を送る）、低 1 → `371fa8ac6` で修正。
+- Fable：実機に入れてよい、push 可。高なし。試験は netgd-mgr unit 552・store 27・HTTP 50（skip 3）、t2 46、netgd-menu 142 中 error 1（作業用コピーに `common/psload` が無いためと見ている）。
+- 残り：中 1（`52 00` が無応答のとき `fw_xfer_recover` と再送をしない。DRQ が残ると Dreamcast のリセットまで ARM できない）。低 5（OTHER を聞き直さない／503 に step が無い・PC の文言／無応答時の案内行／`s_bus_arm` の診断値／`docs/design/netgd-manager.md:211` が古い）。
+- 成果物：`DC-Toolbox.cdi` sha256 `f87d28d843ae773e644e78ded7f5e77d4fc2b7cac224ae9f3e8f1d678c452189`。**実機では未確認**。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
