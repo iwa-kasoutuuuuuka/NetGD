@@ -3898,6 +3898,14 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 試験（Opus の報告）：netgd-mgr unit 537・store 27・HTTP 44（skip 1）、netgd-menu 145、KOS 警告 0。
 - 信頼度：コードとホスト試験は確認済み。**「戻る」は実機で未確認**（手順 T6）。
 
+### R255
+
+- 日付：2026-12-11。担当：Opus（実装）、Fable（差分の再確認）。問い：R254 の残り（`arch_menu` を網・スレッドが動いたまま呼ぶ）の改善（ユーザーの指示）。
+- 実装（`a30dd5f4`）：HTTP を静かにする（3 秒）→ 失敗しうる手順 → `nm_net_shutdown` → `52 82` → `irq_disable` と maple DMA の待ち → `arch_menu`。`52 82` が断られた後は「press RESET」を出す。
+- Fable：push 可。高・中なし。低：`/api/events` などの長い待ちが `http_hold` を見ない（pcbusy で断ることがある）／`nm_net_shutdown` が戻らなければ表示が止まる（RESET で復帰）／Y のたびに keep-alive が切れる／網が上がらなかった画面では `net_shutdown` を呼ばない。
+- 試験（Opus の報告）：netgd-mgr unit 539・store 27・HTTP 45（skip 1）、KOS 警告 0。
+- 信頼度：コードとホスト試験は確認済み。**実機では未確認**（T6）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
