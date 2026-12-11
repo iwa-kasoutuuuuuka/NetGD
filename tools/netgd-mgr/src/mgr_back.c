@@ -74,7 +74,7 @@ static void step(const char *s)
 static const char *refuse_text(int code)
 {
     switch (code) {
-    case MGR_BACK_DCLOAD:  return "dcload mode: no back here (PC: netgd exit)";
+    case MGR_BACK_DCLOAD:  return "dcload mode: no back here (PC: netgd end --exit)";
     case MGR_BACK_PROMPT:  return "Back refused: answer the question (A / B) first";
     case MGR_BACK_BUSY:    return "Back refused: a job is running on the SD card";
     case MGR_BACK_WRITTEN: return "Back refused: SD written, press RESET instead";

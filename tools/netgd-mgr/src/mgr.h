@@ -350,8 +350,8 @@ void mgr_ui_pad(void);                          /* one pad look (UI thread) */
    for NetGD b4's `52 82 n` (netgd-menu's nm_fw_position), the session ended (DISARM: b4 refuses a disc switch while
    armed), `52 82 n`, and the reboot (KOS arch_menu, as netgd-menu's launch).  The firmware's rstgrace (R242) keeps
    that one reset from going to reset_goto, so the BIOS boots the DC TOOLBOX disc again.
-   Refused: under dcload (`netgd exit` goes back to dcload-ip), while an approval waits or runs, while a job or an image
-   job runs, and once anything was written to the card (NetGD must read the card again: RESET). */
+   Refused: under dcload (`netgd end --exit` goes back to dcload-ip), while an approval waits or runs, while a job or an
+   image job runs, and once anything was written to the card (NetGD must read the card again: RESET). */
 #define MGR_BACK_HOLD_MS 1000u
 enum {
     MGR_BACK_OK = 0,

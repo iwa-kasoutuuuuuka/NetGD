@@ -1470,9 +1470,19 @@ class BackTest(unittest.TestCase):
 
     def test_9_dcload(self):
         s = self.start(mode="dcload")
-        self.assertIn("dcload: 'netgd exit' on the PC ends it", self.screen(s)["lines"])
+        self.assertIn("dcload: 'netgd end --exit' on the PC ends it", self.screen(s)["lines"])
         b = self.back(s)
         self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["session"]), ("dcload", "", 0, 0), b)
+
+    def test_10_real_toolbox_cdi(self):
+        # the DC-Toolbox.cdi of make toolsdisc (mkdcdisc's layout, not the test's): found by its IP.BIN title too
+        if not os.path.exists(TOOLS_CDI):
+            self.skipTest("no DC-Toolbox.cdi (tools/netgd-menu: make toolsdisc)")
+        with open(TOOLS_CDI, "rb") as f:
+            cdi = f.read()
+        s = self.start(extra={"07": {"DC-Toolbox.cdi": cdi, "name.txt": b"DC TOOLBOX\r\n", "NETGD-MGR.TAG": b"tag\r\n"}})
+        b = self.back(s)
+        self.assertEqual((b["result"], b["folder"], b["pos"], b["mounted_number"], b["reboots"]), ("ok", "/07", 4, 7, 1), b)
 
 
 if __name__ == "__main__":

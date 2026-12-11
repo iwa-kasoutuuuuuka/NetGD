@@ -1270,7 +1270,7 @@ static void t_back_pad(void)
     /* the hint row (standalone, nothing written) */
     mgr_ui_render();
     CHECK(!strcmp(host_screen[14], "hold Y 1 s: back to the DC Toolbox menu"));
-    CHECK(strlen("dcload: 'netgd exit' on the PC ends it") <= MGR_UI_COLS);
+    CHECK(strlen("dcload: 'netgd end --exit' on the PC ends it") <= MGR_UI_COLS);
 }
 
 int main(int argc, char **argv)
