@@ -241,7 +241,9 @@ void mgr_ui_render(void)
     if (g_mgr.net_down) mgr_plat_draw(14, "Network off after a failed back: press RESET");
     else if (mgr_reset_required() && st != SES_ARMED) mgr_plat_draw(14, "RESET the Dreamcast now (NetGD reads the card)");
     else if (mgr_reset_required() || g_mgr.leaving) mgr_plat_draw(14, "");
-    else if (g_mgr.mode == MODE_STANDALONE) mgr_plat_draw(14, "hold Y 1 s: back to the DC Toolbox menu");
+    else if (g_mgr.mode == MODE_STANDALONE && mgr_fw_netgd(NULL) == 1)
+        mgr_plat_draw(14, "hold Y 1 s: back to the DC Toolbox menu");
+    else if (g_mgr.mode == MODE_STANDALONE) mgr_plat_draw(14, "no back here (NetGD not found): RESET to leave");
     else mgr_plat_draw(14, "dcload: 'netgd end --exit' on the PC ends it");
     if (g_hb_on) {
         char hb[64];

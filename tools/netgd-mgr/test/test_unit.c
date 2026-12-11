@@ -1283,7 +1283,34 @@ static void t_back_pad(void)
     host_pad_id = 1;
     CHECK(pad_run(0, 10) == 0);
     host_clock_skew = skew0;
-    /* the hint row (standalone, nothing written) */
+    /* the hint row (standalone, nothing written): offered only once the drive is known to be NetGD (52 00 at start,
+       stock-safe); a stock GDEMU's 52 00 and no answer at all do not offer it, and "back" sends it nothing more */
+    {
+        int e0 = sim_e0_packets, pk;
+        CHECK(mgr_fw_netgd(NULL) == -1);                    /* nothing asked yet */
+        mgr_ui_render();
+        CHECK(!strcmp(host_screen[14], "no back here (NetGD not found): RESET to leave"));
+        sim_stock = 1;
+        mgr_gdemu_probe();
+        CHECK(mgr_fw_netgd(NULL) == 0);
+        mgr_ui_render();
+        CHECK(!strcmp(host_screen[14], "no back here (NetGD not found): RESET to leave"));
+        pk = sim_packets;
+        CHECK(mgr_back_run() == MGR_BACK_NOTNETGD);
+        CHECK(sim_packets == pk && sim_e0_packets == e0 && !g_mgr.leaving && !g_mgr.http_hold);
+        mgr_ui_render();
+        CHECK(!strcmp(host_screen[5], "Back refused: GDEMU 5.20.5 is not NetGD"));
+        sim_stock = 0;
+        sim_fw_dead = 1;
+        mgr_gdemu_probe();
+        CHECK(mgr_fw_netgd(NULL) == -1);
+        sim_fw_dead = 0;
+        mgr_gdemu_probe();
+        CHECK(mgr_fw_netgd(NULL) == 1 && sim_e0_packets == e0);
+        CHECK(strlen("Back refused: no NetGD answer to 52 00") <= MGR_UI_COLS);
+        CHECK(strlen("Back failed: 99999 tagged folders (max 32)") <= MGR_UI_COLS);
+        CHECK(strlen("Back failed: no INFO after the session end") <= MGR_UI_COLS);
+    }
     mgr_ui_render();
     CHECK(!strcmp(host_screen[14], "hold Y 1 s: back to the DC Toolbox menu"));
     CHECK(strlen("dcload: 'netgd end --exit' on the PC ends it") <= MGR_UI_COLS);

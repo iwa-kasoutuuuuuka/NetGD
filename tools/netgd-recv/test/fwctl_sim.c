@@ -46,6 +46,7 @@ uint32_t sim_verify_bytes;
 static uint32_t v_crc, v_next = 0xFFFFFFFFu;
 static uint8_t sdw_why, sdw_end;
 int sim_info_calls;
+int sim_info_fail_unarmed;          /* INFO (E0 13) fails (CHECK) while no session is armed */
 int sim_fw_list[256];                /* NetGD b4: the folders with an image in the firmware's order (0-terminated) */
 void sim_sdw_timeout(void) { if (sim_session) sdw_end = 2; sim_session = 0; }
 
@@ -128,6 +129,7 @@ static int sdw(const uint8_t *pkt, void *data, uint32_t alloc, uint32_t *got, ui
     case 0x13: {
         uint8_t b[48];
         sim_info_calls++;
+        if (sim_info_fail_unarmed && !sim_session) { *err = 0x50; return -1; }
         memset(b, 0, sizeof b);
         memcpy(b, "NGSW", 4);
         b[4] = 1;

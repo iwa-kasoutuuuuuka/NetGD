@@ -115,6 +115,8 @@ int fw_test_unit_ready(uint8_t *sense);                     /* 00: 0 = READY; ne
 #define FW_NETGD_GDEMU_WORD 0x05200000u
 #define FW_PROBE_LIMIT_MS   3000u
 enum { FW_PROBE_NETGD = 0, FW_PROBE_NOANSWER = -1, FW_PROBE_OTHER = -2, FW_PROBE_NOTOGDM = -3 };
+/* step 1 alone (52 00, never an E0 packet): FW_PROBE_NETGD when the word is NetGD's, FW_PROBE_OTHER, FW_PROBE_NOANSWER */
+int fw_probe_gdemu(uint32_t *boot, uint32_t *fwv);
 /* out: the VERSION reply (FW_PROBE_NETGD only).  boot / fwv (may be NULL): the 52 00 words when they were read. */
 int fw_probe_netgd(ng_fwinfo_t *out, uint32_t *boot, uint32_t *fwv);
 

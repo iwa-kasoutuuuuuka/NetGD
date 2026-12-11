@@ -73,7 +73,7 @@
 
 ## T6 SD / VMU Manager から DC Toolbox のメニューに戻る（Y を 1 秒、`feat/mgr-back`、2026-12-11）
 
-仕組みは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。**実機では未確認。** ファームは rstgrace（R242・R245）のまま（変えない）。
+仕組みは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。**T6a は実機で確認（LOG R256、フォルダ 02）。T6b〜d は実機未確認。** ファームは rstgrace（R242・R245）のまま（変えない）。
 
 ### 用意
 

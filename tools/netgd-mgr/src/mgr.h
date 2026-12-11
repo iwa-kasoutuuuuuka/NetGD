@@ -234,6 +234,10 @@ int mgr_session_fw_json(jw_t *j);               /* "firmware" object */
 void mgr_g1_boot_check(void);                   /* main thread, before any other thread: lift the G1 bus protection */
 void api_debug(mgr_req_t *rq, mgr_resp_t *rs);  /* GET /api/debug: the G1 bus and the last ATAPI transactions */
 int mgr_reset_required(void);
+/* stock-safe identification for "back" (mgr_session.c): 52 00 only (at start, standalone); 1 = NetGD (52 00 said 5.20.0, or
+   an E0 03 VERSION answered), 0 = another firmware answered 52 00 (word: its version word), -1 = no answer yet */
+void mgr_gdemu_probe(void);
+int mgr_fw_netgd(uint32_t *word);
 void mgr_session_restore_idle(void);            /* "back" failed after arming from idle: ended -> idle (nothing written) */
 
 /* ------------------------------------------------------------------ guard (mgr_guard.c) */
@@ -365,7 +369,8 @@ void mgr_ui_pad(void);                          /* one pad look (UI thread) */
    armed), `52 82 n`, and the reboot (KOS arch_menu, as netgd-menu's launch).  The firmware's rstgrace (R242) keeps
    that one reset from going to reset_goto, so the BIOS boots the DC TOOLBOX disc again.
    Refused: under dcload (`netgd end --exit` goes back to dcload-ip), while an approval waits or runs, while a job or an
-   image job runs, and once anything was written to the card (NetGD must read the card again: RESET). */
+   image job runs, once anything was written to the card (NetGD must read the card again: RESET), and unless the drive
+   is known to be NetGD (mgr_fw_netgd: a stock GDEMU gets 52 00 and nothing else, also from the pad). */
 #define MGR_BACK_HOLD_MS 1000u
 enum {
     MGR_BACK_OK = 0,
@@ -382,6 +387,7 @@ enum {
     MGR_BACK_MOUNT,             /* `52 82 n` was refused (the network is already off then: RESET) */
     MGR_BACK_PCBUSY,            /* a PC connection did not end in time (before anything was touched) */
     MGR_BACK_NETDOWN,           /* an earlier "back" stopped the network and failed: RESET */
+    MGR_BACK_NOTNETGD,          /* 52 00 did not say NetGD (a stock GDEMU, or no answer): no E0 packet is sent */
     MGR_BACK_N
 };
 /* the pure decision before anything is touched */

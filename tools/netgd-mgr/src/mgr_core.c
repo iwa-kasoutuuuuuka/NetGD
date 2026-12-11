@@ -84,7 +84,8 @@ void api_events(mgr_req_t *rq, mgr_resp_t *rs)
             lock_st();
             cur = g_seq;
             unlock_st();
-            if (cur > since || mgr_ms() - t0 >= (uint32_t)tmo * 1000u || g_mgr.quit) break;
+            /* http_hold: "back" waits for every handler (mgr_http_quiesce): the poll answers now */
+            if (cur > since || mgr_ms() - t0 >= (uint32_t)tmo * 1000u || g_mgr.quit || g_mgr.http_hold) break;
             mgr_sleep_ms(100);
         }
         lock_st();
@@ -270,7 +271,7 @@ void api_job_delete(mgr_req_t *rq, mgr_resp_t *rs)
             lock_st();
             run = jb->running || jb->queued;
             unlock_st();
-            if (!run || mgr_ms() - t0 > 20000) break;
+            if (!run || mgr_ms() - t0 > 20000 || g_mgr.http_hold) break;     /* "back" waits for this handler */
             mgr_sleep_ms(50);
         }
     }

@@ -30,7 +30,7 @@ static mgr_back_info_t s_last;
 
 static const char *const s_names[MGR_BACK_N] = {
     "ok", "dcload", "prompt", "busy", "written", "leaving", "noarm", "none", "many", "pos", "disarm", "mount", "pcbusy",
-    "netdown"
+    "netdown", "notnetgd"
 };
 
 const char *mgr_back_code_name(int code) { return code >= 0 && code < MGR_BACK_N ? s_names[code] : "?"; }
@@ -93,6 +93,7 @@ static const char *refuse_text(int code)
     case MGR_BACK_WRITTEN: return "Back refused: SD written, press RESET instead";
     case MGR_BACK_LEAVING: return "Back: already on the way";
     case MGR_BACK_NETDOWN: return "Network is off: press RESET";
+    case MGR_BACK_NOTNETGD: return "Back refused: no NetGD answer to 52 00";
     default:               return "Back refused";
     }
 }
@@ -108,7 +109,12 @@ static int find_toolbox(char *folder, size_t fn, unsigned *number, unsigned *pos
     static char tagged[MGR_SELF_MAX][MGR_SELF_PATH];   /* g_sd held */
     char hits[40] = "";
     int n = mgr_guard_find_tagged(tagged, MGR_SELF_MAX), found = 0, r;
-    if (n > MGR_SELF_MAX) n = MGR_SELF_MAX;
+    if (n > MGR_SELF_MAX) {
+        /* the folders past MGR_SELF_MAX were not kept: "exactly one" could not be told (the ARM refuses every change
+           then, too: self_unknown) */
+        snprintf(why, wn, "Back failed: %d tagged folders (max %d)", n, MGR_SELF_MAX);
+        return MGR_BACK_MANY;
+    }
     for (int i = 0; i < n; i++) {
         mgr_title_t ti;
         if (mgr_title_get(tagged[i], &ti) != 0 || !ti.has_ipbin || strcmp(ti.ip_title, MGR_SELF_TITLE_TOOLS)) continue;
@@ -181,6 +187,19 @@ int mgr_back_run(void)
         }
         return code;
     }
+    /* a firmware that answered 52 00 with another version (a stock GDEMU) gets nothing more: refused at once */
+    {
+        uint32_t w = 0;
+        if (mgr_fw_netgd(&w) == 0) {
+            mgr_ui_note("Back refused: GDEMU %x.%02x.%x is not NetGD", (unsigned)(w >> 24) & 0xFF,
+                        (unsigned)(w >> 16) & 0xFF, (unsigned)(w >> 8) & 0xFF);
+            lock_st();
+            memset(&s_last, 0, sizeof s_last);
+            s_last.code = MGR_BACK_NOTNETGD;
+            unlock_st();
+            return MGR_BACK_NOTNETGD;
+        }
+    }
     /* `leaving` is set under g_st, test and set in one: a VMU write (mgr_vmu_write_begin) either counted before this,
        and the check under the SD lock below sees it, or sees `leaving` and does not start.  New API requests get 503. */
     lock_st();
@@ -223,6 +242,20 @@ int mgr_back_run(void)
     /* again under the lock: a request that came in before `leaving` may have written or started something */
     code = mgr_back_decide(g_mgr.mode, mgr_approval_pending(), job_busy(), mgr_reset_required(), 0);
     if (code != MGR_BACK_OK) return fail(code, 0, refuse_text(code));
+    /* 52 00 was not answered at start: once more (52 00 only, under the SD lock: no other packet meanwhile).  Nothing
+       else goes to the drive unless it says NetGD */
+    if (mgr_fw_netgd(NULL) < 0) {
+        mgr_gdemu_probe();
+        step("52 00");
+    }
+    if (mgr_fw_netgd(NULL) != 1) {
+        uint32_t w = 0;
+        mgr_fw_netgd(&w);
+        if (w) snprintf(why, sizeof why, "Back refused: GDEMU %x.%02x.%x is not NetGD", (unsigned)(w >> 24) & 0xFF,
+                        (unsigned)(w >> 16) & 0xFF, (unsigned)(w >> 8) & 0xFF);
+        else snprintf(why, sizeof why, "%s", refuse_text(MGR_BACK_NOTNETGD));
+        return fail(MGR_BACK_NOTNETGD, 0, why);
+    }
     if ((was = mgr_session_state()) != SES_ARMED) {
         mgr_resp_t rs;
         rs_init(&rs);
@@ -255,9 +288,13 @@ int mgr_back_run(void)
     mgr_session_end(NULL);                      /* unmount, DISARM (b4 refuses `52 82` while armed) */
     {
         ng_sdwinfo_t in;
-        if (fw_sdw_info(&in) == 0 && (in.flags & FW_SDW_INFO_ARMED)) {
+        int ri = fw_sdw_info(&in);
+        if (ri != 0 || (in.flags & FW_SDW_INFO_ARMED)) {
+            /* INFO unanswered: whether b4 still holds the session (and would refuse, or worse take, `52 82`) is not
+               known; refused as when it says armed */
             step("end!");
-            return fail(MGR_BACK_DISARM, 0, "Back failed: the SD session did not end");
+            return fail(MGR_BACK_DISARM, 0, ri != 0 ? "Back failed: no INFO after the session end"
+                                                    : "Back failed: the SD session did not end");
         }
     }
     step("end");

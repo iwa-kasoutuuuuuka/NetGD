@@ -6,6 +6,7 @@
 
 extern char host_pc_root[512];
 extern int host_quiet;
+extern int host_stock;                  /* serve --stock: the drive is a stock GDEMU (fwctl_sim's sim_stock) */
 extern char host_screen[20][64];
 extern int host_banner;                 /* mgr_plat_banner is up */
 extern int host_overflow;               /* texts drawn that are wider than the Dreamcast screen (want 0) */

@@ -117,6 +117,7 @@ int host_open_card(const char *img)
     sim_session = 0;                    /* device 1 answers only while armed */
     sim_protect_lba = 2048;             /* the MBR area and the VBR: writes there are refused (INFO's refused) */
     sim_bus_status = 2;                 /* the G1 bus protection as after a MIL-CD boot: mgr_g1_boot_check lifts it */
+    sim_stock = host_stock;             /* serve --stock: a stock GDEMU 6.0 (52 00 answers 5.20.5, nothing else) */
     return 0;
 }
 
@@ -149,6 +150,7 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         if (rq_query(rq, "refuse_arm", v, sizeof v) > 0) sim_sdw_refuse = atoi(v);
         if (rq_query(rq, "caps", v, sizeof v) > 0) sim_caps = (uint8_t)atoi(v);
         if (rq_query(rq, "fw_dead", v, sizeof v) > 0) sim_fw_dead = atoi(v);
+        if (rq_query(rq, "info_fail_unarmed", v, sizeof v) > 0) sim_info_fail_unarmed = atoi(v);
         if (rq_query(rq, "bus", v, sizeof v) > 0) sim_bus_status = (uint32_t)atoi(v);
         if (rq_query(rq, "vmu_delay", v, sizeof v) > 0) host_vmu_commit_delay_ms = atoi(v);
         if (rq_query(rq, "fw_list", v, sizeof v) > 0) {
@@ -235,6 +237,8 @@ void mgr_host_route(mgr_req_t *rq, mgr_resp_t *rs, int *handled)
         jw_int(j, "session", sim_session);
         jw_str(j, "note", host_screen[5]);
         jw_int(j, "vmu_writes", mgr_vmu_writes_running());
+        jw_int(j, "e0_packets", sim_e0_packets);
+        jw_int(j, "packets", sim_packets);
     } else if (!strcmp(rq->seg[2], "quit")) {
         g_mgr.quit = 1;
         jw_bool(rs_json(rs, 200), "quit", 1);

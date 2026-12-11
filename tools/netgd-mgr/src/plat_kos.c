@@ -306,7 +306,14 @@ void mgr_plat_back_reboot(void)
    listener, fs_dclsocket if up, then KOS net_shutdown - kernel/net/net_core.c: net_thd_kill, the TCP/UDP/socket layers,
    then per netif if_stop + if_shutdown = broadband_adapter.c bba_if_stop (the RX thread joined) and bba_hw_shutdown
    (RT_RXCONFIG = 0: the receiver off, the ASIC_EVT_EXP_PCI G2 interrupt disabled and its handler removed)).  The HTTP
-   handlers have ended their connections already (mgr_http_quiesce): none is inside a socket call meanwhile. */
+   handlers have ended their connections already (mgr_http_quiesce): none is inside a socket call meanwhile.
+   When the bring-up failed (main_kos.c's no-network loop) nm_net_shutdown does not call net_shutdown (net_kos.c: only
+   when up), and that is right: the only failure after the BBA was touched is net_init's -1, and KOS's net_dev_init
+   (kernel/net/net_core.c) then calls if_shutdown itself = bba_hw_shutdown (receiver off, the G2 interrupt disabled and
+   its handler removed) and returns before net_thd_init and the socket layers.  Left over is bba_if_start's RX thread
+   blocked on its semaphore (if_stop is not called for a netif that never ran), with nothing to wake it; interrupts go
+   off before arch_menu anyway (mgr_plat_back_irqoff).  No BBA / no address / no net_init: nothing was started.
+   main_kos.c's loop runs only once the bring-up is final (net_init returned): never under a running net_init. */
 void mgr_plat_back_netdown(void)
 {
     nm_net_shutdown();

@@ -2,7 +2,7 @@
 
      netgd-mgr-host mkimage <img> <MiB> [cluster_bytes]        a FAT32 image (MBR + one partition)
      netgd-mgr-host import <img> <folder> [0:/dest]            copy a folder tree into it
-     netgd-mgr-host serve <img> [--port N] [--mode standalone|dcload] [--pc-root DIR] [--keepalive-ms N] [--quiet]
+     netgd-mgr-host serve <img> [--port N] [--mode standalone|dcload] [--pc-root DIR] [--keepalive-ms N] [--quiet] [--stock]
                                                                the HTTP server on 127.0.0.1 (test routes under /api/test/)
 */
 #include <stdio.h>
@@ -26,7 +26,7 @@ static void *ui_main(void *arg)
 static int usage(void)
 {
     fprintf(stderr, "usage: netgd-mgr-host mkimage <img> <MiB> [cluster] | import <img> <dir> [0:/dest] | serve <img> [options]\n"
-                    "  serve: --port N --mode standalone|dcload --pc-root DIR --no-pc-sources --keepalive-ms N --quiet\n");
+                    "  serve: --port N --mode standalone|dcload --pc-root DIR --no-pc-sources --keepalive-ms N --quiet --stock\n");
     return 2;
 }
 
@@ -51,6 +51,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--pc-root") && i + 1 < argc) snprintf(host_pc_root, sizeof host_pc_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--keepalive-ms") && i + 1 < argc) g_mgr.keepalive_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--quiet")) host_quiet = 1;
+        else if (!strcmp(argv[i], "--stock")) host_stock = 1;
         else if (!strcmp(argv[i], "--no-pc-sources")) no_pc = 1;
         else return usage();
     }

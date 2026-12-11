@@ -1322,7 +1322,7 @@ class BackTest(unittest.TestCase):
     standalone netgd-mgr (tagged), 04 no image, 05 a game, 07 DC TOOLBOX (tagged): b4's list is 01 03 05 07, so the
     Toolbox is n = 4."""
 
-    def start(self, extra=None, toolbox_tag=True, mode="standalone", fw_list="1,3,5,7"):
+    def start(self, extra=None, toolbox_tag=True, mode="standalone", fw_list="1,3,5,7", stock=False):
         tmp = tempfile.mkdtemp(prefix="netgd_mgr_back_")
         self.addCleanup(shutil.rmtree, tmp, True)
         folders = {
@@ -1346,8 +1346,8 @@ class BackTest(unittest.TestCase):
         subprocess.check_call([EXE, "import", img, card], stdout=subprocess.DEVNULL)
         port = free_port()
         log = open(os.path.join(tmp, "server.log"), "w")
-        proc = subprocess.Popen([EXE, "serve", img, "--port", str(port), "--mode", mode, "--keepalive-ms", "200"],
-                                stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen([EXE, "serve", img, "--port", str(port), "--mode", mode, "--keepalive-ms", "200"]
+                                + (["--stock"] if stock else []), stdout=log, stderr=subprocess.STDOUT)
 
         def stop():
             proc.kill()
@@ -1556,6 +1556,64 @@ class BackTest(unittest.TestCase):
         time.sleep(0.2)
         b = self.back(s)
         self.assertEqual((b["result"], b["reboots"]), ("ok", 1), b)
+
+    def test_13_stock_gdemu(self):
+        # the project rule: a stock GDEMU gets 52 00 and nothing else, from the pad as well.  52 00 at start said 5.20.5:
+        # the hint does not offer "back", and Y sends nothing (no E0 03 / E0 10, not even 52 00 again)
+        s = self.start(stock=True)
+        scr = self.screen(s)["lines"]
+        self.assertIn("no back here (NetGD not found): RESET to leave", scr)
+        self.assertNotIn("hold Y 1 s: back to the DC Toolbox menu", scr)
+        st, before = s.req("POST", "/api/test/back?clear=1")
+        self.assertEqual((before["e0_packets"], before["packets"]), (0, 1), before)          # the one 52 00 at start
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["e0_packets"], b["packets"], b["gdemu_mounts"], b["reboots"]),
+                         ("notnetgd", "", 0, 1, 0, 0), b)
+        self.assertEqual((b["netdowns"], b["http_hold"], b["leaving"]), (0, False, False), b)
+        self.assertIn("Back refused: GDEMU 5.20.5 is not NetGD", self.screen(s)["lines"])
+        self.assertEqual(s.req("GET", "/api/info")[0], 200)                                  # the PC still served
+
+    def test_14_no_info_after_the_session_end(self):
+        # review (R254): INFO unanswered after DISARM is not "ended": refused before `52 82`, the network kept
+        s = self.start()
+        s.req("POST", "/api/test/sim?info_fail_unarmed=1")
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["netdowns"], b["leaving"]),
+                         ("disarm", "quiesce lock arm find end!", 0, 0, 0, False), b)
+        self.assertIn("Back failed: no INFO after the session end", self.screen(s)["lines"])
+        s.req("POST", "/api/test/sim?info_fail_unarmed=0")
+        self.assert_idle_again(s)
+
+    def test_15_more_tagged_folders_than_kept(self):
+        # review (R254): past MGR_SELF_MAX (32) tagged folders the rest is not seen: "exactly one" cannot be told
+        extra = dict(("%02d" % n, {"readme.txt": b"x\r\n", "NETGD-MGR.TAG": b"tag\r\n"}) for n in range(10, 43))
+        s = self.start(extra=extra)
+        b = self.back(s)
+        self.assertEqual((b["result"], b["steps"], b["gdemu_mounts"], b["reboots"], b["netdowns"]),
+                         ("many", "quiesce lock arm find!", 0, 0, 0), b)
+        self.assertIn("Back failed: 35 tagged folders (max 32)", self.screen(s)["lines"])
+        self.assert_idle_again(s)
+
+    def test_16_long_poll_does_not_hold_back(self):
+        # review (R255): a GET /api/events long poll (up to 25 s) answers as soon as "back" holds the server, instead
+        # of making it refuse with "the PC is still busy"
+        import threading
+        s = self.start()
+        st, ev = s.req("GET", "/api/events")
+        out = {}
+
+        def poll():
+            t0 = time.time()
+            out["r"] = s.req("GET", "/api/events?since=%d&timeout=20" % ev["seq"])
+            out["t"] = time.time() - t0
+        t = threading.Thread(target=poll)
+        t.start()
+        time.sleep(0.3)                             # the poll is waiting in its handler
+        b = self.back(s)
+        t.join(10)
+        self.assertEqual((b["result"], b["reboots"]), ("ok", 1), b)
+        self.assertEqual(out["r"][0], 200, out)
+        self.assertLess(out["t"], 5, out)
 
     def test_10_real_toolbox_cdi(self):
         # the DC-Toolbox.cdi of make toolsdisc (mkdcdisc's layout, not the test's): found by its IP.BIN title too

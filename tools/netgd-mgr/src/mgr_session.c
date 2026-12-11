@@ -21,6 +21,8 @@ static uint32_t s_refused_base;
 static int s_have_fw = -1;              /* -1 not asked, 0 no NetGD, 1 ok */
 static ng_fwinfo_t s_fw;
 static int s_dev_inited;
+static uint32_t s_gdemu_fw;             /* the 52 00 firmware word (mgr_gdemu_probe); 0 = not answered */
+static int s_netgd_seen;                /* E0 03 VERSION answered "OGDM" once (an ARM got that far) */
 
 int mgr_session_state(void) { return s_state; }
 
@@ -158,6 +160,32 @@ void mgr_g1_boot_check(void)
     s_have_boot = 1;
     unlock_st();
     bus_line();
+    /* standalone: whether "back" may be offered (mgr_fw_netgd).  52 00 only, safe on a stock GDEMU */
+    if (g_mgr.mode == MODE_STANDALONE) mgr_gdemu_probe();
+}
+
+/* 52 00 GDEMU_VERSION alone, the stock record's CDB (fw_probe_gdemu): never an E0 packet, so it may go to a stock
+   GDEMU.  The pad alone must not send a stock firmware anything else (the project rule netgd-menu and netgd-t2 keep):
+   "back" arms the session (E0 03, E0 10) only once this, or an earlier E0 03, said NetGD. */
+void mgr_gdemu_probe(void)
+{
+    uint32_t fw = 0;
+    int r = fw_probe_gdemu(NULL, &fw);
+    lock_st();
+    s_gdemu_fw = r == FW_PROBE_NOANSWER ? 0 : fw;
+    unlock_st();
+    if (r == FW_PROBE_NOANSWER) mgr_log("52 00: no answer");
+    else mgr_log("52 00: GDEMU firmware %08X (%s)", (unsigned)fw, r == FW_PROBE_NETGD ? "NetGD" : "not NetGD");
+}
+
+int mgr_fw_netgd(uint32_t *word)
+{
+    int r;
+    lock_st();
+    r = s_netgd_seen || s_gdemu_fw == FW_NETGD_GDEMU_WORD ? 1 : s_gdemu_fw ? 0 : -1;
+    if (word) *word = s_gdemu_fw;
+    unlock_st();
+    return r;
 }
 
 static void trace_line(const char *what, const fw_xfer_trace_t *t)
@@ -327,7 +355,7 @@ int mgr_session_arm(mgr_resp_t *rs)
         trace_json(j, "trace", &s_dbg_fail);
         return -1;
     }
-    lock_st(); s_have_fw = 1; unlock_st();
+    lock_st(); s_have_fw = 1; s_netgd_seen = 1;   /* fw_version: "OGDM" */ unlock_st();
     if (!(s_fw.caps & FW_CAP_SDW)) {
         jw_str(rs_err(rs, 503, "no_sdw", "this firmware has no SD write session (VERSION caps bit 5)"), "fw", s_fw.fwstr);
         return -1;
@@ -478,7 +506,8 @@ void api_session_end(mgr_req_t *rq, mgr_resp_t *rs)
             if (jb) jb->stop = 1;
         }
         unlock_st();
-        for (uint32_t t0 = mgr_ms(); mgr_busy_job(NULL, 0) && mgr_ms() - t0 < 30000;) mgr_sleep_ms(50);
+        /* http_hold: "back" waits for this handler (mgr_http_quiesce); it refuses anyway while a job runs */
+        for (uint32_t t0 = mgr_ms(); mgr_busy_job(NULL, 0) && mgr_ms() - t0 < 30000 && !g_mgr.http_hold;) mgr_sleep_ms(50);
         if (mgr_busy_job(busy, sizeof busy)) { jw_str(rs_err(rs, 409, "busy", "the job did not stop"), "job", busy); return; }
     }
     lock_sd();

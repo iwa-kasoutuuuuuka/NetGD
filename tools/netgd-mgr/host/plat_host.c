@@ -30,6 +30,7 @@
 
 char host_pc_root[512] = ".";
 int host_quiet;
+int host_stock;
 char host_screen[20][64];
 
 /* the tests move the clock: it can start anywhere (a wrap of the 32 bits included) and step both ways */
