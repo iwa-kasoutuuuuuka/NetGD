@@ -1,6 +1,7 @@
 """netgd.client against the fake DC: transport, ranges, retries, errors, guard, approvals, session."""
 
 import io
+import re
 import threading
 import time
 import unittest
@@ -8,6 +9,7 @@ import unittest
 from support import DcTest, pattern
 
 from netgd import client as cl
+from netgd import msg
 
 
 class SessionTest(DcTest):
@@ -238,6 +240,56 @@ class ApprovalTest(DcTest):
         self.c.delete("/BIG", recursive=True)
         self.assertLess(time.monotonic() - t0, 5)
         self.assertEqual(self.dc.approvals, {})
+
+
+class MessageTest(unittest.TestCase):
+    """R262 N3: every DC error code has a ja/en pair, the pairs take the same arguments"""
+
+    def tearDown(self):
+        msg.set_lang(None)
+
+    def test_pairs_take_the_same_arguments(self):
+        pat = re.compile(r"%\((\w+)\)")
+        for table in (msg.M, msg.E, msg.REASONS):
+            for key, pair in table.items():
+                self.assertEqual(len(pair), 2, key)
+                self.assertEqual(sorted(pat.findall(pair[0])), sorted(pat.findall(pair[1])), key)
+
+    def test_every_client_error_code_has_a_message(self):
+        for code in cl.ERRORS:
+            self.assertIn(code, msg.E, code)
+
+    def test_every_netgd_mgr_error_code_has_a_message(self):
+        import os
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "netgd-mgr", "src")
+        if not os.path.isdir(src):
+            self.skipTest("tools/netgd-mgr/src not here")
+        pat = re.compile(r'(?:rs_err|error_json|early)\([^,()]*,\s*(?:\d+\s*,\s*)?"([a-z_]+)"')
+        codes = set()
+        for name in os.listdir(src):
+            if name.endswith(".c"):
+                with open(os.path.join(src, name), encoding="utf-8", errors="replace") as f:
+                    codes.update(pat.findall(f.read()))
+        self.assertIn("leaving", codes)
+        self.assertIn("no_sdw", codes)
+        self.assertEqual(sorted(c for c in codes if c not in msg.E), [])
+
+    def test_leaving(self):
+        self.assertIs(cl.error_from(503, {"error": "leaving", "message": "x"}).__class__, cl.Unavailable)
+        for lang, word in (("ja", "DC Toolbox"), ("en", "going back to the DC Toolbox menu")):
+            msg.set_lang(lang)
+            self.assertIn(word, msg.describe_error("leaving", "", {"message": "x"}))
+        msg.set_lang("ja")
+        self.assertNotEqual(msg.describe_error("leaving"), "leaving")
+
+    def test_no_sdw_leads_with_the_dc_message(self):
+        for lang in ("ja", "en"):
+            msg.set_lang(lang)
+            s = msg.describe_error("no_sdw", "not NetGD: 52 00 reports another GDEMU firmware")
+            self.assertTrue(s.startswith("not NetGD: 52 00"), s)
+            s = msg.describe_error("no_sdw", "", {"message": "no answer to 52 00"})
+            self.assertTrue(s.startswith("no answer to 52 00"), s)
+            self.assertEqual(msg.describe_error("no_sdw"), msg.E["no_sdw"][lang == "en"])
 
 
 if __name__ == "__main__":

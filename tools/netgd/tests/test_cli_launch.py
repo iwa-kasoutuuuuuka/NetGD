@@ -103,6 +103,20 @@ class CliTest(DcTest):
         self.assertEqual(code, 1)
         self.assertIn("つながりません", err)
 
+    def test_no_sdw_leads_with_the_dreamcast_message(self):
+        """R262 N3: the DC says why ARM was refused; the CLI must not claim the firmware lacks SDW instead"""
+        self.dc.fw_sdw = False
+        self.dc.no_sdw_message = "no answer to 52 00 (GDEMU version): no E0 command sent"
+        for lang, hint in (("ja", "SD 書き込みセッションを始められません"), ("en", "cannot start the SD write session")):
+            code, _out, err = self.run_cli("--lang", lang, "ls", "/")
+            self.assertEqual(code, 1)
+            line = err.strip()
+            self.assertIn(hint, line)
+            self.assertLess(line.index("no answer to 52 00"), line.index(hint), line)
+            self.assertNotIn("対応していません", line)
+            self.assertNotIn("has no SD write session", line)
+            self.assertEqual(line.count("no answer to 52 00"), 1, line)
+
     def test_vmu_commands(self):
         self.dc.vmu_add("a1", "SAVE1", vmufs.make_vms("SAVE ONE", b"x" * 20))
         code, out, _ = self.run_cli("vmu", "ls")

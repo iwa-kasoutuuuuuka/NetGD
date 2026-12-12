@@ -540,7 +540,10 @@ def report_error(c, e):
         text = t("connect_fail", host="%s:%d" % (c.a.host, c.a.port))
     elif isinstance(e, cl.NetgdError):
         dc = (e.body or {}).get("message") or ""
-        text = msg.describe_error(e.code, "", e.body) + ((" (%s)" % dc) if dc else "")
+        if e.code in msg.DC_FIRST:          # the DC's own message first ("not NetGD (52 00)" ...), then the hint
+            text = msg.describe_error(e.code, dc, e.body)
+        else:
+            text = msg.describe_error(e.code, "", e.body) + ((" (%s)" % dc) if dc else "")
         if not e.code:
             text = str(e)
     elif isinstance(e, launchmod.LaunchError):

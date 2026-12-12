@@ -115,7 +115,8 @@
 | `if_match_required` | 428 | | |
 | `io_error` | 500 | SD・VMU の読み書きの失敗 | |
 | `internal` | 500 | | |
-| `no_sdw` | 503 | ファームが SD 書き込みセッション（VERSION の bit 5 `FW_CAP_SDW`）を持たない／NetGD でない | `fw` |
+| `no_sdw` | 503 | NetGD でない・答えない（`52 00` の関門、§5.2）／ファームが SD 書き込みセッション（VERSION の bit 5 `FW_CAP_SDW`）を持たない。`message` が理由 | `fw`、`gdemu`、`bus`、`step` |
+| `leaving` | 503 | 「戻る」（DC Toolbox のメニューへ）の途中。以後の要求は全部これ | |
 | `arm_failed` | 503 | ARM が断られた・INFO で armed にならない・FAT32 をマウントできない | `why` |
 | `vmu_unreadable` | 503 | VMU が読めない | `slot` |
 | `no_space` | 507 | 空きが足りない | `need`, `free` |
@@ -208,11 +209,25 @@ SD に触らない（ARM しない）。いつでも速く答える。
 
 最初の `/api/sd/*` の要求、または `POST /api/session/arm` で：
 
-1. G1 バス保護を外す（`fw_bus_enable`、netgd-ogfput / netgd-recv と同じ）→ `E0 03` VERSION。NetGD でない、`FW_CAP_SDW` が無い → `503 no_sdw`。
-2. `E0 10 "NGSW"` に 600 秒 → INFO（`E0 13`）で armed を確かめる。armed でなければ**デバイス 1 に触らず** `503 arm_failed`。
-3. スレーブの BSY を 3 秒まで見て `g1_ata_init` → FAT32 の**速いマウント**（netgd-recv R217 と同じ）。FAT32 でなければ `503 arm_failed`（`why: "not_fat32"`）、DISARM。
-4. 作業スレッドが 30 秒ごとに INFO を出す（ファームの無通信タイムアウトを延ばす）。INFO で armed でない・`refused` が増えた → `lost`。
-5. `lost` になったら FatFs をアンマウントし（書きかけのキャッシュは捨てる）、進行中の汎用アップロードとイメージのジョブを止める（イメージは `NETGD.CKP` から再開できる）。
+1. **`52 00` の関門**（純正 GDEMU には `E0` を 1 個も送らない。`mgr_gdemu_probe`・`mgr_fw_netgd`、段階 0・R259・R260）：
+   この起動で NetGD と分かっていなければ（`52 00` が 5.20.0 と答えた、か前に `E0 03` が答えた）、G1 バス保護を確かめて
+   （`fw_bus_status` が 3 でなければ `fw_bus_enable`）`52 00` GDEMU_VERSION **だけ**を送る。答えが無ければ
+   `fw_xfer_recover(2000)`（コマンドは送らない：デバイス 0 を選び STATUS を読み、残りのデータを捨てる）→ 必要ならバス保護を外し直す
+   → `52 00` を **1 回だけ**送り直す（最悪で約 8 秒）。
+   - 別の版が答えた（純正など）→ `503 no_sdw`（`"not NetGD: 52 00 reports another GDEMU firmware (no E0 command sent)"`、
+     `gdemu` に版、`bus`）。答えは覚えておき、次の ARM でも `52 00` を送り直さない。
+   - 送り直しても答えが無い → `503 no_sdw`（`"no answer to 52 00 (GDEMU version): no E0 command sent"`、`bus`）。
+     覚えないので、次の ARM でまた `52 00` から試す。
+   - DC の画面の 5 行目に `ARM refused: not NetGD (52 00)` / `ARM refused: no answer to 52 00`。PC 側（`tools/netgd`）は
+     この `message` を先頭に出す（R262 N3）。
+   - 単体起動では起動時（`mgr_g1_boot_check`）にも同じ `52 00` を送る（「戻る」を出してよいかの判定）。
+2. G1 バス保護を外す（`fw_bus_enable`、netgd-ogfput / netgd-recv と同じ）→ `E0 03` VERSION。失敗したら `fw_xfer_recover` の後に
+   1 回だけ送り直す。答えが無い → `503 no_sdw`（バス保護が残っている／`E0 03` に答えない、`step`・`trace`）。
+   `FW_CAP_SDW`（bit 5）が無い → `503 no_sdw`（`fw`）。
+3. `E0 10 "NGSW"` に 600 秒 → INFO（`E0 13`）で armed を確かめる。armed でなければ**デバイス 1 に触らず** `503 arm_failed`。
+4. スレーブの BSY を 3 秒まで見て `g1_ata_init` → FAT32 の**速いマウント**（netgd-recv R217 と同じ）。FAT32 でなければ `503 arm_failed`（`why: "not_fat32"`）、DISARM。
+5. 作業スレッドが 30 秒ごとに INFO を出す（ファームの無通信タイムアウトを延ばす）。INFO で armed でない・`refused` が増えた → `lost`。
+6. `lost` になったら FatFs をアンマウントし（書きかけのキャッシュは捨てる）、進行中の汎用アップロードとイメージのジョブを止める（イメージは `NETGD.CKP` から再開できる）。
 
 `POST /api/session/arm`：本体なし。`idle`・`lost`・`ended` から ARM して `200 {"session": {...}, "sd": {...}}`。`armed` ならそのまま `200`。`lost` からの再 ARM では FAT を読み直す（速いマウント）。
 

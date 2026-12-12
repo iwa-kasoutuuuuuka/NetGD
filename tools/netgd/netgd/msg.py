@@ -105,7 +105,14 @@ E = {
     "file_crc_mismatch": ("ファイル全体の CRC が合いません", "whole-file CRC mismatch"),
     "verify_mismatch": ("読み戻しの CRC が合いません", "read-back CRC mismatch"),
     "io_error": ("SD / VMU の読み書きに失敗しました", "SD / VMU I/O error"),
-    "no_sdw": ("ファームが SD 書き込みセッションに対応していません（NetGD b4 の SDW 付きのファームが必要）", "the firmware has no SD write session (NetGD b4 with SDW needed)"),
+    "no_sdw": ("SD 書き込みセッションを始められません（SD への書き込みには NetGD b4 以降の SDW 付きのファームが必要です）",
+               "cannot start the SD write session (SD writes need NetGD b4 or later with SDW)"),
+    "leaving": ("Dreamcast が DC Toolbox のメニューに戻るところです（netgd-mgr を起動し直してから、もう一度やり直してください）",
+                "the Dreamcast is going back to the DC Toolbox menu (start netgd-mgr again, then retry)"),
+    "length_required": ("Content-Length が必要です", "Content-Length required"),
+    "forbidden": ("Dreamcast に断られました", "refused by the Dreamcast"),
+    "method_not_allowed": ("このパスには使えない要求です", "method not allowed for this path"),
+    "internal": ("Dreamcast の中でエラーが起きました（メモリ不足など）", "internal error on the Dreamcast (out of memory ...)"),
     "arm_failed": ("SD 書き込みセッションを開始できません", "cannot start the SD write session"),
     "vmu_unreadable": ("VMU を読めません", "cannot read the VMU"),
     "no_space": ("SD カードの空きが足りません", "not enough free space on the SD card"),
@@ -139,8 +146,19 @@ def t(key, **kw):
     return s % kw if kw else s
 
 
+# codes whose text leads with the Dreamcast's own message: it says what really happened ("not NetGD (52 00)",
+# "no answer to 52 00", "the G1 bus protection is still on", ...), the localized text after it is only the hint
+DC_FIRST = frozenset(("no_sdw",))
+
+
 def describe_error(code, message="", body=None):
-    """Localized one-line text for an API error code (falls back to the DC's English message)."""
+    """Localized one-line text for an API error code (falls back to the DC's English message).
+    For DC_FIRST codes the DC's message (`message`, else body["message"]) comes first."""
+    if code in DC_FIRST:
+        ja, en = E[code]
+        s = en if lang() == "en" else ja
+        dc = message or (body or {}).get("message") or ""
+        return ("%s: %s" if lang() == "en" else "%s：%s") % (dc, s) if dc else s
     if code in E:
         ja, en = E[code]
         s = en if lang() == "en" else ja

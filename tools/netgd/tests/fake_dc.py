@@ -316,7 +316,8 @@ class FakeDC(object):
 
     def _arm(self):
         if not self.fw_sdw:
-            raise ApiError(503, "no_sdw", "the firmware has no SD write session", fw="stock")
+            raise ApiError(503, "no_sdw", getattr(self, "no_sdw_message", "the firmware has no SD write session"),
+                           fw="stock")
         if self.state != "armed":
             self.state, self.lost_reason, self.armed_at = "armed", None, self.clock()
             self._event(type="session", state="armed")

@@ -107,6 +107,7 @@ ERRORS = {
     "etag_mismatch": PreconditionFailed, "if_match_required": PreconditionFailed,
     "crc_mismatch": CrcMismatch, "file_crc_mismatch": FileCrcMismatch, "verify_mismatch": FileCrcMismatch,
     "no_sdw": Unavailable, "arm_failed": Unavailable, "vmu_unreadable": Unavailable,
+    "leaving": Unavailable,
     "no_space": NoSpace, "vmu_full": NoSpace,
     "src_io": JobFailed, "stopped": JobFailed,
 }
