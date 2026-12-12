@@ -3950,6 +3950,15 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 未確認：T5（`/NETGD/TOOLS` 版）、純正 GDEMU での動き。
 - 信頼度：確認済み（実機）。
 
+### R262
+
+- 日付：2026-12-12。担当：Fable（デバッグ、ユーザーの指定）。問い：main（`bb9c5db67`）の DC Toolbox 全体（`3bf1c6bb..`）に不具合があるか。
+- 結論：高・中なし。新規の低 5：N1 カードの古い `/NETGD/TOOLS/NGMGR.BIN` が組み込みより黙って優先（`nm_tools.c:53`）／N2 `DCLOAD_IP` が netgd-mgr の `NET_IP` に渡らない（`tools_bins.sh:42`）／N3 PC 側が `leaving` を知らず `no_sdw` の文が合わない（`msg.py`）／N4 BBA で `install-mgr` すると DC TOOLBOX が 2 つになり「戻る」が断る／N5 注釈と `.new` の残り。
+- 通っていない実機の経路：T5（カード版）、Y:Network の後の Tools 起動、純正 GDEMU。
+- 今直す候補：PC の文言（N3）、N2、`docs/design/netgd-manager.md:211`、N1 の表示。
+- 試験（Fable の実行）：netgd-menu 145 件、netgd-mgr unit 552・store 27・HTTP 51（skip 3）。
+- 信頼度：コードの読みとホスト試験。直していない。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
