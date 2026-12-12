@@ -66,11 +66,12 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
 | 行 | A | 右側の表示 |
 |----|---|-----------|
 | Information | 今までの情報画面（X で出ていたもの。A で引き渡し方の切り替え、B で Tools メニューへ） | `firmware, card, hand-off` |
-| SD / VMU Manager | netgd-mgr を起動 | `SD card   524788 bytes`／`built-in  …`／`not available`／`needs the NetGD firmware` |
+| SD / VMU Manager | netgd-mgr を起動 | `SD card   524788 bytes`／`SD card (differs) 542612 bytes`／`built-in  …`／`not available`／`needs the NetGD firmware` |
 | dcload-ip | dcload-ip を起動 | 同上 |
 | Back | 元の画面へ（B と同じ） | |
 
 - 上下で選ぶ。B（B が固まっているときは START）で元の画面へ。tool の行では下に、カードの `/NETGD/TOOLS/<名前>.BIN` の状態・組み込み版の大きさ・A で何が起動するかが出る。
+- `SD card (differs)`：カードのファイルが起動に使われ、その大きさが組み込み版と違う（古い `/NETGD/TOOLS` のファイルが新しい組み込み版より黙って優先されるのを見えるように。R262 N1）。大きさ（`f_stat`）だけを比べ、ファイルは読まない（同じ大きさで中身が違うものは見分けない）。下の行も `A starts the SD card's copy (differs in size).`。
 - **Y**（tool の行）：カードに使えるファイルがあっても**組み込み版**を起動する（カードのファイルが壊れていても tool を使えるように）。
 - 起動：A →「Loading … from the SD card …」→（カードから読むときは RAM に読み込む）→「Starting SD / VMU Manager …」と、出どころ・大きさ・CRC-32 を 0.7 秒出す → 起動。tool からメニューへ直接は戻らない（arch_exec はメニューを消す）。**SD / VMU Manager からは Y を 1 秒押し続けるとこのメニューに戻れる**（2026-12-11、`feat/mgr-back`。実機ではフォルダ 02 の DC TOOLBOX → Manager → Y でこの一覧が出た（LOG R256、T6a）。PC が読んだ後・書いた後の拒否・dcload の下（T6b〜d）は実機未確認）：Manager がカードで `NETGD-MGR.TAG` のある `DC TOOLBOX` のフォルダ（ちょうど 1 つ）を探し、SD セッションを終えてから `52 82 n` でそのフォルダをマウントし直して再起動する。rstgrace（R242）のファームで BIOS がこのディスクを起動し、メニューが最初から出る。SD に何か書いた後・許可の質問中・ジョブ中・dcload の下・NetGD と分からないとき（純正 GDEMU）では断る（書いた後は今までどおりリセット → GDmenu → DC TOOLBOX）。詳しくは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。dcload-ip からは戻らない（本体をリセット → GDmenu）。メニューは変えていない（Manager がカードで決めるので、メニューからの引き渡しは要らない）。
 - 読めなかった・メモリが足りないときは、何も手放さずに Tools メニューに戻り、ステータス行に理由（組み込み版があれば `(Y: built-in)`）。

@@ -788,6 +788,8 @@ static void tool_summary(const nm_ui_t *ui, int id, char *out, size_t n)
     const nm_tool_t *t = &ui->tools[id];
     int src = nm_tool_choose(t, 0);
     if (tool_blocked(ui, id)) snprintf(out, n, "needs the NetGD firmware");
+    else if (src == NM_TSRC_SD && nm_tool_sd_differs(t))       /* row: 19 + 18 + up to 7 digits + 6 <= NM_COLS */
+        snprintf(out, n, "SD card (differs) %u bytes", (unsigned)t->sd_size);
     else if (src == NM_TSRC_SD) snprintf(out, n, "SD card   %u bytes", (unsigned)t->sd_size);
     else if (src == NM_TSRC_BUILTIN) snprintf(out, n, "built-in  %u bytes", (unsigned)t->builtin_size);
     else snprintf(out, n, "not available");
@@ -839,7 +841,9 @@ static void draw_tools(nm_ui_t *ui)
         if (t->builtin) nm_screen_printf(&ui->scr, 12, 1, NM_ATTR_NORMAL, "Built-in  %u bytes", (unsigned)t->builtin_size);
         else nm_screen_put(&ui->scr, 12, 1, "Built-in  none in this build", NM_ATTR_NORMAL);
         if (tool_blocked(ui, id)) nm_screen_put(&ui->scr, 14, 1, "Not offered: the drive is not NetGD.", NM_ATTR_DIM);
-        else if (nm_tool_choose(t, 0) == NM_TSRC_SD) nm_screen_put(&ui->scr, 14, 1, "A starts the SD card's copy.", NM_ATTR_DIM);
+        else if (nm_tool_choose(t, 0) == NM_TSRC_SD)
+            nm_screen_put(&ui->scr, 14, 1, nm_tool_sd_differs(t) ? "A starts the SD card's copy (differs in size)."
+                                                                 : "A starts the SD card's copy.", NM_ATTR_DIM);
         else if (t->builtin) nm_screen_put(&ui->scr, 14, 1, "A starts the built-in copy.", NM_ATTR_DIM);
         else nm_screen_put(&ui->scr, 14, 1, "Put the .BIN on the card to use it.", NM_ATTR_DIM);
         nm_screen_put(&ui->scr, 15, 1, "The menu stops; reset the console to come back.", NM_ATTR_DIM);

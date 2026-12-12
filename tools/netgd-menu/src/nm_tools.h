@@ -14,7 +14,7 @@
 
 #define NM_TOOL_MIN 1024u                       /* smaller is no program (dcload-ip's loader.bin is about 24 KiB) */
 /* Larger is refused: arch_exec copies the image to 0x8C010000 from a trampoline on the main thread's stack near the top of
-   the 16 MiB, and the image read from the card needs a buffer of its size besides the running menu (plat_kos.c checks the
+   the 16 MiB, and the image read from the card needs a buffer of its size besides the running menu (tools_kos.c checks the
    copy never reaches the trampoline).  netgd-mgr.bin is about 0.5 MiB. */
 #define NM_TOOL_MAX (4u * 1024u * 1024u)
 
@@ -54,6 +54,13 @@ int nm_tool_choose(const nm_tool_t *t, int force_builtin);
 /* Read the card's copy into buf (cap bytes, at least the size rounded up to 4; the rest is zero).  The file must still have
    `size` bytes, read in full, and must not be an ELF.  0 = ok; -1 = failed, *why says why (one screen line). */
 int nm_tool_read_sd(int id, uint32_t size, uint8_t *buf, uint32_t cap, char *why, size_t whyn);
+/* 1: A starts the card's copy (NM_TSD_OK) and there is a built-in copy of another size: the menu says so ("SD card
+   (differs)"), as an old /NETGD/TOOLS file would otherwise silently win over a newer build.  Only the sizes (f_stat), the
+   card's file is not read for this (a copy of the same size and other bytes is not told apart). */
+static inline int nm_tool_sd_differs(const nm_tool_t *t)
+{
+    return t->sd == NM_TSD_OK && t->builtin && t->sd_size != t->builtin_size;
+}
 /* the size arch_exec copies: rounded up to whole 32-bit words */
 static inline uint32_t nm_tool_exec_size(uint32_t size) { return (size + 3u) & ~3u; }
 

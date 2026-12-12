@@ -2532,9 +2532,9 @@ class TestTools(UiBase):
     def test_sd_copy_wins_and_y_starts_the_built_in_one(self):
         img = self.lib({"/NETGD/TOOLS/NGMGR.BIN": self.SD_MGR})
         r = self.tools(img, "scan X D dump A t:1000", "--builtin", "ngmgr:40000")
-        self.assertEqual(r.screens[0][1][5].rstrip(), "> SD / VMU Manager SD card   3081 bytes")
+        self.assertEqual(r.screens[0][1][5].rstrip(), "> SD / VMU Manager SD card (differs) 3081 bytes")   # 40000 built in
         self.assertIn("Y:Start the built-in copy", self.screen(r, 0))
-        self.assertIn("A starts the SD card's copy.", self.screen(r, 0))
+        self.assertIn("A starts the SD card's copy (differs in size).", self.screen(r, 0))
         self.assertEqual((r.tool["id"], r.tool["src"]), ("0", "1"), r.text)          # SD / VMU Manager from the SD card
         self.assertEqual(r.exec["size"], "3084", r.text)
         self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(words(self.SD_MGR)), r.text)
@@ -2547,6 +2547,23 @@ class TestTools(UiBase):
         self.assertEqual(int(r.exec["crc"], 16), zlib.crc32(builtin_bytes(0, 40000)), r.text)
         self.assertIn("the copy built into this menu", r.exec_screen)
         self.assert_given_back(r)
+
+    def test_sd_copy_of_another_size_than_the_built_in_one_is_marked(self):
+        """R262 N1: an old /NETGD/TOOLS file silently won over a newer built-in copy: the row and the hint say it differs"""
+        big = bytes([0x11]) + bytes(4 * 1024 * 1024 - 1)                      # NM_TOOL_MAX: the widest size there is
+        img = self.lib({"/NETGD/TOOLS/NGMGR.BIN": big, "/NETGD/TOOLS/DCLOAD.BIN": self.SD_MGR})
+        r = self.tools(img, "scan X D dump D dump", "--builtin", "ngmgr:40000", "--builtin", "dcload:%d" % len(self.SD_MGR))
+        rows = r.screens[0][1]
+        self.assertEqual(rows[5].rstrip(), "> SD / VMU Manager SD card (differs) 4194304 bytes", r.text)
+        self.assertLessEqual(len(rows[5].rstrip()), 53)
+        self.assertEqual(rows[6].rstrip(), "  dcload-ip        SD card   3081 bytes", r.text)    # same size: not marked
+        self.assertIn("A starts the SD card's copy (differs in size).", self.screen(r, 0))
+        self.assertIn("Y:Start the built-in copy", self.screen(r, 0))
+        self.assertIn("A starts the SD card's copy.", self.screen(r, 1))
+        self.assertNotIn("differs", r.screens[1][1][14])
+        # no built-in copy: nothing to differ from
+        r = self.tools(img, "scan X D dump")
+        self.assertEqual(r.screens[0][1][5].rstrip(), "> SD / VMU Manager SD card   4194304 bytes", r.text)
 
     def test_built_in_copy_when_the_card_has_none(self):
         r = self.tools(self.lib(), "scan X D D A t:1000", "--builtin", "dcload:22681")
