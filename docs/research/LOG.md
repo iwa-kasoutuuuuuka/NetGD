@@ -3959,6 +3959,14 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 試験（Fable の実行）：netgd-menu 145 件、netgd-mgr unit 552・store 27・HTTP 51（skip 3）。
 - 信頼度：コードの読みとホスト試験。直していない。
 
+### R263
+
+- 日付：2026-12-12。担当：Opus（実装）、Sonnet（レビュー）。問い：R262 の低 4 件の修正（`fix/toolbox-polish`）。
+- 実装（`f88043cb0`・`44f96f089`・`7267c8945`）：PC の `leaving`／`no_sdw` の文（DC の message を先に）／`tools_bins.sh` が netgd-mgr にも IP を渡し専用の空の build dir で作る／設計書 §5.2 の `52 00` の関門／Tools の行の `SD card (differs)`（大きさだけの比較）。
+- Sonnet：直すべき不具合なし。実機に入れてよい、push 可。
+- 試験（Opus）：netgd PC 504（skip 1）、netgd-menu 146、KOS 警告 0。
+- 成果物：`DC-Toolbox.cdi` sha256 `b268679e38dc06d78c8f8d5f6a7977ec149ddf3656237f071ead3f5b7b8e7e5f`。**実機では未確認**。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
