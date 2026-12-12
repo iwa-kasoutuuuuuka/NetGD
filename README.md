@@ -76,6 +76,8 @@ The plan and priorities for what remains (image formats, `CD_READ` variants, rob
 - [使い方 / Using it with the Dreamcast](docs/guide/usage.md) — SD の置き方、イメージの形式、GDmenu、ボタン、`GDEMU.ini`、既知の制限 / SD layout, image formats, GDmenu, the button, `GDEMU.ini`, known limits
 - [パソコンソフトの使い方 / PC software](docs/guide/pc-software.md) — `netgd` のコマンド・GUI・MCP、VMU、トラブルシューティング / the `netgd` command, GUI and MCP, VMUs, troubleshooting
 
+画面写真つきの操作ガイド（Dreamcast の画面と PC ソフト、日本語）：[docs/manual/index.html](docs/manual/index.html)（GitHub 上では HTML のソースが表示されます。clone か ZIP で取得してブラウザで開いてください）。
+
 ## クイックスタート / Quick start
 
 詳しい手順は上の[導入方法](docs/guide/install.md)にあります。以下は要点です。 / The full procedure is in the [installation guide](docs/guide/install.md) above; this is the short version.

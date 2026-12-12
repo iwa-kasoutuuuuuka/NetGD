@@ -1,0 +1,149 @@
+<section id="prepare">
+<h2>準備するものとつなぎ方</h2>
+<table>
+<tr><th>必要なもの</th><th>説明</th></tr>
+<tr><td>Dreamcast + NetGD を入れた GDEMU 6.0 基板</td><td>NetGD は、GD-ROM ドライブの代わりをする基板のためのファームウェア（基板を動かすプログラム）です。</td></tr>
+<tr><td>SD カード（FAT32）とカードリーダー</td><td>ゲームと NetGD のファイルを入れます。</td></tr>
+<tr><td>BBA と LAN ケーブル</td><td>BBA は Dreamcast の有線 LAN アダプタ（ブロードバンドアダプタ）です。PC から SD や VMU を操作するときに使います。遊ぶだけなら要りません。</td></tr>
+<tr><td>PC（Windows）</td><td>Python 3.10 以上と、このリポジトリの <code>tools\netgd</code> を使います。<code>netgd start</code> には DreamSDK の <code>dc-tool-ip</code>（PC から Dreamcast へプログラムを送る道具）も使います。</td></tr>
+</table>
+
+<p>NetGD の書き込み方（SWD、純正ファームウェアは消えて戻せません）と <code>NETGD.BIT</code> の用意は、このガイドでは扱いません。先に<a href="../../README.md">リポジトリの README</a> と<a href="../guide/install.md">導入方法</a>を読んでください。</p>
+
+<h3>ケーブルと IP アドレス</h3>
+<p>IP アドレスは、ネットワーク上の機器の番号です。PC と Dreamcast を LAN ケーブルで直接つなぎます。</p>
+<table>
+<tr><th>機器</th><th>IP アドレス</th><th>サブネットマスク</th></tr>
+<tr><td>PC</td><td><code>192.168.10.1</code>（自分で設定）</td><td><code>255.255.255.0</code></td></tr>
+<tr><td>Dreamcast</td><td><code>192.168.10.2</code>（設定済み）</td><td><code>255.255.255.0</code></td></tr>
+</table>
+<ol class="steps">
+<li>Dreamcast の電源を切った状態で、BBA と PC を LAN ケーブルでつなぎます。</li>
+<li>Windows の「設定」→「ネットワークとインターネット」→「イーサネット」で、「IP 割り当て」の「編集」を押し、「手動」を選んで IPv4 をオンにします。</li>
+<li>IPv4 の IP アドレスに <code>192.168.10.1</code>、サブネットマスク（またはプレフィックス長 24）を入れます。ゲートウェイは空欄にします。</li>
+</ol>
+</section>
+
+<section id="sdcard">
+<h2>SD カードの中身</h2>
+<pre><code>（SD カードの一番上）
+  NETGD.BIT        基板の回路データ（必須）
+  NETGD.OGF        ファームウェアの更新ファイル（任意）
+  GDEMU.ini        設定ファイル（任意）
+  01/              GDmenu（電源を入れると最初に出るメニュー）
+  02/              DC TOOLBOX
+    DC-Toolbox.cdi
+    name.txt       中身は「DC TOOLBOX」
+    NETGD-MGR.TAG  このフォルダを守るための目印
+  03/              ゲーム
+  04/              ゲーム
+  ...</code></pre>
+<ul>
+<li>カードは <strong>FAT32</strong>（パーティションは 1 つ）にします。</li>
+<li>ゲームのフォルダ名は 2〜4 桁の数字です（<code>03</code>、<code>100</code> など）。<code>08</code> と <code>008</code> のように同じ番号を 2 つ作らないでください。</li>
+<li><code>name.txt</code> は、題名を 1 行だけ書いたファイルです。</li>
+<li><code>GDEMU.ini</code> で使える項目は <code>reset_goto</code>、<code>open_time</code>、<code>detect_time</code> だけです。普通は <code>reset_goto=1</code>（リセットで GDmenu に戻る）にします。変えたら電源を入れ直します。</li>
+<li>任意で <code>NETGD/TOOLS/</code> フォルダに <code>NGMGR.BIN</code>、<code>DCLOAD.BIN</code> を置けます。置くと DC TOOLBOX に入っている版より<strong>こちらが優先</strong>されます。普段は置かないのがおすすめです。</li>
+</ul>
+</section>
+
+<section id="addgame">
+<h2>ゲーム（自作ソフトなど）の追加</h2>
+<h3>カードリーダーで追加する</h3>
+<ol class="steps">
+<li>Dreamcast の電源を切ってから、SD カードを抜いて PC に入れます。</li>
+<li>空いている番号のフォルダ（<code>03</code> 以降）を作ります。</li>
+<li>イメージ（ディスクの中身をファイルにしたもの）を<strong>1 つだけ</strong>入れます。使える形は次のとおりです。
+  <ul>
+  <li><code>.gdi</code> と、そのトラックファイル全部</li>
+  <li><code>.cdi</code></li>
+  <li>GD-ROM 形式の <code>.cue</code> と、<code>.cue</code> に書かれた <code>.bin</code> 全部（普通の CD の cue は使えません）</li>
+  </ul>
+</li>
+<li>必要なら <code>name.txt</code> に題名を 1 行書きます。</li>
+<li>Windows の「安全な取り外し」をしてから、カードを基板に戻して電源を入れます。</li>
+</ol>
+<p><code>.ccd</code>、<code>.mds</code>、<code>.iso</code> はそのままでは使えません。先に PC で変換し、できたファイルをフォルダに入れます（変換したものの起動は実機で未確認）。</p>
+<p>リポジトリの一番上のフォルダから次を打ちます。<code>C:\work\game.ccd</code>（元のファイル）と <code>C:\work\out</code>（出力フォルダ）は例なので、自分の場所に置き換えます。</p>
+<pre><code>cd tools\netgd
+py -3 -m netgd convert "C:\work\game.ccd" "C:\work\out"</code></pre>
+
+<h3>BBA で追加する</h3>
+<p>「PC の操作」の <code>netgd send</code> か GUI を使います。終わったら <code>netgd end</code>（GUI では「セッション終了 / リセット」）を実行し、<strong>Dreamcast をリセット</strong>します。リセットするまで、追加したゲームは認識されません。</p>
+
+<div class="note">GDmenu の番号とフォルダの番号は、同じとは限りません。GDmenu はイメージのあるフォルダを小さい順に数えます。また、一覧を内蔵するタイプの GDmenu（専用ツールで作ったもの）では、追加のあとに一覧の作り直しが必要なことがあります。作り直す道具を使うときは、<code>02</code> の番号と <code>NETGD-MGR.TAG</code> が変わっていないか確かめてください。</div>
+</section>
+
+<section id="update-toolbox">
+<h2>DC TOOLBOX ディスクの更新（カードリーダーで）</h2>
+<h3>新しいディスクを用意する</h3>
+<p>DreamSDK のシェルで、リポジトリの一番上のフォルダに移動してから作ります。ディスクイメージを作る道具 <code>mkdcdisc</code> を別に用意して、その場所を <code>MKDCDISC=</code> で指定します（<code>/c/tools/mkdcdisc.exe</code> は例なので、自分の置き場所に置き換えます）。</p>
+<pre><code>cd tools/netgd-menu
+make tools-bins
+make toolsdisc MKDCDISC=/c/tools/mkdcdisc.exe</code></pre>
+<p>できあがりは <code>tools\netgd-menu\build\sd\dc-toolbox\</code> の 3 つのファイル（<code>DC-Toolbox.cdi</code>、<code>name.txt</code>、<code>NETGD-MGR.TAG</code>）です。詳しくは <a href="../../tools/netgd-menu/README_ja.md">tools/netgd-menu の説明</a>を見てください。</p>
+<div class="note">2026-12-12 に実機で起動と Tools メニューを確かめたのは、開発者がビルドした <code>DC-Toolbox.cdi</code>（sha256 <code>b268679e…</code>、<a href="../research/LOG.md">調査ログ</a> R263・R264）です。このディスクは配布していません。自分で作ったものは、実機で確かめるまで「未確認」です。</div>
+
+<h3>SD カードに入れる</h3>
+<ol class="steps">
+<li>Dreamcast の電源を切り、SD カードを PC に入れます。</li>
+<li>今の <code>02</code> フォルダを PC にコピーして、控えを取ります（控えは SD カードの中に作らないでください）。</li>
+<li><code>02</code> の <code>DC-Toolbox.cdi</code> を新しいもので上書きします。<code>name.txt</code> と <code>NETGD-MGR.TAG</code> は残します。</li>
+<li>SD カードに <code>NETGD/TOOLS/NGMGR.BIN</code> や <code>DCLOAD.BIN</code> があれば、削除するか PC に移します。残っていると、古い道具のほうが起動します。</li>
+<li>「安全な取り外し」をして、カードを戻します。</li>
+<li>電源を入れ、GDmenu から DC TOOLBOX を起動し、<kbd>X</kbd> で Tools メニューが出ることを確かめます。</li>
+</ol>
+
+<h3>BBA で更新しない理由</h3>
+<ul>
+<li>SD / VMU Manager は、自分が入っているフォルダ（目印 <code>NETGD-MGR.TAG</code> のあるフォルダ）を PC から書き換えられないように守ります。</li>
+<li><code>netgd send</code> や <code>netgd install-mgr</code> で新しいディスクを送ると、別のフォルダに 2 つ目の DC TOOLBOX ができることがあります。</li>
+<li>2 つあると、<kbd>Y</kbd> の「メニューに戻る」は、どちらが動いているか分からないので断ります（<code>Back failed: 2 DC TOOLBOX folders: press RESET</code>）。</li>
+</ul>
+<p>2 つできてしまったら、カードリーダーで余分なフォルダを消して 1 つにします。</p>
+</section>
+
+<section id="trouble">
+<h2>困ったときは</h2>
+<p>表の対処は、コードと文書にもとづきます。すべてを実機で試したわけではありません。</p>
+<table>
+<tr><th>症状・表示</th><th>対処</th></tr>
+<tr><td>電源を入れても「ディスクなし」のまま</td><td>電源を切り、次を確かめます。<code>NETGD.BIT</code> が一番上にあるか。カードが FAT32 か。<code>01</code> にイメージがあるか。基板のボタンを押したままになっていないか。前回おかしな止まり方をした場合は、電源を完全に切ってから入れ直します。</td></tr>
+<tr><td>急にディスクを読まなくなった</td><td>電源を入れ直します。基板のボタンを 3 秒押すとドライブは止まります（短く押すと次のフォルダのディスクに切り替わります）。</td></tr>
+<tr><td>追加したゲームが一覧にない、違うゲームが起動する</td><td>PC から書いたあとならリセットします。同じ番号のフォルダ、1 フォルダに複数のイメージ、GDmenu の一覧の作り直し忘れがないか確かめます。</td></tr>
+<tr><td>PC から「Dreamcast が ping に答えません」などでつながらない</td><td>Dreamcast の電源、LAN ケーブル、PC の IP（<code>192.168.10.1</code>）を確かめます。Dreamcast の画面が dcload-ip（<code>netgd start</code> のとき）か SD / VMU Manager になっているかも確かめます。</td></tr>
+<tr><td>別の PC からの操作が断られる（<code>Dreamcast に断られました</code> / <code>forbidden</code>）</td><td>SD / VMU Manager は最初につないだ PC だけを受け付けます。Dreamcast のパッドで <kbd>X</kbd> を 2 秒押すと解除されます。</td></tr>
+<tr><td>PC に <code>SD 書き込みセッションが切れました</code> や <code>セッションは終了しています</code>（<code>rearm_needed</code> / <code>session_ended</code>）</td><td><code>py -3 -m netgd arm</code> を実行してから、もう一度やり直します（arm は SD の書き込み準備をする命令です）。</td></tr>
+<tr><td>PC から消せない・書けない（<code>保護されています</code> / <code>protected</code>）</td><td>守られている場所です（<code>01</code>、<code>NETGD.BIT</code>、<code>NETGD.OGF</code>、使用中のフォルダなど）。変える必要があるときはカードリーダーを使います。</td></tr>
+<tr><td><code>Back refused: SD written, press RESET instead</code></td><td>正常です。SD に書いたあとは <kbd>Y</kbd> で戻れません。本体をリセットし、GDmenu から DC TOOLBOX を選び直します。</td></tr>
+<tr><td><code>Back refused: the PC is still busy, try again</code> / <code>an SD job or VMU write is running</code></td><td>PC の作業が終わるのを待ってから、もう一度 <kbd>Y</kbd> を 1 秒押します。</td></tr>
+<tr><td><code>dcload mode: no back here</code></td><td>dcload-ip から起動した場合は戻れません。PC で <code>py -3 -m netgd end --exit</code> を実行します。</td></tr>
+<tr><td><code>no tagged DC TOOLBOX folder</code></td><td>カードリーダーで、<code>02</code> に <code>NETGD-MGR.TAG</code> を戻します。</td></tr>
+<tr><td><code>Back failed (52 82 n refused): press RESET</code> / <code>Network off after a failed back</code></td><td>本体をリセットします。</td></tr>
+<tr><td>Tools メニューに <code>SD card (differs)</code></td><td><code>NETGD/TOOLS/</code> の古いファイルが使われます。そのファイルを消すか、<kbd>Y</kbd> で内蔵の版を起動します（実機未確認）。</td></tr>
+<tr><td>Tools から起動した道具が固まる</td><td>本体をリセットし、GDmenu から DC TOOLBOX を起動し直します。<code>NETGD/TOOLS/</code> に自分で置いたファイルを使っていた場合は、Tools メニューでその行を選んで <kbd>Y</kbd> を押すと内蔵の版を起動できます（実機未確認）。</td></tr>
+<tr><td><code>dc-tool-ip</code> を強制終了したあと、つながらない</td><td>Dreamcast の電源を入れ直します。</td></tr>
+<tr><td>VMU が読めないと表示される</td><td>VMU を挿し直します。</td></tr>
+<tr><td>SD カードの中身がおかしい</td><td>PC でカードを <code>chkdsk</code>（ディスクの検査）します。大事なファイルは先に控えを取ります。</td></tr>
+</table>
+</section>
+
+<section id="never">
+<h2>やってはいけないこと</h2>
+<div class="note danger">
+<ul>
+<li><strong>SD への書き込み中に、電源を切らない・リセットしない・カードを抜かない。</strong> PC から送っている間や、<code>netgd end</code> の前も同じです。</li>
+<li><strong>VMU への書き込み中に、電源を切らない・VMU を抜かない。</strong> VMU はセーブ用のメモリカードです。</li>
+<li><strong>ファームウェアの更新中に、電源を切らない・リセットしない・LAN ケーブルを抜かない。</strong> SD からの更新は次の電源投入で書き直す仕組みがありますが、頼らないでください。</li>
+<li><strong>電源が入ったまま、SD カードを抜き差ししない。</strong></li>
+<li><strong>Dreamcast のプログラムが PC とやり取りしている間は、<code>dc-tool-ip</code> を強制終了しない</strong>（タスク マネージャーで終わらせる、など）。Dreamcast の電源の入れ直しが必要になることがあります。</li>
+</ul>
+</div>
+<ul>
+<li><code>NETGD.BIT</code> を消したり、別の版に差し替えたりしない（ファームウェアと組み合わせが合わないと動きません）。</li>
+<li>1 つのフォルダに 2 つ以上のイメージを入れない。</li>
+<li>DC TOOLBOX のフォルダをコピーして 2 つにしない。<code>NETGD-MGR.TAG</code> を消さない。</li>
+<li>出どころの分からない <code>NETGD.OGF</code> を置かない。</li>
+<li>大事なカードでいきなり新しい版を試さない。先に控えを取ります（NetGD は実験的なソフトウェアです）。</li>
+</ul>
+</section>
