@@ -22,13 +22,13 @@ SDK が無いまま起動すると、インストールのコマンドを表示�
 
 | 変数 | 内容 |
 |------|------|
-| `NETGD_MCP_ROOTS` | **PC 側で読み書きしてよいフォルダ**。Windows は `;` 区切り（例 `H:/Games;H:/netgd-work`）。この外のパスは全部拒否（シンボリックリンク・ジャンクションは解決してから判定）。未設定なら PC のファイルを使うツールはすべて拒否 |
+| `NETGD_MCP_ROOTS` | **PC 側で読み書きしてよいフォルダ**。Windows は `;` 区切り（例 `D:/Games;D:/netgd-work`）。この外のパスは全部拒否（シンボリックリンク・ジャンクションは解決してから判定）。未設定なら PC のファイルを使うツールはすべて拒否 |
 | `NETGD_HOST` | Dreamcast の IP（既定 `192.168.10.2`）。**ツールが通信する相手はここだけ**です |
 | `NETGD_MCP_HOSTS` | `netgd_start(host=...)` で指定してよい追加のアドレス／ネットワーク（例 `192.168.10.3, 192.168.10.0/24`）。未設定なら `NETGD_HOST` 以外は `host_not_allowed` |
 | `NETGD_MCP_VMU_BACKUP` | VMU に書く前の自動バックアップの置き場所（既定：`NETGD_MCP_ROOTS` の最初のフォルダの `netgd-vmu-backup`）。`NETGD_MCP_ROOTS` の中であること |
 
 `netgd_start` で dc-tool-ip を起動するときは、`NETGD_MCP_ROOTS` の最初のフォルダを作業フォルダにします
-（そのドライブが Dreamcast から `/pc/` に見え、イメージを DC が直接引ける速い経路になります）。
+（そのドライブが Dreamcast から `/pc/` に見えます。今の KOS 版の netgd-mgr は HTTP だけで、DC が `/pc/` から直接読む経路は使いません）。
 
 ## 登録
 
@@ -40,8 +40,8 @@ MCP クライアントは作業フォルダを決めてくれないことが多�
 
 ```powershell
 claude mcp add netgd -s user `
-  -e PYTHONPATH=H:/OpenGDEmu-b4/tools/netgd `
-  -e NETGD_MCP_ROOTS="H:/Games;H:/netgd-work" `
+  -e PYTHONPATH=<このリポジトリ>/tools/netgd `
+  -e NETGD_MCP_ROOTS="D:/Games;D:/netgd-work" `
   -e NETGD_HOST=192.168.10.2 `
   -- py -3 -m netgd.mcp
 ```
@@ -60,7 +60,7 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 "netgd": {
   "command": "py",
   "args": ["-3", "-m", "netgd.mcp"],
-  "env": {"PYTHONPATH": "H:/OpenGDEmu-b4/tools/netgd", "NETGD_MCP_ROOTS": "H:/Games;H:/netgd-work"}
+  "env": {"PYTHONPATH": "<このリポジトリ>/tools/netgd", "NETGD_MCP_ROOTS": "D:/Games;D:/netgd-work"}
 }
 ```
 
@@ -119,13 +119,13 @@ Antigravity の全体設定 `~/.gemini/config/mcp_config.json`（古い Antigrav
 ## 使い方の例（エージェントへの頼み方）
 
 - 「NetGD の SD の空きと、入っているゲームの一覧を見せて」→ `netgd_status` → `sd_statfs` → `sd_list`
-- 「`H:/Games/Crazy Taxi/disc.gdi` を SD に入れて」→ `sd_send_image` → `job_status` を繰り返す → `session_end` → 「Dreamcast をリセットしてください」
+- 「`D:/Games/Crazy Taxi/disc.gdi` を SD に入れて」→ `sd_send_image` → `job_status` を繰り返す → `session_end` → 「Dreamcast をリセットしてください」
 - 「A1 の VMU を PC に保存して、SONICADV_INT を消して」→ `vmu_backup` → `vmu_delete_file`（プレビュー）→ 了承 → `vmu_delete_file(confirm=true, expect=...)` → DC で A
 
 ## テスト
 
 ```powershell
-cd H:\OpenGDEmu-b4\tools\netgd
+cd tools\netgd
 py -3 -m unittest discover -s tests -p "test_mcp*.py" -v
 ```
 

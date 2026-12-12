@@ -3,9 +3,13 @@
 BBA（ブロードバンドアダプタ）でつないだ Dreamcast の **NetGD の SD カード**と **VMU** を、PC から操作する。
 相手は Dreamcast で動く `netgd-mgr`（`tools/netgd-mgr`、HTTP/1.1 + JSON、ポート 80）。API の仕様は `docs/design/netgd-manager.md`。
 
-> **重要：`netgd-mgr`（DC 側）はまだ無い。実機では何も確かめていない。**
-> ここにあるのは PC 側と、仕様どおりに答える**疑似 DC**（`tests/fake_dc.py`）での単体テストだけ。
-> SD カードに書く道具なので、実機での最初の確認は**捨ててよいカード**で、毎回 chkdsk すること。
+> **実機の状況（`docs/research/LOG.md`。ここに無いものは実機未確認）**
+> - 確認済み：netgd-mgr を相手に `start`（dcload-ip）・`info`・`ls`・`mkdir`・`mv`・`put`・`get`・`df`・`vmu ls`／バックアップ・`send`（GDI）・保護の拒否（R219、GUI・MCP の一部も）、`ls --titles` と CDI の `send`（R220）、
+>   `install-mgr`（A で目印、単体起動で保護）と VMU の書き込み・削除・書き戻し（R221。A／B／時間切れ）、cue/bin の `send` と中断からの再開（R228・R235・R244）、PUT のパイプライン（R243）、
+>   dcload の下の `start --elf`・`end --exit`（R261）。GUI は `README_gui_ja.md`。
+> - 未確認：CCD・MDS・ISO の変換（`convert`、R248）、64 を超える削除と `GDEMU.ini` の書き込みの A、コピー禁止のセーブの `vmu copy` の拒否。
+>
+> SD カードに書く道具なので、最初に試すときは**捨ててよいカード**を使い、ときどき chkdsk すること。
 
 GUI（`README_gui_ja.md`）と MCP サーバ（`mcp/README_ja.md`）は、このパッケージの Python API の上に作られている。
 
@@ -17,7 +21,7 @@ GUI（`README_gui_ja.md`）と MCP サーバ（`mcp/README_ja.md`）は、この
 - dcload から起動するなら DreamSDK の `dc-tool-ip`（`DC_TOOL_IP` か `DREAMSDK_HOME`、無ければ `C:\DreamSDK`、`PATH` の順に探す）。
 
 ```
-cd H:\OpenGDEmu-b4\tools\netgd
+cd tools\netgd                  # このリポジトリの中の tools\netgd
 py -3 -m netgd --help
 py -3 -m netgd info
 ```
@@ -26,13 +30,13 @@ py -3 -m netgd info
 
 | 形 | 方法 | 違い |
 |----|------|------|
-| 単体 | GDmenu から `netgd-mgr` の CDI を起動 | HTTP だけ。イメージは PC が HTTP で送る |
-| dcload の下 | `py -3 -m netgd start`（dcload-ip の画面で待っている Dreamcast に `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` を送る） | イメージのファイルを **DC が `/pc/` から直接読む**（速い経路） |
+| 単体 | GDmenu から `netgd-mgr` の CDI を起動（R220 実機確認） | HTTP だけ。イメージは PC が HTTP で送る |
+| dcload の下 | `py -3 -m netgd start`（dcload-ip の画面で待っている Dreamcast に `dc-tool-ip -t 192.168.10.2 -x netgd-mgr.elf` を送る） | 今の KOS 版の netgd-mgr は **HTTP だけ**（`pc_sources: false`。DC が `/pc/` から直接読む経路は使わない、`tools/netgd-mgr/README_ja.md`） |
 
 `netgd start` は、まず `GET /api/info` で動いているか確かめ、答えが無ければ ping を見てから `dc-tool-ip` を**裏で**起動し、最大 20 秒待つ。
 `dc-tool-ip` はそのまま動き続ける（DC のコンソールと `/pc/` のファイル置き場）。ログは `%LOCALAPPDATA%\netgd\logs\`、状態は `%LOCALAPPDATA%\netgd\launch.json`（`/pc/` がどのドライブか）。
 
-- `--pc-dir H:\games`：`dc-tool-ip` の作業フォルダ。**このドライブが `/pc/` になる**。送るイメージは同じドライブに置くこと（他のドライブのファイル、空白・日本語を含むパスのファイルは自動で HTTP で送る）。
+- `--pc-dir D:\games`：`dc-tool-ip` の作業フォルダ。**このドライブが `/pc/` になる**（`/pc/` を使える netgd-mgr の場合は、他のドライブのファイル、空白・日本語を含むパスのファイルは自動で HTTP で送る）。
 - `--elf`：`netgd-mgr.elf`（既定は `NETGD_MGR_ELF`、無ければ `tools/netgd-mgr/netgd-mgr.elf`）。
 
 ## コマンド
@@ -69,10 +73,10 @@ py -3 -m netgd info
 ### 例
 
 ```
-py -3 -m netgd start --pc-dir H:\games
-py -3 -m netgd send "H:\games\Crazy Taxi\Crazy Taxi.gdi"            # 空いている番号フォルダ（02 から）へ
-py -3 -m netgd send H:\games\skies.cdi --name SHMUP/SKIES --title "Skies"
-py -3 -m netgd send "H:\redump\Game (Japan)\Game (Japan).cue" --slot 20   # cue/bin を変換せずに
+py -3 -m netgd start --pc-dir D:\games
+py -3 -m netgd send "D:\games\Crazy Taxi\Crazy Taxi.gdi"            # 空いている番号フォルダ（02 から）へ
+py -3 -m netgd send D:\games\skies.cdi --name SHMUP/SKIES --title "Skies"
+py -3 -m netgd send "D:\redump\Game (Japan)\Game (Japan).cue" --slot 20   # cue/bin を変換せずに
 py -3 -m netgd ls / -l
 py -3 -m netgd ls / --titles      # フォルダのゲーム名（IP.BIN、無ければ name.txt。DC が各イメージを読むので遅い）
 py -3 -m netgd verify /02
@@ -90,7 +94,7 @@ py -3 -m netgd end
 - 送る前に断るもの（ファームの `common/discimg/src/cue.rs` と同じ）：`REM HIGH-DENSITY AREA` の無い CD の cue、`MODE2/*` などのモード、`WAVE` などの種類、`POSTGAP`、`INDEX 01` の無いトラック、ファイルに収まらないトラック、無い `.bin`、11,760 B を超える `.cue`。名前は ASCII の普通のファイル名だけ（フォルダ部分・`\ / : * ? " < > |`・`name.txt` などは不可）。
 - netgd-mgr のイメージ・ジョブは gdi/cdi のマニフェストしか受けないので、cue は**普通のファイルとして**（`put` と同じ範囲ごとの CRC）送る。経路はいつも HTTP（`--via pc` は不可）、`NETGD.MF` は作らない（`verify /NN` のフォルダ検査は使えない。送った後に各ファイルを読み戻して CRC を比べる）、連続確保もしない（b4 は断片化を読める、R213）。
 - 再開：同じコマンドで、カードに同じ大きさ・同じ CRC であるファイルは送らない。途中のファイルは DC が持っている位置から続ける（netgd-mgr を起動し直したらそのファイルは頭から）。名前は同じで中身の違うファイル（`track01.bin` のような名前の別のディスク、古いダンプ）があれば**何も書かずに断る**（`exists`、`different_disc`。置き換えるなら `--mode overwrite`）。`--slot auto` は、入っているファイルがすべてこの cue のものと大きさ・CRC まで同じ番号フォルダ（途中・完了）だけを選び直す（`disc.cue` が同じ文でも `.bin` が違えば選ばない）。`--mode new` は空のフォルダだけ、`--mode overwrite` はフォルダを消してから。
-- 実機は未確認（2026-12-05）。
+- 実機：上の普通のファイルの道（R228）と、新しい netgd-mgr のイメージ・ジョブ（中断 → netgd-mgr の起動し直し → 再開 → `verify` → 起動、R230・R235）を確認。CD 音声のある cue/bin の起動は R244。
 
 ### CCD・MDS・ISO（`send X.ccd|.mds|.iso`、`convert`、LOG R248）
 
@@ -122,10 +126,10 @@ py -3 -m netgd end                          # → Dreamcast をリセット → 
 
 ### VMU 書き込みの実機試験（`hwtest\vmu-write-test.ps1`）
 
-**捨ててよい VMU** で、A／B の許可・時間切れ・書き込み・削除・書き戻しを順に確かめる（PowerShell 5.1）。各手順で「Dreamcast で何を押すか」と期待する結果を出し、合わなければそこで止まる。
+**捨ててよい VMU** で、A／B の許可・時間切れ・書き込み・削除・書き戻しを順に確かめる（PowerShell 5.1）。実機では 2026-12-05 に A1 で全手順合格（手順 10 のコピー禁止は対象のセーブが無く未実施、R221）。各手順で「Dreamcast で何を押すか」と期待する結果を出し、合わなければそこで止まる。
 
 ```
-cd H:\OpenGDEmu-b4\tools\netgd
+cd tools\netgd
 .\hwtest\vmu-write-test.ps1 -Slot a1
 .\hwtest\vmu-write-test.ps1 -Slot a2 -ProtSlot a1 -ProtName <a1 にあるコピー禁止のセーブ名>    # コピー禁止の拒否も
 ```
@@ -162,14 +166,14 @@ SD 書き込みセッション：最初の SD 操作で DC がファームを AR
 ## Python から使う（GUI・MCP・スクリプト）
 
 ```python
-import sys; sys.path.insert(0, r"H:\OpenGDEmu-b4\tools\netgd")
+import sys; sys.path.insert(0, r"tools\netgd")   # このリポジトリの tools\netgd（実行する場所に合わせる）
 from netgd.client import NetgdClient
 from netgd import ops, vmu, launch
 
 launch.start()                                   # 動いていなければ dcload の下で起動
 c = NetgdClient()                                # 192.168.10.2:80
 print(c.info()["session"])
-r = ops.send_image(c, r"H:\games\skies.cdi", slot="auto", progress=lambda d, t, n: print(d, t))
+r = ops.send_image(c, r"D:\games\skies.cdi", slot="auto", progress=lambda d, t, n: print(d, t))
 print(r["folder"])
 vmu.backup(c)
 c.session_end()
@@ -203,12 +207,12 @@ powershell -ExecutionPolicy Bypass -File tools\netgd\packaging\build_exe.ps1
 - exe からは `.py` の dc-tool（テスト用の偽物）は起動できない（`no_dc_tool` で止まる）。
 - 設定・状態の置き場はスクリプト版と同じ（`%APPDATA%\netgd\gui.json`、`%LOCALAPPDATA%\netgd\`）。
 - `--selftest`：疑似 Dreamcast で窓を開き、1.5 秒で閉じて終了 0（エラーの箱が出たら 1）。画面の無い所では `QT_QPA_PLATFORM=offscreen` を付ける。
-- 2026-12-05 に PySide6 6.12.1 + PyInstaller 6.22.3（Python 3.12）でビルド。フォルダ全体 約 61 MB。`netgd.exe` で疑似 DC（`tests\fake_dc.py`）に `info`・`ls`・`mkdir`・`put`・`vmu ls`・`end` が通ること、つながらないときの日本語のエラー（終了 1）、`netgd-gui.exe --selftest`（Windows の画面と offscreen の両方）を確かめた。実機では未確認。
+- 2026-12-05 に PySide6 6.12.1 + PyInstaller 6.22.3（Python 3.12）でビルド。フォルダ全体 約 61 MB。`netgd.exe` で疑似 DC（`tests\fake_dc.py`）に `info`・`ls`・`mkdir`・`put`・`vmu ls`・`end` が通ること、つながらないときの日本語のエラー（終了 1）、`netgd-gui.exe --selftest`（Windows の画面と offscreen の両方）を確かめた。実機では `netgd.exe` の `info`・`ls`・`vmu ls` と `netgd-gui.exe` の接続・一覧・VMU の表示を確認（R235）。exe からの `start`・`install-mgr` は実機未確認。
 
 ## テスト
 
 ```
-cd H:\OpenGDEmu-b4\tools\netgd
+cd tools\netgd
 py -3 -m unittest discover -s tests
 ```
 

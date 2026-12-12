@@ -4,7 +4,7 @@ Dreamcast（KallistiOS 2.3.0）上で動き、GD-ROM ドライブ（= **純正�
 **読み取り系のコマンドだけ**を送って、生の応答バイトと所要時間を記録し、BBA 経由（dcload-ip の `/pc/`）で PC に保存する。
 同じ試験を純正と NetGD の両方で走らせ、PC 側で比べる（`compare.py`）。
 
-**実機での使用実績**：純正 GDEMU 6.0 で 11 回実行済み（2026-11-21〜22）。記録は `docs/research/probe-records/`（`stock_20261121_01`〜`stock_20261122_11`）、結果は `docs/research/LOG.md` の R117〜R135。
+**実機での使用実績**：純正 GDEMU 6.0 で記録 01〜27 を取得（2026-11-21〜23、19 は記録をコミットしていない）。記録は `docs/research/probe-records/`、結果は `docs/research/LOG.md` の R117〜R191。NetGD を相手にした実行は記録が無い。
 
 調べたいこと（`docs/research/LOG.md` R17・R11・R10・R13、`docs/research/stock-gdemu-flow.md`）：
 
@@ -55,7 +55,7 @@ KOS 2.3.0（ユーザーのフォーク KallistiOS-VisualNovel）に合わせて
 ### Dreamcast-Dev-Tools-for-BBA の流れ（推奨）
 
 ```powershell
-$env:BBA_TOOLS = 'H:\DC\tools\dc-bba-tools'      # Dreamcast-Dev-Tools-for-BBA の場所
+$env:BBA_TOOLS = '<Dreamcast-Dev-Tools-for-BBA>'     # Dreamcast-Dev-Tools-for-BBA の場所
 .\tools\gdprobe\build.ps1                         # gdprobe.elf と host\gdprobe.cfg を作る
 ```
 
@@ -347,7 +347,7 @@ python compare.py --raw track03.bin --raw-start-fad 45150 rec.txt   # 生のト�
 
 ## R137 の実行計画（a・b・g を 1 回の純正実行で測る）
 
-**状態：用意しただけ。実機では未実行。** 結果は実機の記録を見てから書く（LOG R137 の項目 a・b・g）。
+**状態：純正 GDEMU 6.0 で実行済み（記録 13・14（`stock_20261122_13_r137-abg.txt`・`14_audio-flags.txt`）、結果は LOG R144）。以下は実行前に書いた計画。** 対象は LOG R137 の項目 a・b・g。
 
 準備：
 
@@ -371,7 +371,7 @@ python compare.py --raw track03.bin --raw-start-fad 45150 rec.txt   # 生のト�
 
 ## R148 の実行計画（切替の窓をコマンドなしで観測・窓の中の DEVICE RESET・音声だけの CDI）
 
-**状態：用意しただけ。実機では未実行。** NetGD の R148（`feat/stock-rules`）が推測で書いた 3 点を、1 回の純正実行で確かめる。
+**状態：純正 GDEMU 6.0 で実行済み（記録 15、結果は LOG R155（R157 で訂正））。以下は実行前に書いた計画。** NetGD の R148（`feat/stock-rules`）が推測で書いた 3 点を、1 回の純正実行で確かめる。
 
 | 問い | NetGD（R148）の推測 | 記録のどこを見るか |
 |---|---|---|
@@ -399,7 +399,7 @@ python compare.py --raw track03.bin --raw-start-fad 45150 rec.txt   # 生のト�
 
 ## seq 17 の実行計画（切り替え直しだけ／DEVICE RESET だけ、続けて detect_time = 400 の seq 18）
 
-**状態：用意しただけ。実機では未実行。** Record 15・16 は常に「同じフォルダへ切り替え直し → DEVICE RESET」だった。残る問い：
+**状態：純正 GDEMU 6.0 で実行済み（記録 17・18、結果は LOG R160・R161）。以下は実行前に書いた計画。** Record 15・16 は常に「同じフォルダへ切り替え直し → DEVICE RESET」だった。残る問い：
 
 | 問い | 記録のどこを見るか |
 |---|---|
@@ -411,7 +411,7 @@ python compare.py --raw track03.bin --raw-start-fad 45150 rec.txt   # 生のト�
 
 1. `gdprobe.cfg.seq17.example` を `host\gdprobe.cfg` にコピー（`label=stock`、`seq=17`、`images=4,3,7`、`return_to=2`、`switch_timeout_ms=5000`、`swap_regpoll=on`、
    `swap_devreset=off`、`swap_reswitch=on`、`devreset_only=on`、`cdread_flags_test=off`、`throughput=off`、`seek=off`、`identify=off`）。SD カードは R148 までと同じ（`02`・`03`・`04`・`07`）。
-2. `cd H:\DC\tools\dc-bba-tools; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Preset <このフォルダ>\profiles\gdprobe.ps1` を 1 回。
+2. `cd <Dreamcast-Dev-Tools-for-BBA>; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Preset <このフォルダ>\profiles\gdprobe.ps1` を 1 回。
    所要は約 1 分（各イメージ：切替 1 秒 + 再切替 1 秒 + 待ち 0.5 秒 + リセット 1 秒 + TUR。空フォルダ 07 は各 5 秒の上限まで待つ）。
 3. 次に、SD カードの `GDEMU.ini` で `detect_time = 400`（`open_time` は 150 のまま）にして、`gdprobe.cfg.seq18.example`（`seq=18`、他は同じ）で同じ手順をもう 1 回。終わったら `detect_time` を元に戻す。
 
@@ -420,7 +420,7 @@ python compare.py --raw track03.bin --raw-start-fad 45150 rec.txt   # 生のト�
 
 ## seq 20 の実行計画（DEVICE RESET の再検出中、純正はコマンドにどう答えるか）
 
-**状態：用意しただけ。実機では未実行。** NetGD は DEVICE RESET のあと（`detect_time` のあいだ）に来たコマンドへ NOT READY 2/04/01 を返す。
+**状態：純正 GDEMU 6.0 で実行済み（記録 20、結果は LOG R164）。以下は実行前に書いた計画。** NetGD は DEVICE RESET のあと（`detect_time` のあいだ）に来たコマンドへ NOT READY 2/04/01 を返す。
 KOS の `cdrom_reinit_ex` はセンスキー 2 を「ディスクなし」と扱うかもしれず、起動に関わる。純正がこの時間帯に何を返すかを記録する。
 
 | 問い | 記録のどこを見るか |
@@ -433,7 +433,7 @@ KOS の `cdrom_reinit_ex` はセンスキー 2 を「ディスクなし」と扱
 
 1. `gdprobe.cfg.seq20.example` を `host\gdprobe.cfg` にコピー（`label=stock`、`seq=20`、`images=4,3,7`、`return_to=2`、`switch_timeout_ms=5000`、`swap_regpoll=off`、`swap_devreset=off`、
    `swap_reswitch=off`、`devreset_only=off`、`devreset_cmd=on`、`devreset_cmd_ms=10,50,100`、`cdread_flags_test=off`、`throughput=off`、`seek=off`、`identify=off`）。SD カードは seq 17 と同じ（`02`・`03`・`04`・`07`）。
-2. `cd H:\DC\tools\dc-bba-tools; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Preset <このフォルダ>\profiles\gdprobe.ps1` を 1 回。
+2. `cd <Dreamcast-Dev-Tools-for-BBA>; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Preset <このフォルダ>\profiles\gdprobe.ps1` を 1 回。
    所要は約 1 分半（各イメージ：切替と試験一式 + 3 回 ×（待ち 0.5 秒 + リセット + コマンド + READY まで最大 2 秒）。空フォルダ 07 は READY にならないので各回 2 秒の上限まで）。
 
 安全：新しく送るコマンドは無い（TUR・REQ_STAT・REQ_ERROR・`52 82 n`・ATA DEVICE RESET は既存の許可リスト）。すべて読み取り専用・時間制限つき、3 回続けてタイムアウトしたら中止。
@@ -441,7 +441,7 @@ KOS の `cdrom_reinit_ex` はセンスキー 2 を「ディスクなし」と扱
 
 ## seq 21 の実行計画（読み出しのあと、純正はヘッド位置をどう動かすか）
 
-**状態：用意しただけ。実機では未実行。** Record 17 の再監査で、純正の REQ_STAT が報告するヘッド位置（バイト 3 = トラック、4 = インデックス、5〜7 = FAD）が
+**状態：純正 GDEMU 6.0 で実行済み（記録 21、結果は LOG R172）。以下は実行前に書いた計画。** Record 17 の再監査で、純正の REQ_STAT が報告するヘッド位置（バイト 3 = トラック、4 = インデックス、5〜7 = FAD）が
 CD_READ のあとで動くことが分かった（NetGD は動かさない）。img=4 では読み出し前 `01 2f 01 01 01 00 00 96`（トラック 1・FAD 150）が、
 あとで FAD 11852（1 セクタ読みの先頭。7 セクタの 0x24 IP_READ はそこで CHECK）、img=3 では 45157 = 45150 + 7（7 セクタ IP_READ の終わり。そのあと 45150 の 1 セクタ読みがあったのに）。
 規則（最後の読み出しの先頭か終わりか、1 セクタと複数セクタの違い、種別 CHECK の読み出しで動くか）を 1 回の実行で読み取れるようにする。
@@ -494,7 +494,7 @@ SEEK の効果は「読み出しで動いた位置」から推定する。**DMA 
 
 ## seq 22 の実行計画（TOC の端の読み出しで、純正はヘッド位置をどう報告するか）
 
-**状態：用意しただけ。実機では未実行。** 記録 21（LOG R172）の続き：隙間で REQ_STAT がトラック 2 を返したのは「次のトラック」か「直前の保持」か、
+**状態：純正 GDEMU 6.0 で実行済み（記録 22、結果は LOG R173・R174）。以下は実行前に書いた計画。** 記録 21（LOG R172）の続き：隙間で REQ_STAT がトラック 2 を返したのは「次のトラック」か「直前の保持」か、
 リードアウト・GD-ROM の領域の間・FAD 150 未満・件数 0 での動き。FAD はすべて実行時に各イメージの TOC（両領域）から計算し（`toc.c`）、行に書く。
 
 `gap_probe=on` のとき、各イメージの試験一式（と `head_probe`）のあと、`GP_START`（TOC の要約と各ケース群の可否）と `GP_BASE_POS` に続いて：
@@ -517,7 +517,7 @@ SEEK の効果は「読み出しで動いた位置」から推定する。**DMA 
 
 ## seq 23 の実行計画（プリギャップの中身と、境界をまたぐ読み出し）
 
-**状態：用意しただけ。実機では未実行。** 記録 22（LOG R174）で、純正の読める範囲は各トラックの [開始 − 150, データの終わり) と分かった。
+**状態：純正 GDEMU 6.0 で実行済み（記録 23、結果は LOG R176）。以下は実行前に書いた計画。** 記録 22（LOG R174）で、純正の読める範囲は各トラックの [開始 − 150, データの終わり) と分かった。
 seq 23 はプリギャップで純正が**何を返すか**（バイト数・CRC-32）と、境界をまたぐ読み出しの答え（センス・バイト数・CRC・ヘッド位置）を記録する。
 `gdprobe.cfg.seq23.example` は `gap_probe=on`（seq 22 の各ケースも CRC つきでもう一度）・`gap_crc=on`・`pregap_probe=on`。FAD はすべて TOC から計算して行に書く。
 
@@ -542,7 +542,7 @@ seq 23 はプリギャップで純正が**何を返すか**（バイト数・CRC
 
 ## seq 24 の実行計画（危ない読み出しを外して GDI・CDI 10 を先に、トラックの外の CTRL）
 
-**状態：用意しただけ。実機では未実行。** 記録 23（LOG R176）では img=4 の `GP_XEND`（444 から 16 セクタ、データの終わりは 451）で純正が実在の 8 セクタを送ったあと BSY のまま止まり、
+**状態：純正 GDEMU 6.0 で実行済み（記録 24、結果は LOG R179）。以下は実行前に書いた計画。** 記録 23（LOG R176）では img=4 の `GP_XEND`（444 から 16 セクタ、データの終わりは 451）で純正が実在の 8 セクタを送ったあと BSY のまま止まり、
 GDI 03・CDI 10 は記録できなかった。`gdprobe.cfg.seq24.example` は `images=3,10,4`（4 を最後）、seq 22・23 のケース（CRC つき）、`risky_cross=off`、`ctl_probe=on`。
 
 **危ないと分類した読み出し**（どれも「読めるデータの上から始まり、その終わりを越える」形。`risky_cross` で扱う）：
@@ -574,7 +574,7 @@ GDI 03・CDI 10 は記録できなかった。`gdprobe.cfg.seq24.example` は `i
 
 ## seq 25 の実行計画（G1 DMA の CD_READ：音声の奇数セクタ数・ヘッド位置・スループット）
 
-**状態：用意しただけ。実機では未実行。** ゲームは G1 DMA で読む。純正に対し PIO だけでは答えられない次の 3 点を、DMA の CD_READ で測る（LOG R148 / R171 / R172-R179 / R123 付近の続き）。
+**状態：純正 GDEMU 6.0 で実行済み（記録 25（`stock_20261123_25_dma.txt`、DMA の試験は途中で止まった）、結果は LOG R182）。以下は実行前に書いた計画。** ゲームは G1 DMA で読む。純正に対し PIO だけでは答えられない次の 3 点を、DMA の CD_READ で測る（LOG R148 / R171 / R172-R179 / R123 付近の続き）。
 `gdprobe.cfg.seq25.example` は `images=3,4,11`、`return_to=2`、seq 21〜24 の試験はすべて off、`dma_probe=on`。
 
 1. **奇数個の 2,352 B 音声セクタの DMA**：7 × 2,352 = 16,464 B は 32 の倍数でない（G1 DMA の単位は 32 B）。`dma_modes=pad,exact` で、長さを 32 の倍数に切り上げた場合（`pad`、16,480 B）と実際のバイト数のまま（`exact`、16,464 B）の両方を試し、
@@ -607,7 +607,7 @@ GDI 03・CDI 10 は記録できなかった。`gdprobe.cfg.seq24.example` は `i
 
 ## seq 25b の実行計画（音声 DMA：切り上げが止まった理由と、32 の倍数に切り捨てた長さ）
 
-**状態：用意しただけ。実機では未実行。** seq 25 の記録（`stock_20261123_25_dma.txt`）：データの DMA は 1・2・7・16 セクタとも完了（`dma_done=1`、`extent=exp`）。
+**状態：純正 GDEMU 6.0 で実行済み（記録 26（`stock_20261123_26_dma-exact-floor.txt`）、結果は LOG R183）。以下は実行前に書いた計画。** seq 25 の記録（`stock_20261123_25_dma.txt`）：データの DMA は 1・2・7・16 セクタとも完了（`dma_done=1`、`extent=exp`）。
 音声 1 セクタを `pad`（2,352 → 2,368 B）で読むと完了せず（`dma_done=0`、`extent=2336`、`bc=0800`、`status=0x50`、200 ms で中止）、以降の DMA がすべて飛ばされた。
 
 **`extent=2336` の意味**：2,336 = 73 × 32。パターンの偶然の一致なら最後の数バイトしか違わないので、32 の倍数ちょうどで止まるのは G1 DMA が 32 バイト単位（ブロック）でしかメモリに書かないことを示す。
@@ -624,7 +624,7 @@ GDI 03・CDI 10 は記録できなかった。`gdprobe.cfg.seq24.example` は `i
 
 ## seq 25c の実行計画（exact だけ：書き込みのはみ出しを記録、floor は最後に隔離）
 
-**状態：用意しただけ。実機では未実行。** seq 25b の記録（`stock_20261123_26_dma-exact-floor.txt`）：
+**状態：純正 GDEMU 6.0 で実行済み（記録 27（`stock_20261123_27_dma-exact.txt`）、結果は LOG R191）。以下は実行前に書いた計画。** seq 25b の記録（`stock_20261123_26_dma-exact-floor.txt`）：
 - 音声 1 セクタの `exact`（`dma_len=2352`）は**完了**（`dma_done=1`、`extent=2368`、PIO と `same=1`）。エンジンは 32 B ブロック単位でしか書かず、要求した長さの次の 32 B 境界まで（16 B はみ出して）書く。
 - `floor`（2,336）は DMA 自体は完了（`first=d`）したが、ドライブは BSY のまま（`status=0x80`、`irr=0x02`、`bc=0010` = 残り 16 B）で DRQ も割り込みも来ず、3 秒で `rc=timeout`。
   ドライブは最後の 16 B（半端なブロック）を DMA で受け取ってもらうのを待っていて、エンジンはもう止まっている（長さを使い切った）ので、誰も取りに来ない。PIO でも取れない（DRQ なし）。以降の REQ_STAT・TUR もすべて BSY で返り、実行が `abort=1` で終わった。

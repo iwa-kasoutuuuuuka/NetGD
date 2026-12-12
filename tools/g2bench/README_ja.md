@@ -25,13 +25,13 @@ dcload の syscall が SH-4 を占有する（BBA を CPU がポーリングす�
 1. DreamSDK でビルド（`host\g2bench_data.bin` = 32 MiB の決定的データも無ければ作る。Python が要る）：
 
    ```powershell
-   .\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools
+   .\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA>
    ```
    データだけ作るなら `python mkdata.py host\g2bench_data.bin 32`。`host\` は git 管理外。
-2. GDmenu から DCLOAD-IP BBA を起動してから、`H:\DC\tools\dc-bba-tools` で：
+2. GDmenu から DCLOAD-IP BBA を起動してから、`<Dreamcast-Dev-Tools-for-BBA>` のフォルダで：
 
    ```powershell
-   .\scripts\dc_auto.ps1 -Preset H:\OpenGDEmu-g2bench\tools\g2bench\profiles\g2bench.ps1
+   .\scripts\dc_auto.ps1 -Preset <このリポジトリ>\tools\g2bench\profiles\g2bench.ps1
    ```
    （リポジトリの場所に合わせてパスを変える。dc-tool-ip は NetGD リポジトリと同じドライブから動かす = `/pc/` の規則。）
    終わると PostRun が最新の結果ファイルを表示する。**1 回ずつ**実行（`Exclusive`）。
@@ -66,7 +66,7 @@ dcload の syscall が SH-4 を占有する（BBA を CPU がポーリングす�
 - **BBA を KOS が取り直す**ので、以降の `/pc/` は dcload の syscall ではなく `fs_dclsocket`（別経路）になる。`g2bench` の段 A（`/pc/` の速さ）と **同じ値にはならない**（このツールは `/pc/` を使わない）。
 - KOS の TCP は RFC 793 のみ（窓の拡大なし、受信バッファは既定 **8 KiB**、`SO_RCVBUF` で最大 65535）。段 D の最初の 2 回（8192 と 65535）で差を見る。
 - 結果は `/pc/` に書かず、TCP の `LINE` フレームで PC に返し、PC が `host\g2net_NNN.txt` に保存する（ネットワーク以外の経路に頼らない）。
-- 実機で未確認のこと：INIT_NET の初期化が dcload-ip の BBA 状態の上で成功するか、dc-tool-ip のコンソールが途切れないか。動かなければ `[g2net] KOS has no network device` が出る。
+- 実機では `INIT_NET` で黒い画面のまま止まったため、BBA を手で立ち上げる形にした（LOG R175、下の節）。BBA が無ければ `[g2net] KOS has no network device` が出る。
 
 ### 測るもの
 
@@ -92,12 +92,12 @@ PC の `g2n_send.py` が TCP 20039（NGTP の既定ポート）に接続し、`H
 1. DreamSDK でビルド（入力ファイルは要らない）：
 
    ```powershell
-   .\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools -Net
+   .\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA> -Net
    ```
-2. GDmenu から DCLOAD-IP BBA を起動してから、`H:\DC\tools\dc-bba-tools` で：
+2. GDmenu から DCLOAD-IP BBA を起動してから、`<Dreamcast-Dev-Tools-for-BBA>` のフォルダで：
 
    ```powershell
-   .\scripts\dc_auto.ps1 -Preset H:\OpenGDEmu-g2bench\tools\g2bench\profiles\g2netbench.ps1
+   .\scripts\dc_auto.ps1 -Preset <このリポジトリ>\tools\g2bench\profiles\g2netbench.ps1
    ```
    プリセットの `Prepare` が、ELF を送る直前に **PC 側の `g2n_send.py` を自動で起動**する（Python 3 が要る。Dreamcast の IP は dc_auto の `-Ip` / `config\bba.config.ps1`、`$env:G2NET_DC_IP` で上書き可）。送り手は ELF が起動して 20039 を開けるまで最大 900 秒、1 秒おきに接続を試す。終わると `PostRun` が送り手のログと最新の `host\g2net_NNN.txt` を表示する。**1 回ずつ**実行（`g2bench` と同じ `Exclusive`）。
 3. 手で動かすなら：ELF を `dc-tool-ip -x g2netbench.elf` で送ってから、`python g2n_send.py --host <Dreamcast の IP> --out-dir host --wait 60`。
@@ -119,7 +119,7 @@ PC の `g2n_send.py` が TCP 20039（NGTP の既定ポート）に接続し、`H
 ## 初回の実機結果と原因の読み取り（2026-11-22）
 
 4 KiB で 38 KB/s（約 105 ms / 呼び出し、最大 165 ms）。16 KiB で dc-tool-ip が `error: 10055`（WSAENOBUFS）を 2 回出して終了。
-`H:\DC\tools\dc-bba-tools\build\dcload-ip` のソースから：
+`<Dreamcast-Dev-Tools-for-BBA>` の `build\dcload-ip` のソースから：
 
 - dcload の `read` は 1 回ごとに dc-tool の `dc_read`（`syscalls.c`）を呼び、これは **ファイルの読み出し + 「PC → DC のバイナリ転送」`send_data`**（アップロードと同じ経路）で返す：`CMD_LOADBIN` の往復 → 1440 B の `CMD_PARTBIN` を連続送信（10 パケットごとに 1800 µs 待つ）→ **（`-f` 無しだと）固定 25 ms の待ち**（`PACKET_TIMEOUT/10`）→ `CMD_DONEBIN` の往復（欠落があれば再送と再度の `DONEBIN`）→ `CMD_RETVAL`。つまり 1 呼び出しあたり固定費が「往復 3 回 + 25 ms」あり、ブロックを大きくすれば薄まる（ただし 1 呼び出しは 1 本の同期処理）。
 - `send_cmd` は送信エラーを（`WSAEWOULDBLOCK` 以外）致命とみなして `return -1` する（`dc-io.h`）。`dc_read` は `send_data` の失敗を無視して `CMD_RETVAL` も送ろうとし、それも失敗すると `CatchError` で dc-tool 全体が終了する。2 回続く `10055` はこの流れ。
@@ -184,14 +184,16 @@ KOS 側の修正案（DreamSDK の KOS は未変更）：`process_pkt` のデー
 - 対応：既定の窓を 20480 に（1 個の 16 KiB フレーム＋ヘッダが収まる。連続送信は 14 セグメントで、窓 65535 の 16 KiB フレームで壊れなかった 11〜12 セグメントに近い）。
   画面に各パスの終了行（`pN <status>: ... errno N`）と、段（`pN WANT sent (wait)` → `pN streaming (ok)`）を出す。止まったとき最後の段がどこかで原因を絞れる。
 
-## 段 E：転送路の比較（`feat/g2-transport`、まだ実機なし）
+## 段 E：転送路の比較（`feat/g2-transport`）
+
+実機（純正 GDEMU 6.0 + BBA）：g2x は全 6 パス完走、tcpfix 版は `poll()` のデッドロックを避ける直しのあと全 6 パスを 2 回完走（LOG R189）。
 
 比較と推奨は `docs/research/g2-transport.md`。2 本の ELF を作る：
 
 | ELF | ビルド | プリセット | パス |
 |---|---|---|---|
-| `g2netbench.elf` | `.\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools -Net` | `profiles\g2netbench.ps1` | TCP p1・p2（16 KiB、基準）、UDP の連続 u1〜u3（R178 と同じ）、**g2x** x1〜x6（UDP の独自転送） |
-| `g2netbench_tcpfix.elf` | `.\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools -Net -TcpFix` | `profiles\g2netbench_tcpfix.ps1` | **直した KOS の TCP** で p1〜p6（16 KiB × 1、64 KiB × 1、64 KiB × 2、32 KiB × 2） |
+| `g2netbench.elf` | `.\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA> -Net` | `profiles\g2netbench.ps1` | TCP p1・p2（16 KiB、基準）、UDP の連続 u1〜u3（R178 と同じ）、**g2x** x1〜x6（UDP の独自転送） |
+| `g2netbench_tcpfix.elf` | `.\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA> -Net -TcpFix` | `profiles\g2netbench_tcpfix.ps1` | **直した KOS の TCP** で p1〜p6（16 KiB × 1、64 KiB × 1、64 KiB × 2、32 KiB × 2） |
 
 - tcpfix は `tools/kos-patches/net_tcp-rx-fix.patch` を当てた `net_tcp.c` の写し（`build-fix/`）を一緒にリンクし、KOS の `net_tcp.o` を置き換える（DreamSDK はそのまま。リンクのマップで確かめ、違えばビルドが止まる）。パスごとに `pN_tcp_ooo_dropped`・`pN_tcp_trimmed`・`pN_tcp_wnd_updates` を報告する。
 - R178 で 4〜6 KB/s だった通常版の 32〜64 KiB のパスは既定で外した（DreamSDK のシェルで `make net G2N_TCP_ALL=1` とすれば戻る）。

@@ -2,9 +2,8 @@
 
 BBA（ブロードバンドアダプタ）経由で、ゲームイメージ（`.gdi` / `.cdi`）を NetGD の SD カードに書き込むための **PC 側の半分**。設計は `docs/design/bba-sd-write.md`（5 章、7 章、8 章）。
 
-> **重要：Dreamcast 側のアプリ `netgd-recv`（G2-3）はまだ存在しない。**
-> このツールが作るのは「送る前の準備（`prepare`）」と「結果の読み取り（`collect` / `status`）」だけで、実機では何も書き込まれない。
-> 通し動作は G2-3 が出来てから。ここでの試験はすべてハードウェア無しの単体テスト。
+> このツールが作るのは「送る前の準備（`prepare`）」と「結果の読み取り（`collect` / `status`）」で、SD に書くのは Dreamcast 側の `netgd-recv`（`tools/netgd-recv`）。
+> **実機**：`prepare` で作ったジョブを `netgd-recv` が書き、PC で元とバイト一致（LOG R216・R217、`resume` は R218）。`push`／`remote`／`discover`（netgd-menu・netgd-t2 宛て）は実機の記録が無い（未確認）。ここにある試験はハードウェア無しの単体テスト。
 
 ## 何をするか
 

@@ -4,9 +4,7 @@
 6.0 基板の FPGA（AGM AG16KDDF256）のどのボールが、MCU（ATSAM3U2E）のどのピン・GD-ROM コネクタ（CN1）のどのピンにつながっているかを、
 FPGA 自身にボールの番号を名乗らせて調べる。結果は `fpga/agm` の本番ビルド用のピンファイル（`.asf`）に機械的に変換できる。
 
-**実機では何も確かめていない。** この PC には Supra も WSL も無いので、ビットストリームも一度も作っていない。
-`build.sh` の検査（§3-3）も、Supra の出力の形式を知らないまま書いたもので、一度も Supra の出力に当てていない。
-確かめたのは、Amaranth のシミュレーション・ホストのテスト・ファームのビルドまで（§8）。
+**このピン探索のビットストリームは実機で走らせた記録が無い。** 確かめたのは、Amaranth のシミュレーション・ホストのテスト・ファームのビルドと、Supra でのビルドとゲートシミュレーション（§8）まで。
 
 ## 0. 実行の前に（必ず読む。LOG R143）
 
@@ -162,8 +160,8 @@ python3 tools/pinfind/mklist.py "$SUPRA_HOME/etc/AG16KDDF256.pinmap" -o fpga/pin
 
 ```powershell
 cd fpga\pinfind
-H:\OpenGDEmu\fpga\amaranth\amaranth_env\Scripts\python.exe gen.py --balls build\balls.txt            # 段階 1・2
-H:\OpenGDEmu\fpga\amaranth\amaranth_env\Scripts\python.exe gen.py --balls build\balls.txt --stage0   # 段階 0
+..\amaranth\amaranth_env\Scripts\python.exe gen.py --balls build\balls.txt            # 段階 1・2
+..\amaranth\amaranth_env\Scripts\python.exe gen.py --balls build\balls.txt --stage0   # 段階 0
 #   --clock osc|ring|ball:PIN_G1   クロック源（§1）
 #   --probes                       段階 3：クロックボールを数える
 #   --drive od|pp                  od = Low だけ出す（既定）、pp = High も出す（§5 では使わない）

@@ -3,9 +3,10 @@
 Dreamcast 用のメニュー。NetGD のファームにだけ対応する。設計は `docs/design/menu-app.md`。
 もとはフォルダ `01` に置くゲームの一覧として作った。今は **DC TOOLBOX ディスク**（下の「Tools メニュー」）として、GDmenu（フォルダ `01`、変更しない）から別のフォルダで起動する使い方も持つ（フェーズ 1、2026-12-10）。
 
-> **実機で確かめたこと・まだのこと（LOG R243・R245）**
+> **実機で確かめたこと・まだのこと（LOG R243・R245・R251・R256・R258・R261・R264）**
 > - 実機で動いた：**dcload-ip から起動した** netgd-menu（R240 のビルド）。一覧、CRAZY TAXI（フォルダ 16）と cue/bin のフォルダ 179 の起動（`52 82` → BIOS への引き渡し → ゲームのタイトル画面、R245 M1・M2）、情報画面での引き渡し方の切り替え（R243）、起動したゲームの中のリセットで GDmenu に戻ること（R245 M3、ファームは R242 の rstgrace）。
-> - まだ：**自分の CDI（`make cdi`／`make toolsdisc`）からの起動**、BBA からの取り込み（Y）、箱絵、**Tools メニューと tool の起動（arch_exec）**、PAL・VGA、そのほか下の「初回確認リスト」の多く。
+> - DC TOOLBOX ディスク（`make toolsdisc`）：GDmenu から起動し、Tools メニューから SD / VMU Manager と dcload-ip が起動する（R251）。Manager から Y でこのメニューに戻る（R256・R258・R261）。R263 の版も起動して Tools メニューが出る（R264。「SD card (differs)」の表示は未確認）。
+> - まだ：**`make cdi` の netgd-menu.cdi からの起動**、BBA からの取り込み（Y）、箱絵、**SD の `/NETGD/TOOLS` 版の tool の起動**、PAL・VGA、純正 GDEMU、そのほか下の「初回確認リスト」の多く。
 > - ビルド：この PC の DreamSDK（R4、KOS 2.3、gcc 13.2.0）でビルドできる（2026-12-10、警告なし）。CI（`.github/workflows/kos.yaml`）でもコンパイルする。ホストの試験は下の「テスト」。
 > 純正 GDEMU には対応しない。起動時にまず `52 00`（GDEMU_VERSION、純正の記録と同じ CDB）だけを送り、**NetGD の 5.20.0 と答えたときだけ** `E0 03`（VERSION）を送る（netgd-t2 と同じ `fw_probe_netgd`）。それ以外（純正の 5.20.5 など）には `E0` を 1 個も送らず、SD にも触らず、理由（例「GDEMU 5.20.5 is not NetGD: no NetGD command sent.」）を出して START で BIOS に戻るだけ。
 
@@ -55,7 +56,7 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
 
 メニューをフォルダ `01` に置くときは、`01` に `netgd-menu.cdi` を入れる（他の `.gdi`／`.cdi` は置かない）。ゲームは `02`、`03`、…（2〜4 桁の数字）に置く。`GDEMU.INI` の `reset_goto=1` は、再起動方式を使うかどうか（H3）が分かるまで、渡し方を BIOS（既定）にしたときだけにする。
 
-## Tools メニューと DC TOOLBOX ディスク（フェーズ 1、2026-12-10、実機未検証）
+## Tools メニューと DC TOOLBOX ディスク（フェーズ 1、2026-12-10）
 
 目的：SD のフォルダ `02`（dcload-ip の CDI）と `03`（netgd-mgr の CDI）を、1 枚の「DC TOOLBOX」ディスクにまとめる（名前は NetGD のファームと紛れないように、ユーザーが決めた。IP.BIN の題名・`name.txt`・画面の 1 行目の `DC TOOLBOX` は `src/nm.h` の `NM_TOOLBOX_TITLE` の 1 か所で決め、Makefile もそこから読む。netgd-mgr の目印の判定 `MGR_SELF_TITLE_TOOLS` は同じ文字列を別に持つ）。フォルダの番号は決めていない（空いているどのフォルダでもよい）。GDmenu（`01`、クローズドソース）は変えない。DC TOOLBOX ディスクはこのメニューそのもの（ゲームの一覧としても使える）に、tool を 2 つ組み込んだもの。実機での確かめ方は `docs/research/hw-tools-disc.md`。
 
@@ -73,7 +74,7 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
 - 上下で選ぶ。B（B が固まっているときは START）で元の画面へ。tool の行では下に、カードの `/NETGD/TOOLS/<名前>.BIN` の状態・組み込み版の大きさ・A で何が起動するかが出る。
 - `SD card (differs)`：カードのファイルが起動に使われ、その大きさが組み込み版と違う（古い `/NETGD/TOOLS` のファイルが新しい組み込み版より黙って優先されるのを見えるように。R262 N1）。大きさ（`f_stat`）だけを比べ、ファイルは読まない（同じ大きさで中身が違うものは見分けない）。下の行も `A starts the SD card's copy (differs in size).`。
 - **Y**（tool の行）：カードに使えるファイルがあっても**組み込み版**を起動する（カードのファイルが壊れていても tool を使えるように）。
-- 起動：A →「Loading … from the SD card …」→（カードから読むときは RAM に読み込む）→「Starting SD / VMU Manager …」と、出どころ・大きさ・CRC-32 を 0.7 秒出す → 起動。tool からメニューへ直接は戻らない（arch_exec はメニューを消す）。**SD / VMU Manager からは Y を 1 秒押し続けるとこのメニューに戻れる**（2026-12-11、`feat/mgr-back`。実機ではフォルダ 02 の DC TOOLBOX → Manager → Y でこの一覧が出た（LOG R256、T6a）。PC が読んだ後・書いた後の拒否・dcload の下（T6b〜d）は実機未確認）：Manager がカードで `NETGD-MGR.TAG` のある `DC TOOLBOX` のフォルダ（ちょうど 1 つ）を探し、SD セッションを終えてから `52 82 n` でそのフォルダをマウントし直して再起動する。rstgrace（R242）のファームで BIOS がこのディスクを起動し、メニューが最初から出る。SD に何か書いた後・許可の質問中・ジョブ中・dcload の下・NetGD と分からないとき（純正 GDEMU）では断る（書いた後は今までどおりリセット → GDmenu → DC TOOLBOX）。詳しくは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。dcload-ip からは戻らない（本体をリセット → GDmenu）。メニューは変えていない（Manager がカードで決めるので、メニューからの引き渡しは要らない）。
+- 起動：A →「Loading … from the SD card …」→（カードから読むときは RAM に読み込む）→「Starting SD / VMU Manager …」と、出どころ・大きさ・CRC-32 を 0.7 秒出す → 起動。tool からメニューへ直接は戻らない（arch_exec はメニューを消す）。**SD / VMU Manager からは Y を 1 秒押し続けるとこのメニューに戻れる**（2026-12-11、`feat/mgr-back`。実機ではフォルダ 02 の DC TOOLBOX → Manager → Y でこの一覧が出た（LOG R256、T6a）。PC が読んだ後に戻る・書いた後の拒否（T6b・c、R258）と dcload の下の拒否（T6d、R261）も確認）：Manager がカードで `NETGD-MGR.TAG` のある `DC TOOLBOX` のフォルダ（ちょうど 1 つ）を探し、SD セッションを終えてから `52 82 n` でそのフォルダをマウントし直して再起動する。rstgrace（R242）のファームで BIOS がこのディスクを起動し、メニューが最初から出る。SD に何か書いた後・許可の質問中・ジョブ中・dcload の下・NetGD と分からないとき（純正 GDEMU）では断る（書いた後は今までどおりリセット → GDmenu → DC TOOLBOX）。詳しくは `tools/netgd-mgr/README_ja.md` の「DC Toolbox のメニューに戻る」。dcload-ip からは戻らない（本体をリセット → GDmenu）。メニューは変えていない（Manager がカードで決めるので、メニューからの引き渡しは要らない）。
 - 読めなかった・メモリが足りないときは、何も手放さずに Tools メニューに戻り、ステータス行に理由（組み込み版があれば `(Y: built-in)`）。
 
 ### tool の出どころ（この順）
@@ -102,7 +103,8 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
   - BBA で入れるときは `py -3 -m netgd install-mgr <…>\DC-Toolbox.cdi --slot N`（netgd-mgr を **IP.BIN の題名 `DC TOOLBOX`** のディスクにも目印を付けられるようにした：`tools/netgd-mgr/src/mgr_sd.c`、ホスト試験 `test_3_selftag_tools_disc`）。目印のあるフォルダは standalone の netgd-mgr からは変えられない（DC TOOLBOX ディスクの入れ替えは dcload の下の netgd-mgr か `install-mgr --untag`）。
   - `/NETGD/TOOLS/` は守らない（PC から `put` で tool を入れ替えられるように）。壊れたファイルを入れたら Y。
 - **dcload-ip**：ローダーから普通に起動する（0x8C004000〜0x8C00FFFF を消し、dcload と例外ハンドラを写して main へ）。`adapter_detect` → `bb_init` が GAPS を設定し直し（初期化済みの印のビットがもう立っているので待たない）、RTL8139 をソフトリセット 2 回で設定し直す。受信バッファは GAPS 側の 0x01840000（主記憶ではない）なので、止め損ねた RTL8139 があっても主記憶は壊さない。メニューがネットワークを使ったときは KOS の `net_shutdown` が受信を止めている。映像も dcload が自分で設定する（`disp_info`）。
-- **実機でしか分からないこと**：arch_exec の後に netgd-mgr・dcload-ip の画面が正しく出るか（KOS の `vid_shutdown` の後）、dcload-ip が ping に答え `dc-tool-ip -x` を受け取るか（KOS の後の BBA。dcload 自体は `02` と同じバイト列なので、違いは「BIOS からでなく KOS の arch_exec から起動する」ことだけ）、netgd-mgr が BBA を上げ HTTP に答えるか、netgd-mgr が `(standalone)` と出るか（同じ電源投入の中で先に dcload-ip を動かしたとき、0x8C004004 の dcload の印が残っていて `(dcload)` と出ないか）、`NETGD-MGR.TAG` で DC TOOLBOX のフォルダが守られるか、GDmenu の In-Game Reset のフック（R243）がそのまま働くか、カードから 0.5 MB を読む時間。
+- **実機で確認済み**（LOG R251・R261）：arch_exec の後に netgd-mgr が起動して PC から ping・ARM・一覧が通る、dcload-ip が起動して `dc_auto` の送信・実行・コンソール・`/pc/` の読みが通る、DC TOOLBOX のフォルダが `NETGD-MGR.TAG` で保護される、netgd-mgr が単体起動として「戻る」を出す。
+- **実機でしか分からないこと**（上の項目のほかに、次の問いの残り）：arch_exec の後に netgd-mgr・dcload-ip の画面が正しく出るか（KOS の `vid_shutdown` の後）、dcload-ip が ping に答え `dc-tool-ip -x` を受け取るか（KOS の後の BBA。dcload 自体は `02` と同じバイト列なので、違いは「BIOS からでなく KOS の arch_exec から起動する」ことだけ）、netgd-mgr が BBA を上げ HTTP に答えるか、netgd-mgr が `(standalone)` と出るか（同じ電源投入の中で先に dcload-ip を動かしたとき、0x8C004004 の dcload の印が残っていて `(dcload)` と出ないか）、`NETGD-MGR.TAG` で DC TOOLBOX のフォルダが守られるか、GDmenu の In-Game Reset のフック（R243）がそのまま働くか、カードから 0.5 MB を読む時間。
 
 ### dcload-ip の出どころ（組み込み版、2026-12-10 のビルド）
 
@@ -114,7 +116,7 @@ DC TOOLBOX ディスクとして使うとき（GDmenu を `01` に残す）は�
 - IP が効くこと（2.0.3 のソースで確かめた）：`target-src/dcload/Makefile` が `-DDREAMCAST_IP=\"192.168.10.2\"` を渡し、`dcload.c` の `set_ip_from_file()` が起動のたびにこの文字列を 10 進で読む（`192.168.10.2` も `192.168.010.002` も同じ。0.x.x.x なら DHCP）。読むのは `our_ip` の下位バイトが 0 のときだけ（例外から戻ったときに前の値を保つため）だが、ローダーが 0x8C004000〜0x8C00FFFF を 0 で埋めてから dcload を写すので、新しい起動では必ず読む。
 - arch_exec で起動してよいこと（2.0.3 のソースで確かめた）：ローダーは `-Ttext=0x8c010000` でリンクされ、BIOS から受け取るレジスタやメモリの状態を何も使わない（SR を `0x500000F0` にし、キャッシュを切り、上の領域を消し、例外ハンドラを 0xAC00F400・dcload を 0xAC004000 に写して飛ぶ）。dcload の `start`（`dcload-crt0.s`）も SR・キャッシュ・自分のスタック・.bss を自分で設定する。KOS の `arch_exec` が 0xAC010000 に写して飛ぶのは、BIOS が 1ST_READ.BIN を置いて飛ぶのと同じ番地。BIOS の領域（0x8C000000〜0x8C003FFF、GD-ROM のシステムコール）は KOS もメニューも書かないので、GDmenu から `02` を起動したときと同じものが残る。
 - ライセンス：**GPL-2.0-or-later**（`COPYING` は GPL 版 2、ソースの見出しは "either version 2 ... or any later version"）。DC TOOLBOX の CDI を人に渡すときは、dcload-ip のソース（上の commit と `Makefile.cfg`）と `COPYING`（`build/tools/DCLOAD-COPYING.txt`）を一緒に渡すこと。
-- 別の dcload-ip にしたいとき：`make tools-bins DCLOAD_SRC=<木> DCLOAD_IP=<IP>`。`H:\DC\dcload-ip`（1.0.5、`f72d699`）は前の版のこのブランチ（`e6cf06fe`）で組み込んでいたが、`02` と違うのでやめた。1.0.5 は IP を各オクテット 3 桁で書く必要がある（`192.168.010.002`）。
+- 別の dcload-ip にしたいとき：`make tools-bins DCLOAD_SRC=<木> DCLOAD_IP=<IP>`。別の版の木（1.0.5、`f72d699`）は前の版のこのブランチ（`e6cf06fe`）で組み込んでいたが、`02` と違うのでやめた。1.0.5 は IP を各オクテット 3 桁で書く必要がある（`192.168.010.002`）。
 
 ### ビルド（DreamSDK のシェル）
 
@@ -135,7 +137,7 @@ make toolsdisc TOOLS_CDI_VIA=ipbin TOOLS_CDI=DC-Toolbox-ipbin.cdi   # CDI を ma
 
 1. `build/sd/dc-toolbox/` を**フォルダごと**カードの空いている番号のフォルダ（例 `07`）に写す（中身：`DC-Toolbox.cdi`・`name.txt`・`NETGD-MGR.TAG`）。BBA なら `py -3 -m netgd install-mgr <…>\tools\netgd-menu\DC-Toolbox.cdi --slot 4`（Dreamcast で A）。
 2. （任意）カードの `/NETGD/TOOLS/` に `NGMGR.BIN`・`DCLOAD.BIN`（`build/tools/`）。無くてもよい（組み込み版が使われる）。
-3. 実機で確かめるまでは、今の `02`（dcload-ip）と `03`（netgd-mgr）は**消さない**。入れ替えは実機の確認の後（そのとき GDmenu の番号が動くことに注意）。
+3. 実機で自分の手元の組み合わせを確かめるまでは、今の `02`（dcload-ip）と `03`（netgd-mgr）は**消さない**。入れ替えは実機の確認の後（そのとき GDmenu の番号が動くことに注意）。
 
 ### 制限（フェーズ 1）
 
@@ -173,7 +175,7 @@ py -3 tools/netgd-recv/test/run_tests.py             # 受信コアの試験（�
 
 `menu_host`（`test/menu_host.c`）はメニューの中核を仮想時計で動かす。`menu_host ui <img> <sectors> --script "scan D A t:2000 dump"` のように、ボタンの列を与えて画面とファームへのパケットを見られる。カードのイメージは `tools/netgd-recv` の `test_host mkimage`／`addfile`／`mkdirs` で作る（`run_tests.py` が両方をビルドする）。
 
-実装したもの：一覧・走査・タイトル・起動（0x52／名前）・READY 待ち・情報画面・BIOS への渡し、BBA からの取り込み（NGTP 版 1）。**すべて実機未検証。** UDP の探索（設計の手順 9）、箱絵（設計の手順 11）。無いもの：ファーム更新の統合、実機の数字で決めるもの（設計の手順 10・12、任意）。
+実装したもの：一覧・走査・タイトル・起動（0x52／名前）・READY 待ち・情報画面・BIOS への渡し、BBA からの取り込み（NGTP 版 1）。**実機では一覧・番号の起動・BIOS への渡し・情報画面での切り替えを確認（R243・R245）。BBA からの取り込みは未確認。** UDP の探索（設計の手順 9）、箱絵（設計の手順 11）。無いもの：ファーム更新の統合、実機の数字で決めるもの（設計の手順 10・12、任意）。
 
 ## BBA からの取り込み（実機未検証）
 
@@ -204,7 +206,7 @@ py -3 tools/netgd-recv/test/run_tests.py             # 受信コアの試験（�
 2. 画面：53 桁が収まるか。PAL（50 Hz）・VGA でも（H10：`plat_kos.c` の `X0`・`Y0` で余白を調整）。右上に `fw 5.20.0` のようにファームの版が出るか。
 3. 一覧：番号フォルダが出るか。タイトルが正しいか。100 本で走査にかかる時間（H5）。
 4. 起動：A で `0x52` が通り、READY になり、BIOS に戻って「プレイ」で起動するか（H2：BIOS が新しいディスクを認識するか。UNIT ATTENTION の扱い）。
-   - **H2 の 2 変種（両方を試す）**：変種 A（既定、`make`）＝ `52 82` の成功の直後に BIOS へ渡す。変種 B ＝ `make NM_HANDOFF_TUR=1`（TEST UNIT READY で READY を確かめてから渡す。待ちが長引くと「Drive not ready」の画面が出る）。どちらで BIOS が新しいディスクを認識し、「プレイ」で起動するかを記録する。A で認識しなければ B、B で古い目次のままなら A が原因。ホスト試験は両方の組み立てで通る（`test/run_tests.py`）。いずれも実機は未確認。
+   - **H2 の 2 変種（両方を試す）**：変種 A（既定、`make`）＝ `52 82` の成功の直後に BIOS へ渡す。変種 B ＝ `make NM_HANDOFF_TUR=1`（TEST UNIT READY で READY を確かめてから渡す。待ちが長引くと「Drive not ready」の画面が出る）。どちらで BIOS が新しいディスクを認識し、「プレイ」で起動するかを記録する。A で認識しなければ B、B で古い目次のままなら A が原因。ホスト試験は両方の組み立てで通る（`test/run_tests.py`）。実機では変種 A（既定）で dcload-ip からの起動後にゲームが起動した（R245 M1・M2、ファームは rstgrace）。変種 B は実機未確認。
 5. 再起動方式（情報画面で切り替え）：`arch_reboot()` が G1 のハードリセットを出すか。`reset_goto=1` のカードでメニューに戻ってしまわないか（H3、ファームのログ「hard reset」）。
 6. イメージをマウントしたまま、セカンダリの読み出しが正しく通るか（H4）。
 7. 同じ番号のフォルダが 2 つあるときにファームがどちらを選ぶか（H8）。

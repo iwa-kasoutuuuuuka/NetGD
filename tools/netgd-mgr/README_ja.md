@@ -4,7 +4,7 @@ Dreamcast で動く HTTP/1.1 + JSON のサーバ。BBA の直結ケーブル（P
 PC 側の `tools/netgd`（CLI・GUI・MCP）から SD カードと VMU を操作する。
 API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tests/fake_dc.py`）。この README は作りと使い方だけ。
 
-**状態（2026-12-04）：KOS ビルドは警告なしで通る。PC 上のホスト版で単体テストと HTTP テストが通る。実機では何も確かめていない。**
+**状態：KOS ビルドは警告なしで通る。PC 上のホスト版で単体テストと HTTP テストが通る。実機（GDEMU 6.0 + BBA）で dcload-ip からの起動と単体起動の両方が動く（LOG R219・R220・R221・R235・R243・R256・R258・R261）。未確認の点は下の「実機でしか確かめられないこと」。**
 
 ## 起動のしかた
 
@@ -21,7 +21,7 @@ API の正は **`docs/design/netgd-manager.md`**（参照実装 `tools/netgd/tes
 - 画面：版と IP、SD セッションの状態（ARM の残り秒）、最後の要求、許可の確認（**A：許可／B：拒否**）、「Dreamcast をリセットしてください」。**START** で「この起動中は全部許可」（`GDEMU.ini` の書き込みは対象外）。
 - 終わりの画面：`POST /api/session/end` の後（と、書いた後にセッションを失ったとき）は画面全体が赤くなり、大きな「RESET THE / DREAMCAST NOW」と「Dreamcast をリセットしてください」を出し続ける（R219 の実機で 1 行の案内に気づかなかったため）。PC がまた ARM すると普通の画面に戻る。VMU の許可待ちの間だけは普通の画面（A／B）。**SD に何も書いていないとき**（`ls`・`df` だけで `end`）は赤くせず、普通の画面の 5 行目に `SD session closed (nothing written, no reset)`（リセット不要。2026-12-05 の実機の指摘）。
 - 画面の幅：BIOS フォント 12×24、x = 16 から **1 行 50 文字**（`MGR_UI_COLS`）。決まった文は 50 文字以下、長さが決まらない行（許可の質問・状態の 1 行・G1 の診断）は `mgr_ui_wrap` が空白で折るか `..` で切る。許可の画面は `APPROVAL NEEDED (58 s left):`／質問（2 行まで）／`A: approve    B: deny    (no answer = deny)`。ホスト版は 50 文字を超える描画を数える（`GET /api/test/screen` の `overflow`、テストは 0 を確かめる）。
-- 許可の 60 秒は**質問が画面に出ていた時間**で数える（`mgr_approval_prompt` を画面のスレッドが呼ぶたびに足す。1 回に最大 1 秒、時計が戻ったら 0）。出せないまま 300 秒で切る。時間切れの `message` と `GET /api/approvals/{id}` の `shown_ms`・`frames`・`age_ms` に DC の見え方が出る（2026-12-05 の実機：selftag の許可が画面に出ないまま時間切れ。原因はコードからは特定できていない。次の実機でこの数字を見る）。
+- 許可の 60 秒は**質問が画面に出ていた時間**で数える（`mgr_approval_prompt` を画面のスレッドが呼ぶたびに足す。1 回に最大 1 秒、時計が戻ったら 0）。出せないまま 300 秒で切る。時間切れの `message` と `GET /api/approvals/{id}` の `shown_ms`・`frames`・`age_ms` に DC の見え方が出る（2026-12-05 の実機：selftag の許可が画面に出ないまま時間切れ。原因はコードからは特定できていない。直したあとの実機では `install-mgr` の質問が出て A が通った（R221）。
 
 ### 単体起動の入れ方（GDmenu）
 
@@ -57,7 +57,7 @@ DC TOOLBOX（`tools/netgd-menu` の `make toolsdisc`）の X →「SD / VMU Mana
 - 単体の netgd-mgr（`NETGD MANAGER`）から Y を押しても、カードの DC TOOLBOX のフォルダへ行く（同じ探し方）。
 - 網が上がらなかった（BBA なし）ときも Y は効く（そのときの画面ループが Y だけを見る）。このとき `nm_net_shutdown` は KOS の `net_shutdown` を呼ばないが、危険は無い：BBA に触れた後の失敗は `net_init` の -1 だけで、そのとき KOS の `net_dev_init` 自身が `if_shutdown`（= `bba_hw_shutdown`：受信を止め G2 の割り込みを切って外す）を呼び、網のスレッドやソケットの層は作らない。残るのは `bba_if_start` の受信スレッド（セマフォで止まったまま）だけで、`arch_menu` の前に割り込みも止める（`src/plat_kos.c` の `mgr_plat_back_netdown` の注釈）。
 - ホストの試験：`test/test_unit.c` の `t_back_decide`（断る理由と順番）・`t_back_pad`（押し始めから押しっぱなし、短い押し、他のボタンと一緒、ありえない状態、1 回に 1 回）、`test/test_http.py` の `BackTest`（ARM なしから・PC の ARM 中・質問中・書いた後・2 つ・印なし・`52 82` を断られる（網は落ちた後なので RESET の表示）・ARM できない・dcload・PC の接続が終わらない（`pcbusy`）・`make toolsdisc` の本物の CDI・「全部許可」中の VMU の書き込み（`sim?vmu_delay=` で書き込みを長くする）。失敗のあと idle に戻ることも見る。手順の順番 `quiesce lock arm find end bus netdown mount irqoff reboot` と、`52 82` がセッション中に送られないことを確かめる）。ホスト版の `POST /api/test/back` が UI のスレッドと同じ処理を呼ぶ（`clear=1` で `leaving` を戻す）、`POST /api/test/sim?fw_list=1,3,5,7` が b4 の位置の表。
-- 実機：T6a（PC なしで戻る）は確認済み（LOG R256、2026-12-11、フォルダ 02 の DC TOOLBOX）。T6b〜d（PC が読んだ後、書いた後の拒否、dcload の下）と秒数は未確認。段階 0 の修正（下の純正 GDEMU・INFO・印の数・長い待ち）は実機未確認。
+- 実機：T6a（PC なしで戻る、R256、2026-12-11、フォルダ 02 の DC TOOLBOX）、T6b（PC が読んだ後に戻る）・T6c（書いた後は戻らない、R258）、T6d（dcload の下では戻らない、R261）を確認。かかる秒数は未確認。段階 0 の修正（下の純正 GDEMU・INFO・印の数・長い待ち）は、そのディスクで単体の「戻る」と dcload の下の拒否を確認（R261）したが、純正 GDEMU・INFO に答えが無い場合・印が 32 を超える場合・長い待ちの道は実機未確認。
 
 ## ゲームの名前（`GET /api/sd/title`、`GET /api/sd/ls?titles=1`）
 
@@ -117,7 +117,7 @@ netgd-recv の `ngfs.c`・`ngblk.c`・`diskio.c`・`dev_kos.c`・`fwctl.c`・`fw
 
 ```powershell
 cd tools\netgd-mgr
-.\build.ps1                 # netgd-mgr.elf（DreamSDK、H:\DC\tools\dc-bba-tools の Invoke-DreamSdkBash）
+.\build.ps1                 # netgd-mgr.elf（DreamSDK、<Dreamcast-Dev-Tools-for-BBA> の Invoke-DreamSdkBash）
 .\build.ps1 -Cdi            # + netgd-mgr.cdi（単体起動用）
 .\build.ps1 -NetIp 192.168.10.2
 ```
@@ -139,19 +139,21 @@ build/netgd-mgr-host serve sd.img --port 8080 --mode dcload --pc-root <"/pc/" �
 
 ## 実機でしか確かめられないこと
 
-- KOS の TCP で 1 MiB の範囲を 16 KiB ずつ受けて安定するか（不安定なら `MGR_MAX_RANGE` を下げる。PC は `/api/info` の `limits` を見る）。
-- dcload の下で `nm_net` の立ち上げ（画面の `net:` 行が `PC ... answered ARP` まで進み、`http://<IP>/` が開くか）。`exit: true` で dc-tool-ip に戻るか（DC00）。
-- 600 秒の ARM と 30 秒の INFO で無通信タイムアウトが本当に延びるか（`left_s`）。
-- KOS のスレッド 5 本（受付・HTTP 3・作業）と g1ata の鍵の組み合わせ。デバイス 1 が答えないときは dev_kos.c の 60 秒の見張りが `arch_abort` する。
-- 画面の表示とパッド（A／B／START／X／Y）。
-- Y を 1 秒の「戻る」：DISARM → `52 82 n` → `arch_menu` で DC TOOLBOX のメニューが出るか（rstgrace のファームで）。手順は `docs/research/hw-tools-disc.md`。
-- VMU の読み書き（maple）と、HTTP のスレッドから VMU を読むときの待ち（`/api/info` が初回は VMU を全部読む）。
-- `make cdi` の CDI は `mkdcdisc -N`（詰め物なし、約 6 MB）。NetGD b7v14 の GDmenu から起動できるかは未確認（`make cdi CDI_FLAGS=` で以前の約 740 MB の詰め物つき）。
-- 終わりの画面（赤い全画面・大きな文字・かなの行）の見え方。かなの字形は KOS の `bfont_find_char_jp` で起動時に写す（JIS 0x2472 など）。
-- 単体起動での `NETGD-MGR.TAG` の保護（`guard.self_folders` に出るか、そのフォルダの削除が `403 self` か）。`netgd install-mgr` の A の画面（`Protect /NN as netgd-mgr's own folder` が 2 行で読めるか）。
-- 何も書かずに `end` したときの普通の画面（赤くならない）と、書いた後の赤い画面の下の行が切れずに読めるか（どの行も 50 文字以下）。
-- VMU の書き込みの A／B／時間切れ：`tools/netgd/hwtest/vmu-write-test.ps1`（手順は `tools/netgd/README_ja.md`）。
-- 実際のゲームの IP.BIN の名前（`ls?titles=1`）と、大きな CDI（数百 MB）で記述子まで FatFs がクラスタの鎖をたどる時間。
+**確認済み**（`docs/research/LOG.md`）：
+- dcload の下の `nm_net` の立ち上げと HTTP（R219）。`netgd end --exit` で dc-tool-ip に戻る（R261）。
+- ARM、SD の一覧・作成・移動・PUT・GET・イメージ送信、保護の拒否、VMU の一覧とバックアップ（R219）。ゲームの名前と VMU の日時（R220）。
+- 小さい `make cdi` の CDI（詰め物なし）が GDmenu から単体起動する（R220）。
+- 書かずに `end` したときの普通の画面と、書いた後の赤い画面（R220・R221）。
+- `netgd install-mgr` の A と `NETGD-MGR.TAG`、単体起動での保護（R221）。答えない VMU があっても起動が止まらない（R221）。
+- VMU の書き込み・削除・書き戻しの A／B／時間切れ（`hwtest/vmu-write-test.ps1`、R221。コピー禁止の手順は未実施）。
+- cue/bin のイメージ・ジョブと再開（R235）、PUT のパイプライン（R243）。
+- Y の「戻る」（R256・R258・R261）。
+
+**未確認**：
+- 64 を超える削除と `GDEMU.ini` の A、コピー禁止のセーブの `vmu copy` の拒否。
+- KOS のスレッドと g1ata の鍵の組み合わせで、デバイス 1 が答えないときの 60 秒の見張り（dev_kos.c の `arch_abort`）。
+- 大きな CDI（数百 MB）の題名を読む時間。
+- 純正 GDEMU での動き（段階 0 の `52 00` の関門）。
 
 ## 誰の要求を受けるか（仕様 §3.1）
 

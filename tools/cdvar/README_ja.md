@@ -14,7 +14,7 @@ Mode 2 Form 2 の 2,324 B、プリギャップからの読み、CD_READ2）を�
 1. イメージを作る（合計約 4.4 MB、中身はすべてこのツールの生成物）：
 
    ```
-   python tools\mksdcard\mksdcard.py H:\netgd-test\cdvar --set cdvar --dirs 170,171
+   python tools\mksdcard\mksdcard.py <出力フォルダ> --set cdvar --dirs 170,171
    ```
 
    `--dirs` は SD に置くフォルダの番号（既定は 20,21）。**番号を変えても中身は同じ**（`cases.h` はそのまま使える）。
@@ -31,10 +31,10 @@ DreamSDK のシェルで `make GDI=<n> CDI=<n> RET=<n>`（`GDI`・`CDI` = 上の
 マウントする位置、0 なら替えたまま）。`dc_auto` で一度に（PowerShell 5.1、1 回に 1 本だけ）：
 
 ```
-cd H:\DC\tools\dc-bba-tools; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Elf H:\OpenGDEmu-wt-cdread\tools\cdvar\cdvar.elf -BuildDir H:\OpenGDEmu-wt-cdread\tools\cdvar -Build "make GDI=170 CDI=171 RET=2"
+cd <Dreamcast-Dev-Tools-for-BBA>; powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\dc_auto.ps1 -Elf <このリポジトリ>\tools\cdvar\cdvar.elf -BuildDir <このリポジトリ>\tools\cdvar -Build "make GDI=170 CDI=171 RET=2"
 ```
 
-所要は 1 分足らずの見込み（実機では未計測）。プログラムは終わると dcload に戻る。
+実機（GDEMU 6.0、統合版 b8i-v7n）では 57 件すべて PASS（LOG R226）。所要は 1 分足らずの見込み（実機の時間の記録は無い）。プログラムは終わると dcload に戻る。
 
 ## 出力の読み方
 

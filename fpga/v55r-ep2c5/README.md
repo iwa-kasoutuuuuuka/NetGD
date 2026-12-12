@@ -1,7 +1,8 @@
 # v55r：v55q の SCK / SDAT のボールを最上位で直したもの（EP2C5F256）
 
 2026-12-02。B6（CD-DA）で、slot 33 = 0（リセット値）のまま鳴るようにしたビットストリーム。ビットストリーム（.rbf）はリポジトリに入れない。
-出力は `out/v55r/NETGD.BIT`（gitignore、コミットしない）。実機は未確認。docs/research/ag16k-ps-runs-20261124.md §47、LOG R203。
+出力は `out/v55r/NETGD.BIT`（gitignore、コミットしない）。docs/research/ag16k-ps-runs-20261124.md §47、LOG R203。
+実機：v55r で電源投入の起動とゲームの起動（LOG R209 ほか）、slot 33 = 0 のままの CD 音声（CDDA テストとゲーム中の曲、R235・R244）を確認。
 
 - `v55r.v`：`fpga/v55q-ep2c5/v55q.v` に対して違いは 1 か所だけ（とモジュール名 v55q → v55r、v55q_sync → v55r_sync）。
   g1gate のボール 20（A3、ポート `DC_SCK`）にコアの SDAT（`io_DC_SDAT`）を、ボール 21（B3、ポート `DC_SDAT`）にコアの SCK（`io_DC_SCK`）を

@@ -3982,6 +3982,13 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 信頼度：手順はリポジトリの Makefile・スクリプト・README の読みに基づく。今回ビルドと実機の実行はしていない（`assemble.py` だけ実行）。実機についての記述は元のガイドから増やしていない。Opus による検証：なし。
 - 関連：`docs/manual/`、`README.md`。
 
+### R266 README の古い「実機未確認」の記述と PC 固有のパスの直し
+
+- 日付：2026-12-12。担当：Sonnet。問い：公開リポジトリの README に、LOG と食い違う「実機では何も確かめていない」などの記述と、作業 PC 固有のパスが残っていないか。
+- 結論：`tools/netgd`（CLI・GUI・MCP）・`netgd-mgr`・`netgd-menu`・`netgd-ogfput`・`netgd-recv`・`netgd-send`・`netgd-t2`・`gdprobe`・`g2bench`・`cdvar`・`fwimage`・`netgd-fwupd` の README、`fpga/pinfind`・`fpga/v55r-ep2c5`、`docs/research/README.md`、ルートの `README.md` を、LOG の実機の記録（R144〜R191、R209〜R264）に合わせて直した。記録が無いものは未確認のまま。ルートの README の「GUI のファーム更新を実機で確認」は、R245 G5 が確かめた範囲（同じファームで何も書かない）に狭めた。パスはリポジトリ相対、`<このリポジトリ>`・`<Dreamcast-Dev-Tools-for-BBA>`、例のドライブ `D:` にした。コードと Makefile は変えていない。
+- 信頼度：LOG と README の読み。実機・ビルド・試験は実行していない。Opus による検証：なし。
+- 関連：R219・R221・R245・R251・R256・R258・R261・R264。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |

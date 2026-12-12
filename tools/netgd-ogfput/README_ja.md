@@ -1,6 +1,11 @@
 # netgd-ogfput：BBA 経由のファーム更新（GDEMU 6.0 の b4、LOG R212）
 
-**実機では一度も動かしていない。** ホスト試験（模擬ドライブ・電源断の模擬）と DreamSDK でのビルドだけ。
+**実機（GDEMU 6.0）の状況**（`docs/research/LOG.md`）：
+- 確認済み（R212、試験 P4）：INFO、BBA での書き込みと照合（`NETGD.OGF` がバイト一致、他のファイルとディレクトリは不変、chkdsk 問題なし）、B で適用しない → 次の電源投入で入る、A で APPLY → 「Installed」、書き込みの途中の電源断（試験ビルドで停止）のあと書き直して完了。
+- その後の版の入れ替えにも使用（R214 の b7v13、R218 の b7v14、R245 の rstgrace ほか）。
+- 未確認：常駐部がフラッシュを書いている最中の電源断をこの道で起こすこと（R212 の P4-5 は間に合わず。常駐部の道は R211 T5 で確認）。
+
+ほかにホスト試験（模擬ドライブ・電源断の模擬）と DreamSDK でのビルド。
 設計は `docs/research/ag16k-b8-bba-update-plan.md`。ドライブ側は `mcu/netgd/src/b4_ogf.rs`、規則と試験は `common/psload/src/b8ogf.rs`。
 
 dcload-ip で走らせる Dreamcast のプログラム。PC の `/pc/…/NETGD.OGF` を読み、**SD に前もって置いてある同じ大きさの `NETGD.OGF` の中身だけ**を書き換える。
@@ -25,7 +30,7 @@ python tools/fwimage/fwimage.py --layout 16k build --elf <b4,resident の ELF> -
 make                                   # netgd-ogfput.elf、/pc/NETGD.OGF を読む
 make OGF_PATH=/pc/work/x/NETGD.OGF     # 別の場所（dc-tool-ip の /pc/ から見た道、空白なし）
 # PowerShell から（netgd-fwupd と同じ形）
-.\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools -Image <filled NETGD.OGF>
+.\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA> -Image <filled NETGD.OGF>
 # ホスト試験（gcc のみ）
 sh test/run_tests.sh
 ```
@@ -45,4 +50,4 @@ sh test/run_tests.sh
 ## データの送り方（`src/ata_kos.c`）
 
 WRITE の 512 バイトは 1 つの DRQ ブロック。ドライブは PIO 書き込みのフロー制御（スロット 19 bit 2）を入れ、32 語の FIFO に空きがある間だけ DRQ を見せる。
-そのためプログラムは **1 語ごとに Alt Status の DRQ を見てから**書く。この経路（プライマリでの書き込みフロー制御）は実機で未確認。
+そのためプログラムは **1 語ごとに Alt Status の DRQ を見てから**書く。この経路（プライマリでの書き込みフロー制御）は実機で確認済み（R212：224 セクタを書いて照合）。

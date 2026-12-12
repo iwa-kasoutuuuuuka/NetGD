@@ -2,8 +2,9 @@
 
 BBA（ブロードバンドアダプタ）経由で、PC から送られたゲームイメージ（`.gdi` / `.cdi`）を **NetGD の SD カードに書き込む** KallistiOS アプリ。設計は `docs/design/bba-sd-write.md`（3.2 案 A、4.2、4.5、5 章、6 章、8 章）。PC 側の半分は `tools/netgd-send`。
 
-> **重要：実機では一度も動かしていない。**
-> ホスト（PC の gcc）での試験だけが済んでいる（下の「テスト」）。KOS 用の部分（`src/main.c` `src/plat_kos.c` `src/dev_kos.c` `src/fwxfer_kos.c`）は **この PC にツールチェーンが無く、コンパイルは CI（`.github/workflows/kos.yaml`、KOS 2.3.0）だけ。実機では一度も動かしていない**。最初の実機検証では、下の「KOS 専用部分の初回確認リスト」を上から順に確かめること。
+> **実機の状況**（GDEMU 6.0 の b4、dcload-ip から。`docs/research/LOG.md`）：
+> - 確認済み：ARM → `put` → VERIFY → DISARM で GDI が書け、PC で元とバイト一致、GDmenu から起動（R215・R216 の T1）、96 MiB の書き込みと速いマウント（R217）、途中の電源断 → `resume` で完走、chkdsk 問題なし（R218 の T4）。
+> - 未確認：`delete`、`force.req`・`fragok.req`・`fullscan.req`、B ボタン・`cancel.req` での停止、`.cdi` の書き込み、b4 以外（F6 のセッション）。
 > SD カードを書くアプリなので、**最初は捨てても困らない SD カードで**試すこと。
 
 ## 何をするか
@@ -42,7 +43,7 @@ BBA（ブロードバンドアダプタ）経由で、PC から送られたゲ�
 
 ## NetGD b4（GDEMU 6.0）での書き込み（R215、SD 書き込みセッション）
 
-b4 のファームは F6 の書き込みセッション（BEGIN/END/STATUS の FNV）を持たない。代わりに **VERSION の機能 bit 5（`FW_CAP_SDW`、0x20）** を持つビルド（`NETGD_B4_SDW=1`、試験用）では次の流れで書く（設計：`docs/research/ag16k-b8-bba-sdwrite-plan.md`）。
+b4 のファームは F6 の書き込みセッション（BEGIN/END/STATUS の FNV）を持たない。代わりに **VERSION の機能 bit 5（`FW_CAP_SDW`、0x20）** を持つビルド（`NETGD_B4_SDW=1`。b7v14 から製品で既定で有効、R218）では次の流れで書く（設計：`docs/research/ag16k-b8-bba-sdwrite-plan.md`）。
 
 1. G1 バス保護の解除（`fw_bus_enable`、netgd-ogfput と同じ。dcload-ip から起動したとき必要）→ `E0 03` VERSION。
 2. **ARM**（`E0 10 "NGSW" 300 s`）→ INFO（`E0 13`）で armed を確かめる。armed でなければ **デバイス 1 に一切触らず** `EFW` で終わる（KOS の g1ata には待ちの上限が無く、答えないデバイス 1 の IDENTIFY で永久に止まるため）。さらにスレーブの BSY を 3 秒だけ見てから `g1_ata_init`。
@@ -139,7 +140,7 @@ python tools\netgd-recv\test\run_tests.py TestBasics    # 動作確認だけ
 
 ## KOS 専用部分の初回確認リスト（実機・KOS ビルドで最初に見る所）
 
-1. **コンパイル**：`main.c`（`bfont_draw_str` の引数と `vram_s`、`KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM)` の書き方、`dcload_type`）、`plat_kos.c`（`cont_state_t`、`maple_dev_status`）、`dev_kos.c`（`memalign`、`thd_create`、`arch_abort`、`timer_ms_gettime64`）、`fwctl.c`（`g1_ata_mutex_lock/unlock` と `g1_ata_select_device` が KOS 2.3.0 のヘッダで公開されているか。設計 2.3 で「要確認」とした点）。KOS 2.3.0 の `g1ata.h` にあることは確認したが、ビルドはしていない。
+1. **コンパイル**：`main.c`（`bfont_draw_str` の引数と `vram_s`、`KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM)` の書き方、`dcload_type`）、`plat_kos.c`（`cont_state_t`、`maple_dev_status`）、`dev_kos.c`（`memalign`、`thd_create`、`arch_abort`、`timer_ms_gettime64`）、`fwctl.c`（`g1_ata_mutex_lock/unlock` と `g1_ata_select_device` が KOS 2.3.0 のヘッダで公開されているか。設計 2.3 で「要確認」とした点）。ビルドは DreamSDK でも通り、b4 の道は実機で動いた（R216・R217）。
 2. **`INIT_CDROM` を外してよいか**：外す理由は、セッション中に KOS が GD-ROM に触らないようにするため。外すと起動時の GD-ROM 初期化が無くなる。dcload-ip からの起動で問題が出たら外す。
 3. **ATAPI の直接発行**（`fwxfer_kos.c` の `fw_xfer()`。パケットの形と UNIT ATTENTION の再送は `fwctl.c`）：プライマリ（GD-ROM）への PACKET コマンドを G1 の ATA レジスタで直接出している。BSY/DRQ の待ち方、バイトカウント、データ読み出し。VERSION が `OGDM` を返すかが最初の確認。KOS の GD-ROM ドライバや BIOS が同じバスを同時に使わないこと。
 4. **セカンダリの検出と容量**：`g1_ata_init` が成功し、`g1_ata_blockdev_for_device(0, …)->count_blocks` が SD の全セクタ数を返すか（`dev_data` を `free` している。KOS 2.3.0 で形が同じか）。

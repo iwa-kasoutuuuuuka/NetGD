@@ -67,7 +67,7 @@ python tools\fwimage\fwimage.py inspect fw_2e.ogfw          # 検査（CRC・ベ
 ## ビルド
 
 ```powershell
-$env:BBA_TOOLS = 'H:\DC\tools\dc-bba-tools'                # Dreamcast-Dev-Tools-for-BBA の場所
+$env:BBA_TOOLS = '<Dreamcast-Dev-Tools-for-BBA>'               # Dreamcast-Dev-Tools-for-BBA の場所
 .\tools\netgd-fwupd\build.ps1 -Image fw_2e.ogfw            # netgd-fwupd.elf を作り、host\netgd.ogfw に画像を置く
 ```
 

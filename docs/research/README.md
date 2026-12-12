@@ -37,6 +37,6 @@
 | [../design/menu-app.md](../design/menu-app.md) | NetGD 専用メニュー `netgd-menu` の設計（SD を読んで一覧、`0x52` で起動、BBA 経由の取り込み NGTP、実装の手順。設計のみ） |
 | [../design/mcu-fpga-handshake.md](../design/mcu-fpga-handshake.md) | MCU と FPGA のコマンド受け渡し：番号つき ack、スロット 19 のマスク、スロット 5（R89 A-c の残り。実機未確認） |
 | [../boards/gdemu60/README.md](../boards/gdemu60/README.md) | GDEMU 6.0 基板の写真と部品（R6） |
-| [hw-tools-disc.md](hw-tools-disc.md) | DC TOOLBOX ディスク（netgd-menu の Tools メニュー、dcload-ip と netgd-mgr を arch_exec で起動、フェーズ 1）の実機試験の手順（2026-12-10。実機未確認） |
-| [read-speed-r223.md](read-speed-r223.md) | GD-ROM の読みの速さ：1 セクタの時間の内訳（b7v6 の実測）、案の評価、SD の先読み `NETGD_B8_RD=v7` / `v7n`、大きさ、実機 A/B の手順（R223。実機未確認） |
+| [hw-tools-disc.md](hw-tools-disc.md) | DC TOOLBOX ディスク（netgd-menu の Tools メニュー、dcload-ip と netgd-mgr を arch_exec で起動、フェーズ 1）の実機試験の手順（2026-12-10。実機では Toolbox の起動・tool の起動・戻る T6a〜d を確認、LOG R251・R256・R258・R261。T5 の SD 版は未確認） |
+| [read-speed-r223.md](read-speed-r223.md) | GD-ROM の読みの速さ：1 セクタの時間の内訳（b7v6 の実測）、案の評価、SD の先読み `NETGD_B8_RD=v7` / `v7n`、大きさ、実機 A/B の手順（R223。実機は v7n を確認して既定に、LOG R226・R235・R236） |
 | [../PLAN.md](../PLAN.md) | 計画（目標・フェーズ・役割分担） |

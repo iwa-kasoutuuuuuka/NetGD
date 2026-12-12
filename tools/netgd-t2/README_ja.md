@@ -1,6 +1,6 @@
 # netgd-t2：単体の T2 受け手（NGTP、KOS の TCP → NetGD の SD）
 
-**実機では一度も動かしていない。NetGD もまだ実機に無い。** ホスト試験（模擬ディスク・模擬ファーム・127.0.0.1）と DreamSDK でのビルドだけ。
+**実機の状況**：純正 GDEMU 6.0 で `T2_NO_DRIVE`（ドライブを使わない版）の接続・`EFW` の拒否・`finish`・dcload への復帰を確認（`docs/research/LOG.md` R190）。**SD への書き込みと NetGD 上の動作は未確認。** ほかはホスト試験（模擬ディスク・模擬ファーム・127.0.0.1）と DreamSDK でのビルドだけ。
 
 PC の `tools/netgd-send`（`push` / `remote`）が NGTP（`docs/design/menu-app.md` §8）で送るファイルを受け取り、netgd-recv の受信コア（`recv_core.c`：書き込みセッション、FatFs、CRC・FNV、チェックポイント、読み戻し）で SD に書く。書き方は T1（dcload-ip の `/pc/`、`tools/netgd-recv`）とまったく同じで、違うのはデータの来る道だけ。
 
@@ -60,13 +60,13 @@ PC の `tools/netgd-send`（`push` / `remote`）が NGTP（`docs/design/menu-app
 
 ```powershell
 cd tools\netgd-t2
-.\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools            # netgd-t2.elf
-.\build.ps1 -BbaTools H:\DC\tools\dc-bba-tools -TcpFix    # + netgd-t2-tcpfix.elf
+.\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA>            # netgd-t2.elf
+.\build.ps1 -BbaTools <Dreamcast-Dev-Tools-for-BBA> -TcpFix    # + netgd-t2-tcpfix.elf
 ```
 
 DreamSDK は書き換えない（tcpfix は `$(KOS_BASE)/kernel/net/net_tcp.c` を `build/kos-fix/` に写してパッチを当て、リンクのマップで KOS の `net_tcp.o` が入っていないことを確かめる）。
 
-## 使い方（NetGD が実機に載ってから）
+## 使い方
 
 1. dc-tool-ip で `netgd-t2.elf` を起動。画面（と dc-tool-ip の最初の行 `NGT2: ... code NNNN`）に IP・ポート 20039・合言葉。
 2. PC：`py -3 tools\netgd-send\netgd-send.py push game.gdi --host <IP> --code <合言葉> --slot auto`
