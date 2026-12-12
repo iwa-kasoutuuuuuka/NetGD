@@ -3967,6 +3967,12 @@ Opus による検証の有無、関連ファイルを書く。詳細な文書が
 - 試験（Opus）：netgd PC 504（skip 1）、netgd-menu 146、KOS 警告 0。
 - 成果物：`DC-Toolbox.cdi` sha256 `b268679e38dc06d78c8f8d5f6a7977ec149ddf3656237f071ead3f5b7b8e7e5f`。**実機では未確認**。
 
+### R264
+
+- 日付：2026-12-12。担当：ユーザー（実機）。問い：R263 の `DC-Toolbox.cdi`（`b268679e…`）は実機で起動するか。
+- 結論：SD フォルダ 02 の DC TOOLBOX が起動し、Tools メニューが出た。「differs」の表示は未確認（カードに `/NETGD/TOOLS` 版が無い）。ローカル CI は OK=46、FAIL=0。
+- 信頼度：確認済み（実機、ユーザーの報告）。
+
 ## 判断の記録（Decisions）
 
 | 日付 | 判断 | 理由 | 決めた人 |
