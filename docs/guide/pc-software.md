@@ -3,7 +3,7 @@
 Dreamcast に BBA（ブロードバンドアダプタ）をつなぎ、PC から **SD カードのゲームフォルダ**と **VMU のセーブ**を操作するソフトの説明です。SD カードを抜き差しせずに、ゲームの追加・削除・名前の変更・番号の整理ができます。
 How to manage the **game folders on the SD card** and the **VMU saves** from a PC, through the Dreamcast's BBA (Broadband Adapter), without taking the card out.
 
-関連 / See also: [導入方法 / Installation](install.md) ・ [使い方 / Usage](usage.md) ・ [README](../../README.md)
+関連 / See also: [導入方法 / Installation](install.md) ・ [使い方 / Usage](usage.md) ・ [README](../../README.md) ・ [English](pc-software.en.md)
 
 ## 1. しくみ / How it works
 

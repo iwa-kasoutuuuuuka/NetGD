@@ -3,7 +3,7 @@
 NetGD を GDEMU 6.0 に入れるまでの手順です。ビルド済みのファイルは [Releases](https://github.com/iwa-kasoutuuuuuka/NetGD/releases/latest) にあります。`netgd-firmware.zip` と `netgd-sd.zip` を使う場合は §3 と §4 を飛ばせます。
 How to get NetGD onto a GDEMU 6.0. Prebuilt files are on [Releases](https://github.com/iwa-kasoutuuuuuka/NetGD/releases/latest); with `netgd-firmware.zip` and `netgd-sd.zip` you can skip §3 and §4.
 
-関連 / See also: [使い方 / Usage](usage.md) ・ [パソコンソフト / PC software](pc-software.md) ・ [README](../../README.md)
+関連 / See also: [使い方 / Usage](usage.md) ・ [パソコンソフト / PC software](pc-software.md) ・ [README](../../README.md) ・ [English](install.en.md)
 
 ## 0. 先に読んでください：元に戻せません / Read this first: there is no way back
 

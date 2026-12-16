@@ -3,6 +3,8 @@
 NetGD を入れた GDEMU 6.0 を、Dreamcast で日常的に使うときの説明です。入れ方は [導入方法](install.md)、PC からの操作は [パソコンソフト](pc-software.md) にあります。
 How to use a GDEMU 6.0 running NetGD in everyday play. Installing is in the [installation guide](install.md); managing the card from a PC is in the [PC software guide](pc-software.md).
 
+[English](usage.en.md)
+
 > [!NOTE]
 > NetGD は実験的なソフトウェアで、**ホームブリュー（自作ソフト）向け**です。ここに書いてある動作の多くは GDEMU 6.0 + Dreamcast の実機で確かめたものですが、すべてではありません。コードや仕様から書いたことは「コード・仕様による」、確かめていないことは「実機未確認」と書いています。
 > NetGD is experimental software **for homebrew**. Much of what is described here was checked on a real GDEMU 6.0 and Dreamcast, but not all of it. Statements taken from the code or the specification are marked "per the code/spec", and anything not checked is marked "not yet verified on hardware".

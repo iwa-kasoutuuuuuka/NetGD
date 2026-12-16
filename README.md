@@ -73,6 +73,8 @@ The plan and priorities for what remains (image formats, `CD_READ` variants, rob
 
 初めての方向けのやさしい説明書です（日本語と英語を併記）。 / Friendly guides for newcomers (Japanese and English side by side).
 
+English-only versions: [Installation](docs/guide/install.en.md) ・ [Using it with the Dreamcast](docs/guide/usage.en.md) ・ [PC software](docs/guide/pc-software.en.md)
+
 - [導入方法 / Installation](docs/guide/install.md) — 必要なもの、ERASE の注意、ビルド、SWD での書き込み、SD カード、更新 / what you need, the ERASE warning, building, SWD flashing, the SD card, updates
 - [使い方 / Using it with the Dreamcast](docs/guide/usage.md) — SD の置き方、イメージの形式、GDmenu、ボタン、`GDEMU.ini`、既知の制限 / SD layout, image formats, GDmenu, the button, `GDEMU.ini`, known limits
 - [パソコンソフトの使い方 / PC software](docs/guide/pc-software.md) — `netgd` のコマンド・GUI・MCP、VMU、トラブルシューティング / the `netgd` command, GUI and MCP, VMUs, troubleshooting
